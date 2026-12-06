@@ -31,7 +31,9 @@ final class DexConverter {
                 Dex2jar.from(bytes)
                         .reUseReg(false)
                         .topoLogicalSort()
-                        .skipDebug(false)
+                        // Debug line/local-variable tables are not used by the runtime and can
+                        // dominate memory use in large Kotlin multi-dex applications.
+                        .skipDebug(true)
                         .optimizeSynchronized()
                         .skipExceptions(false)
                         // Modern JVMs require StackMapTable frames for branching code.
