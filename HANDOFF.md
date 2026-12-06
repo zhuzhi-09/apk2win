@@ -21,10 +21,10 @@
 | M3.3d rootfs 文件 syscall：`openat/read/write/close/lseek/ftruncate` | 完成（commit babc2e0） |
 | M3.3e 私有文件 `mmap`，`fstat/newfstatat` | 完成（commit 256d8da） |
 | M3.3f1 API 23 bionic 试验库与 system/lib64 依赖查找 | 完成（尚未端到端验证） |
-| M3.3f2 bionic 实际加载与 Native smoke test | 完成（hellojni 的 bionic 加载、JNI 字符串与 fib(30) 验证通过） |
+| M3.3f2 bionic 实际加载与 Native smoke test | 完成（hellojni 的 bionic 加载、JNI 字符串与 fib(30) 验证通过；Codex+6Luna） |
 | M3.3g 多线程 CPU/运行时支持 | 未开始 |
 | M3.4 嵌套调用（原生→Java→原生） | 未开始 |
-| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（Meshtastic v2.8.5 APK 已安装，DEX 转换有 3 个方法失败；启动被错误转换的 Kotlin 类阻断） |
+| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（Meshtastic v2.8.5 APK 已安装，DEX 转换有 3 个方法失败；启动被错误转换的 Kotlin 类阻断；Codex+6Luna） |
 | M4 图形：GLES → ANGLE → D3D11（Windows 原生路线，用户已认可） | 未开始 |
 
 M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真机约 5 ms。hellojni 在应用里四项调用都正确（截图验证过）。
@@ -93,9 +93,11 @@ M3.3 当前实现细节：Linux AArch64 syscall 编号从 `x8` 读取，参数�
 
 M3.3f1：`native/fetch-bionic.ps1` 从 `unidbg-android:0.9.9` 提取 SDK23 arm64 系统库到忽略目录 `rootfs/system/lib64`，并检查 SHA-1。加载器现在优先检查依赖 `.so` 的同目录，再检查 `/system/lib64`；`libc.so` 和 `libm.so` 不再被 HLE 名称表拦截。只确认脚本提取和默认 release 构建通过，尚未执行加载或应用验证。API 23 库较旧；bionic 初始化依赖的 syscall 覆盖还不完整。
 
-M3.3f2 验证：API23 `libc.so` 中的 `pthread_getspecific` 读取 `TPIDR_EL0 + 8` 作为 TLS 指针；原先把 guest tid `1` 写在该字段，触发地址 `0xe9` 的非法访问。现在该字段指向模拟 TLS 存储，并为单线程场景实现 futex WAIT/WAKE 行为。`hellojni` 使用真实 bionic 启动成功，JNI 字符串往返正常，点击 `fib(30)` 正常；原生测试 5 项全部通过，dynarmic 的 fib(30) 约 10 ms、Unicorn 约 251 ms。运行中仍有未实现 syscall 167 的非致命警告；多线程和完整 bionic 兼容仍未支持。
+M3.3f2 验证（Codex+6Luna）：API23 `libc.so` 中的 `pthread_getspecific` 读取 `TPIDR_EL0 + 8` 作为 TLS 指针；原先把 guest tid `1` 写在该字段，触发地址 `0xe9` 的非法访问。现在该字段指向模拟 TLS 存储，并为单线程场景实现 futex WAIT/WAKE 行为。`hellojni` 使用真实 bionic 启动成功，JNI 字符串往返正常，点击 `fib(30)` 正常；原生测试 5 项全部通过，dynarmic 的 fib(30) 约 10 ms、Unicorn 约 251 ms。运行中仍有未实现 syscall 167 的非致命警告；多线程和完整 bionic 兼容仍未支持。
 
-M3.5 真实 APK 兼容性验证（2026-12-07）：从 `meshtastic/Meshtastic-Android` 官方 GitHub Release 下载 F-Droid arm64 APK `v2.8.5`，SHA-256 `5c66c776f254dc6bced5d52a3939d47c4fb2329482fbb34227a9712b677d9723` 与 Release API digest 一致，APK v2 签名有效，签名证书 SHA-256 `a93b456568c175db0800a09f06777f892d812432adb8a3df73bc3e7f06c80c6d`。包内有 10 个 arm64 `.so`。初始 192 MB 堆和重试 512/768 MB 都在 dex2jar 转换时 OOM；将转换器改为跳过不参与运行的 DEX debug 元数据后，768 MB 下成功安装，转换 2,220 个类，但有 3 个方法转换失败（含 `CotXmlParser.parse`，ASM `Too many allocated bytes`）。启动时 `kotlinx.coroutines.Job$Key.<clinit>` 被错误转换为对 `java/lang/Object` 执行 `putstatic Job$Key`，JVM `VerifyError`，应用未进入 Activity，native `.so` 尚未加载。APK 位于本机忽略目录 `.cache/apks/androidApp-fdroid-arm64-v8a-release.apk`；截图和日志需重新生成后才可引用。下一步应修正 DEX 转换准确性/大型方法处理，再重跑该 APK。
+M3.5 真实 APK 兼容性验证（2026-12-07，Codex+6Luna）：从 `meshtastic/Meshtastic-Android` 官方 GitHub Release 下载 F-Droid arm64 APK `v2.8.5`，SHA-256 `5c66c776f254dc6bced5d52a3939d47c4fb2329482fbb34227a9712b677d9723` 与 Release API digest 一致，APK v2 签名有效，签名证书 SHA-256 `a93b456568c175db0800a09f06777f892d812432adb8a3df73bc3e7f06c80c6d`。包内有 10 个 arm64 `.so`。初始 192 MB 堆和重试 512/768 MB 都在 dex2jar 转换时 OOM；将转换器改为跳过不参与运行的 DEX debug 元数据后，768 MB 下成功安装，转换 2,220 个类，但有 3 个方法转换失败（含 `CotXmlParser.parse`，ASM `Too many allocated bytes`）。启动时 `kotlinx.coroutines.Job$Key.<clinit>` 被错误转换为对 `java/lang/Object` 执行 `putstatic Job$Key`，JVM `VerifyError`，应用未进入 Activity，native `.so` 尚未加载。APK 位于本机忽略目录 `.cache/apks/androidApp-fdroid-arm64-v8a-release.apk`；截图和日志需重新生成后才可引用。下一步应修正 DEX 转换准确性/大型方法处理，再重跑该 APK。
+
+Termux 对照（Codex+6Luna）：官方 `termux/termux-app` v0.118.3 arm64 APK 的 SHA-256 与随 Release 发布的 checksum 文件一致，v2 签名验证通过；安装及 460 个类的转换成功。启动时在 `TermuxActivity.onCreate` 读取 credential-encrypted SharedPreferences 失败。手动将 Robolectric `UserManager.isUserUnlocked()` 设为 true 后该存储检查仍失败；该临时改动已撤销，Termux native 库尚未加载。此结果表明还需完善运行时 Direct Boot/用户存储状态。
 
 ## 已知小问题
 
