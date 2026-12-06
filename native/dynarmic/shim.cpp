@@ -246,6 +246,20 @@ int a2w_dyn_map(Cpu* c, u64 addr, u64 size) {
     return 0;
 }
 
+/// Decommits [addr, addr+size) (page aligned). Returns 0 on success.
+int a2w_dyn_unmap(Cpu* c, u64 addr, u64 size) {
+    if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
+    if (!c->IsMapped(addr, size)) return 2;
+    if (!VirtualFree(c->base + addr, size, MEM_DECOMMIT)) return 3;
+    for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
+        c->mapped[p] = 0;
+        c->code[p] = 0;
+        c->table[p] = nullptr;
+    }
+    c->jit->InvalidateCacheRange(addr, size);
+    return 0;
+}
+
 int a2w_dyn_read(Cpu* c, u64 addr, void* buf, size_t len) {
     if (!c->IsMapped(addr, len)) return 1;
     std::memcpy(buf, c->base + addr, len);

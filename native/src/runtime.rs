@@ -338,7 +338,18 @@ impl Runtime {
                 }
                 self.syscall_brk
             }
-            215 => fail(38), // The CPU backends do not expose unmap yet.
+            215 => { // munmap(addr, length)
+                let len = a[1];
+                if len == 0 || a[0] & (GUEST_PAGE - 1) != 0 {
+                    fail(22)
+                } else {
+                    let size = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1));
+                    match size.filter(|&n| n != 0).map(|n| cpu.unmap(a[0], n)) {
+                        Some(Ok(())) => 0,
+                        _ => fail(22),
+                    }
+                }
+            }
             222 => { // mmap(addr, length, prot, flags, fd, offset)
                 let len = a[1];
                 let flags = a[3];

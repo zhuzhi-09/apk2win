@@ -58,6 +58,7 @@ pub trait Cpu {
     fn set_tpidr(&mut self, v: u64);
 
     fn map(&mut self, addr: u64, size: u64) -> Result<()>;
+    fn unmap(&mut self, addr: u64, size: u64) -> Result<()>;
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()>;
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()>;
 

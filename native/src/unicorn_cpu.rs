@@ -104,6 +104,10 @@ macro_rules! impl_cpu {
                 self.$($uc)+.mem_map(addr, size, Prot::ALL)
                     .map_err(|e| CpuError(format!("map {addr:#x}+{size:#x}: {e:?}")))
             }
+            fn unmap(&mut self, addr: u64, size: u64) -> Result<()> {
+                self.$($uc)+.mem_unmap(addr, size)
+                    .map_err(|e| CpuError(format!("unmap {addr:#x}+{size:#x}: {e:?}")))
+            }
             fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
                 self.$($uc)+.mem_read(addr, buf)
                     .map_err(|_| CpuError(format!("read of unmapped memory {addr:#x} ({} bytes)", buf.len())))
