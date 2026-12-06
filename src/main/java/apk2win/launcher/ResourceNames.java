@@ -5,7 +5,9 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -25,11 +27,36 @@ final class ResourceNames {
     private static final int ENTRY_FLAG_COMPACT = 0x08;
     private static final int NO_ENTRY = 0xffffffff;
 
+    static final int TYPE_REFERENCE = 0x01;
+    static final int TYPE_STRING = 0x03;
+    static final int TYPE_FIRST_COLOR = 0x1c;
+    static final int TYPE_LAST_COLOR = 0x1f;
+    private static final int ENTRY_FLAG_COMPLEX = 0x01;
+
+    /**
+     * A simple (non-bag) resource value in one configuration. {@code string} is set for string
+     * values (including file paths such as "res/ab.png"); otherwise {@code data} holds the raw
+     * value (a resource id for references, ARGB for colors).
+     */
+    record Value(int density, String language, String country, int type, int data, String string) {}
+
     private final Map<Integer, String> names = new HashMap<>();
+    private final Map<String, Integer> ids = new HashMap<>();
+    private final Map<Integer, List<Value>> values = new HashMap<>();
 
     /** Returns "type/name", "android:type/name", or null if unknown. */
     String nameOf(int id) {
         return names.get(id);
+    }
+
+    /** Resource id for "type/name" (app) or "android:type/name", or null. */
+    Integer idOf(String name) {
+        return ids.get(name);
+    }
+
+    /** All configurations' values of an app resource (framework values are not recorded). */
+    List<Value> valuesOf(int id) {
+        return values.getOrDefault(id, List.of());
     }
 
     void loadArsc(byte[] data) {
@@ -37,16 +64,18 @@ final class ResourceNames {
         if ((buf.getShort(0) & 0xffff) != RES_TABLE_TYPE) throw new IllegalArgumentException("not a resource table");
         int pos = buf.getShort(2) & 0xffff;
         int end = Math.min(buf.getInt(4), data.length);
+        StringPool globalStrings = null;
         while (pos + 8 <= end) {
             int type = buf.getShort(pos) & 0xffff;
             int size = buf.getInt(pos + 4);
             if (size <= 0) break;
-            if (type == RES_TABLE_PACKAGE_TYPE) readPackage(buf, pos, size);
+            if (type == RES_STRING_POOL_TYPE && globalStrings == null) globalStrings = new StringPool(buf, pos);
+            if (type == RES_TABLE_PACKAGE_TYPE) readPackage(buf, pos, size, globalStrings);
             pos += size;
         }
     }
 
-    private void readPackage(ByteBuffer buf, int start, int size) {
+    private void readPackage(ByteBuffer buf, int start, int size, StringPool globalStrings) {
         int headerSize = buf.getShort(start + 2) & 0xffff;
         int pkgId = buf.getInt(start + 8);
         StringPool typeNames = new StringPool(buf, start + buf.getInt(start + 8 + 4 + 256));
@@ -65,6 +94,12 @@ final class ResourceNames {
                 int entriesStart = pos + buf.getInt(pos + 16);
                 int offsets = pos + (buf.getShort(pos + 2) & 0xffff);
                 String typeName = typeNames.get(typeId - 1);
+                // ResTable_config starts at offset 20: language at +8, country at +10, density at +14.
+                int config = pos + 20;
+                String language = configChars(buf, config + 8);
+                String country = configChars(buf, config + 10);
+                int density = buf.getShort(config + 14) & 0xffff;
+                boolean record = pkgId != 0x01 && globalStrings != null;
                 for (int i = 0; i < entryCount; i++) {
                     int index;
                     int offset;
@@ -86,11 +121,36 @@ final class ResourceNames {
                             ? buf.getShort(e) & 0xffff
                             : buf.getInt(e + 4);
                     int id = (pkgId << 24) | (typeId << 16) | index;
-                    names.putIfAbsent(id, prefix + typeName + "/" + keyNames.get(key));
+                    String name = prefix + typeName + "/" + keyNames.get(key);
+                    if (names.putIfAbsent(id, name) == null) ids.put(name, id);
+                    if (record && (entryFlags & ENTRY_FLAG_COMPLEX) == 0) {
+                        int valueType;
+                        int data;
+                        if ((entryFlags & ENTRY_FLAG_COMPACT) != 0) {
+                            valueType = (entryFlags >> 8) & 0xff;
+                            data = buf.getInt(e + 4);
+                        } else {
+                            int v = e + (buf.getShort(e) & 0xffff); // Res_value follows the entry header
+                            valueType = buf.get(v + 3) & 0xff;
+                            data = buf.getInt(v + 4);
+                        }
+                        String str = valueType == TYPE_STRING ? globalStrings.get(data) : null;
+                        values.computeIfAbsent(id, k -> new ArrayList<>())
+                                .add(new Value(density, language, country, valueType, data, str));
+                    }
                 }
             }
             pos += chunkSize;
         }
+    }
+
+    /** Two ASCII chars of a config locale field, or "" when unset. */
+    private static String configChars(ByteBuffer buf, int at) {
+        byte a = buf.get(at);
+        byte b = buf.get(at + 1);
+        if (a == 0) return "";
+        if ((a & 0x80) != 0) return ""; // packed 3-letter code; not needed here
+        return new String(new char[] {(char) a, (char) b});
     }
 
     /** Loads framework (0x01) ids from the framework resources.arsc inside an android-all jar. */

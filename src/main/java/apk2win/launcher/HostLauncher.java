@@ -1,0 +1,101 @@
+package apk2win.launcher;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.PrintStream;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Starts the app host JVM (Robolectric sandbox + window) for an installed app. Its output goes
+ * to the console and to .cache/logs/&lt;pkg&gt;.log, so a crash can be inspected even when the
+ * app was started from the manager or a shortcut.
+ */
+final class HostLauncher {
+    private HostLauncher() {}
+
+    static Path logFile(Home home, String pkg) throws IOException {
+        return home.logs().resolve(pkg + ".log");
+    }
+
+    /** Runs the app until its window closes; returns the host's exit code. */
+    static int run(Home home, AppRegistry.App app) throws IOException, InterruptedException {
+        String javaExe = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+        String classpath = String.join(File.pathSeparator,
+                System.getProperty("java.class.path"), app.appJar().toString(), app.config().toString(),
+                home.androidStubs().toString());
+        List<String> cmd = new ArrayList<>(List.of(
+                javaExe,
+                // Keep the footprint small: this VM has little commit headroom.
+                "-Xmx768m",
+                "-XX:+UseSerialGC",
+                "-XX:ReservedCodeCacheSize=96m",
+                // C1 only: startup is dominated by running thousands of framework classes once;
+                // C2 optimization never pays off there (measured: first frame 24.8 s -> 15.0 s).
+                "-XX:TieredStopAtLevel=1",
+                // Robolectric unpacks its native runtime and ~460 MB of fonts into the temp dir.
+                "-Djava.io.tmpdir=" + home.tmp(),
+                "-Djava.awt.headless=false",
+                "-Dfile.encoding=UTF-8",
+                "-Dstdout.encoding=UTF-8",
+                "-Drobolectric.offline=true",
+                "-Drobolectric.dependency.dir=" + home.deps(),
+                "-Dapk2win.activity=" + app.activity(),
+                "-Dapk2win.package=" + app.pkg(),
+                "-cp", classpath));
+        // Extra host JVM flags for experiments, e.g. -Dapk2win.hostJvmArgs="-Xlog:gc".
+        String extra = System.getProperty("apk2win.hostJvmArgs", "").trim();
+        if (!extra.isEmpty()) cmd.addAll(cmd.indexOf("-cp"), List.of(extra.split("\\s+")));
+        // Forward apk2win.* options given to the launcher (e.g. apk2win.script) to the host.
+        for (String key : System.getProperties().stringPropertyNames()) {
+            if (key.startsWith("apk2win.") && !key.equals("apk2win.hostJvmArgs")) {
+                cmd.add("-D" + key + "=" + System.getProperty(key));
+            }
+        }
+
+        Path log = logFile(home, app.pkg());
+        try (RootFs rootfs = RootFs.open(home.rootfs(), app.pkg());
+             Writer logOut = Files.newBufferedWriter(log, StandardCharsets.UTF_8)) {
+            PrintStream console = System.out;
+            String banner = "[apk2win] " + app.pkg() + " " + app.versionName()
+                    + "  rootfs " + rootfs.dir + " mapped as " + rootfs.drive + "\n";
+            console.print(banner);
+            logOut.write(banner);
+            cmd.add("-Dapk2win.rootDrive=" + rootfs.drive);
+            cmd.add("-Dapk2win.t0=" + java.lang.management.ManagementFactory.getRuntimeMXBean().getStartTime());
+            cmd.add("-Dapk2win.launcherDoneAt=" + System.currentTimeMillis());
+            cmd.add("apk2win.runtime.HostMain");
+            // Run on the rootfs drive so "/storage/..." style paths resolve inside it.
+            Process proc = new ProcessBuilder(cmd)
+                    .directory(new File(rootfs.drive + "\\"))
+                    .redirectErrorStream(true)
+                    .start();
+            proc.getOutputStream().close();
+            tee(proc.getInputStream(), console, logOut);
+            return proc.waitFor();
+        }
+    }
+
+    /**
+     * Copies the host's output (UTF-8, see -Dstdout.encoding) to the console, re-encoded for it,
+     * and to the UTF-8 log file, until the host exits.
+     */
+    private static void tee(InputStream in, PrintStream console, Writer log) throws IOException {
+        Reader reader = new InputStreamReader(in, StandardCharsets.UTF_8);
+        char[] buf = new char[4096];
+        for (int n; (n = reader.read(buf)) > 0; ) {
+            console.print(new String(buf, 0, n));
+            console.flush();
+            log.write(buf, 0, n);
+            log.flush();
+        }
+    }
+}

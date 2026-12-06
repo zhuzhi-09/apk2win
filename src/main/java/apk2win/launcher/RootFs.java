@@ -8,17 +8,20 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
 import java.util.Locale;
+import java.util.stream.Stream;
 
 /**
  * The virtual device's root directory ("/"), kept in {@code <install>/rootfs}:
  * <pre>
+ *   /data/app/&lt;pkg&gt;         installed apps (see AppRegistry)
  *   /data/user/0/&lt;pkg&gt;      app private data      (/data/data is a junction to /data/user/0)
  *   /data/user_de/0/&lt;pkg&gt;   device-protected data
  *   /storage/emulated/0      shared storage        (/sdcard and /storage/self/primary are junctions)
  * </pre>
  * The directory is mapped to a drive letter with {@code subst} and the app JVM runs with that
  * drive as its current drive, so Android-style absolute paths ("/storage/emulated/0/x.txt")
- * resolve inside it without any path translation.
+ * resolve inside it without any path translation. Running launchers register themselves in
+ * /data/system/apk2win-users; the last one to exit removes the mapping.
  */
 final class RootFs implements AutoCloseable {
     private static final List<String> SHARED_DIRS = List.of(
@@ -27,16 +30,17 @@ final class RootFs implements AutoCloseable {
 
     final Path dir;
     final String drive; // e.g. "R:"
-    private final boolean mappedByUs;
+    private final Path userMarker;
 
-    private RootFs(Path dir, String drive, boolean mappedByUs) {
+    private RootFs(Path dir, String drive, Path userMarker) {
         this.dir = dir;
         this.drive = drive;
-        this.mappedByUs = mappedByUs;
+        this.userMarker = userMarker;
     }
 
-    static RootFs open(Path home, String pkg) throws IOException, InterruptedException {
-        Path dir = home.resolve("rootfs");
+    /** Creates the standard directory layout (idempotent). */
+    static void createLayout(Path dir, String pkg) throws IOException, InterruptedException {
+        Files.createDirectories(dir.resolve("data/app"));
         Files.createDirectories(dir.resolve("data/user/0").resolve(pkg));
         Files.createDirectories(dir.resolve("data/user_de/0").resolve(pkg));
         Files.createDirectories(dir.resolve("data/local/tmp"));
@@ -47,30 +51,60 @@ final class RootFs implements AutoCloseable {
         junction(dir.resolve("data/data"), dir.resolve("data/user/0"));
         junction(dir.resolve("sdcard"), sdcard);
         junction(dir.resolve("storage/self/primary"), sdcard);
-
-        String existing = findSubst(dir);
-        if (existing != null) return new RootFs(dir, existing, false);
-        for (char c = 'Z'; c >= 'H'; c--) {
-            String drive = c + ":";
-            if (Files.exists(Paths.get(drive + "\\"))) continue;
-            if (run("subst", drive, dir.toString()) == 0) return new RootFs(dir, drive, true);
-        }
-        throw new IOException("no free drive letter to map " + dir);
     }
 
-    /** Host path of an Android absolute path. */
-    Path host(String androidPath) {
-        return dir.resolve(androidPath.replaceFirst("^/+", ""));
+    static RootFs open(Path dir, String pkg) throws IOException {
+        try {
+            createLayout(dir, pkg);
+            Path users = Files.createDirectories(dir.resolve("data/system/apk2win-users"));
+            Path marker = users.resolve(Long.toString(ProcessHandle.current().pid()));
+            Files.writeString(marker, pkg);
+
+            String existing = findSubst(dir);
+            if (existing != null) return new RootFs(dir, existing, marker);
+            for (char c = 'Z'; c >= 'H'; c--) {
+                String drive = c + ":";
+                if (Files.exists(Paths.get(drive + "\\"))) continue;
+                if (run("subst", drive, dir.toString()) == 0) return new RootFs(dir, drive, marker);
+            }
+            Files.deleteIfExists(marker);
+            throw new IOException("no free drive letter to map " + dir);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
+        }
     }
 
     @Override
     public void close() {
-        if (!mappedByUs) return;
         try {
+            Files.deleteIfExists(userMarker);
+            if (otherUsersAlive()) return;
             run("subst", drive, "/D");
         } catch (IOException | InterruptedException e) {
             System.err.println("[apk2win] could not unmap " + drive + ": " + e);
         }
+    }
+
+    /** True if another live launcher still uses the mapping; stale markers are cleaned up. */
+    private boolean otherUsersAlive() throws IOException {
+        boolean alive = false;
+        try (Stream<Path> s = Files.list(userMarker.getParent())) {
+            for (Path p : s.toList()) {
+                long pid;
+                try {
+                    pid = Long.parseLong(p.getFileName().toString());
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                if (ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) {
+                    alive = true;
+                } else {
+                    Files.deleteIfExists(p);
+                }
+            }
+        }
+        return alive;
     }
 
     /** Creates a directory junction (no admin rights needed) unless the link already exists. */
