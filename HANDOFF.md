@@ -24,7 +24,7 @@
 | M3.3f2 bionic 实际加载与 Native smoke test | 完成（hellojni 的 bionic 加载、JNI 字符串与 fib(30) 验证通过；Codex+6Luna） |
 | M3.3g 多线程 CPU/运行时支持 | 未开始 |
 | M3.4 嵌套调用（原生→Java→原生） | 未开始 |
-| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（已检查 Meshtastic、Termux、Apotris；均未完整通过；Meshtastic DEX 分配类型修正后仍在 Robolectric 启动阶段 VerifyError；Codex+6Luna） |
+| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（已检查 Meshtastic、Termux、Apotris；均未完整通过；Apotris 已进入 API23 bionic 初始化，但线程 TLS 不完整；Meshtastic 仍有 Robolectric VerifyError；Codex+6Luna） |
 | M4 图形：GLES → ANGLE → D3D11（Windows 原生路线，用户已认可） | 未开始 |
 
 M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真机约 5 ms。hellojni 在应用里四项调用都正确（截图验证过）。
@@ -106,6 +106,8 @@ Termux 对照（Codex+6Luna）：官方 `termux/termux-app` v0.118.3 arm64 APK �
 Apotris 对照（Codex+6Luna）：从 `SanGraphic/Apotris-Android` 官方 Nightly Release 获取 arm64 APK，SHA-256 `5906b2e520f03563e2b3495a02e2b53ce7de33c388e21fd53b7a864c2d3dcca8` 与 Release API digest 一致，APK 签名验证通过。`com.apotris.android` v4.1.1b 成功安装并启动到 `ApotrisActivity`；`libmain.so` 及 API23 bionic、libz、libc++ 依赖均完成映射。native 初始化打印 `Pure virtual function called!` 并卡在首帧前，随后出现 syscall 167、198、135、134、94、242 未实现警告。测试进程已中止；日志保存在忽略目录 `.cache/logs/com.apotris.android.log`。说明动态库加载链路已走通，但 native 初始化、系统库 HLE 和图形功能仍不足以运行真实应用。
 
 Apotris syscall 排查（Codex+6Luna）：为未实现 syscall 日志加入 guest PC、LR 和参数。Apotris 调用了 bionic `prctl(PR_SET_VMA_ANON_NAME)`（167，`libc.so+0x6ac28`）、`rt_sigaction(SIGABRT)`（134，`+0x6a3b8`）和 `rt_sigprocmask`（135，`+0x6ad90`）；另有 socket（198）、`_exit`（94）和 accept4（242）。实现了单 guest 线程下的信号 disposition/mask 存取，以及匿名映射命名的 no-op。`cargo check --release --no-default-features --features unicorn` 通过；完整 DLL 构建在 MSVC link 阶段以 LNK1108 失败（主机提交内存接近上限），因此这三个新分支尚未链接进 DLL，未对 APK 验证。Apotris 的 “Pure virtual function called!” 来自其 `libmain.so` 对 `__cxa_pure_virtual` 的导入；调用位置尚未追到，仍是首要 native 启动阻塞点。
+
+Apotris ELF/bionic 跟进（Codex+6Luna）：找到并修正 Goblin `DynamicInfo.init_array` 被规范化成文件偏移、加载器却当 ELF 虚拟地址使用的问题；`DT_INIT` 和 `DT_INIT_ARRAY` 改从原始动态标签读取。此前 `libmain.so` 的首个初始化项被误读为 `__cxa_pure_virtual`；修正后确认文件中的 RELATIVE 重定位正确指向 `sdl2static_init`。补上最小 argc/argv/envp/auxv `KernelArgumentBlock` 并放入 bionic TLS preinit 槽后，API23 `libc.so` 初始化继续到 `pthread_setspecific`，但在 `libc.so+0x687fc` 对 `0x198` 执行 unmapped write；将模拟 TLS 保留区扩大到 64 KiB仍未改变该错误，需完善 bionic 主线程/TLS 初始化。Unicorn-only release 构建通过；在 `-Xmx512m` 下重跑可复现该错误。故障发生于 `libmain.so` 初始化前，Apotris 仍未启动。Unicorn 后端的 unmapped memory 诊断现在会输出访问类型、地址和宽度；`APK2WIN_NATIVE_TRACE=1` 会捕获 `__cxa_pure_virtual` 和显示 ELF 初始化数组/重定位信息。
 
 ## 已知小问题
 

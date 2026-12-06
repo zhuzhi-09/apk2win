@@ -118,8 +118,36 @@ impl Runtime {
         // Bionic's pthread_internal_t points at its TLS slot array from offset 8.
         // Keep the structure and slot storage in guest memory even though this runtime
         // currently executes one guest thread at a time.
-        let tls = rt.alloc_data(64 * 8, 16);
+        // pthread_setspecific stores 16-byte slots starting at offset 0xe8; reserve room for
+        // many keys because bionic and bundled runtimes allocate their keys during init.
+        let tls = rt.alloc_data(64 * 1024, 16);
         cpu.write_u64(tls + 8, tls)?;
+        let program = rt.alloc_data(32, 8);
+        cpu.write(program, b"/system/bin/apk2win\0")?;
+        let argv = rt.alloc_data(16, 8);
+        cpu.write_u64(argv, program)?;
+        cpu.write_u64(argv + 8, 0)?;
+        let envp = rt.alloc_data(8, 8);
+        cpu.write_u64(envp, 0)?;
+        let random = rt.alloc_data(16, 16);
+        cpu.write(random, &[0x91, 0x2d, 0x73, 0xa4, 0x5c, 0xe8, 0x16, 0xbf,
+            0x30, 0xc7, 0x4a, 0x02, 0xd9, 0x65, 0x81, 0x3e])?;
+        let auxv = rt.alloc_data(11 * 16, 16);
+        let entries = [
+            (3u64, 0), (4, 56), (5, 0), (6, GUEST_PAGE), (7, 0),
+            (23, 0), (25, random), (31, program), (0, 0),
+        ];
+        for (i, (kind, value)) in entries.iter().enumerate() {
+            cpu.write_u64(auxv + i as u64 * 16, *kind)?;
+            cpu.write_u64(auxv + i as u64 * 16 + 8, *value)?;
+        }
+        // Bionic's KernelArgumentBlock layout is argc followed by argv, envp, and auxv pointers.
+        let kernel_args = rt.alloc_data(32, 8);
+        cpu.write_u32(kernel_args, 1)?;
+        cpu.write_u64(kernel_args + 8, argv)?;
+        cpu.write_u64(kernel_args + 16, envp)?;
+        cpu.write_u64(kernel_args + 24, auxv)?;
+        cpu.write_u64(tls + 24, kernel_args)?;
         cpu.set_tpidr(tls);
         rt.errno_addr = rt.alloc_data(8, 8);
         crate::hle::register(&mut rt, cpu)?;
@@ -162,6 +190,9 @@ impl Runtime {
 
     /// Resolves an imported symbol: loaded libraries first, then host functions and data.
     pub fn resolve(&mut self, cpu: &mut dyn Cpu, name: &str, weak: bool) -> Result<u64> {
+        if self.verbose && name == "__cxa_pure_virtual" {
+            return self.export(cpu, name, pure_virtual_called);
+        }
         for lib in &self.libs {
             if let Some(&a) = lib.exports.get(name) {
                 return Ok(a);
@@ -238,11 +269,13 @@ impl Runtime {
         }
 
         if let Some(f) = init {
+            if self.verbose { eprintln!("[native] DT_INIT {name} at {}", self.describe(f)); }
             self.call(cpu, f, &[0, 0, 0])?;
         }
         for i in 0..init_array.1 {
             let f = cpu.read_u64(init_array.0 + i as u64 * 8)?;
             if f != 0 && f != u64::MAX {
+                if self.verbose { eprintln!("[native] DT_INIT_ARRAY {name}[{i}] = {f:#x} ({})", self.describe(f)); }
                 self.call(cpu, f, &[0, 0, 0])?;
             }
         }
@@ -271,6 +304,14 @@ impl Runtime {
                 return Ok(());
             }
         };
+        if self.verbose {
+            if let Some(l) = self.lib_by_name(lib) {
+                let (start, count) = l.init_array;
+                if r.offset >= start && r.offset < start + count as u64 * 8 {
+                    eprintln!("[native] relocation {lib}+{:#x}: kind={} addend={:#x} sym={} -> {value:#x}", r.offset - l.bias, r.kind, r.addend, r.sym);
+                }
+            }
+        }
         cpu.write_u64(r.offset, value)
     }
 
@@ -747,6 +788,14 @@ fn missing(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
     let at = rt.describe(lr);
     rt.warn_once(&name, || format!("unimplemented function {name} called from {at}; returning 0"));
     Ok(0)
+}
+
+fn pure_virtual_called(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
+    err(format!(
+        "__cxa_pure_virtual called with this={:#x} from {}",
+        cpu.x(0),
+        rt.describe(cpu.x(30))
+    ))
 }
 
 impl Traps for Runtime {

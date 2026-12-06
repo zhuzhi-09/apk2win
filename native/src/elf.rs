@@ -16,6 +16,9 @@ pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 const DT_RELR: u64 = 36;
 const DT_RELRSZ: u64 = 35;
+const DT_INIT: u64 = 12;
+const DT_INIT_ARRAY: u64 = 25;
+const DT_INIT_ARRAYSZ: u64 = 27;
 const DT_ANDROID_RELA: u64 = 0x6000_0011;
 const DT_ANDROID_RELASZ: u64 = 0x6000_0012;
 
@@ -117,12 +120,13 @@ pub fn load(cpu: &mut dyn Cpu, bytes: &[u8], name: &str, base: u64) -> Result<(L
     let mut init = None;
     let mut init_array = (0, 0);
     if let Some(d) = &elf.dynamic {
-        let info = &d.info;
-        init = (info.init != 0).then(|| load_bias + info.init);
-        if info.init_array != 0 {
-            init_array = (load_bias + info.init_array, info.init_arraysz / 8);
-        }
         let tag = |t: u64| d.dyns.iter().find(|x| x.d_tag == t).map(|x| x.d_val);
+        // Goblin's DynamicInfo converts these pointers to file offsets; runtime calls need the
+        // original ELF virtual addresses from the dynamic tags instead.
+        init = tag(DT_INIT).filter(|&addr| addr != 0).map(|addr| load_bias + addr);
+        if let (Some(addr), Some(size)) = (tag(DT_INIT_ARRAY), tag(DT_INIT_ARRAYSZ)) {
+            init_array = (load_bias + addr, (size / 8) as usize);
+        }
         // RELR: compact RELATIVE relocations (address + bitmap words).
         if let (Some(addr), Some(size)) = (tag(DT_RELR), tag(DT_RELRSZ)) {
             let off = vaddr_to_offset(&elf, addr)?;

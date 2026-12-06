@@ -1,12 +1,13 @@
 //! Unicorn (QEMU TCG) backend. Used for bring-up: complete ISA coverage and good error reports.
 
 use crate::cpu::{err, Cpu, CpuError, Result, Traps};
-use unicorn_engine::{Arch, Mode, Prot, RegisterARM64, Unicorn};
+use unicorn_engine::{Arch, HookType, MemType, Mode, Prot, RegisterARM64, Unicorn};
 
 /// Per-instance data reachable from hooks: the trap handler of the current `run` call.
 pub struct HookData {
     traps: Option<*mut (dyn Traps + 'static)>,
     error: Option<CpuError>,
+    mem_fault: Option<String>,
 }
 
 pub struct UnicornCpu {
@@ -35,7 +36,7 @@ fn dreg(n: usize) -> i32 {
 
 impl UnicornCpu {
     pub fn new() -> Result<Self> {
-        let data = HookData { traps: None, error: None };
+        let data = HookData { traps: None, error: None, mem_fault: None };
         let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, data)
             .map_err(|e| uc_err("uc_open", e))?;
         // Enable FP/SIMD at EL0/EL1 (CPACR_EL1.FPEN = 0b11); without it every FP insn traps.
@@ -70,6 +71,11 @@ impl UnicornCpu {
             }
         })
         .map_err(|e| uc_err("hook", e))?;
+        uc.add_mem_hook(HookType::MEM_UNMAPPED, 1, 0, |uc, access: MemType, address, size, _| {
+            uc.get_data_mut().mem_fault = Some(format!("{access:?} at {address:#x} ({size} bytes)"));
+            false
+        })
+        .map_err(|e| uc_err("memory hook", e))?;
         Ok(UnicornCpu { uc })
     }
 }
@@ -159,6 +165,10 @@ fn run_engine(uc: &mut Unicorn<'_, HookData>, pc: u64, until: u64, traps: &mut d
     data.traps = saved;
     if let Some(e) = data.error.take() {
         return Err(e);
+    }
+    if let Some(fault) = data.mem_fault.take() {
+        let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+        return Err(CpuError(format!("{fault} at pc {pc:#x}")));
     }
     r.map_err(|e| {
         let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
