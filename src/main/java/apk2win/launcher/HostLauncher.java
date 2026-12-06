@@ -28,6 +28,7 @@ final class HostLauncher {
 
     /** Runs the app until its window closes; returns the host's exit code. */
     static int run(Home home, AppRegistry.App app) throws IOException, InterruptedException {
+        TempCleaner.clean(home.tmp());
         String javaExe = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
         String classpath = String.join(File.pathSeparator,
                 System.getProperty("java.class.path"), app.appJar().toString(), app.config().toString(),
