@@ -29,7 +29,7 @@ pub const RET_ADDR: u64 = STUB_BASE;
 
 /// System libraries that are provided by HLE functions rather than loaded from files.
 const SYSTEM_LIBS: &[&str] = &[
-    "libc.so", "libm.so", "libdl.so", "liblog.so", "libstdc++.so", "libandroid.so", "libz.so",
+    "libdl.so", "liblog.so", "libandroid.so",
     "libjnigraphics.so", "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so", "libOpenSLES.so",
     "libmediandk.so", "libvulkan.so", "libnativewindow.so", "libaaudio.so", "libsync.so",
 ];
@@ -205,6 +205,10 @@ impl Runtime {
         let (lib, relocs) = elf::load(cpu, &bytes, &name, base)?;
         let needed = lib.needed.clone();
         let (init, init_array, jni_onload) = (lib.init, lib.init_array, lib.exports.get("JNI_OnLoad").copied());
+        let bias = lib.bias;
+        // Publish exports before descending into dependencies. Android's core libraries can
+        // refer to each other's symbols, and the library image is already mapped at this point.
+        self.libs.push(lib);
         if self.verbose {
             eprintln!("[native] {name} at {base:#x} (+{size:#x}), needs {needed:?}");
         }
@@ -212,14 +216,12 @@ impl Runtime {
             if SYSTEM_LIBS.contains(&dep.as_str()) || self.lib_by_name(dep).is_some() {
                 continue;
             }
-            let p = dir.join(dep);
-            if !p.is_file() {
-                return err(format!("{name} needs {dep}, which is not in {}", dir.display()));
-            }
+            let local = dir.join(dep);
+            let system = self.fs_root.join("system/lib64").join(dep);
+            let p = if local.is_file() { local } else { system };
+            if !p.is_file() { return err(format!("{name} needs {dep}, not found beside the library or in /system/lib64")); }
             self.load_library(cpu, &p)?;
         }
-        let bias = lib.bias;
-        self.libs.push(lib);
         for r in relocs {
             self.relocate(cpu, &name, bias, &r)?;
         }

@@ -30,6 +30,7 @@ APK ──► launcher（普通 JVM）
 - **加载：** `.so` 映射进模拟 CPU 的地址空间，先加载它依赖的非系统库，再做重定位，执行 `DT_INIT`、`DT_INIT_ARRAY` 和 `JNI_OnLoad`。导入的系统库函数（`libc.so` 等）由 Rust 实现的宿主函数提供。还没实现的函数调用时打印一次警告，返回 0。
 - **调用：** native 方法先查 `RegisterNatives` 注册表，再按 `Java_包_类_方法` 符号名查找。参数按 AAPCS64 放进寄存器和栈，`JNIEnv*` 指向模拟的函数表。客户代码执行到函数表里的桩时触发 `svc` 陷入，Rust 把客户的句柄换成真实的 JNI 引用，再调用宿主 JVM。
 - **构建：** `.\native\build.ps1`（`apk2win.ps1` 发现 DLL 不存在时会自动调用）。需要 Rust（MSVC 版）、CMake、VS Build Tools，以及 NDK 里的 libclang。路径默认是这台机器上的位置，可以用 `A2W_TOOLS`、`A2W_NDK`、`A2W_MSVC`、`A2W_WINSDK` 环境变量覆盖。dynarmic 从源码编译：需要带子模块的 [azahar-emu/dynarmic](https://github.com/azahar-emu/dynarmic) 和 Boost 头文件，位置用 `A2W_DYNARMIC_SRC`、`A2W_BOOST` 指定。`.\native\build.ps1 test` 运行测试。
+- **bionic 试验库：** 运行 `.\native\fetch-bionic.ps1`，从 unidbg Maven 包提取 Android 6.0 / API 23 的 arm64 系统库到 `rootfs/system/lib64`。运行时会在应用依赖目录找不到依赖时搜索这里的库。该版本用于验证加载路径，兼容性尚未确认；详见 [BIONIC-NOTICE.md](native/BIONIC-NOTICE.md)。
 - **调试：** 设置环境变量 `APK2WIN_NATIVE_TRACE=1`，会打印库的加载地址、依赖和 RegisterNatives。
 
 ## 虚拟文件系统

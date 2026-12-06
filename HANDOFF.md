@@ -19,8 +19,10 @@
 | M3.3b CPU 可解除映射，Linux `munmap` | 完成（commit 79ffa5c） |
 | M3.3c CPU 按页权限，Linux `mprotect` | 完成（commit 08e492a） |
 | M3.3d rootfs 文件 syscall：`openat/read/write/close/lseek/ftruncate` | 完成（commit babc2e0） |
-| M3.3e 私有文件 `mmap`，`fstat/newfstatat` | 完成 |
-| M3.3f 真实 bionic + 线程 | 未开始 |
+| M3.3e 私有文件 `mmap`，`fstat/newfstatat` | 完成（commit 256d8da） |
+| M3.3f1 API 23 bionic 试验库与 system/lib64 依赖查找 | 完成（尚未端到端验证） |
+| M3.3f2 bionic 实际加载与 Native smoke test | 未开始 |
+| M3.3g 多线程 CPU/运行时支持 | 未开始 |
 | M3.4 嵌套调用（原生→Java→原生） | 未开始 |
 | M3.5 跑通一个带 .so 的 F-Droid 应用 | 未开始 |
 | M4 图形：GLES → ANGLE → D3D11（Windows 原生路线，用户已认可） | 未开始 |
@@ -87,7 +89,9 @@ $env:APK2WIN_OPTS = '"-Dapk2win.script=wait:6000;shot:G:\tools\tmp\x.png;quit"';
 4. 线程：每个客户线程一个 `DynarmicCpu`（共享内存，需要把内存和 Jit 拆开），一个共享的 ExclusiveMonitor。
 5. 之后去掉 `bridge.rs` 里的全局锁和嵌套调用限制，然后找一个带 .so 的 F-Droid 应用做端到端测试。
 
-M3.3 当前实现细节：Linux AArch64 syscall 编号从 `x8` 读取，参数从 `x0..x5` 读取；实现 `clock_gettime`、`getpid/gettid`、uid/gid 查询、匿名和私有文件 `mmap`、`brk`、`munmap`、`mprotect`，以及基于 host 文件 API 的 `openat/read/write/close/lseek/ftruncate/fstat/newfstatat`。相对和绝对 Android 路径都从进程当前的 rootfs 盘符解析，拒绝 `..` 和 rootfs 外部路径。`openat` 暂时只接受 `AT_FDCWD`；文件共享映射暂不支持，stat 的设备号/inode/link count 是占位值。线程和真实 bionic 仍未开始。默认双后端 release 构建通过；尚未跑测试。
+M3.3 当前实现细节：Linux AArch64 syscall 编号从 `x8` 读取，参数从 `x0..x5` 读取；实现 `clock_gettime`、`getpid/gettid`、uid/gid 查询、匿名和私有文件 `mmap`、`brk`、`munmap`、`mprotect`，以及基于 host 文件 API 的 `openat/read/write/close/lseek/ftruncate/fstat/newfstatat`。相对和绝对 Android 路径都从进程当前的 rootfs 盘符解析，拒绝 `..` 和 rootfs 外部路径。`openat` 暂时只接受 `AT_FDCWD`；文件共享映射暂不支持，stat 的设备号/inode/link count 是占位值。已接入 API23 bionic 的试验加载路径，但尚未实际加载；线程支持未开始。默认双后端 release 构建通过；尚未跑测试。
+
+M3.3f1：`native/fetch-bionic.ps1` 从 `unidbg-android:0.9.9` 提取 SDK23 arm64 系统库到忽略目录 `rootfs/system/lib64`，并检查 SHA-1。加载器现在优先检查依赖 `.so` 的同目录，再检查 `/system/lib64`；`libc.so` 和 `libm.so` 不再被 HLE 名称表拦截。只确认脚本提取和默认 release 构建通过，尚未执行加载或应用验证。API 23 库较旧；bionic 初始化依赖的 syscall 覆盖还不完整。
 
 ## 已知小问题
 
