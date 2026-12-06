@@ -6,6 +6,8 @@ use crate::elf::{self, Lib};
 use crate::heap::Heap;
 use crate::jni::JniState;
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 // Guest address space layout.
@@ -61,6 +63,9 @@ pub struct Runtime {
     syscall_brk: u64,
     syscall_brk_mapped: u64,
     syscall_mmap_next: u64,
+    fs_root: PathBuf,
+    files: HashMap<i32, File>,
+    next_fd: i32,
 }
 
 // Only used under the global runtime lock.
@@ -97,6 +102,9 @@ impl Runtime {
             syscall_brk: SYSCALL_BRK_BASE,
             syscall_brk_mapped: SYSCALL_BRK_BASE,
             syscall_mmap_next: SYSCALL_MMAP_BASE,
+            fs_root: std::env::current_dir().unwrap_or_default().canonicalize().unwrap_or_default(),
+            files: HashMap::new(),
+            next_fd: 3,
         };
         // Thread pointer: bionic keeps TLS slots there; slot 1 is the thread id.
         let tls = rt.alloc_data(64 * 8, 16);
@@ -398,11 +406,165 @@ impl Runtime {
             }
             233 => 0, // madvise: advisory only for this runtime.
             24 => 0, // sched_yield: guest code currently runs serially.
+            56 => { // openat(dirfd, pathname, flags, mode)
+                let flags = a[2] as u32;
+                let access = flags & 3;
+                if a[0] as i64 != -100 || access == 3 {
+                    fail(if access == 3 { 22 } else { 9 }) // EINVAL / EBADF
+                } else {
+                    let guest = cpu.read_string(a[1])?;
+                    match self.open_guest_file(&guest, flags) {
+                        Ok(fd) => fd as u64,
+                        Err(e) => fail(io_errno(&e)),
+                    }
+                }
+            }
+            57 => { // close(fd)
+                let fd = a[0] as i32;
+                if self.files.remove(&fd).is_some() { 0 } else { fail(9) }
+            }
+            62 => { // lseek(fd, offset, whence)
+                let fd = a[0] as i32;
+                let offset = a[1] as i64;
+                let from = match a[2] {
+                    0 => Some(SeekFrom::Start(offset as u64)),
+                    1 => Some(SeekFrom::Current(offset)),
+                    2 => Some(SeekFrom::End(offset)),
+                    _ => None,
+                };
+                match (self.files.get_mut(&fd), from) {
+                    (Some(file), Some(from)) => match file.seek(from) {
+                        Ok(p) => p,
+                        Err(e) => fail(io_errno(&e)),
+                    },
+                    (None, _) => fail(9),
+                    (_, None) => fail(22),
+                }
+            }
+            63 => { // read(fd, buf, count)
+                let fd = a[0] as i32;
+                let count = a[2];
+                if count > 16 * 1024 * 1024 {
+                    fail(22)
+                } else if let Some(file) = self.files.get_mut(&fd) {
+                    let mut buf = vec![0u8; count as usize];
+                    match file.read(&mut buf) {
+                        Ok(n) => {
+                            cpu.write(a[1], &buf[..n])?;
+                            n as u64
+                        }
+                        Err(e) => fail(io_errno(&e)),
+                    }
+                } else {
+                    fail(9)
+                }
+            }
+            64 => { // write(fd, buf, count)
+                let fd = a[0] as i32;
+                let count = a[2];
+                if count > 16 * 1024 * 1024 {
+                    fail(22)
+                } else if fd == 1 || fd == 2 {
+                    let buf = cpu.read_vec(a[1], count as usize)?;
+                    print!("{}", String::from_utf8_lossy(&buf));
+                    count
+                } else if let Some(file) = self.files.get_mut(&fd) {
+                    let buf = cpu.read_vec(a[1], count as usize)?;
+                    match file.write(&buf) {
+                        Ok(n) => n as u64,
+                        Err(e) => fail(io_errno(&e)),
+                    }
+                } else {
+                    fail(9)
+                }
+            }
+            46 => { // ftruncate(fd, length)
+                match self.files.get(&(a[0] as i32)) {
+                    Some(file) => match file.set_len(a[1]) {
+                        Ok(()) => 0,
+                        Err(e) => fail(io_errno(&e)),
+                    },
+                    None => fail(9),
+                }
+            }
             n => {
                 self.warn_once(&format!("syscall{n}"), || format!("unsupported Linux syscall {n}"));
                 fail(38) // ENOSYS
             }
         })
+    }
+
+    fn open_guest_file(&mut self, guest: &str, flags: u32) -> std::io::Result<i32> {
+        let path = self.guest_path(guest)?;
+        const O_CREAT: u32 = 0x40;
+        const O_EXCL: u32 = 0x80;
+        const O_TRUNC: u32 = 0x200;
+        const O_APPEND: u32 = 0x400;
+        const O_DIRECTORY: u32 = 0x1_0000;
+        const O_NOFOLLOW: u32 = 0x2_0000;
+        if flags & O_NOFOLLOW != 0 && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        if flags & O_DIRECTORY != 0 && !path.is_dir() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
+        }
+        let mut opts = OpenOptions::new();
+        match flags & 3 {
+            0 => { opts.read(true); }
+            1 => { opts.write(true); }
+            2 => { opts.read(true).write(true); }
+            _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        }
+        if flags & O_CREAT != 0 {
+            if flags & O_EXCL != 0 { opts.create_new(true); } else { opts.create(true); }
+        }
+        if flags & O_TRUNC != 0 { opts.truncate(true); }
+        if flags & O_APPEND != 0 { opts.append(true); }
+        let file = opts.open(path)?;
+        let fd = self.next_fd.max(3);
+        self.next_fd = fd.checked_add(1).unwrap_or(3);
+        self.files.insert(fd, file);
+        Ok(fd)
+    }
+
+    fn guest_path(&self, guest: &str) -> std::io::Result<PathBuf> {
+        if self.fs_root.as_os_str().is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        let mut path = self.fs_root.clone();
+        for part in guest.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                s if s.contains(':') => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+                s => path.push(s),
+            }
+        }
+        let root = self.fs_root.canonicalize()?;
+        let canonical = match path.canonicalize() {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let parent = path.parent().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?.canonicalize()?;
+                if !parent.starts_with(&root) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                parent.join(path.file_name().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?)
+            }
+            Err(e) => return Err(e),
+        };
+        if !canonical.starts_with(&root) {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        Ok(canonical)
+    }
+}
+
+fn io_errno(e: &std::io::Error) -> u64 {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => 2, AlreadyExists => 17, PermissionDenied => 13, InvalidInput | InvalidData => 22,
+        WouldBlock => 11, OutOfMemory => 12, IsADirectory => 21, NotADirectory => 20,
+        _ => 5,
     }
 }
 

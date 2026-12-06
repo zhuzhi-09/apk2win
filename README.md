@@ -132,7 +132,8 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
   - [x] Rust 原生层：ELF 加载器和链接器、Unicorn CPU 后端、模拟 JNIEnv、libc 高层模拟，hellojni 跑通
   - [x] dynarmic 后端（默认），Unicorn 保留做调试
   - [x] Linux syscall 基础（`svc #0`、匿名 `mmap`、`brk`、`munmap`、进程身份和时钟查询）
-  - [ ] 真实的 bionic libc、文件相关 syscall、线程、嵌套调用（原生 → Java → 原生）
+  - [ ] 真实的 bionic libc、文件映射、stat 类 syscall、线程、嵌套调用（原生 → Java → 原生）
+  - [x] rootfs 文件 syscall：`openat/read/write/close/lseek/ftruncate`
   - [x] Linux 按页 `mprotect`，dynarmic 受限页访问走权限检查回调
   - [ ] 跑通一个带 `.so` 的 F-Droid 应用
 - [ ] M4：OpenGL ES（ANGLE）；扩大兼容范围

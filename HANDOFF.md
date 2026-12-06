@@ -17,8 +17,9 @@
 | M3.2 dynarmic JIT 后端，设为默认 | 完成（本次提交） |
 | M3.3a Linux syscall 基础：`svc #0`、匿名 `mmap`、`brk`、基础进程/时钟查询 | 完成（commit 0e2bab3） |
 | M3.3b CPU 可解除映射，Linux `munmap` | 完成（commit 79ffa5c） |
-| M3.3c CPU 按页权限，Linux `mprotect` | 完成 |
-| M3.3d 真实 bionic + 文件 syscall + 线程 | 未开始 |
+| M3.3c CPU 按页权限，Linux `mprotect` | 完成（commit 08e492a） |
+| M3.3d rootfs 文件 syscall：`openat/read/write/close/lseek/ftruncate` | 完成 |
+| M3.3e 真实 bionic + 文件映射/stat + 线程 | 未开始 |
 | M3.4 嵌套调用（原生→Java→原生） | 未开始 |
 | M3.5 跑通一个带 .so 的 F-Droid 应用 | 未开始 |
 | M4 图形：GLES → ANGLE → D3D11（Windows 原生路线，用户已认可） | 未开始 |
@@ -85,7 +86,7 @@ $env:APK2WIN_OPTS = '"-Dapk2win.script=wait:6000;shot:G:\tools\tmp\x.png;quit"';
 4. 线程：每个客户线程一个 `DynarmicCpu`（共享内存，需要把内存和 Jit 拆开），一个共享的 ExclusiveMonitor。
 5. 之后去掉 `bridge.rs` 里的全局锁和嵌套调用限制，然后找一个带 .so 的 F-Droid 应用做端到端测试。
 
-M3.3 当前实现细节：Linux AArch64 syscall 编号从 `x8` 读取，参数从 `x0..x5` 读取；实现 `clock_gettime`、`getpid/gettid`、uid/gid 查询、匿名 `mmap`、`brk`、`munmap` 和 `mprotect`。目前只支持匿名映射。dynarmic 后端通过 decommit 释放客户页，并使 JIT 缓存失效；受限页使用回调逐次检查读、写、执行权限。Unicorn 后端调用 `mem_unmap` / `mem_protect`。M3.3a/b 的默认双后端 release 构建后来已在清理内存后通过；M3.3c 也通过默认 release 构建。尚未跑测试。
+M3.3 当前实现细节：Linux AArch64 syscall 编号从 `x8` 读取，参数从 `x0..x5` 读取；实现 `clock_gettime`、`getpid/gettid`、uid/gid 查询、匿名 `mmap`、`brk`、`munmap`、`mprotect`，以及基于 host 文件 API 的 `openat/read/write/close/lseek/ftruncate`。相对和绝对 Android 路径都从进程当前的 rootfs 盘符解析，拒绝 `..` 和 rootfs 外部路径。`openat` 暂时只接受 `AT_FDCWD`；还没有 `fstat/newfstatat`、文件映射、线程和真实 bionic。默认双后端 release 构建通过；尚未跑测试。
 
 ## 已知小问题
 
