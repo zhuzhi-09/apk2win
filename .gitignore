@@ -1,0 +1,11 @@
+.gradle/
+build/
+.deps/
+.cache/
+.data/
+rootfs/
+samples/*/build/
+*.apk
+!samples/*/hello.apk
+hs_err_pid*.log
+replay_pid*.log

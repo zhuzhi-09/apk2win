@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hello apk2win</string>
+    <string name="greeting">Hello from an APK running on Windows!</string>
+    <string name="button">Tap me</string>
+    <string name="open_editor">Open editor</string>
+    <string name="edit_title">Type something</string>
+    <string name="hint">Your message</string>
+    <string name="done">Done</string>
+</resources>

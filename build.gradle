@@ -1,0 +1,78 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+group = 'apk2win'
+version = '0.1.0'
+
+def androidSdk = System.getenv('ANDROID_HOME') ?: 'D:/DevTools/android-sdk'
+
+repositories {
+    mavenCentral()
+    google()
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+dependencies {
+    implementation 'org.robolectric:robolectric:4.18.1'
+    implementation 'junit:junit:4.13.2'
+    implementation 'de.femtopedia.dex2jar:dex-translator:2.4.39'
+    implementation 'org.ow2.asm:asm:9.11.1'
+    // Android API to compile the in-sandbox host against; at runtime the real
+    // framework comes from Robolectric's android-all jar instead.
+    compileOnly files("${androidSdk}/platforms/android-35/android.jar")
+}
+
+// Robolectric pulls in a few AARs (androidx.test monitor etc.); a plain JVM can only use
+// their classes.jar, so unpack those and ship them instead of the .aar files.
+def aarJarsDir = layout.buildDirectory.dir('aar-jars')
+tasks.register('extractAarJars') {
+    def aars = configurations.runtimeClasspath.filter { it.name.endsWith('.aar') }
+    inputs.files(aars)
+    outputs.dir(aarJarsDir)
+    doLast {
+        def outDir = aarJarsDir.get().asFile
+        project.delete(outDir)
+        outDir.mkdirs()
+        aars.each { aar ->
+            def classesJar = zipTree(aar).matching { include 'classes.jar' }.singleFile
+            project.copy {
+                from classesJar
+                into outDir
+                rename { aar.name.replace('.aar', '.jar') }
+            }
+        }
+    }
+}
+
+application {
+    mainClass = 'apk2win.launcher.Main'
+    applicationName = 'apk2win'
+    applicationDefaultJvmArgs = ['-Xmx192m', '-XX:+UseSerialGC', '-XX:TieredStopAtLevel=1']
+}
+
+distributions {
+    main {
+        contents {
+            exclude '**/*.aar'
+            into('lib') { from(tasks.named('extractAarJars')) }
+        }
+    }
+}
+
+tasks.named('startScripts') {
+    dependsOn 'extractAarJars'
+    classpath = classpath.filter { !it.name.endsWith('.aar') } + files(
+            configurations.runtimeClasspath.filter { it.name.endsWith('.aar') }.files.collect {
+                new File(aarJarsDir.get().asFile, it.name.replace('.aar', '.jar'))
+            })
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}

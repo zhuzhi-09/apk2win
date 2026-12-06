@@ -1,0 +1,141 @@
+package apk2win.runtime;
+
+import static org.robolectric.Shadows.shadowOf;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.os.Looper;
+import java.awt.Dimension;
+import java.time.Duration;
+import java.util.List;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
+import org.robolectric.annotation.LooperMode;
+
+/**
+ * Runs the APK inside Robolectric's sandbox (real AOSP framework code, native Skia graphics)
+ * and pumps a render/input loop into a Swing window.
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 35, shadows = {ShadowFileUri.class})
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@LooperMode(LooperMode.Mode.PAUSED)
+public class AppHost {
+    private static final long FRAME_MS = 16;
+
+    @Test
+    public void run() throws Exception {
+        String activityName = System.getProperty("apk2win.activity");
+        String pkg = System.getProperty("apk2win.package");
+        Dimension sizeDp = parseSize(System.getProperty("apk2win.size", "420x780"));
+
+        Timing.mark("sandbox ready");
+        ScreenWindow window = new ScreenWindow(pkg + "  [apk2win]", sizeDp.width, sizeDp.height);
+        RuntimeEnvironment.setQualifiers(qualifiers(sizeDp, window.densityDpi()));
+
+        AppStorage.setUp();
+        ActivityStack stack = new ActivityStack(getClass().getClassLoader());
+        stack.launch(new Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(pkg, activityName), -1);
+        Timing.mark("activity created");
+
+        InputRouter input = new InputRouter();
+        Renderer renderer = new Renderer();
+        Looper mainLooper = Looper.getMainLooper();
+        Activity lastTop = null;
+        long lastTick = System.nanoTime();
+        AutomationScript script = AutomationScript.fromSystemProperty(window, stack::top);
+        boolean firstFrame = true;
+
+        // Safety net for scripted/test runs: stop after this many seconds (0 = no limit).
+        long maxMillis = Long.getLong("apk2win.maxSeconds", 0) * 1000;
+        long startedAt = System.currentTimeMillis();
+        // Per-phase stats every 5 s with -Dapk2win.stats=true.
+        boolean stats = Boolean.getBoolean("apk2win.stats");
+        long statsAt = System.nanoTime();
+        int loops = 0;
+        long looperNanos = 0;
+
+        while (!window.isClosed() && !stack.isEmpty()) {
+            long frameStart = System.nanoTime();
+            if (maxMillis > 0 && System.currentTimeMillis() - startedAt > maxMillis) {
+                System.err.println("[apk2win] apk2win.maxSeconds reached, exiting");
+                break;
+            }
+            Activity top = stack.top();
+            if (top != lastTop) {
+                input.reset();
+                CharSequence title = top.getTitle();
+                window.setTitle((title != null && title.length() > 0 ? title : pkg) + "  [apk2win]");
+                lastTop = top;
+            }
+            if (script != null && script.step(renderer.lastFrame())) break;
+
+            List<Windows.Win> layers = Windows.visibleLayers(top.getWindow().getDecorView());
+            for (ScreenWindow.Event e; (e = window.poll()) != null; ) {
+                input.dispatch(layers, e);
+            }
+
+            Dimension resized = window.takeSettledResize();
+            if (resized != null) {
+                RuntimeEnvironment.setQualifiers(qualifiers(resized, window.densityDpi()));
+                stack.configurationChanged();
+            }
+
+            // Advance the framework clock by real elapsed time and run due messages/frames.
+            long nowNanos = System.nanoTime();
+            long elapsedMs = Math.max(1, (nowNanos - lastTick) / 1_000_000);
+            lastTick = nowNanos;
+            shadowOf(mainLooper).idleFor(Duration.ofMillis(elapsedMs));
+            stack.update();
+            if (stack.isEmpty()) break;
+            long looperDone = System.nanoTime();
+
+            if (renderer.render(stack.top().getWindow().getDecorView(), window) && firstFrame) {
+                firstFrame = false;
+                Timing.mark("first frame");
+                Timing.report();
+            }
+
+            loops++;
+            looperNanos += looperDone - frameStart;
+            if (stats && System.nanoTime() - statsAt > 5_000_000_000L) {
+                double secs = (System.nanoTime() - statsAt) / 1e9;
+                System.out.printf("[apk2win] stats: %.0f loops/s, looper %.2f ms/loop, %d draws (%.1f/s) draw %.2f ms, transfer %.2f ms%n",
+                        loops / secs, looperNanos / 1e6 / Math.max(1, loops), renderer.draws, renderer.draws / secs,
+                        renderer.drawNanos / 1e6 / Math.max(1, renderer.draws),
+                        renderer.transferNanos / 1e6 / Math.max(1, renderer.draws));
+                statsAt = System.nanoTime();
+                loops = 0;
+                looperNanos = 0;
+                renderer.draws = 0;
+                renderer.drawNanos = 0;
+                renderer.transferNanos = 0;
+            }
+
+            // Pace to ~60 loops/s, counting the time this loop already took.
+            long spentMs = (System.nanoTime() - frameStart) / 1_000_000;
+            if (spentMs < FRAME_MS) Thread.sleep(FRAME_MS - spentMs);
+        }
+
+        window.close();
+        stack.destroyAll();
+        shadowOf(mainLooper).idle();
+    }
+
+    /** Robolectric/Android resource qualifiers for a window of the given dp size and density. */
+    private static String qualifiers(Dimension dp, int dpi) {
+        String orientation = dp.width > dp.height ? "land" : "port";
+        return String.format("w%ddp-h%ddp-%s-%ddpi", dp.width, dp.height, orientation, dpi);
+    }
+
+    private static Dimension parseSize(String s) {
+        String[] parts = s.toLowerCase().split("x");
+        return new Dimension(Integer.parseInt(parts[0].trim()), Integer.parseInt(parts[1].trim()));
+    }
+}
