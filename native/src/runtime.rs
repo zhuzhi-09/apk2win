@@ -6,7 +6,7 @@ use crate::elf::{self, Lib};
 use crate::heap::Heap;
 use crate::jni::JniState;
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -362,12 +362,15 @@ impl Runtime {
                 let len = a[1];
                 let flags = a[3];
                 let anonymous = flags & 0x20 != 0;
-                let shared_or_private = flags & 3 != 0;
-                if len == 0 || !anonymous || !shared_or_private || flags & 0x10 != 0 || a[5] & (GUEST_PAGE - 1) != 0 {
-                    fail(if !anonymous { 19 } else { 22 }) // ENODEV for file maps, EINVAL otherwise
+                let map_type = flags & 3;
+                let prot = a[2] as u32;
+                if len == 0 || !matches!(map_type, 1 | 2) || flags & 0x10 != 0 || a[5] & (GUEST_PAGE - 1) != 0 || a[2] & !7 != 0 {
+                    fail(22)
+                } else if !anonymous && map_type != 2 {
+                    fail(38) // Shared file mappings are not backed through to the host file yet.
                 } else {
                     let size = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1));
-                    if let Some(size) = size {
+                    if let Some(size) = size.filter(|&n| n <= (256 << 20)) {
                         let hint = a[0];
                         let candidate = if hint >= SYSCALL_MMAP_BASE && hint & (GUEST_PAGE - 1) == 0 {
                             hint.max(self.syscall_mmap_next)
@@ -376,12 +379,27 @@ impl Runtime {
                         };
                         let end = candidate.checked_add(size);
                         if let Some(end) = end.filter(|end| *end <= (u32::MAX as u64 + 1)) {
-                            match cpu.map(candidate, size) {
-                                Ok(()) => {
-                                    self.syscall_mmap_next = end;
-                                    candidate
+                            let contents = if anonymous {
+                                Ok(Vec::new())
+                            } else {
+                                self.read_mapping_file(a[4] as i32, a[5], size as usize)
+                            };
+                            match contents {
+                                Err(e) => fail(io_errno(&e)),
+                                Ok(contents) => match cpu.map(candidate, size) {
+                                    Ok(()) => {
+                                        let write_result = if contents.is_empty() { Ok(()) } else { cpu.write(candidate, &contents) };
+                                        let protect_result = if write_result.is_ok() { cpu.protect(candidate, size, prot) } else { write_result };
+                                        if protect_result.is_ok() {
+                                            self.syscall_mmap_next = end;
+                                            candidate
+                                        } else {
+                                            let _ = cpu.unmap(candidate, size);
+                                            fail(12)
+                                        }
+                                    }
+                                    Err(_) => fail(12), // ENOMEM
                                 }
-                                Err(_) => fail(12), // ENOMEM
                             }
                         } else {
                             fail(12)
@@ -487,6 +505,26 @@ impl Runtime {
                     None => fail(9),
                 }
             }
+            79 => { // newfstatat(dirfd, pathname, statbuf, flags)
+                let flags = a[3] as u32;
+                if a[0] as i64 != -100 || flags & !0x100 != 0 {
+                    fail(22)
+                } else {
+                    let guest = cpu.read_string(a[1])?;
+                    let result = self.guest_path_for_stat(&guest, flags & 0x100 != 0)
+                        .and_then(|p| if flags & 0x100 != 0 { std::fs::symlink_metadata(p) } else { std::fs::metadata(p) });
+                    match result {
+                        Ok(meta) => { write_guest_stat(cpu, a[2], &meta)?; 0 }
+                        Err(e) => fail(io_errno(&e)),
+                    }
+                }
+            }
+            80 => { // fstat(fd, statbuf)
+                match self.files.get(&(a[0] as i32)).and_then(|f| f.metadata().ok()) {
+                    Some(meta) => { write_guest_stat(cpu, a[1], &meta)?; 0 }
+                    None => fail(9),
+                }
+            }
             n => {
                 self.warn_once(&format!("syscall{n}"), || format!("unsupported Linux syscall {n}"));
                 fail(38) // ENOSYS
@@ -527,6 +565,19 @@ impl Runtime {
         Ok(fd)
     }
 
+    fn read_mapping_file(&mut self, fd: i32, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+        let file = self.files.get_mut(&fd).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        let original = file.stream_position()?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        let read_result = (&mut *file).take(size as u64).read_to_end(&mut bytes);
+        let restore_result = file.seek(SeekFrom::Start(original));
+        read_result?;
+        restore_result?;
+        bytes.resize(size, 0);
+        Ok(bytes)
+    }
+
     fn guest_path(&self, guest: &str) -> std::io::Result<PathBuf> {
         if self.fs_root.as_os_str().is_empty() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
@@ -557,6 +608,61 @@ impl Runtime {
         }
         Ok(canonical)
     }
+
+    fn guest_path_for_stat(&self, guest: &str, nofollow: bool) -> std::io::Result<PathBuf> {
+        if nofollow {
+            // Resolve and contain the parent, then leave the final component untouched.
+            let split = guest.rsplit_once('/');
+            let (parent, name) = split.unwrap_or(("", guest));
+            if name.is_empty() || name == "." || name == ".." || name.contains(':') {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            }
+            let parent = self.guest_path(parent)?;
+            let path = parent.join(name);
+            if let Ok(canonical) = path.canonicalize() {
+                if !canonical.starts_with(self.fs_root.canonicalize()?) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+            }
+            Ok(path)
+        } else {
+            self.guest_path(guest)
+        }
+    }
+}
+
+fn write_guest_stat(cpu: &mut dyn Cpu, addr: u64, meta: &Metadata) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    fn put32(out: &mut [u8], at: usize, v: u32) { out[at..at + 4].copy_from_slice(&v.to_le_bytes()); }
+    fn put64(out: &mut [u8], at: usize, v: u64) { out[at..at + 8].copy_from_slice(&v.to_le_bytes()); }
+    fn timespec(filetime: u64) -> (i64, i64) {
+        const EPOCH_1601_TO_1970: i128 = 11_644_473_600;
+        let ns = filetime as i128 * 100 - EPOCH_1601_TO_1970 * 1_000_000_000;
+        ((ns.div_euclid(1_000_000_000)) as i64, ns.rem_euclid(1_000_000_000) as i64)
+    }
+    let mut out = [0u8; 128];
+    let attrs = meta.file_attributes();
+    let mut mode = if meta.is_dir() { 0o040000 } else if meta.file_type().is_symlink() { 0o120000 } else { 0o100000 };
+    mode |= if attrs & 1 != 0 { 0o444 } else { 0o644 };
+    if !meta.is_dir() {
+        mode |= 0o111;
+    }
+    put64(&mut out, 0, 0);
+    put64(&mut out, 8, 0);
+    put32(&mut out, 16, mode);
+    put32(&mut out, 20, 1);
+    put32(&mut out, 24, 10000);
+    put32(&mut out, 28, 10000);
+    put64(&mut out, 32, 0);
+    put64(&mut out, 48, meta.file_size());
+    put32(&mut out, 56, 4096);
+    put64(&mut out, 64, (meta.file_size() + 511) / 512);
+    for (at, ft) in [(72, meta.last_access_time()), (88, meta.last_write_time()), (104, meta.creation_time())] {
+        let (sec, ns) = timespec(ft);
+        put64(&mut out, at, sec as u64);
+        put64(&mut out, at + 8, ns as u64);
+    }
+    cpu.write(addr, &out)
 }
 
 fn io_errno(e: &std::io::Error) -> u64 {
