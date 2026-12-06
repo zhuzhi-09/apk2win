@@ -19,6 +19,11 @@ if (-not (Test-Path $launcher)) {
     try { gradle -q --no-daemon installDist } finally { Pop-Location }
 }
 $env:APK2WIN_HOME = $root
+# The arm64 emulation layer (only needed by apps with native libraries).
+if (-not (Test-Path (Join-Path $root 'native\target\release\a2w_native.dll')) -and
+    (Test-Path (Join-Path $root 'native\build.ps1'))) {
+    try { & (Join-Path $root 'native\build.ps1') } catch { Write-Warning "native build failed: $_" }
+}
 
 # Make .apk arguments absolute (the launcher's working directory may differ).
 $argv = @($args | ForEach-Object {

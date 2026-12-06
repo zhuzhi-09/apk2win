@@ -208,8 +208,7 @@ final class ManagerWindow {
                 iconCache.remove(app.pkg());
                 refresh();
                 SwingUtilities.invokeLater(() -> select(app.pkg()));
-                String note = app.hasNativeCode()
-                        ? "（含原生库 " + app.abis() + "，原生代码支持还在开发中，可能无法运行）" : "";
+                String note = app.hasNativeCode() ? "（" + app.nativeNote() + "）" : "";
                 setStatus("已安装 " + app.label() + " " + app.versionName() + note);
             });
         }
@@ -222,9 +221,9 @@ final class ManagerWindow {
             setStatus(app.label() + " 已经在运行");
             return;
         }
-        if (app.hasNativeCode()) {
+        if (app.hasNativeCode() && !app.hasArm64()) {
             int r = JOptionPane.showConfirmDialog(frame,
-                    app.label() + " 包含原生库（" + app.abis() + "），原生代码支持还在开发中，很可能无法运行。\n仍然启动吗？",
+                    app.label() + " 的原生库只有 " + app.abis() + " 版本，目前只支持 arm64-v8a，很可能无法运行。\n仍然启动吗？",
                     "原生代码", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
             if (r != JOptionPane.OK_OPTION) return;
         }
@@ -408,7 +407,7 @@ final class ManagerWindow {
                     ? "<span style='color:#c62828'>上次异常退出（代码 " + exit + "）</span>" : "未运行";
         }
         String nativeNote = app.hasNativeCode()
-                ? "<br><span style='color:#ef6c00'>含原生库 " + app.abis() + "：原生代码支持还在开发中</span>" : "";
+                ? "<br><span style='color:#ef6c00'>" + esc(app.nativeNote()) + "</span>" : "";
         detailText.setText("<html><b style='font-size:13pt'>" + esc(app.label()) + "</b><br>"
                 + esc(app.pkg()) + "　版本 " + esc(app.versionName()) + " (" + app.versionCode() + ")　" + state
                 + nativeNote + "</html>");

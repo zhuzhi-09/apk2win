@@ -62,20 +62,20 @@ final class DexConverter {
         Files.move(tmp, outJar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
-    /** Applies {@link PathCallRewriter} to every class in the converted jar. */
+    /** Applies {@link PathCallRewriter} and {@link NativeRewriter} to every class in the converted jar. */
     private static void rewritePathCalls(URI jar) throws IOException {
         int rewritten = 0;
         try (FileSystem fs = FileSystems.newFileSystem(jar, Map.of());
              var paths = Files.walk(fs.getPath("/"))) {
             for (Path p : paths.filter(x -> x.toString().endsWith(".class")).toList()) {
                 byte[] in = Files.readAllBytes(p);
-                byte[] out = PathCallRewriter.rewrite(in);
+                byte[] out = NativeRewriter.rewrite(PathCallRewriter.rewrite(in));
                 if (out != in) {
                     Files.write(p, out);
                     rewritten++;
                 }
             }
         }
-        if (rewritten > 0) System.out.println("[apk2win] android path calls rewritten in " + rewritten + " class(es)");
+        if (rewritten > 0) System.out.println("[apk2win] path/native calls rewritten in " + rewritten + " class(es)");
     }
 }

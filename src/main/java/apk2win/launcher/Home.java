@@ -47,6 +47,11 @@ final class Home {
         return dir.resolve(".deps");
     }
 
+    /** The native runtime (arm64 emulation), built from native/ with cargo. */
+    Path nativeDll() {
+        return dir.resolve("native/target/release/a2w_native.dll");
+    }
+
     Path androidAll() throws IOException {
         Path jar = deps().resolve(ANDROID_ALL_JAR);
         if (!Files.isRegularFile(jar)) throw new IOException("missing " + jar + " (see README for the download)");

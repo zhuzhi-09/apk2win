@@ -51,6 +51,9 @@ final class HostLauncher {
                 "-Drobolectric.dependency.dir=" + home.deps(),
                 "-Dapk2win.activity=" + app.activity(),
                 "-Dapk2win.package=" + app.pkg(),
+                "-Dapk2win.nativeDll=" + home.nativeDll(),
+                // Android path, resolved inside the rootfs drive the host runs on.
+                "-Dapk2win.nativeLibDir=/data/app/" + app.pkg() + "/lib/arm64",
                 "-cp", classpath));
         // Extra host JVM flags for experiments, e.g. -Dapk2win.hostJvmArgs="-Xlog:gc".
         String extra = System.getProperty("apk2win.hostJvmArgs", "").trim();

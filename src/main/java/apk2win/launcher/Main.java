@@ -30,7 +30,7 @@ public final class Main {
                     need(args, 2);
                     AppRegistry.App app = registry.install(Paths.get(args[1]).toAbsolutePath(), Main::log);
                     log(app.pkg() + " " + app.versionName() + (app.hasNativeCode()
-                            ? "  (含原生代码 " + app.abis() + "，暂不支持)" : ""));
+                            ? "  (" + app.nativeNote() + ")" : ""));
                 }
                 case "list" -> {
                     List<AppRegistry.App> apps = registry.list();

@@ -2,7 +2,7 @@
 
 在 Windows 上直接运行 Android APK，不用虚拟机、不用模拟器镜像。
 
-当前进度：**M2 完成，应用管理器可用**。纯 Java 的 APK 能当作普通 Windows 窗口程序运行，F-Droid 上的真实应用 Editor（`org.billthefarmer.editor`）已经跑通：打字、保存文件、菜单、对话框都能用。应用可以在管理器里安装、启动、卸载，也能创建桌面快捷方式。
+当前进度：**M2 完成，M3 第一步跑通**。纯 Java 的 APK 能当作普通 Windows 窗口程序运行，F-Droid 上的真实应用 Editor（`org.billthefarmer.editor`）已经跑通：打字、保存文件、菜单、对话框都能用。应用可以在管理器里安装、启动、卸载，也能创建桌面快捷方式。带 arm64-v8a 原生库（`.so`）的应用也能运行了：原生代码在模拟的 ARM64 CPU 上执行，示例 `samples/hellojni` 的 JNI 调用全部可用。
 
 ## 工作原理
 
@@ -15,8 +15,24 @@ APK ──► launcher（普通 JVM）
               ├─ 原生图形模式：Skia/HWUI 的 Windows x64 DLL
               ├─ ActivityStack：startActivity / finish / 结果回传 / CLEAR_TOP / CLEAR_TASK
               ├─ Renderer：只在界面变化时合成所有可见窗口（Activity、对话框、弹出菜单）→ Swing 窗口
-              └─ InputRouter：鼠标 → 触摸，滚轮 → ACTION_SCROLL，键盘 → KeyEvent 或 InputConnection 提交文本
+              ├─ InputRouter：鼠标 → 触摸，滚轮 → ACTION_SCROLL，键盘 → KeyEvent 或 InputConnection 提交文本
+              └─ NativeBridge ──► a2w_native.dll（Rust）
+                   ├─ ELF 加载器和动态链接器（RELA、RELR、Android APS2 压缩重定位）
+                   ├─ ARM64 CPU：Unicorn 后端（以后换成 dynarmic）
+                   ├─ 模拟的 JNIEnv / JavaVM：每个函数表项都是一个陷入桩，转去调用真实 JVM 的 JNI
+                   └─ libc / liblog / libdl / libm 的高层模拟（malloc、字符串、printf 家族、日志等）
 ```
+
+### 原生代码（arm64-v8a）
+
+安装时，APK 里 `lib/arm64-v8a/*.so` 解压到 `/data/app/<包名>/lib/arm64/`。转换代码时，应用里的 `native` 方法被改写成调用 `NativeBridge.invoke(...)` 的普通方法，`System.loadLibrary` 改成 `NativeBridge.loadLibrary`。
+
+- **加载：** `.so` 映射进模拟 CPU 的地址空间，先加载它依赖的非系统库，再做重定位，执行 `DT_INIT`、`DT_INIT_ARRAY` 和 `JNI_OnLoad`。导入的系统库函数（`libc.so` 等）由 Rust 实现的宿主函数提供。还没实现的函数调用时打印一次警告，返回 0。
+- **调用：** native 方法先查 `RegisterNatives` 注册表，再按 `Java_包_类_方法` 符号名查找。参数按 AAPCS64 放进寄存器和栈，`JNIEnv*` 指向模拟的函数表。客户代码执行到函数表里的桩时触发 `svc` 陷入，Rust 把客户的句柄换成真实的 JNI 引用，再调用宿主 JVM。
+- **构建：** `.
+ativeuild.ps1`（`apk2win.ps1` 发现 DLL 不存在时会自动调用）。需要 Rust（MSVC 版）、CMake、VS Build Tools，以及 NDK 里的 libclang。路径默认是这台机器上的位置，可以用 `A2W_TOOLS`、`A2W_NDK`、`A2W_MSVC`、`A2W_WINSDK` 环境变量覆盖。`.
+ativeuild.ps1 test` 运行测试。
+- **调试：** 设置环境变量 `APK2WIN_NATIVE_TRACE=1`，会打印库的加载地址、依赖和 RegisterNatives。
 
 ## 虚拟文件系统
 
@@ -53,7 +69,7 @@ gradle -q --no-daemon installDist
 - **其他按钮：** 清除数据、打开数据目录、查看日志（`.cache/logs/<包名>.log`）、创建桌面快捷方式（用 javaw 启动，不弹控制台）。
 - **创建管理器快捷方式：** 把管理器本身放到桌面。
 
-含 arm64-v8a 等原生库的应用能安装，启动前会提示原生代码支持还在开发中（M3）。
+含 arm64-v8a 原生库的应用会显示“arm64 原生库在模拟 CPU 上运行（实验性）”。只有其他 ABI（armeabi-v7a、x86 等）原生库的应用，启动前会提示可能无法运行。
 
 ## 命令行
 
@@ -108,11 +124,17 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 
 `samples/hello`：不用 Gradle，只用 SDK 工具构建（`sh samples/hello/build.sh`）。它覆盖了按钮、ScrollView、第二个 Activity、EditText、startActivityForResult 这些场景。
 
+`samples/hellojni`：用 NDK 编译的 arm64-v8a JNI 示例（`sh samples/hellojni/build.sh`）。覆盖按符号名绑定、`RegisterNatives`、字符串往返（`GetStringUTFChars` / `malloc` / `NewStringUTF`）、`snprintf`、`__android_log_print`，以及一个纯计算的 `fib(30)`。在 Unicorn 后端上，`fib(30)` 约 250 毫秒。
+
 ## 路线图
 
 - [x] M1：纯 Java 的 Hello World APK 在窗口里显示，点击可用
 - [x] M2：多 Activity、键盘和中文输入、滚轮、返回键、窗口缩放和 DPI、弹出菜单和对话框、虚拟文件系统；跑通 F-Droid 上的 Editor
-- [ ] M3：arm64-v8a 的 `.so`：ELF 加载器、bionic→Windows 兼容层、JNI 桥、ARM64→x64 翻译（计划用 Rust 写）
+- [ ] M3：arm64-v8a 的 `.so`
+  - [x] Rust 原生层：ELF 加载器和链接器、Unicorn CPU 后端、模拟 JNIEnv、libc 高层模拟，hellojni 跑通
+  - [ ] dynarmic 后端（默认），Unicorn 保留做调试
+  - [ ] 真实的 bionic libc 加 Linux 系统调用模拟、线程、嵌套调用（原生 → Java → 原生）
+  - [ ] 跑通一个带 `.so` 的 F-Droid 应用
 - [ ] M4：OpenGL ES（ANGLE）；扩大兼容范围
 - [ ] 以后：用移植的 ART 和框架替换 Robolectric，获得接近真机的速度
 
@@ -125,3 +147,12 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 - 运行期间资源管理器里会多出一个映射盘符。如果应用进程被强制结束，映射会留到下一个应用退出时才清掉。
 - 图标解码用的是 Java 自带的 ImageIO，不支持 WebP。只有 WebP 或矢量图标的应用会显示首字母图标。
 - 剪贴板还没接到 Windows 系统剪贴板；输入法的组字过程（预编辑文字）不显示，只显示最终提交的文字。
+- 原生代码目前的限制：
+  - 只支持 arm64-v8a。
+  - 所有原生调用共用一个模拟 CPU 和一个栈，按调用顺序串行执行。
+  - 不支持嵌套调用（原生代码调 Java，Java 再调原生方法），会抛异常。
+  - `pthread_create` 等线程函数还没有实现。
+  - libc 只模拟了常用的一部分。
+  - Unicorn 后端比真机慢几十倍。
+- Robolectric 的 `SystemClock` 是虚拟时钟，在一帧之内不走，所以应用自己测的耗时会显示为 0 毫秒。
+- Unicorn 使用 GPL-2.0 许可证。a2w_native.dll 链接了它，分发时要遵守 GPL；以后的 dynarmic 后端是 0BSD 许可证。

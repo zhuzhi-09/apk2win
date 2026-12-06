@@ -1,0 +1,151 @@
+package apk2win.runtime;
+
+import java.io.File;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * The app's view of native code. The launcher rewrites {@code native} methods and
+ * {@code System.loadLibrary} calls in app classes to come here; the work is done by a2w_native.dll,
+ * which runs the app's arm64-v8a libraries in an emulated CPU with an emulated JNIEnv.
+ */
+public final class NativeBridge {
+    private NativeBridge() {}
+
+    private static volatile boolean dllLoaded;
+
+    /** A resolved native method: its guest address and how to pass its arguments. */
+    private record Target(long fn, String shorty, char[] params) {}
+
+    private static final ConcurrentHashMap<String, Target> TARGETS = new ConcurrentHashMap<>();
+
+    private static native void load0(String hostPath);
+    private static native long find(String className, String name, String desc);
+    private static native long callJ(long fn, String shorty, Object thiz, long[] raw, Object[] refs);
+    private static native Object callL(long fn, String shorty, Object thiz, long[] raw, Object[] refs);
+
+    private static void ensureDll() {
+        if (dllLoaded) return;
+        synchronized (NativeBridge.class) {
+            if (dllLoaded) return;
+            String dll = System.getProperty("apk2win.nativeDll");
+            if (dll == null || !new File(dll).isFile()) {
+                throw new UnsatisfiedLinkError("apk2win: native runtime (a2w_native.dll) not found: " + dll);
+            }
+            System.load(dll);
+            dllLoaded = true;
+        }
+    }
+
+    /** System.loadLibrary("foo"): lib/arm64/libfoo.so of the installed app. */
+    public static void loadLibrary(String name) {
+        String dir = System.getProperty("apk2win.nativeLibDir", "");
+        File so = new File(dir, "lib" + name + ".so");
+        if (!so.isFile()) {
+            throw new UnsatisfiedLinkError("dlopen failed: library \"lib" + name + ".so\" not found in " + dir);
+        }
+        loadFile(so);
+    }
+
+    /** System.load(path): an absolute Android path, resolved inside the virtual root. */
+    public static void load(String path) {
+        File so = new File(path);
+        if (!so.isFile()) throw new UnsatisfiedLinkError("dlopen failed: library \"" + path + "\" not found");
+        loadFile(so);
+    }
+
+    public static void runtimeLoadLibrary(Runtime runtime, String name) {
+        loadLibrary(name);
+    }
+
+    public static void runtimeLoad(Runtime runtime, String path) {
+        load(path);
+    }
+
+    private static void loadFile(File so) {
+        ensureDll();
+        long t0 = System.nanoTime();
+        load0(so.getAbsolutePath());
+        System.out.printf("[apk2win] loaded %s (arm64) in %d ms%n", so.getName(), (System.nanoTime() - t0) / 1_000_000);
+    }
+
+    /** Body of every rewritten native method. */
+    public static Object invoke(String owner, String name, String desc, Object thiz, Object[] args) {
+        String key = owner + '.' + name + desc;
+        Target t = TARGETS.get(key);
+        if (t == null) {
+            ensureDll();
+            long fn = find(owner, name, desc);
+            if (fn == 0) {
+                throw new UnsatisfiedLinkError("No implementation found for " + desc.replace('/', '.') + " "
+                        + owner.replace('/', '.') + "." + name);
+            }
+            t = shorty(fn, desc);
+            TARGETS.put(key, t);
+        }
+        long[] raw = new long[args.length];
+        Object[] refs = null;
+        for (int i = 0; i < args.length; i++) {
+            Object a = args[i];
+            switch (t.params[i]) {
+                case 'Z' -> raw[i] = ((Boolean) a) ? 1 : 0;
+                case 'B' -> raw[i] = (Byte) a;
+                case 'C' -> raw[i] = (Character) a;
+                case 'S' -> raw[i] = (Short) a;
+                case 'I' -> raw[i] = (Integer) a;
+                case 'J' -> raw[i] = (Long) a;
+                case 'F' -> raw[i] = Float.floatToRawIntBits((Float) a) & 0xffffffffL;
+                case 'D' -> raw[i] = Double.doubleToRawLongBits((Double) a);
+                default -> {
+                    if (refs == null) refs = new Object[args.length];
+                    refs[i] = a;
+                }
+            }
+        }
+        char ret = t.shorty.charAt(0);
+        if (ret == 'L') return callL(t.fn, t.shorty, thiz, raw, refs);
+        long r = callJ(t.fn, t.shorty, thiz, raw, refs);
+        return switch (ret) {
+            case 'Z' -> r != 0;
+            case 'B' -> (byte) r;
+            case 'C' -> (char) r;
+            case 'S' -> (short) r;
+            case 'I' -> (int) r;
+            case 'J' -> r;
+            case 'F' -> Float.intBitsToFloat((int) r);
+            case 'D' -> Double.longBitsToDouble(r);
+            default -> null;
+        };
+    }
+
+    /** "(ILjava/lang/String;[B)V" -> shorty "VILL". */
+    private static Target shorty(long fn, String desc) {
+        StringBuilder params = new StringBuilder();
+        int i = 1;
+        char ret = 'V';
+        boolean inRet = false;
+        while (i < desc.length()) {
+            char c = desc.charAt(i);
+            if (c == ')') {
+                inRet = true;
+                i++;
+                continue;
+            }
+            char t = c;
+            while (desc.charAt(i) == '[') {
+                t = 'L';
+                i++;
+            }
+            if (desc.charAt(i) == 'L') {
+                t = 'L';
+                i = desc.indexOf(';', i);
+            }
+            i++;
+            if (inRet) {
+                ret = t;
+                break;
+            }
+            params.append(t);
+        }
+        return new Target(fn, ret + params.toString(), params.toString().toCharArray());
+    }
+}
