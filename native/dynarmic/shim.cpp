@@ -84,6 +84,7 @@ struct Callbacks final : Dynarmic::A64::UserCallbacks {
 struct Cpu {
     u8* base = nullptr;
     std::vector<u8> mapped;      // per page: 1 = committed
+    std::vector<u8> protection;  // per page: Linux PROT_READ/WRITE/EXEC bits
     std::vector<u8> code;        // per page: 1 = translated code was read from it
     std::vector<void*> table;    // dynarmic page table (absolute offsets)
     u64 tpidr = 0;
@@ -103,6 +104,15 @@ struct Cpu {
         return true;
     }
 
+    bool Allows(u64 addr, u64 len, u8 prot) const {
+        if (!IsMapped(addr, len)) return false;
+        if (len == 0) return true;
+        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
+            if ((protection[p] & prot) != prot) return false;
+        }
+        return true;
+    }
+
     void Fail(std::string msg) {
         if (error.empty()) error = std::move(msg);
         jit->HaltExecution(kHaltError);
@@ -111,28 +121,28 @@ struct Cpu {
 
 template<typename T> T Callbacks::Read(u64 vaddr) {
     T v{};
-    if (cpu->IsMapped(vaddr, sizeof(T))) {
+    if (cpu->Allows(vaddr, sizeof(T), 1)) {
         std::memcpy(&v, cpu->base + vaddr, sizeof(T));
     } else {
         char msg[96];
-        std::snprintf(msg, sizeof msg, "read of unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
+        std::snprintf(msg, sizeof msg, "read from inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
         cpu->Fail(msg);
     }
     return v;
 }
 
 template<typename T> void Callbacks::Write(u64 vaddr, T value) {
-    if (cpu->IsMapped(vaddr, sizeof(T))) {
+    if (cpu->Allows(vaddr, sizeof(T), 2)) {
         std::memcpy(cpu->base + vaddr, &value, sizeof(T));
     } else {
         char msg[96];
-        std::snprintf(msg, sizeof msg, "write to unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
+        std::snprintf(msg, sizeof msg, "write to inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
         cpu->Fail(msg);
     }
 }
 
 template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expected) {
-    if (!cpu->IsMapped(vaddr, sizeof(T))) {
+    if (!cpu->Allows(vaddr, sizeof(T), 2)) {
         Write(vaddr, value);  // reports the error
         return false;
     }
@@ -152,7 +162,7 @@ template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expect
 }
 
 std::optional<u32> Callbacks::MemoryReadCode(u64 vaddr) {
-    if (!cpu->IsMapped(vaddr, 4)) return std::nullopt;  // raises NoExecuteFault
+    if (!cpu->Allows(vaddr, 4, 4)) return std::nullopt;  // raises NoExecuteFault
     cpu->code[vaddr >> kPageBits] = 1;
     u32 insn;
     std::memcpy(&insn, cpu->base + vaddr, 4);
@@ -205,6 +215,7 @@ Cpu* a2w_dyn_new() {
         return nullptr;
     }
     c->mapped.assign(kPages, 0);
+    c->protection.assign(kPages, 0);
     c->code.assign(kPages, 0);
     c->table.assign(kPages, nullptr);
 
@@ -241,6 +252,7 @@ int a2w_dyn_map(Cpu* c, u64 addr, u64 size) {
     if (!VirtualAlloc(c->base + addr, size, MEM_COMMIT, PAGE_READWRITE)) return 2;
     for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
         c->mapped[p] = 1;
+        c->protection[p] = 7;
         c->table[p] = c->base;  // absolute offset: host = entry + vaddr
     }
     return 0;
@@ -253,8 +265,23 @@ int a2w_dyn_unmap(Cpu* c, u64 addr, u64 size) {
     if (!VirtualFree(c->base + addr, size, MEM_DECOMMIT)) return 3;
     for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
         c->mapped[p] = 0;
+        c->protection[p] = 0;
         c->code[p] = 0;
         c->table[p] = nullptr;
+    }
+    c->jit->InvalidateCacheRange(addr, size);
+    return 0;
+}
+
+/// Changes guest permissions for [addr, addr+size) (page aligned). Returns 0 on success.
+int a2w_dyn_protect(Cpu* c, u64 addr, u64 size, u32 prot) {
+    if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr || (prot & ~7u)) return 1;
+    if (!c->IsMapped(addr, size)) return 2;
+    for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
+        c->protection[p] = static_cast<u8>(prot);
+        // Fully accessible pages retain the fast direct page-table path. Restricted pages use
+        // callbacks so every access can check its read/write/execute permission.
+        c->table[p] = prot == 7 ? c->base : nullptr;
     }
     c->jit->InvalidateCacheRange(addr, size);
     return 0;

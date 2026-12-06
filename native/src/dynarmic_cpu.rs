@@ -17,6 +17,7 @@ extern "C" {
     fn a2w_dyn_free(c: *mut Raw);
     fn a2w_dyn_map(c: *mut Raw, addr: u64, size: u64) -> i32;
     fn a2w_dyn_unmap(c: *mut Raw, addr: u64, size: u64) -> i32;
+    fn a2w_dyn_protect(c: *mut Raw, addr: u64, size: u64, prot: u32) -> i32;
     fn a2w_dyn_read(c: *mut Raw, addr: u64, buf: *mut c_void, len: usize) -> i32;
     fn a2w_dyn_write(c: *mut Raw, addr: u64, buf: *const c_void, len: usize) -> i32;
     fn a2w_dyn_get_x(c: *mut Raw, n: u32) -> u64;
@@ -102,6 +103,13 @@ impl Cpu for DynarmicCpu {
             0 => Ok(()),
             1 => err(format!("unmap {addr:#x}+{size:#x}: outside the 4 GiB guest space or not page aligned")),
             _ => err(format!("unmap {addr:#x}+{size:#x}: range is not fully mapped")),
+        }
+    }
+    fn protect(&mut self, addr: u64, size: u64, prot: u32) -> Result<()> {
+        match unsafe { a2w_dyn_protect(self.raw, addr, size, prot) } {
+            0 => Ok(()),
+            1 => err(format!("protect {addr:#x}+{size:#x}: invalid range or permissions")),
+            _ => err(format!("protect {addr:#x}+{size:#x}: range is not fully mapped")),
         }
     }
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {

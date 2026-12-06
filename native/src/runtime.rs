@@ -383,7 +383,19 @@ impl Runtime {
                     }
                 }
             }
-            226 => fail(38), // Per-page permissions are not tracked yet.
+            226 => { // mprotect(addr, length, prot)
+                let len = a[1];
+                let prot = a[2] as u32;
+                if len == 0 || a[0] & (GUEST_PAGE - 1) != 0 || a[2] & !7 != 0 {
+                    fail(22)
+                } else {
+                    let size = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1));
+                    match size.filter(|&n| n != 0).map(|n| cpu.protect(a[0], n, prot)) {
+                        Some(Ok(())) => 0,
+                        _ => fail(22),
+                    }
+                }
+            }
             233 => 0, // madvise: advisory only for this runtime.
             24 => 0, // sched_yield: guest code currently runs serially.
             n => {

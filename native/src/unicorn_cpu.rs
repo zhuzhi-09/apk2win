@@ -108,6 +108,14 @@ macro_rules! impl_cpu {
                 self.$($uc)+.mem_unmap(addr, size)
                     .map_err(|e| CpuError(format!("unmap {addr:#x}+{size:#x}: {e:?}")))
             }
+            fn protect(&mut self, addr: u64, size: u64, prot: u32) -> Result<()> {
+                let mut perms = Prot::NONE;
+                if prot & 1 != 0 { perms |= Prot::READ; }
+                if prot & 2 != 0 { perms |= Prot::WRITE; }
+                if prot & 4 != 0 { perms |= Prot::EXEC; }
+                self.$($uc)+.mem_protect(addr, size, perms)
+                    .map_err(|e| CpuError(format!("protect {addr:#x}+{size:#x}: {e:?}")))
+            }
             fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
                 self.$($uc)+.mem_read(addr, buf)
                     .map_err(|_| CpuError(format!("read of unmapped memory {addr:#x} ({} bytes)", buf.len())))
