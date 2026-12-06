@@ -66,6 +66,8 @@ pub struct Runtime {
     fs_root: PathBuf,
     files: HashMap<i32, File>,
     next_fd: i32,
+    signal_actions: HashMap<u64, [u8; 32]>,
+    signal_mask: u64,
 }
 
 // Only used under the global runtime lock.
@@ -110,6 +112,8 @@ impl Runtime {
             fs_root: fs_root.into().canonicalize().unwrap_or_default(),
             files: HashMap::new(),
             next_fd: 3,
+            signal_actions: HashMap::new(),
+            signal_mask: 0,
         };
         // Bionic's pthread_internal_t points at its TLS slot array from offset 8.
         // Keep the structure and slot storage in guest memory even though this runtime
@@ -320,7 +324,7 @@ impl Runtime {
 
     /// Handles the Linux AArch64 syscall ABI (number in x8, arguments in x0..x5).
     /// The current shim supports anonymous memory and basic process/time queries.
-    fn syscall(&mut self, cpu: &mut dyn Cpu) -> Result<u64> {
+    fn syscall(&mut self, cpu: &mut dyn Cpu, pc: u64) -> Result<u64> {
         let a = [cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)];
         let fail = |errno: u64| (0u64).wrapping_sub(errno);
         Ok(match cpu.x(8) {
@@ -445,6 +449,43 @@ impl Runtime {
                     _ => fail(38),
                 }
             }
+            134 => { // rt_sigaction: retain dispositions; signal delivery is not emulated.
+                const SIGKILL: u64 = 9;
+                const SIGSTOP: u64 = 19;
+                if !(1..=64).contains(&a[0]) || a[3] != 8 || matches!(a[0], SIGKILL | SIGSTOP) && a[1] != 0 {
+                    fail(22)
+                } else {
+                    let old = self.signal_actions.get(&a[0]).copied().unwrap_or([0; 32]);
+                    if a[2] != 0 { cpu.write(a[2], &old)?; }
+                    if a[1] != 0 {
+                        let mut action = [0; 32];
+                        cpu.read(a[1], &mut action)?;
+                        self.signal_actions.insert(a[0], action);
+                    }
+                    0
+                }
+            }
+            135 => { // rt_sigprocmask: store the guest's single-thread signal mask.
+                if a[3] != 8 || a[0] > 2 {
+                    fail(22)
+                } else {
+                    if a[2] != 0 { cpu.write_u64(a[2], self.signal_mask)?; }
+                    if a[1] != 0 {
+                        let requested = cpu.read_u64(a[1])?;
+                        self.signal_mask = match a[0] {
+                            0 => self.signal_mask | requested,
+                            1 => self.signal_mask & !requested,
+                            2 => requested,
+                            _ => unreachable!(),
+                        };
+                        self.signal_mask &= !(1 << (9 - 1)) & !(1 << (19 - 1));
+                    }
+                    0
+                }
+            }
+            167 => { // PR_SET_VMA / PR_SET_VMA_ANON_NAME only changes diagnostic metadata.
+                if a[0] == 0x5356_4d41 && a[1] == 0 { 0 } else { fail(22) }
+            }
             56 => { // openat(dirfd, pathname, flags, mode)
                 let flags = a[2] as u32;
                 let access = flags & 3;
@@ -547,7 +588,12 @@ impl Runtime {
                 }
             }
             n => {
-                self.warn_once(&format!("syscall{n}"), || format!("unsupported Linux syscall {n}"));
+                let lr = cpu.x(30);
+                let at = self.describe(pc);
+                let from = self.describe(lr);
+                self.warn_once(&format!("syscall{n}"), || {
+                    format!("unsupported Linux syscall {n} at {at} (lr {from}), args={a:#x?}")
+                });
                 fail(38) // ENOSYS
             }
         })
@@ -716,7 +762,7 @@ impl Traps for Runtime {
             return Ok(());
         }
         if imm == 0 {
-            let result = self.syscall(cpu)?;
+            let result = self.syscall(cpu, pc)?;
             cpu.set_x(0, result);
             return Ok(());
         }

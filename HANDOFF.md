@@ -105,6 +105,8 @@ Termux 对照（Codex+6Luna）：官方 `termux/termux-app` v0.118.3 arm64 APK �
 
 Apotris 对照（Codex+6Luna）：从 `SanGraphic/Apotris-Android` 官方 Nightly Release 获取 arm64 APK，SHA-256 `5906b2e520f03563e2b3495a02e2b53ce7de33c388e21fd53b7a864c2d3dcca8` 与 Release API digest 一致，APK 签名验证通过。`com.apotris.android` v4.1.1b 成功安装并启动到 `ApotrisActivity`；`libmain.so` 及 API23 bionic、libz、libc++ 依赖均完成映射。native 初始化打印 `Pure virtual function called!` 并卡在首帧前，随后出现 syscall 167、198、135、134、94、242 未实现警告。测试进程已中止；日志保存在忽略目录 `.cache/logs/com.apotris.android.log`。说明动态库加载链路已走通，但 native 初始化、系统库 HLE 和图形功能仍不足以运行真实应用。
 
+Apotris syscall 排查（Codex+6Luna）：为未实现 syscall 日志加入 guest PC、LR 和参数。Apotris 调用了 bionic `prctl(PR_SET_VMA_ANON_NAME)`（167，`libc.so+0x6ac28`）、`rt_sigaction(SIGABRT)`（134，`+0x6a3b8`）和 `rt_sigprocmask`（135，`+0x6ad90`）；另有 socket（198）、`_exit`（94）和 accept4（242）。实现了单 guest 线程下的信号 disposition/mask 存取，以及匿名映射命名的 no-op。`cargo check --release --no-default-features --features unicorn` 通过；完整 DLL 构建在 MSVC link 阶段以 LNK1108 失败（主机提交内存接近上限），因此这三个新分支尚未链接进 DLL，未对 APK 验证。Apotris 的 “Pure virtual function called!” 来自其 `libmain.so` 对 `__cxa_pure_virtual` 的导入；调用位置尚未追到，仍是首要 native 启动阻塞点。
+
 ## 已知小问题
 
 - Robolectric 的虚拟时钟让应用自己测的耗时显示为 0 ms。
