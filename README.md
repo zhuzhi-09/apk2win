@@ -2,7 +2,7 @@
 
 在 Windows 上直接运行 Android APK，不用虚拟机、不用模拟器镜像。
 
-当前进度：**M2 完成，M3 第一步跑通**。纯 Java 的 APK 能当作普通 Windows 窗口程序运行，F-Droid 上的真实应用 Editor（`org.billthefarmer.editor`）已经跑通：打字、保存文件、菜单、对话框都能用。应用可以在管理器里安装、启动、卸载，也能创建桌面快捷方式。带 arm64-v8a 原生库（`.so`）的应用也能运行了：原生代码在模拟的 ARM64 CPU 上执行，示例 `samples/hellojni` 的 JNI 调用全部可用。
+当前进度：**M2 完成，M3 进行中**。纯 Java 的 APK 能当作普通 Windows 窗口程序运行，F-Droid 上的真实应用 Editor（`org.billthefarmer.editor`）已经跑通：打字、保存文件、菜单、对话框都能用。应用可以在管理器里安装、启动、卸载，也能创建桌面快捷方式。带 arm64-v8a 原生库（`.so`）的应用也能运行了：原生代码在模拟的 ARM64 CPU 上执行，示例 `samples/hellojni` 的 JNI 调用全部可用。真实的 bionic（API 23 `libc.so`）现在也能完成主线程初始化和构造：Apotris 的 `libmain.so` 跑完构造函数、`JNI_OnLoad` 和 SDL 初始化，应用约 5 秒显示首帧（游戏画面还需要 M4 的 GLES）。
 
 ## 工作原理
 
@@ -133,11 +133,12 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
   - [x] Rust 原生层：ELF 加载器和链接器、Unicorn CPU 后端、模拟 JNIEnv、libc 高层模拟，hellojni 跑通
   - [x] dynarmic 后端（默认），Unicorn 保留做调试
   - [x] Linux syscall 基础（`svc #0`、匿名 `mmap`、`brk`、`munmap`、进程身份和时钟查询）
-  - [ ] 真实的 bionic libc、线程、嵌套调用（原生 → Java → 原生）
+  - [x] 真实 bionic 主线程：`pthread_internal_t`、TLS 槽、libc 构造函数（API 23）
+  - [ ] 线程（`clone` / `pthread_create`）、嵌套调用（原生 → Java → 原生）
   - [x] rootfs 文件 syscall：`openat/read/write/close/lseek/ftruncate`
   - [x] 私有文件 `mmap` 与 `fstat/newfstatat`
   - [x] Linux 按页 `mprotect`，dynarmic 受限页访问走权限检查回调
-  - [ ] 跑通一个带 `.so` 的 F-Droid 应用
+  - [ ] 跑通一个带 `.so` 的 F-Droid 应用（Apotris 已到首帧，游戏画面待 M4）
 - [ ] M4：OpenGL ES（ANGLE）；扩大兼容范围
 - [ ] 以后：用移植的 ART 和框架替换 Robolectric，获得接近真机的速度
 

@@ -1,6 +1,6 @@
 # 交接说明（2026-12-07）
 
-给接手的 agent：先读 README.md（架构、用法、路线图），再读本文件。用中文回复用户；每个里程碑提交一次；在合适的检查点提醒用户压缩上下文。
+给接手的 agent：先读 README.md（架构、用法、路线图），再读本文件。用中文回复用户；每个里程碑提交一次；在合适的检查点提醒用户压缩上下文。每条改动记录末尾用（标签）署名，格式同已有的（Codex+6Luna）。
 
 ## 目标
 
@@ -24,7 +24,7 @@
 | M3.3f2 bionic 实际加载与 Native smoke test | 完成（hellojni 的 bionic 加载、JNI 字符串与 fib(30) 验证通过；Codex+6Luna） |
 | M3.3g 多线程 CPU/运行时支持 | 未开始 |
 | M3.4 嵌套调用（原生→Java→原生） | 未开始 |
-| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（已检查 Meshtastic、Termux、Apotris；均未完整通过；Apotris 已进入 API23 bionic 初始化，但线程 TLS 不完整；Meshtastic 仍有 Robolectric VerifyError；Codex+6Luna） |
+| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（Apotris 已完成 bionic 初始化、`JNI_OnLoad` 与 JNI 注册，首帧 5.1s；游戏画面待 M4 的 GLES。Meshtastic 仍有 Robolectric VerifyError；Codex+6Luna） |
 | M4 图形：GLES → ANGLE → D3D11（Windows 原生路线，用户已认可） | 未开始 |
 
 M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真机约 5 ms。hellojni 在应用里四项调用都正确（截图验证过）。
@@ -108,6 +108,10 @@ Apotris 对照（Codex+6Luna）：从 `SanGraphic/Apotris-Android` 官方 Nightl
 Apotris syscall 排查（Codex+6Luna）：为未实现 syscall 日志加入 guest PC、LR 和参数。Apotris 调用了 bionic `prctl(PR_SET_VMA_ANON_NAME)`（167，`libc.so+0x6ac28`）、`rt_sigaction(SIGABRT)`（134，`+0x6a3b8`）和 `rt_sigprocmask`（135，`+0x6ad90`）；另有 socket（198）、`_exit`（94）和 accept4（242）。实现了单 guest 线程下的信号 disposition/mask 存取，以及匿名映射命名的 no-op。`cargo check --release --no-default-features --features unicorn` 通过；完整 DLL 构建在 MSVC link 阶段以 LNK1108 失败（主机提交内存接近上限），因此这三个新分支尚未链接进 DLL，未对 APK 验证。Apotris 的 “Pure virtual function called!” 来自其 `libmain.so` 对 `__cxa_pure_virtual` 的导入；调用位置尚未追到，仍是首要 native 启动阻塞点。
 
 Apotris ELF/bionic 跟进（Codex+6Luna）：找到并修正 Goblin `DynamicInfo.init_array` 被规范化成文件偏移、加载器却当 ELF 虚拟地址使用的问题；`DT_INIT` 和 `DT_INIT_ARRAY` 改从原始动态标签读取。此前 `libmain.so` 的首个初始化项被误读为 `__cxa_pure_virtual`；修正后确认文件中的 RELATIVE 重定位正确指向 `sdl2static_init`。补上最小 argc/argv/envp/auxv `KernelArgumentBlock` 并放入 bionic TLS preinit 槽后，API23 `libc.so` 初始化继续到 `pthread_setspecific`，但在 `libc.so+0x687fc` 对 `0x198` 执行 unmapped write；将模拟 TLS 保留区扩大到 64 KiB仍未改变该错误，需完善 bionic 主线程/TLS 初始化。Unicorn-only release 构建通过；在 `-Xmx512m` 下重跑可复现该错误。故障发生于 `libmain.so` 初始化前，Apotris 仍未启动。Unicorn 后端的 unmapped memory 诊断现在会输出访问类型、地址和宽度；`APK2WIN_NATIVE_TRACE=1` 会捕获 `__cxa_pure_virtual` 和显示 ELF 初始化数组/重定位信息。
+
+M3.5 bionic 主线程 TLS（Codex+6Luna）：此前 libc.so 初始化在 `pthread_setspecific` 里 `WRITE_UNMAPPED at 0x198` 崩掉，根因不是 TLS 太小，而是 `TPIDR_EL0` 指向的槽数组里 slot 1 被写成了自引用。API 23 的布局是 `TPIDR_EL0 = &thread->tls[0]`，slot 1 必须指向独立的 `pthread_internal_t`；libc 的 `__pthread_internal_add` 会写 `thread->prev`（线程对象 +0x8），自引用时正好把 slot 1 清零，随后 `pthread_setspecific` 读 `[TPIDR+8]` 得到 0，key data 落到 `key*16+0xe8`（key 11 时即 0x198）。现在 `Runtime::new` 按 bionic 结构构造主线程对象：`tls[7]` 在 +0xb0、`key_data[141]` 在 +0xe8、`dlerror_buffer` 在末尾，总量 0xbb8；写 tid(+0x10)、cached_pid(+0x14)、`pthread_attr_t` 的 stack_base/size/guard（+0x20/+0x28/+0x30）、mmap_size=0，并填好 slot0=self、slot1=thread、slot3=kernel args、slot5=guard。另补 HLE `timespec_get`（libmain 的 nanotime.h 断言它返回 TIME_UTC，返回 0 会直接 abort）和 Linux `writev`（bionic 的日志/abort 路径）。诊断增强：Unicorn 未映射访问的错误信息带 pc/sp/tpidr/x8/x9，`APK2WIN_WATCH=<地址>` 可跟踪任意 8 字节槽的写入者。
+
+M3.5 验证（Codex+6Luna）：`.\native\build.ps1 test --no-default-features --features unicorn` 与 `--features dynarmic` 均通过，hellojni 的 bionic 加载与 fib(30) 恢复，并新增 `bionic_thread_layout_*` 回归测试锁定结构偏移。hellojni 应用（真实 JVM + APK 路径）输出 `Hello from arm64 native code!`、`add(40,2)=42`、`reverse("apk2win")=niw2kpa`，截图 `.cache/shots/hellojni-tls.png`。Apotris（`APK2WIN_CPU=unicorn`、`APK2WIN_NATIVE_TRACE=1`、`-Dapk2win.hostJvmArgs=-Xmx512m`）完整跑完 `libmain.so` 的 DT_INIT/DT_INIT_ARRAY、`JNI_OnLoad` 返回 0x10004、SDL 的 SetupJNI/AUDIO/CONTROLLER，首帧 5.1 秒，日志中已无未实现 syscall；截图 `.cache/shots/apotris-tls3.png` 显示 Apotris 的触屏手柄（上方游戏画面仍黑，属 M4 的 GLES）。Apotris 在 UI 线程跑 `nativeRunMain`，暂不需要 `clone`/`pthread_create`，线程支持仍是下一步。默认的双后端构建（`.\native\build.ps1`）也用 dynarmic 复跑了一次：`libmain.so` 178 ms 完成加载，首帧 5.8 s，截图 `.cache/shots/apotris-dynarmic.png`。
 
 ## 已知小问题
 

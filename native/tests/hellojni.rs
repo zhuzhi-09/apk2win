@@ -28,6 +28,41 @@ fn fib_on(cpu: &mut dyn Cpu, so: &Path, backend: &str) {
     eprintln!("fib(30) under {backend}: {:?}", t.elapsed());
 }
 
+/// Bionic's pthread_setspecific reads the thread object from `[TPIDR_EL0 + 8]` and stores key
+/// data at `thread + 0xe8`. If the runtime's bootstrap is wrong (for example a self-referential
+/// slot 1), libc's `__pthread_internal_add` zeroes that pointer and every later pthread
+/// key access faults, so pin the layout down here.
+fn check_bionic_thread_layout(cpu: &mut dyn Cpu, backend: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs");
+    let rt = Runtime::new_with_fs_root(cpu, root).unwrap();
+    let tls = cpu.tpidr();
+    let thread = cpu.read_u64(tls + 8).unwrap();
+    assert_ne!(thread, 0, "{backend}: TLS slot 1 (thread) must not be zero");
+    assert_ne!(thread, tls, "{backend}: TLS slot 1 must point at pthread_internal_t, not at the slot array");
+    assert_eq!(cpu.read_u64(thread + 0xb0).unwrap(), tls, "{backend}: thread->tls must be where TPIDR_EL0 points");
+    assert_eq!(cpu.read_u32(thread + 0x10).unwrap(), std::process::id(), "{backend}: thread->tid");
+    assert_eq!(cpu.read_u64(tls).unwrap(), tls, "{backend}: TLS_SLOT_SELF");
+    // key_data[] must start empty; libc allocates keys after this.
+    for i in 0..4u64 {
+        assert_eq!(cpu.read_u64(thread + 0xe8 + i * 16).unwrap(), 0, "{backend}: key_data seq must start zeroed");
+    }
+    drop(rt);
+}
+
+#[cfg(feature = "unicorn")]
+#[test]
+fn bionic_thread_layout_unicorn() {
+    let mut cpu = a2w_native::unicorn_cpu::UnicornCpu::new().unwrap();
+    check_bionic_thread_layout(&mut cpu, "Unicorn");
+}
+
+#[cfg(feature = "dynarmic")]
+#[test]
+fn bionic_thread_layout_dynarmic() {
+    let mut cpu = a2w_native::dynarmic_cpu::DynarmicCpu::new().unwrap();
+    check_bionic_thread_layout(&mut cpu, "dynarmic");
+}
+
 #[cfg(feature = "unicorn")]
 #[test]
 fn fib_unicorn() {

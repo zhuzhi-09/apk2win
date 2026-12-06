@@ -72,10 +72,31 @@ impl UnicornCpu {
         })
         .map_err(|e| uc_err("hook", e))?;
         uc.add_mem_hook(HookType::MEM_UNMAPPED, 1, 0, |uc, access: MemType, address, size, _| {
-            uc.get_data_mut().mem_fault = Some(format!("{access:?} at {address:#x} ({size} bytes)"));
+            // Register context makes an unmapped access diagnosable without a rebuild-loop.
+            let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+            let sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
+            let tp = uc.reg_read(RegisterARM64::TPIDR_EL0).unwrap_or(0);
+            let x8 = uc.reg_read(RegisterARM64::X8).unwrap_or(0);
+            let x9 = uc.reg_read(RegisterARM64::X9).unwrap_or(0);
+            uc.get_data_mut().mem_fault = Some(format!(
+                "{access:?} at {address:#x} ({size} bytes), pc {pc:#x}, sp {sp:#x}, tpidr {tp:#x}, x8 {x8:#x}, x9 {x9:#x}"
+            ));
             false
         })
         .map_err(|e| uc_err("memory hook", e))?;
+        // Debug aid: APK2WIN_WATCH=<hex guest address> logs every write into that 8-byte slot,
+        // so a value that something silently clobbers can be traced back to its writer.
+        if let Some(w) = std::env::var("APK2WIN_WATCH").ok().and_then(|s| {
+            u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+        }) {
+            uc.add_mem_hook(HookType::MEM_WRITE, w, w + 7, |uc, _access: MemType, address, size, value| {
+                let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+                let lr = uc.reg_read(RegisterARM64::X30).unwrap_or(0);
+                eprintln!("[watch] write {size} bytes to {address:#x} at pc {pc:#x} (lr {lr:#x}), value {value:#x}");
+                true
+            })
+            .map_err(|e| uc_err("watch hook", e))?;
+        }
         Ok(UnicornCpu { uc })
     }
 }

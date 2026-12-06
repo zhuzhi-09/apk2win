@@ -115,13 +115,31 @@ impl Runtime {
             signal_actions: HashMap::new(),
             signal_mask: 0,
         };
-        // Bionic's pthread_internal_t points at its TLS slot array from offset 8.
-        // Keep the structure and slot storage in guest memory even though this runtime
-        // currently executes one guest thread at a time.
-        // pthread_setspecific stores 16-byte slots starting at offset 0xe8; reserve room for
-        // many keys because bionic and bundled runtimes allocate their keys during init.
-        let tls = rt.alloc_data(64 * 1024, 16);
-        cpu.write_u64(tls + 8, tls)?;
+        // Bionic (API 23) keeps one `pthread_internal_t` per guest thread and TPIDR_EL0 points
+        // at its embedded TLS slot array (`&thread->tls[0]`, offset 0xb0):
+        //   tls[0] = self, tls[1] = thread, tls[2] = errno, tls[3] = kernel args (preinit),
+        //   tls[5] = stack guard; `key_data[]` follows at 0xe8.
+        // libc's own `__init_tls` would fill these in, but the main thread never runs through it
+        // here, so the runtime builds the structure itself. Getting it wrong is fatal: libc's
+        // `__pthread_internal_add` writes `thread->prev` at +0x8, so a self-referential slot 1
+        // ends up zeroing the thread pointer that pthread_getspecific/setspecific read.
+        const BIONIC_THREAD_TLS_OFFSET: u64 = 0xb0;
+        const BIONIC_TLS_SLOTS: u64 = 7;
+        const BIONIC_PTHREAD_KEY_COUNT: u64 = 141; // 12 libc keys + jemalloc + PTHREAD_KEYS_MAX
+        const BIONIC_THREAD_SIZE: u64 =
+            BIONIC_THREAD_TLS_OFFSET + BIONIC_TLS_SLOTS * 8 + BIONIC_PTHREAD_KEY_COUNT * 16 + 512;
+        let thread = rt.alloc_data(BIONIC_THREAD_SIZE, 16);
+        let tls = thread + BIONIC_THREAD_TLS_OFFSET;
+        let tid = std::process::id();
+        cpu.write_u32(thread + 0x10, tid)?; // tid (gettid reads this, not the syscall)
+        cpu.write_u32(thread + 0x14, tid)?; // cached_pid (getpid falls back to the syscall if 0)
+        // pthread_attr_t: flags, stack_base, stack_size, guard_size, sched_policy, priority.
+        cpu.write_u64(thread + 0x20, STACK_TOP - STACK_SIZE)?;
+        cpu.write_u64(thread + 0x28, STACK_SIZE)?;
+        cpu.write_u64(thread + 0x30, GUEST_PAGE)?;
+        cpu.write_u64(thread + 0xa8, 0)?; // mmap_size: the main thread struct is not mmap-owned
+        cpu.write_u64(tls, tls)?; // TLS_SLOT_SELF
+        cpu.write_u64(tls + 8, thread)?; // TLS_SLOT_THREAD_ID
         let program = rt.alloc_data(32, 8);
         cpu.write(program, b"/system/bin/apk2win\0")?;
         let argv = rt.alloc_data(16, 8);
@@ -147,6 +165,8 @@ impl Runtime {
         cpu.write_u64(kernel_args + 8, argv)?;
         cpu.write_u64(kernel_args + 16, envp)?;
         cpu.write_u64(kernel_args + 24, auxv)?;
+        // TLS_SLOT_BIONIC_PREINIT: the dynamic linker hands libc its argument block here and
+        // `__libc_preinit` clears the slot before running the libc constructors.
         cpu.write_u64(tls + 24, kernel_args)?;
         cpu.set_tpidr(tls);
         rt.errno_addr = rt.alloc_data(8, 8);
@@ -526,6 +546,41 @@ impl Runtime {
             }
             167 => { // PR_SET_VMA / PR_SET_VMA_ANON_NAME only changes diagnostic metadata.
                 if a[0] == 0x5356_4d41 && a[1] == 0 { 0 } else { fail(22) }
+            }
+            66 => { // writev(fd, iovec*, count): bionic's logging and abort paths use it.
+                let fd = a[0] as i32;
+                let count = a[2];
+                if count > 1024 {
+                    fail(22)
+                } else {
+                    let mut total = 0u64;
+                    let mut error = None;
+                    for i in 0..count {
+                        let base = cpu.read_u64(a[1] + i * 16)?;
+                        let len = cpu.read_u64(a[1] + i * 16 + 8)?;
+                        if len > 16 * 1024 * 1024 {
+                            error = Some(22);
+                            break;
+                        }
+                        let bytes = cpu.read_vec(base, len as usize)?;
+                        if fd == 1 || fd == 2 {
+                            print!("{}", String::from_utf8_lossy(&bytes));
+                        } else if let Some(file) = self.files.get_mut(&fd) {
+                            if let Err(e) = file.write_all(&bytes) {
+                                error = Some(io_errno(&e));
+                                break;
+                            }
+                        } else {
+                            error = Some(9);
+                            break;
+                        }
+                        total += len;
+                    }
+                    match error {
+                        Some(errno) => fail(errno),
+                        None => total,
+                    }
+                }
             }
             56 => { // openat(dirfd, pathname, flags, mode)
                 let flags = a[2] as u32;

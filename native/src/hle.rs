@@ -432,6 +432,18 @@ pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
         cpu.write_u64(cpu.x(1) + 8, d.subsec_nanos() as u64)?;
         Ok(0)
     })?;
+    rt.export(cpu, "timespec_get", |_, cpu| {
+        // C11: returns TIME_UTC on success. Bundled C++ (e.g. Snapshot's nanotime.h) asserts on
+        // the result, so returning 0 here aborts the library during its constructors.
+        const TIME_UTC: u64 = 1;
+        if cpu.x(1) != TIME_UTC || cpu.x(0) == 0 {
+            return Ok(0);
+        }
+        let d = now();
+        cpu.write_u64(cpu.x(0), d.as_secs())?;
+        cpu.write_u64(cpu.x(0) + 8, d.subsec_nanos() as u64)?;
+        Ok(TIME_UTC)
+    })?;
     rt.export(cpu, "gettimeofday", |_, cpu| {
         if cpu.x(0) != 0 {
             let d = now();
