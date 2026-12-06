@@ -16,7 +16,8 @@ fn sample() -> Option<PathBuf> {
 }
 
 fn fib_on(cpu: &mut dyn Cpu, so: &Path, backend: &str) {
-    let mut rt = Runtime::new(cpu).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs");
+    let mut rt = Runtime::new_with_fs_root(cpu, root).unwrap();
     rt.skip_jni_onload = true;
     rt.load_library(cpu, so).unwrap();
     let lib = rt.lib_by_name("libhellojni.so").unwrap();

@@ -80,6 +80,11 @@ fn stub_code() -> [u8; 8] {
 
 impl Runtime {
     pub fn new(cpu: &mut dyn Cpu) -> Result<Self> {
+        Self::new_with_fs_root(cpu, std::env::current_dir().unwrap_or_default())
+    }
+
+    /// Creates a runtime with an explicit Android filesystem root (also used by integration tests).
+    pub fn new_with_fs_root(cpu: &mut dyn Cpu, fs_root: impl Into<PathBuf>) -> Result<Self> {
         cpu.map(STUB_BASE, STUB_SIZE)?;
         cpu.map(DATA_BASE, DATA_SIZE)?;
         cpu.map(STACK_TOP - STACK_SIZE, STACK_SIZE)?;
@@ -102,13 +107,15 @@ impl Runtime {
             syscall_brk: SYSCALL_BRK_BASE,
             syscall_brk_mapped: SYSCALL_BRK_BASE,
             syscall_mmap_next: SYSCALL_MMAP_BASE,
-            fs_root: std::env::current_dir().unwrap_or_default().canonicalize().unwrap_or_default(),
+            fs_root: fs_root.into().canonicalize().unwrap_or_default(),
             files: HashMap::new(),
             next_fd: 3,
         };
-        // Thread pointer: bionic keeps TLS slots there; slot 1 is the thread id.
+        // Bionic's pthread_internal_t points at its TLS slot array from offset 8.
+        // Keep the structure and slot storage in guest memory even though this runtime
+        // currently executes one guest thread at a time.
         let tls = rt.alloc_data(64 * 8, 16);
-        cpu.write_u64(tls + 8, 1)?;
+        cpu.write_u64(tls + 8, tls)?;
         cpu.set_tpidr(tls);
         rt.errno_addr = rt.alloc_data(8, 8);
         crate::hle::register(&mut rt, cpu)?;
@@ -426,6 +433,18 @@ impl Runtime {
             }
             233 => 0, // madvise: advisory only for this runtime.
             24 => 0, // sched_yield: guest code currently runs serially.
+            98 => { // futex: only the current, single guest thread can be observed.
+                const FUTEX_WAIT: u64 = 0;
+                const FUTEX_WAKE: u64 = 1;
+                const FUTEX_PRIVATE_FLAG: u64 = 128;
+                match a[1] & !FUTEX_PRIVATE_FLAG {
+                    FUTEX_WAIT => {
+                        if cpu.read_u32(a[0])? == a[2] as u32 { fail(4) } else { fail(11) }
+                    }
+                    FUTEX_WAKE => 0,
+                    _ => fail(38),
+                }
+            }
             56 => { // openat(dirfd, pathname, flags, mode)
                 let flags = a[2] as u32;
                 let access = flags & 3;
