@@ -18,6 +18,10 @@ pub const HEAP_LIMIT: u64 = 0x4000_0000;
 pub const LIB_BASE: u64 = 0x4000_0000;
 pub const STACK_TOP: u64 = 0x8000_0000;
 const STACK_SIZE: u64 = 0x20_0000;
+const SYSCALL_BRK_BASE: u64 = 0x8100_0000;
+const SYSCALL_BRK_LIMIT: u64 = 0x9000_0000;
+const SYSCALL_MMAP_BASE: u64 = 0x9000_0000;
+const GUEST_PAGE: u64 = 0x1000;
 /// Guest functions return here (stub 0, a nop the CPU never executes: `until` stops first).
 pub const RET_ADDR: u64 = STUB_BASE;
 
@@ -53,6 +57,10 @@ pub struct Runtime {
     pub verbose: bool,
     /// Tests only: load libraries without calling JNI_OnLoad (which needs a real JVM).
     pub skip_jni_onload: bool,
+    /// Guest break and anonymous mmap cursor used by the Linux syscall shim.
+    syscall_brk: u64,
+    syscall_brk_mapped: u64,
+    syscall_mmap_next: u64,
 }
 
 // Only used under the global runtime lock.
@@ -86,6 +94,9 @@ impl Runtime {
             depth: 0,
             verbose: std::env::var_os("APK2WIN_NATIVE_TRACE").is_some(),
             skip_jni_onload: false,
+            syscall_brk: SYSCALL_BRK_BASE,
+            syscall_brk_mapped: SYSCALL_BRK_BASE,
+            syscall_mmap_next: SYSCALL_MMAP_BASE,
         };
         // Thread pointer: bionic keeps TLS slots there; slot 1 is the thread id.
         let tls = rt.alloc_data(64 * 8, 16);
@@ -289,6 +300,87 @@ impl Runtime {
         })?;
         Ok(result)
     }
+
+    /// Handles the Linux AArch64 syscall ABI (number in x8, arguments in x0..x5).
+    /// The current shim supports anonymous memory and basic process/time queries.
+    fn syscall(&mut self, cpu: &mut dyn Cpu) -> Result<u64> {
+        let a = [cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)];
+        let fail = |errno: u64| (0u64).wrapping_sub(errno);
+        Ok(match cpu.x(8) {
+            113 => { // clock_gettime(clockid, timespec*)
+                let d = if a[0] == 0 {
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+                } else {
+                    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                    START.get_or_init(std::time::Instant::now).elapsed()
+                };
+                cpu.write_u64(a[1], d.as_secs())?;
+                cpu.write_u64(a[1] + 8, d.subsec_nanos() as u64)?;
+                0
+            }
+            160 => fail(38), // uname: utsname is not populated yet
+            172 | 178 => std::process::id() as u64, // getpid / gettid (single guest thread)
+            174 | 175 => 10000, // getuid / geteuid
+            176 | 177 => 10000, // getgid / getegid
+            214 => { // brk
+                let requested = a[0];
+                if requested >= SYSCALL_BRK_BASE && requested < SYSCALL_BRK_LIMIT {
+                    let end = (requested + GUEST_PAGE - 1) & !(GUEST_PAGE - 1);
+                    if end > self.syscall_brk_mapped {
+                        let size = end - self.syscall_brk_mapped;
+                        if cpu.map(self.syscall_brk_mapped, size).is_ok() {
+                            self.syscall_brk_mapped = end;
+                            self.syscall_brk = requested;
+                        }
+                    } else {
+                        self.syscall_brk = requested;
+                    }
+                }
+                self.syscall_brk
+            }
+            215 => fail(38), // The CPU backends do not expose unmap yet.
+            222 => { // mmap(addr, length, prot, flags, fd, offset)
+                let len = a[1];
+                let flags = a[3];
+                let anonymous = flags & 0x20 != 0;
+                let shared_or_private = flags & 3 != 0;
+                if len == 0 || !anonymous || !shared_or_private || flags & 0x10 != 0 || a[5] & (GUEST_PAGE - 1) != 0 {
+                    fail(if !anonymous { 19 } else { 22 }) // ENODEV for file maps, EINVAL otherwise
+                } else {
+                    let size = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1));
+                    if let Some(size) = size {
+                        let hint = a[0];
+                        let candidate = if hint >= SYSCALL_MMAP_BASE && hint & (GUEST_PAGE - 1) == 0 {
+                            hint.max(self.syscall_mmap_next)
+                        } else {
+                            self.syscall_mmap_next
+                        };
+                        let end = candidate.checked_add(size);
+                        if let Some(end) = end.filter(|end| *end <= (u32::MAX as u64 + 1)) {
+                            match cpu.map(candidate, size) {
+                                Ok(()) => {
+                                    self.syscall_mmap_next = end;
+                                    candidate
+                                }
+                                Err(_) => fail(12), // ENOMEM
+                            }
+                        } else {
+                            fail(12)
+                        }
+                    } else {
+                        fail(12)
+                    }
+                }
+            }
+            226 => fail(38), // Per-page permissions are not tracked yet.
+            233 => 0, // madvise: advisory only for this runtime.
+            24 => 0, // sched_yield: guest code currently runs serially.
+            n => {
+                self.warn_once(&format!("syscall{n}"), || format!("unsupported Linux syscall {n}"));
+                fail(38) // ENOSYS
+            }
+        })
+    }
 }
 
 fn missing(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
@@ -309,6 +401,11 @@ impl Traps for Runtime {
             let r = f(self, cpu);
             self.current = prev;
             cpu.set_x(0, r?);
+            return Ok(());
+        }
+        if imm == 0 {
+            let result = self.syscall(cpu)?;
+            cpu.set_x(0, result);
             return Ok(());
         }
         err(format!("svc #{imm} (x8 = {}) at {} is not supported yet", cpu.x(8), self.describe(pc)))

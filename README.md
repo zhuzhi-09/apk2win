@@ -131,7 +131,8 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 - [ ] M3：arm64-v8a 的 `.so`
   - [x] Rust 原生层：ELF 加载器和链接器、Unicorn CPU 后端、模拟 JNIEnv、libc 高层模拟，hellojni 跑通
   - [x] dynarmic 后端（默认），Unicorn 保留做调试
-  - [ ] 真实的 bionic libc 加 Linux 系统调用模拟、线程、嵌套调用（原生 → Java → 原生）
+  - [ ] Linux syscall 基础（`svc #0`、匿名 `mmap`、`brk`、进程身份和时钟查询；当前内存区不支持释放或权限保护）
+  - [ ] 真实的 bionic libc、文件相关 syscall、线程、嵌套调用（原生 → Java → 原生）
   - [ ] 跑通一个带 `.so` 的 F-Droid 应用
 - [ ] M4：OpenGL ES（ANGLE）；扩大兼容范围
 - [ ] 以后：用移植的 ART 和框架替换 Robolectric，获得接近真机的速度
