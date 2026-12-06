@@ -1,0 +1,88 @@
+# 交接说明（2026-12-07）
+
+给接手的 agent：先读 README.md（架构、用法、路线图），再读本文件。用中文回复用户；每个里程碑提交一次；在合适的检查点提醒用户压缩上下文。
+
+## 目标
+
+不用虚拟化，在 Windows 上直接运行 Android APK。先支持 arm64-v8a，最终尽量“什么 APK 都能跑”，一步步来。
+
+## 现状
+
+| 里程碑 | 状态 |
+|---|---|
+| M1 纯 Java APK 渲染 | 完成 |
+| M2 多 Activity、输入法、对话框、F-Droid Editor | 完成 |
+| 虚拟 Android 存储（rootfs 用 `subst` 映射为盘符）、性能优化、应用管理器 | 完成 |
+| M3.1 Rust 原生层：ELF 加载、Unicorn 后端、模拟 JNIEnv、libc HLE（commit 1ee46a0） | 完成 |
+| M3.2 dynarmic JIT 后端，设为默认 | 完成（本次提交） |
+| M3.3 真实 bionic + Linux syscall 模拟 + 线程 | 未开始 |
+| M3.4 嵌套调用（原生→Java→原生） | 未开始 |
+| M3.5 跑通一个带 .so 的 F-Droid 应用 | 未开始 |
+| M4 图形：GLES → ANGLE → D3D11（Windows 原生路线，用户已认可） | 未开始 |
+
+M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真机约 5 ms。hellojni 在应用里四项调用都正确（截图验证过）。
+
+## 原生层要点（native/）
+
+- `cpu.rs`：`Cpu` trait；`new_cpu()` 默认 dynarmic，`APK2WIN_CPU=unicorn` 切换。
+- `dynarmic_cpu.rs` + `dynarmic/shim.cpp`：
+  - 客户内存是一块 4 GiB 保留区，客户地址 A 对应宿主 base + A。页表用绝对偏移，读写内联在 JIT 代码里。
+  - 未映射或跨页访问走回调，回调报错并停机。
+  - `svc` 让 JIT 停下，回到 Rust 处理陷入，所以处理函数里可以再次调用客户代码（嵌套 run）。
+  - `run()` 遇到 `until` 地址上的 svc 就结束；运行时在 `RET_ADDR` 放了 `svc #2`。
+  - 宿主写入已翻译过代码的页时，会使该范围的 JIT 缓存失效。
+  - 限制：只支持 32 位客户地址空间；只有 1 个处理器的独占监视器。线程需要每个线程一个 Jit，且 processor_id 不同。
+- Cargo features：`dynarmic`、`unicorn`（GPL），默认都开。`--no-default-features --features dynarmic` 构建出的 DLL 不含 GPL 代码。
+- 运行时布局：
+
+  | 区域 | 地址 |
+  |---|---|
+  | 桩 | 0x1000_0000 |
+  | 数据 | 0x1010_0000 |
+  | 堆 | 0x2000_0000–0x4000_0000 |
+  | 库 | 0x4000_0000 起 |
+  | 栈顶 | 0x8000_0000 |
+
+- Java 侧：
+  - `NativeRewriter` 把 native 方法和 `System.loadLibrary` 改写为调用 `apk2win.runtime.NativeBridge`。
+  - `AppRegistry` 安装时把 `.so` 解压到 `/data/app/<pkg>/lib/arm64`。
+
+## 构建与测试
+
+```powershell
+.\native\build.ps1                       # release 构建 a2w_native.dll
+.\native\build.ps1 test '--' '--nocapture'
+```
+
+- 工具链不在 PATH 上，都在 build.ps1 里配置：
+  - Rust：`G:\tools\rustup`、`G:\tools\cargo`
+  - CMake：`G:\tools\cmake`
+  - VS Build Tools：`D:\BuildTools`
+  - Windows SDK：`D:\Windows Kits\10`
+  - NDK：`G:\android-sdk\ndk\30.0.16248370`
+  - JDK 21：`C:\Users\zhuzhi\.jdks\jdk-21`
+- dynarmic 源码在 `G:\tools\src\dynarmic`（azahar-emu fork，子模块已拉取），Boost 头文件在 `G:\tools\src\boost`。
+- 机器内存很紧（约 6.4 GB）。cl.exe 编译 dynarmic 时会堆溢出，要用 `$env:CARGO_BUILD_JOBS='1'`；预编译头已关闭。如果 Ninja 在配置阶段崩溃，删掉 `native\target\release\build\a2w-native\<hash>\out\build` 再编。
+- C: 和 D: 几乎满了，所有东西放 G:。
+- 运行应用并截图：
+
+```powershell
+$env:APK2WIN_OPTS = '"-Dapk2win.script=wait:6000;shot:G:\tools\tmp\x.png;quit"'; .\apk2win.ps1 run com.example.hellojni
+```
+
+  脚本命令见 README（`tap:X,Y` 等）。
+
+## 建议的下一步（M3.3）
+
+参考 unidbg 的做法：
+
+1. 加载真实 bionic（`libc.so`、`libm.so`、`libdl.so`、`linker` 的 arm64 版本，可以从 unidbg 的 Maven 包里拿）。
+2. 在 `Runtime` 的 `svc #0` 分支实现 Linux syscall 模拟：mmap、brk、openat 映射到虚拟 rootfs、futex、clone 等。
+3. 热点函数（memcpy、malloc）可以继续用宿主实现。
+4. 线程：每个客户线程一个 `DynarmicCpu`（共享内存，需要把内存和 Jit 拆开），一个共享的 ExclusiveMonitor。
+5. 之后去掉 `bridge.rs` 里的全局锁和嵌套调用限制，然后找一个带 .so 的 F-Droid 应用做端到端测试。
+
+## 已知小问题
+
+- Robolectric 的虚拟时钟让应用自己测的耗时显示为 0 ms。
+- 每次启动有一行 PowerShell 的 `NativeCommandError` 输出，是 cargo 写 stderr 造成的，不影响结果。

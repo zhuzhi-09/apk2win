@@ -1,0 +1,313 @@
+// A C API over dynarmic's A64 JIT for the Rust side (src/dynarmic_cpu.rs).
+//
+// Guest memory is one 4 GiB host reservation: guest address A lives at host base + A. Pages are
+// committed when the runtime maps them, and dynarmic's page table points at them (absolute
+// offsets), so loads and stores are inlined in the JIT code. Accesses to unmapped pages, or that
+// cross into one, fall back to the callbacks below, which record an error and halt.
+//
+// `svc` does not run host code inside the JIT: CallSVC records the immediate and halts, a2w_dyn_run
+// returns, and Rust handles the trap and resumes. Trap handlers can therefore call guest code again
+// (nested runs) without re-entering the JIT.
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/A64/config.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+
+using u8 = std::uint8_t;
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+
+namespace {
+
+constexpr u64 kSpaceBits = 32;
+constexpr u64 kSpace = 1ull << kSpaceBits;
+constexpr u64 kPageBits = 12;
+constexpr u64 kPage = 1ull << kPageBits;
+constexpr u64 kPages = kSpace >> kPageBits;
+
+constexpr auto kHaltSvc = Dynarmic::HaltReason::UserDefined1;
+constexpr auto kHaltError = Dynarmic::HaltReason::UserDefined2;
+
+struct Cpu;
+
+struct Callbacks final : Dynarmic::A64::UserCallbacks {
+    Cpu* cpu;
+    explicit Callbacks(Cpu* c) : cpu(c) {}
+
+    template<typename T> T Read(u64 vaddr);
+    template<typename T> void Write(u64 vaddr, T value);
+    template<typename T> bool WriteExclusive(u64 vaddr, T value, T expected);
+
+    std::optional<u32> MemoryReadCode(u64 vaddr) override;
+    u8 MemoryRead8(u64 a) override { return Read<u8>(a); }
+    u16 MemoryRead16(u64 a) override { return Read<u16>(a); }
+    u32 MemoryRead32(u64 a) override { return Read<u32>(a); }
+    u64 MemoryRead64(u64 a) override { return Read<u64>(a); }
+    Dynarmic::A64::Vector MemoryRead128(u64 a) override { return Read<Dynarmic::A64::Vector>(a); }
+    void MemoryWrite8(u64 a, u8 v) override { Write(a, v); }
+    void MemoryWrite16(u64 a, u16 v) override { Write(a, v); }
+    void MemoryWrite32(u64 a, u32 v) override { Write(a, v); }
+    void MemoryWrite64(u64 a, u64 v) override { Write(a, v); }
+    void MemoryWrite128(u64 a, Dynarmic::A64::Vector v) override { Write(a, v); }
+    bool MemoryWriteExclusive8(u64 a, u8 v, u8 e) override { return WriteExclusive(a, v, e); }
+    bool MemoryWriteExclusive16(u64 a, u16 v, u16 e) override { return WriteExclusive(a, v, e); }
+    bool MemoryWriteExclusive32(u64 a, u32 v, u32 e) override { return WriteExclusive(a, v, e); }
+    bool MemoryWriteExclusive64(u64 a, u64 v, u64 e) override { return WriteExclusive(a, v, e); }
+    bool MemoryWriteExclusive128(u64 a, Dynarmic::A64::Vector v, Dynarmic::A64::Vector e) override {
+        return WriteExclusive(a, v, e);
+    }
+
+    void InterpreterFallback(u64 pc, size_t n) override;
+    void CallSVC(u32 swi) override;
+    void ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) override;
+    void AddTicks(u64) override {}
+    u64 GetTicksRemaining() override { return ~0ull; }
+    u64 GetCNTPCT() override {
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        return static_cast<u64>(t.QuadPart);
+    }
+};
+
+struct Cpu {
+    u8* base = nullptr;
+    std::vector<u8> mapped;      // per page: 1 = committed
+    std::vector<u8> code;        // per page: 1 = translated code was read from it
+    std::vector<void*> table;    // dynarmic page table (absolute offsets)
+    u64 tpidr = 0;
+    u64 tpidrro = 0;
+    u32 svc = 0;
+    std::string error;
+    Callbacks cb{this};
+    Dynarmic::ExclusiveMonitor monitor{1};
+    std::unique_ptr<Dynarmic::A64::Jit> jit;
+
+    bool IsMapped(u64 addr, u64 len) const {
+        if (len == 0) return true;
+        if (addr >= kSpace || len > kSpace - addr) return false;
+        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
+            if (!mapped[p]) return false;
+        }
+        return true;
+    }
+
+    void Fail(std::string msg) {
+        if (error.empty()) error = std::move(msg);
+        jit->HaltExecution(kHaltError);
+    }
+};
+
+template<typename T> T Callbacks::Read(u64 vaddr) {
+    T v{};
+    if (cpu->IsMapped(vaddr, sizeof(T))) {
+        std::memcpy(&v, cpu->base + vaddr, sizeof(T));
+    } else {
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "read of unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
+        cpu->Fail(msg);
+    }
+    return v;
+}
+
+template<typename T> void Callbacks::Write(u64 vaddr, T value) {
+    if (cpu->IsMapped(vaddr, sizeof(T))) {
+        std::memcpy(cpu->base + vaddr, &value, sizeof(T));
+    } else {
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "write to unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
+        cpu->Fail(msg);
+    }
+}
+
+template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expected) {
+    if (!cpu->IsMapped(vaddr, sizeof(T))) {
+        Write(vaddr, value);  // reports the error
+        return false;
+    }
+    void* p = cpu->base + vaddr;
+    if constexpr (sizeof(T) == 1) {
+        return (u8)_InterlockedCompareExchange8((volatile char*)p, (char)value, (char)expected) == expected;
+    } else if constexpr (sizeof(T) == 2) {
+        return (u16)_InterlockedCompareExchange16((volatile short*)p, (short)value, (short)expected) == expected;
+    } else if constexpr (sizeof(T) == 4) {
+        return (u32)_InterlockedCompareExchange((volatile long*)p, (long)value, (long)expected) == expected;
+    } else if constexpr (sizeof(T) == 8) {
+        return (u64)_InterlockedCompareExchange64((volatile long long*)p, (long long)value, (long long)expected) == expected;
+    } else {
+        long long cmp[2] = {(long long)expected[0], (long long)expected[1]};
+        return _InterlockedCompareExchange128((volatile long long*)p, (long long)value[1], (long long)value[0], cmp) != 0;
+    }
+}
+
+std::optional<u32> Callbacks::MemoryReadCode(u64 vaddr) {
+    if (!cpu->IsMapped(vaddr, 4)) return std::nullopt;  // raises NoExecuteFault
+    cpu->code[vaddr >> kPageBits] = 1;
+    u32 insn;
+    std::memcpy(&insn, cpu->base + vaddr, 4);
+    return insn;
+}
+
+void Callbacks::InterpreterFallback(u64 pc, size_t n) {
+    char msg[128];
+    std::snprintf(msg, sizeof msg, "unsupported instruction at pc %#llx (%zu instructions)", (unsigned long long)pc, n);
+    cpu->Fail(msg);
+}
+
+void Callbacks::CallSVC(u32 swi) {
+    cpu->svc = swi;
+    cpu->jit->HaltExecution(kHaltSvc);
+}
+
+void Callbacks::ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) {
+    using E = Dynarmic::A64::Exception;
+    // Hints are harmless in user code; the JIT continues after them.
+    if (e == E::Yield || e == E::WaitForEvent || e == E::SendEvent || e == E::SendEventLocal ||
+        e == E::WaitForInterrupt) {
+        return;
+    }
+    const char* what = "exception";
+    switch (e) {
+    case E::UnallocatedEncoding: what = "undefined instruction"; break;
+    case E::ReservedValue: what = "reserved value"; break;
+    case E::UnpredictableInstruction: what = "unpredictable instruction"; break;
+    case E::Breakpoint: what = "breakpoint (brk)"; break;
+    case E::NoExecuteFault: what = "jump to unmapped memory"; break;
+    default: break;
+    }
+    u32 insn = 0;
+    if (cpu->IsMapped(pc, 4)) std::memcpy(&insn, cpu->base + pc, 4);
+    char msg[128];
+    std::snprintf(msg, sizeof msg, "%s at pc %#llx (insn %08x)", what, (unsigned long long)pc, insn);
+    cpu->Fail(msg);
+}
+
+}  // namespace
+
+extern "C" {
+
+Cpu* a2w_dyn_new() {
+    auto* c = new Cpu();
+    c->base = static_cast<u8*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_READWRITE));
+    if (!c->base) {
+        delete c;
+        return nullptr;
+    }
+    c->mapped.assign(kPages, 0);
+    c->code.assign(kPages, 0);
+    c->table.assign(kPages, nullptr);
+
+    Dynarmic::A64::UserConfig conf;
+    conf.callbacks = &c->cb;
+    conf.global_monitor = &c->monitor;
+    conf.processor_id = 0;
+    conf.tpidr_el0 = &c->tpidr;
+    conf.tpidrro_el0 = &c->tpidrro;
+    conf.page_table = c->table.data();
+    conf.page_table_address_space_bits = kSpaceBits;
+    conf.silently_mirror_page_table = false;
+    conf.absolute_offset_page_table = true;
+    // Accesses that straddle a page go through the callbacks, which check both pages.
+    conf.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
+    conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
+    conf.enable_cycle_counting = false;
+    conf.wall_clock_cntpct = true;
+    conf.code_cache_size = 64 * 1024 * 1024;
+    c->jit = std::make_unique<Dynarmic::A64::Jit>(conf);
+    return c;
+}
+
+void a2w_dyn_free(Cpu* c) {
+    if (!c) return;
+    c->jit.reset();
+    VirtualFree(c->base, 0, MEM_RELEASE);
+    delete c;
+}
+
+/// Commits [addr, addr+size) (page aligned). Returns 0 on success.
+int a2w_dyn_map(Cpu* c, u64 addr, u64 size) {
+    if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
+    if (!VirtualAlloc(c->base + addr, size, MEM_COMMIT, PAGE_READWRITE)) return 2;
+    for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
+        c->mapped[p] = 1;
+        c->table[p] = c->base;  // absolute offset: host = entry + vaddr
+    }
+    return 0;
+}
+
+int a2w_dyn_read(Cpu* c, u64 addr, void* buf, size_t len) {
+    if (!c->IsMapped(addr, len)) return 1;
+    std::memcpy(buf, c->base + addr, len);
+    return 0;
+}
+
+int a2w_dyn_write(Cpu* c, u64 addr, const void* buf, size_t len) {
+    if (!c->IsMapped(addr, len)) return 1;
+    std::memcpy(c->base + addr, buf, len);
+    if (len == 0) return 0;
+    // Host writes into pages that hold translated code (loader, relocations, stubs) drop the
+    // translations; pure data writes cost only this check.
+    for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
+        if (c->code[p]) {
+            c->jit->InvalidateCacheRange(addr, len);
+            break;
+        }
+    }
+    return 0;
+}
+
+u64 a2w_dyn_get_x(Cpu* c, u32 n) { return c->jit->GetRegister(n); }
+void a2w_dyn_set_x(Cpu* c, u32 n, u64 v) { c->jit->SetRegister(n, v); }
+void a2w_dyn_get_v(Cpu* c, u32 n, u64* out) {
+    auto v = c->jit->GetVector(n);
+    out[0] = v[0];
+    out[1] = v[1];
+}
+void a2w_dyn_set_v(Cpu* c, u32 n, u64 lo, u64 hi) { c->jit->SetVector(n, {lo, hi}); }
+u64 a2w_dyn_get_sp(Cpu* c) { return c->jit->GetSP(); }
+void a2w_dyn_set_sp(Cpu* c, u64 v) { c->jit->SetSP(v); }
+u64 a2w_dyn_get_pc(Cpu* c) { return c->jit->GetPC(); }
+void a2w_dyn_set_pc(Cpu* c, u64 v) { c->jit->SetPC(v); }
+u64 a2w_dyn_get_tpidr(Cpu* c) { return c->tpidr; }
+void a2w_dyn_set_tpidr(Cpu* c, u64 v) { c->tpidr = v; }
+
+/// Runs from the current PC. Returns 0 after an `svc` (immediate in *svc; PC is past the svc),
+/// 1 on an error (see a2w_dyn_error).
+int a2w_dyn_run(Cpu* c, u32* svc) {
+    for (;;) {
+        auto r = c->jit->Run();
+        if ((r & kHaltError) != Dynarmic::HaltReason{}) {
+            c->jit->ClearHalt(kHaltError | kHaltSvc);
+            return 1;
+        }
+        if ((r & kHaltSvc) != Dynarmic::HaltReason{}) {
+            c->jit->ClearHalt(kHaltSvc);
+            *svc = c->svc;
+            return 0;
+        }
+        // Other halt reasons (cache invalidation) just resume.
+        c->jit->ClearHalt(r);
+    }
+}
+
+/// The last error (and clears it). The pointer stays valid until the next call.
+const char* a2w_dyn_take_error(Cpu* c) {
+    static thread_local std::string last;
+    last = std::move(c->error);
+    c->error.clear();
+    if (last.empty()) last = "unknown error";
+    return last.c_str();
+}
+
+}  // extern "C"

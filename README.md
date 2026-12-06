@@ -18,7 +18,7 @@ APK ──► launcher（普通 JVM）
               ├─ InputRouter：鼠标 → 触摸，滚轮 → ACTION_SCROLL，键盘 → KeyEvent 或 InputConnection 提交文本
               └─ NativeBridge ──► a2w_native.dll（Rust）
                    ├─ ELF 加载器和动态链接器（RELA、RELR、Android APS2 压缩重定位）
-                   ├─ ARM64 CPU：Unicorn 后端（以后换成 dynarmic）
+                   ├─ ARM64 CPU：dynarmic JIT（默认）或 Unicorn（APK2WIN_CPU=unicorn，调试用）
                    ├─ 模拟的 JNIEnv / JavaVM：每个函数表项都是一个陷入桩，转去调用真实 JVM 的 JNI
                    └─ libc / liblog / libdl / libm 的高层模拟（malloc、字符串、printf 家族、日志等）
 ```
@@ -29,9 +29,7 @@ APK ──► launcher（普通 JVM）
 
 - **加载：** `.so` 映射进模拟 CPU 的地址空间，先加载它依赖的非系统库，再做重定位，执行 `DT_INIT`、`DT_INIT_ARRAY` 和 `JNI_OnLoad`。导入的系统库函数（`libc.so` 等）由 Rust 实现的宿主函数提供。还没实现的函数调用时打印一次警告，返回 0。
 - **调用：** native 方法先查 `RegisterNatives` 注册表，再按 `Java_包_类_方法` 符号名查找。参数按 AAPCS64 放进寄存器和栈，`JNIEnv*` 指向模拟的函数表。客户代码执行到函数表里的桩时触发 `svc` 陷入，Rust 把客户的句柄换成真实的 JNI 引用，再调用宿主 JVM。
-- **构建：** `.
-ativeuild.ps1`（`apk2win.ps1` 发现 DLL 不存在时会自动调用）。需要 Rust（MSVC 版）、CMake、VS Build Tools，以及 NDK 里的 libclang。路径默认是这台机器上的位置，可以用 `A2W_TOOLS`、`A2W_NDK`、`A2W_MSVC`、`A2W_WINSDK` 环境变量覆盖。`.
-ativeuild.ps1 test` 运行测试。
+- **构建：** `.\native\build.ps1`（`apk2win.ps1` 发现 DLL 不存在时会自动调用）。需要 Rust（MSVC 版）、CMake、VS Build Tools，以及 NDK 里的 libclang。路径默认是这台机器上的位置，可以用 `A2W_TOOLS`、`A2W_NDK`、`A2W_MSVC`、`A2W_WINSDK` 环境变量覆盖。dynarmic 从源码编译：需要带子模块的 [azahar-emu/dynarmic](https://github.com/azahar-emu/dynarmic) 和 Boost 头文件，位置用 `A2W_DYNARMIC_SRC`、`A2W_BOOST` 指定。`.\native\build.ps1 test` 运行测试。
 - **调试：** 设置环境变量 `APK2WIN_NATIVE_TRACE=1`，会打印库的加载地址、依赖和 RegisterNatives。
 
 ## 虚拟文件系统
@@ -124,7 +122,7 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 
 `samples/hello`：不用 Gradle，只用 SDK 工具构建（`sh samples/hello/build.sh`）。它覆盖了按钮、ScrollView、第二个 Activity、EditText、startActivityForResult 这些场景。
 
-`samples/hellojni`：用 NDK 编译的 arm64-v8a JNI 示例（`sh samples/hellojni/build.sh`）。覆盖按符号名绑定、`RegisterNatives`、字符串往返（`GetStringUTFChars` / `malloc` / `NewStringUTF`）、`snprintf`、`__android_log_print`，以及一个纯计算的 `fib(30)`。在 Unicorn 后端上，`fib(30)` 约 250 毫秒。
+`samples/hellojni`：用 NDK 编译的 arm64-v8a JNI 示例（`sh samples/hellojni/build.sh`）。覆盖按符号名绑定、`RegisterNatives`、字符串往返（`GetStringUTFChars` / `malloc` / `NewStringUTF`）、`snprintf`、`__android_log_print`，以及一个纯计算的 `fib(30)`。`fib(30)` 在 dynarmic 后端上约 8 毫秒，在 Unicorn 后端上约 250 毫秒（真机约 5 毫秒）。
 
 ## 路线图
 
@@ -132,7 +130,7 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 - [x] M2：多 Activity、键盘和中文输入、滚轮、返回键、窗口缩放和 DPI、弹出菜单和对话框、虚拟文件系统；跑通 F-Droid 上的 Editor
 - [ ] M3：arm64-v8a 的 `.so`
   - [x] Rust 原生层：ELF 加载器和链接器、Unicorn CPU 后端、模拟 JNIEnv、libc 高层模拟，hellojni 跑通
-  - [ ] dynarmic 后端（默认），Unicorn 保留做调试
+  - [x] dynarmic 后端（默认），Unicorn 保留做调试
   - [ ] 真实的 bionic libc 加 Linux 系统调用模拟、线程、嵌套调用（原生 → Java → 原生）
   - [ ] 跑通一个带 `.so` 的 F-Droid 应用
 - [ ] M4：OpenGL ES（ANGLE）；扩大兼容范围
@@ -153,6 +151,5 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
   - 不支持嵌套调用（原生代码调 Java，Java 再调原生方法），会抛异常。
   - `pthread_create` 等线程函数还没有实现。
   - libc 只模拟了常用的一部分。
-  - Unicorn 后端比真机慢几十倍。
 - Robolectric 的 `SystemClock` 是虚拟时钟，在一帧之内不走，所以应用自己测的耗时会显示为 0 毫秒。
-- Unicorn 使用 GPL-2.0 许可证。a2w_native.dll 链接了它，分发时要遵守 GPL；以后的 dynarmic 后端是 0BSD 许可证。
+- Unicorn 使用 GPL-2.0 许可证。默认构建的 a2w_native.dll 链接了它，分发时要遵守 GPL。dynarmic 是 0BSD 许可证；用 `.\native\build.ps1 --no-default-features --features dynarmic` 构建出的 DLL 不含 Unicorn，没有这个约束。

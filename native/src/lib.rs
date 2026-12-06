@@ -1,10 +1,13 @@
 pub mod args;
 pub mod bridge;
 pub mod cpu;
+#[cfg(feature = "dynarmic")]
+pub mod dynarmic_cpu;
 pub mod elf;
 pub mod fmt;
 pub mod heap;
 pub mod hle;
 pub mod jni;
 pub mod runtime;
+#[cfg(feature = "unicorn")]
 pub mod unicorn_cpu;

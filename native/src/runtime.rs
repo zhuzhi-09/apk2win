@@ -70,7 +70,7 @@ impl Runtime {
         cpu.map(STUB_BASE, STUB_SIZE)?;
         cpu.map(DATA_BASE, DATA_SIZE)?;
         cpu.map(STACK_TOP - STACK_SIZE, STACK_SIZE)?;
-        cpu.write_u32(RET_ADDR, 0xd503_201f)?; // nop
+        cpu.write_u32(RET_ADDR, 0xd400_0001 | (crate::cpu::SVC_RETURN << 5))?; // svc #2: end of run
         let mut rt = Runtime {
             hle: vec![Hle { name: "<return>".into(), f: |_, _| err("executed the return stub") }],
             hle_by_name: HashMap::new(),

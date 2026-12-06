@@ -6,6 +6,23 @@ use std::fmt;
 
 /// Number of the `svc` immediate used by HLE stubs. `svc #0` is left for Linux syscalls.
 pub const SVC_HLE: u32 = 1;
+/// `svc` placed at the runtime's return address: the JIT backend stops there.
+pub const SVC_RETURN: u32 = 2;
+
+/// Creates the CPU backend: dynarmic (JIT) by default, Unicorn with APK2WIN_CPU=unicorn.
+pub fn new_cpu() -> Result<Box<dyn Cpu + Send>> {
+    let want = std::env::var("APK2WIN_CPU").unwrap_or_default();
+    #[cfg(feature = "dynarmic")]
+    if want != "unicorn" {
+        return Ok(Box::new(crate::dynarmic_cpu::DynarmicCpu::new()?));
+    }
+    #[cfg(feature = "unicorn")]
+    return Ok(Box::new(crate::unicorn_cpu::UnicornCpu::new()?));
+    #[allow(unreachable_code)]
+    {
+        err(format!("no CPU backend for APK2WIN_CPU={want:?} in this build"))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CpuError(pub String);

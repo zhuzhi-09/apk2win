@@ -3,7 +3,6 @@
 use crate::cpu::{Cpu, CpuError};
 use crate::jni::{jcall, java_string, JEnv, JObj};
 use crate::runtime::Runtime;
-use crate::unicorn_cpu::UnicornCpu;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -45,7 +44,7 @@ fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, C
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = NATIVE.lock().unwrap_or_else(|p| p.into_inner());
         if guard.is_none() {
-            let mut cpu: Box<dyn Cpu + Send> = Box::new(UnicornCpu::new()?);
+            let mut cpu = crate::cpu::new_cpu()?;
             let rt = Runtime::new(cpu.as_mut())?;
             *guard = Some(Native { cpu, rt });
         }

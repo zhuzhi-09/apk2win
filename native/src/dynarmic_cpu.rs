@@ -1,0 +1,173 @@
+//! dynarmic backend: an A64 -> x86-64 JIT (dynarmic/shim.cpp is its C API). The default backend.
+//!
+//! `svc` halts the JIT and returns here, so trap handlers run outside JIT code and may call guest
+//! code again (nested `run`). `run` stops when the guest executes the svc at `until`, which is why
+//! the runtime places an `svc` at its return address.
+
+use crate::cpu::{err, Cpu, CpuError, Result, Traps};
+use std::ffi::{c_char, c_void, CStr};
+
+#[repr(C)]
+struct Raw {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn a2w_dyn_new() -> *mut Raw;
+    fn a2w_dyn_free(c: *mut Raw);
+    fn a2w_dyn_map(c: *mut Raw, addr: u64, size: u64) -> i32;
+    fn a2w_dyn_read(c: *mut Raw, addr: u64, buf: *mut c_void, len: usize) -> i32;
+    fn a2w_dyn_write(c: *mut Raw, addr: u64, buf: *const c_void, len: usize) -> i32;
+    fn a2w_dyn_get_x(c: *mut Raw, n: u32) -> u64;
+    fn a2w_dyn_set_x(c: *mut Raw, n: u32, v: u64);
+    fn a2w_dyn_get_v(c: *mut Raw, n: u32, out: *mut u64);
+    fn a2w_dyn_set_v(c: *mut Raw, n: u32, lo: u64, hi: u64);
+    fn a2w_dyn_get_sp(c: *mut Raw) -> u64;
+    fn a2w_dyn_set_sp(c: *mut Raw, v: u64);
+    fn a2w_dyn_get_pc(c: *mut Raw) -> u64;
+    fn a2w_dyn_set_pc(c: *mut Raw, v: u64);
+    fn a2w_dyn_get_tpidr(c: *mut Raw) -> u64;
+    fn a2w_dyn_set_tpidr(c: *mut Raw, v: u64);
+    fn a2w_dyn_run(c: *mut Raw, svc: *mut u32) -> i32;
+    fn a2w_dyn_take_error(c: *mut Raw) -> *const c_char;
+}
+
+pub struct DynarmicCpu {
+    raw: *mut Raw,
+}
+
+// The JIT is only ever used by the thread holding the runtime lock.
+unsafe impl Send for DynarmicCpu {}
+
+impl DynarmicCpu {
+    pub fn new() -> Result<Self> {
+        let raw = unsafe { a2w_dyn_new() };
+        if raw.is_null() {
+            return err("dynarmic: could not reserve 4 GiB of address space for guest memory");
+        }
+        Ok(DynarmicCpu { raw })
+    }
+}
+
+impl Drop for DynarmicCpu {
+    fn drop(&mut self) {
+        unsafe { a2w_dyn_free(self.raw) }
+    }
+}
+
+impl Cpu for DynarmicCpu {
+    fn x(&self, n: usize) -> u64 {
+        if n >= 31 { 0 } else { unsafe { a2w_dyn_get_x(self.raw, n as u32) } }
+    }
+    fn set_x(&mut self, n: usize, v: u64) {
+        if n < 31 {
+            unsafe { a2w_dyn_set_x(self.raw, n as u32, v) }
+        }
+    }
+    fn d(&self, n: usize) -> u64 {
+        let mut v = [0u64; 2];
+        unsafe { a2w_dyn_get_v(self.raw, n as u32, v.as_mut_ptr()) };
+        v[0]
+    }
+    fn set_d(&mut self, n: usize, v: u64) {
+        // Like a write to dN on hardware: the upper half of vN becomes zero.
+        unsafe { a2w_dyn_set_v(self.raw, n as u32, v, 0) }
+    }
+    fn sp(&self) -> u64 {
+        unsafe { a2w_dyn_get_sp(self.raw) }
+    }
+    fn set_sp(&mut self, v: u64) {
+        unsafe { a2w_dyn_set_sp(self.raw, v) }
+    }
+    fn pc(&self) -> u64 {
+        unsafe { a2w_dyn_get_pc(self.raw) }
+    }
+    fn tpidr(&self) -> u64 {
+        unsafe { a2w_dyn_get_tpidr(self.raw) }
+    }
+    fn set_tpidr(&mut self, v: u64) {
+        unsafe { a2w_dyn_set_tpidr(self.raw, v) }
+    }
+
+    fn map(&mut self, addr: u64, size: u64) -> Result<()> {
+        match unsafe { a2w_dyn_map(self.raw, addr, size) } {
+            0 => Ok(()),
+            1 => err(format!("map {addr:#x}+{size:#x}: outside the 4 GiB guest space or not page aligned")),
+            _ => err(format!("map {addr:#x}+{size:#x}: out of memory")),
+        }
+    }
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+        if unsafe { a2w_dyn_read(self.raw, addr, buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return err(format!("read of unmapped memory {addr:#x} ({} bytes)", buf.len()));
+        }
+        Ok(())
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
+        if unsafe { a2w_dyn_write(self.raw, addr, data.as_ptr().cast(), data.len()) } != 0 {
+            return err(format!("write to unmapped memory {addr:#x} ({} bytes)", data.len()));
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, pc: u64, until: u64, traps: &mut dyn Traps) -> Result<()> {
+        unsafe { a2w_dyn_set_pc(self.raw, pc) };
+        loop {
+            let mut imm = 0u32;
+            if unsafe { a2w_dyn_run(self.raw, &mut imm) } != 0 {
+                let msg = unsafe { CStr::from_ptr(a2w_dyn_take_error(self.raw)) }.to_string_lossy().into_owned();
+                return Err(CpuError(msg));
+            }
+            // The JIT stops with PC just past the svc.
+            let resume = self.pc();
+            let svc_pc = resume.wrapping_sub(4);
+            if svc_pc == until {
+                return Ok(());
+            }
+            traps.svc(self, imm, svc_pc)?;
+            // A nested run inside the handler moved PC; continue where this one stopped.
+            unsafe { a2w_dyn_set_pc(self.raw, resume) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Count(Vec<u32>);
+    impl Traps for Count {
+        fn svc(&mut self, cpu: &mut dyn Cpu, imm: u32, _pc: u64) -> Result<()> {
+            self.0.push(imm);
+            let v = cpu.x(0);
+            cpu.set_x(0, v * 3);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn svc_trap_returns_into_guest() {
+        let mut cpu = DynarmicCpu::new().unwrap();
+        cpu.map(0x10000, 0x1000).unwrap();
+        // mov x0, #7 ; svc #1 ; add x0, x0, #1 ; fmov d0, x0 ; svc #2 (end)
+        let code: [u32; 5] = [0xd28000e0, 0xd4000021, 0x91000400, 0x9e670000, 0xd4000041];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        cpu.write(0x10000, &bytes).unwrap();
+        let mut t = Count(vec![]);
+        cpu.run(0x10000, 0x10010, &mut t).unwrap();
+        assert_eq!(t.0, vec![1]);
+        assert_eq!(cpu.x(0), 22);
+        assert_eq!(cpu.d(0), 22);
+    }
+
+    #[test]
+    fn unmapped_read_is_an_error() {
+        let mut cpu = DynarmicCpu::new().unwrap();
+        cpu.map(0x10000, 0x1000).unwrap();
+        // mov x1, #0x5000_0000 ; ldr x0, [x1] ; svc #2
+        let code: [u32; 3] = [0xd2aa0001, 0xf9400020, 0xd4000041];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        cpu.write(0x10000, &bytes).unwrap();
+        let e = cpu.run(0x10000, 0x10008, &mut Count(vec![])).unwrap_err();
+        assert!(e.0.contains("unmapped"), "{}", e.0);
+    }
+}

@@ -11,6 +11,10 @@ $ndk = Get-Setting 'A2W_NDK' 'G:\android-sdk\ndk\30.0.16248370'
 $msvc = Get-Setting 'A2W_MSVC' 'D:\BuildTools\VC\Tools\MSVC\14.44.35207'
 $kits = Get-Setting 'A2W_WINSDK' 'D:\Windows Kits\10'
 $kitsVer = Get-Setting 'A2W_WINSDK_VERSION' '10.0.22621.0'
+# The dynarmic JIT backend is built from source (git clone --recursive azahar-emu/dynarmic) and
+# needs Boost headers. Build without it: .\native\build.ps1 --no-default-features
+$env:A2W_DYNARMIC_SRC = Get-Setting 'A2W_DYNARMIC_SRC' "$tools\src\dynarmic"
+$env:A2W_BOOST = Get-Setting 'A2W_BOOST' "$tools\src\boost"
 
 $env:RUSTUP_HOME = "$tools\rustup"
 $env:CARGO_HOME = "$tools\cargo"
