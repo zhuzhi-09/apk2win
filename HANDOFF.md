@@ -24,7 +24,7 @@
 | M3.3f2 bionic 实际加载与 Native smoke test | 完成（hellojni 的 bionic 加载、JNI 字符串与 fib(30) 验证通过；Codex+6Luna） |
 | M3.3g 多线程 CPU/运行时支持 | 未开始 |
 | M3.4 嵌套调用（原生→Java→原生） | 未开始 |
-| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（Meshtastic v2.8.5 APK 已安装，DEX 转换有 3 个方法失败；启动被错误转换的 Kotlin 类阻断；Codex+6Luna） |
+| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（已检查 Meshtastic、Termux、Apotris；均未完整通过；Codex+6Luna） |
 | M4 图形：GLES → ANGLE → D3D11（Windows 原生路线，用户已认可） | 未开始 |
 
 M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真机约 5 ms。hellojni 在应用里四项调用都正确（截图验证过）。
@@ -98,6 +98,8 @@ M3.3f2 验证（Codex+6Luna）：API23 `libc.so` 中的 `pthread_getspecific` �
 M3.5 真实 APK 兼容性验证（2026-12-07，Codex+6Luna）：从 `meshtastic/Meshtastic-Android` 官方 GitHub Release 下载 F-Droid arm64 APK `v2.8.5`，SHA-256 `5c66c776f254dc6bced5d52a3939d47c4fb2329482fbb34227a9712b677d9723` 与 Release API digest 一致，APK v2 签名有效，签名证书 SHA-256 `a93b456568c175db0800a09f06777f892d812432adb8a3df73bc3e7f06c80c6d`。包内有 10 个 arm64 `.so`。初始 192 MB 堆和重试 512/768 MB 都在 dex2jar 转换时 OOM；将转换器改为跳过不参与运行的 DEX debug 元数据后，768 MB 下成功安装，转换 2,220 个类，但有 3 个方法转换失败（含 `CotXmlParser.parse`，ASM `Too many allocated bytes`）。启动时 `kotlinx.coroutines.Job$Key.<clinit>` 被错误转换为对 `java/lang/Object` 执行 `putstatic Job$Key`，JVM `VerifyError`，应用未进入 Activity，native `.so` 尚未加载。APK 位于本机忽略目录 `.cache/apks/androidApp-fdroid-arm64-v8a-release.apk`；截图和日志需重新生成后才可引用。下一步应修正 DEX 转换准确性/大型方法处理，再重跑该 APK。
 
 Termux 对照（Codex+6Luna）：官方 `termux/termux-app` v0.118.3 arm64 APK 的 SHA-256 与随 Release 发布的 checksum 文件一致，v2 签名验证通过；安装及 460 个类的转换成功。启动时在 `TermuxActivity.onCreate` 读取 credential-encrypted SharedPreferences 失败。手动将 Robolectric `UserManager.isUserUnlocked()` 设为 true 后该存储检查仍失败；该临时改动已撤销，Termux native 库尚未加载。此结果表明还需完善运行时 Direct Boot/用户存储状态。
+
+Apotris 对照（Codex+6Luna）：从 `SanGraphic/Apotris-Android` 官方 Nightly Release 获取 arm64 APK，SHA-256 `5906b2e520f03563e2b3495a02e2b53ce7de33c388e21fd53b7a864c2d3dcca8` 与 Release API digest 一致，APK 签名验证通过。`com.apotris.android` v4.1.1b 成功安装并启动到 `ApotrisActivity`；`libmain.so` 及 API23 bionic、libz、libc++ 依赖均完成映射。native 初始化打印 `Pure virtual function called!` 并卡在首帧前，随后出现 syscall 167、198、135、134、94、242 未实现警告。测试进程已中止；日志保存在忽略目录 `.cache/logs/com.apotris.android.log`。说明动态库加载链路已走通，但 native 初始化、系统库 HLE 和图形功能仍不足以运行真实应用。
 
 ## 已知小问题
 
