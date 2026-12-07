@@ -128,3 +128,13 @@ M3.5 第二个真实应用：F-Droid 客户端（doubao-dsf4.1）：从 `f-droid
 
 - Robolectric 的虚拟时钟让应用自己测的耗时显示为 0 ms。
 - 每次启动有一行 PowerShell 的 `NativeCommandError` 输出，是 cargo 写 stderr 造成的，不影响结果。
+
+M3.6 F-Droid 启动链继续打通（doubao-dsf4.1）：修完 ACRA/WorkManager 之后，启动阶段的失败一路走到「界面能出来」。这一轮又逮到四个 DEX→JVM 缺陷：
+1. `INVOKESPECIAL` 指向间接父接口：上一轮把它降级成 `invokeinterface`，结果 bridge 方法自己调自己（`ShortHashCollector.enabled` → `StackOverflowError`）。改成沿父类链找回真正声明该方法的类（`BaseReportFieldCollector.enabled`），确实没有类声明时才考虑接口。
+2. R8 的 `invoke-super` 自指（`RepositoryDaoInt.clear`）：`owner == 本类`时若直接把 owner 加进 `interfaces`，接口就成了自己的父接口，`ClassCircularityError`。改为先找父接口闭包里声明该方法的接口，再找 Kotlin `$DefaultImpls` 的静态实现（`invokestatic DefaultImpls.clear(this, x)`），都不行就原样保留。
+3. 宽值（long/double）**参数**被单槽临时值覆盖：`CrashReportData.put(ReportField, long)` 里 `astore_3` 压掉了参数高半字，`lload_2` 读到垃圾。`repairWideLocalClobber` 原来只跟踪方法体里的 `lstore/dstore`，现在从方法描述符把宽参数也登记进去。
+4. 离线验证工具：`VerifyAll.java`（ASM `CheckClassAdapter` + SimpleVerifier，classpath 带 app.jar 与 android-35-stubs.jar）可静态列出所有会被 JVM 拒绝的类，不需要触发运行。F-Droid 2.0.3 从 18 个坏类降到 16 个（剩下的是 androidx.window 的 fold 相关类和 okhttp 的 BouncyCastle/Http2 分支，都不是主路径）。
+
+现状：F-Droid 2.0.3 首帧 6.8 s，Discover / Search / My apps 三个页面可正常切换（截图 `.cache/shots/nav-search.png`、`nav-myapps.png`）。仓库同步（真实联网拉 index-v1）尚未验证。
+
+回退（doubao-dsf4.1）：第 3 条宽参数改动在 14:25 之后的构建上让 F-Droid 启动直接退出（无输出，exit 10），已从源码撤下，等磁盘腾出来再重编确认。

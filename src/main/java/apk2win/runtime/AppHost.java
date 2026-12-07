@@ -44,6 +44,16 @@ public class AppHost {
                 .setClassName(pkg, activityName), -1);
         Timing.mark("activity created");
 
+        // Debug: catch background-thread crashes ourselves instead of letting the app's crash
+        // reporter swallow the message (a broken reporter shows up only as "VerifyError thrown
+        // from the UncaughtExceptionHandler").
+        if (Boolean.getBoolean("apk2win.dumpUncaught")) {
+            Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                System.err.println("[apk2win] uncaught in " + t.getName() + ": " + e);
+                e.printStackTrace();
+            });
+        }
+
         InputRouter input = new InputRouter();
         Renderer renderer = new Renderer();
         Looper mainLooper = Looper.getMainLooper();

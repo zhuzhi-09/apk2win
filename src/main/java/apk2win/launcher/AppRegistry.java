@@ -201,7 +201,7 @@ final class AppRegistry {
         Files.createDirectories(oat);
         Files.writeString(app.manifest(), manifestXml);
         progress.accept("转换代码 (DEX → JVM)…");
-        DexConverter.convert(app.apk(), app.appJar());
+        DexConverter.convert(app.apk(), app.appJar(), home.androidStubs());
         extractNativeLibs(app);
 
         // Robolectric reads the app's resources/manifest location from this file on the classpath.

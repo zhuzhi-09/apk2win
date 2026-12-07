@@ -25,16 +25,23 @@ import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InnerClassNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
@@ -42,7 +49,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 final class DexConverter {
     private DexConverter() {}
 
-    static void convert(Path apk, Path outJar) throws IOException {
+    static void convert(Path apk, Path outJar, Path androidStubs) throws IOException {
         Path tmp = outJar.resolveSibling(outJar.getFileName() + ".tmp");
         Files.deleteIfExists(tmp);
         List<String> failures = new ArrayList<>();
@@ -67,7 +74,12 @@ final class DexConverter {
             BaseDexFileReader reader = readers.size() == 1 ? readers.get(0) : new MultiDexFileReader(readers);
             {
                 Dex2jar.from(reader)
-                        .reUseReg(false)
+                        // Map one JVM local per DEX register. dex2jar's own allocator hands out
+                        // single slots and does not reserve the second word of a long/double, so a
+                        // later temp overwrites the high half of a wide value that is still live
+                        // (seen in SnapshotKt.overwritableRecord: `lstore 4` then `astore 5`, then
+                        // `lload 4`). DEX itself keeps registers typed consistently, so 1:1 is safe.
+                        .reUseReg(true)
                         .topoLogicalSort()
                         // Debug line/local-variable tables are not used by the runtime and can
                         // dominate memory use in large Kotlin multi-dex applications.
@@ -113,26 +125,50 @@ final class DexConverter {
             System.err.println("[apk2win] dex2jar: " + failures.size() + " method(s) failed to convert:");
             failures.stream().limit(20).forEach(f -> System.err.println("  " + f));
         }
-        rewritePathCalls(uri, dexAllocations);
+        rewritePathCalls(uri, dexAllocations, androidStubs);
         Files.move(tmp, outJar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
     /** Applies {@link PathCallRewriter} and {@link NativeRewriter} to every class in the converted jar. */
-    private static void rewritePathCalls(URI jar, Map<String, List<String>> dexAllocations) throws IOException {
+    private static void rewritePathCalls(URI jar, Map<String, List<String>> dexAllocations, Path androidStubs) throws IOException {
         int rewritten = 0;
         int constructorFixes = 0;
         int accessFixes = 0;
         int interfaceFixes = 0;
+        int localFixes = 0;
+        List<String> frameFailures = new ArrayList<>();
         try (FileSystem fs = FileSystems.newFileSystem(jar, Map.of());
              var paths = Files.walk(fs.getPath("/"))) {
             List<Path> classes = paths.filter(x -> x.toString().endsWith(".class")).toList();
             Map<String, String> superClasses = new HashMap<>();
             Set<String> interfaces = new HashSet<>();
+            Map<String, Set<String>> members = new HashMap<>();
+            Map<String, List<String>> interfaceSupers = new HashMap<>();
+            TypeHierarchy hierarchy = new TypeHierarchy();
             for (Path p : classes) {
                 ClassReader reader = new ClassReader(Files.readAllBytes(p));
                 superClasses.put(reader.getClassName(), reader.getSuperName());
                 if ((reader.getAccess() & Opcodes.ACC_INTERFACE) != 0) interfaces.add(reader.getClassName());
+                hierarchy.add(reader.getClassName(), reader.getSuperName(),
+                        reader.getInterfaces(), reader.getAccess());
+                // Member index: a DEX `invoke-super` on an interface default method has to be turned
+                // back into an invokespecial on whichever class actually declares it.
+                Set<String> declared = new HashSet<>();
+                reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                        declared.add(name + desc);
+                        return null;
+                    }
+                }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+                if (!declared.isEmpty()) members.put(reader.getClassName(), declared);
+                if (reader.getInterfaces().length > 0) {
+                    interfaceSupers.put(reader.getClassName(), List.of(reader.getInterfaces()));
+                }
             }
+            // Exception handlers merge the catch types, which are often android.* classes
+            // (e.g. SQLiteException); without their supertypes those merges become Object too.
+            hierarchy.addJar(androidStubs);
             Map<String, Set<String>> syntheticConstructors = new HashMap<>();
             for (Path p : classes) {
                 byte[] in = Files.readAllBytes(p);
@@ -160,14 +196,17 @@ final class DexConverter {
                     }
                 }
                 boolean fixed = fixDirectSuperclassInstantiations(node, superClasses, dexAllocations, syntheticConstructors);
-                int itfFixes = fixInterfaceCallSites(node, interfaces);
+                int itfFixes = fixInterfaceCallSites(node, interfaces, superClasses, members, interfaceSupers);
                 if (itfFixes > 0) {
                     fixed = true;
                     interfaceFixes += itfFixes;
                 }
-                if (out != in || fixed || accessFixed) {
-                    Files.write(p, (fixed || accessFixed) ? writeClass(node) : out);
-                }
+                int slotFixes = repairWideLocalClobber(node);
+                if (slotFixes > 0) localFixes += slotFixes;
+                // Always rewrite: dex2jar's StackMapTable is wrong wherever a register is live across
+                // a branch (it has no class hierarchy), and that happens in classes we otherwise
+                // leave untouched. Writing unconditionally also re-derives max stack/locals.
+                Files.write(p, writeClass(node, hierarchy, frameFailures));
                 if (out != in) rewritten++;
             }
             for (Map.Entry<String, Set<String>> entry : syntheticConstructors.entrySet()) {
@@ -198,13 +237,18 @@ final class DexConverter {
                     node.methods.add(ctor);
                     constructorFixes++;
                 }
-                Files.write(p, writeClass(node));
+                Files.write(p, writeClass(node, hierarchy, frameFailures));
             }
         }
         if (rewritten > 0) System.out.println("[apk2win] path/native calls rewritten in " + rewritten + " class(es)");
         if (accessFixes > 0) System.out.println("[apk2win] class access flags normalized in " + accessFixes + " class(es)");
         if (interfaceFixes > 0) System.out.println("[apk2win] interface call sites fixed in " + interfaceFixes + " instruction(s)");
+        if (localFixes > 0) System.out.println("[apk2win] wide local slots unclobbered in " + localFixes + " place(s)");
         if (constructorFixes > 0) System.out.println("[apk2win] synthesized " + constructorFixes + " DEX-compatible constructor(s)");
+        if (!frameFailures.isEmpty()) {
+            System.err.println("[apk2win] stack map recomputation failed in " + frameFailures.size() + " class(es):");
+            frameFailures.stream().limit(10).forEach(f -> System.err.println("  " + f));
+        }
     }
 
     /**
@@ -213,10 +257,12 @@ final class DexConverter {
      * it did not resolve, so the JVM then complains "must be InterfaceMethodref constant"
      * (seen with org.acra.plugins.Plugin.enabled).
      */
-    private static int fixInterfaceCallSites(ClassNode node, Set<String> interfaces) {
+    private static int fixInterfaceCallSites(ClassNode node, Set<String> interfaces,
+            Map<String, String> superClasses, Map<String, Set<String>> members,
+            Map<String, List<String>> interfaceSupers) {
         int fixes = 0;
-        for (MethodNode method : node.methods) {
-            for (AbstractInsnNode insn : method.instructions) {
+        List<Object[]> replacements = new ArrayList<>();
+        for (MethodNode method : node.methods) {            for (AbstractInsnNode insn : method.instructions) {
                 if (!(insn instanceof MethodInsnNode call) || !interfaces.contains(call.owner)) continue;
                 switch (call.getOpcode()) {
                     case Opcodes.INVOKEVIRTUAL -> {
@@ -224,17 +270,223 @@ final class DexConverter {
                         call.itf = true;
                         fixes++;
                     }
-                    case Opcodes.INVOKESTATIC, Opcodes.INVOKESPECIAL -> {
+                    case Opcodes.INVOKESTATIC -> {
                         if (!call.itf) {
                             call.itf = true;
                             fixes++;
                         }
                     }
+                    case Opcodes.INVOKESPECIAL -> {
+                        // DEX `invoke-super` may name any superinterface; the JVM accepts invokespecial
+                        // only on a *direct* one ("Bad invokespecial ... indirect superinterface").
+                        // Downgrading to invokeinterface is wrong for a bridge method: it dispatches
+                        // back into itself and overflows the stack (ShortHashCollector.enabled).
+                        // The default method's real body is found by walking the superclass chain and
+                        // picking the class that actually declares name+descriptor.
+                        call.itf = false;
+                        boolean direct = node.interfaces != null && node.interfaces.contains(call.owner);
+                        if (direct || call.name.startsWith("<")) {
+                            call.itf = true;
+                            fixes++;
+                            break;
+                        }
+                        String impl = findDeclaringSuperclass(node.name, call.name, call.desc,
+                                superClasses, members);
+                        if (impl != null && !impl.equals(call.owner)) {
+                            call.owner = impl;
+                            fixes++;
+                            break;
+                        }
+                        String itfImpl = findDeclaringInterface(node.name, call.name, call.desc,
+                                members, interfaceSupers);
+                        if (itfImpl != null) {
+                            call.owner = itfImpl;
+                            call.itf = true;
+                            if (node.interfaces == null) node.interfaces = new ArrayList<>();
+                            if (!node.interfaces.contains(itfImpl)) node.interfaces.add(itfImpl);
+                            fixes++;
+                            break;
+                        }
+                        // Kotlin's `all-compatibility` layout: the real body is the static helper
+                        // <owner>$DefaultImpls.name(owner, args...), and R8 left an invoke-super that
+                        // points back at the interface itself (RepositoryDaoInt.clear).
+                        String impls = call.owner + "$DefaultImpls";
+                        String staticDesc = "(L" + call.owner + ";" + call.desc.substring(1);
+                        Set<String> declared = members.get(impls);
+                        if (declared != null && declared.contains(call.name + staticDesc)) {
+                            replacements.add(new Object[]{method.instructions, call,
+                                new MethodInsnNode(Opcodes.INVOKESTATIC, impls, call.name, staticDesc, false)});
+                            fixes++;
+                            break;
+                        }
+                        if (call.owner.equals(node.name)) {
+                            // Nothing to delegate to: leave the call alone rather than turn the
+                            // interface into its own superinterface (ClassCircularityError).
+                            call.itf = true;
+                            fixes++;
+                            break;
+                        }
+                        // The body lives in an interface default method with no class/helper copy.
+                        // invokeinterface would dispatch back into the override that called us
+                        // (ShortHashCollector <-> BaseReportFieldCollector), so instead make the
+                        // interface a *direct* superinterface, which is all the verifier asks for.
+                        if (node.interfaces == null) node.interfaces = new ArrayList<>();
+                        node.interfaces.add(call.owner);
+                        call.itf = true;
+                        fixes++;
+                    }
                     default -> { }
                 }
             }
         }
+        for (Object[] r : replacements) {
+            ((InsnList) r[0]).set((AbstractInsnNode) r[1], (AbstractInsnNode) r[2]);
+        }
         return fixes;
+    }
+
+    /** First interface reachable from {@code owner}'s superinterfaces that declares name+desc. */
+    private static String findDeclaringInterface(String owner, String name, String desc,
+            Map<String, Set<String>> members, Map<String, List<String>> interfaceSupers) {
+        String key = name + desc;
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>(
+                interfaceSupers.getOrDefault(owner, List.of()));
+        Set<String> seen = new HashSet<>();
+        while (!queue.isEmpty()) {
+            String itf = queue.poll();
+            if (!seen.add(itf)) continue;
+            Set<String> declared = members.get(itf);
+            if (declared != null && declared.contains(key)) return itf;
+            queue.addAll(interfaceSupers.getOrDefault(itf, List.of()));
+        }
+        return null;
+    }
+
+    /** First class on the superclass chain that declares {@code name+desc} (DEX invoke-super target). */
+    private static String findDeclaringSuperclass(String owner, String name, String desc,
+            Map<String, String> superClasses, Map<String, Set<String>> members) {
+        String key = name + desc;
+        for (String c = superClasses.get(owner); c != null; c = superClasses.get(c)) {
+            Set<String> declared = members.get(c);
+            if (declared != null && declared.contains(key)) return c;
+        }
+        return null;
+    }
+
+    private static boolean isWideStore(int op) {
+        return op == Opcodes.LSTORE || op == Opcodes.DSTORE;
+    }
+
+    private static boolean isStore(int op) {
+        return op == Opcodes.ISTORE || op == Opcodes.ASTORE || op == Opcodes.FSTORE || isWideStore(op);
+    }
+
+    private static boolean isLoad(int op) {
+        return op == Opcodes.ILOAD || op == Opcodes.ALOAD || op == Opcodes.FLOAD
+                || op == Opcodes.LLOAD || op == Opcodes.DLOAD;
+    }
+
+    /**
+     * dex2jar hands out JVM locals without reserving the second word of a long/double, so a later
+     * single-slot temp can land on the high half of a wide value that is still live. DEX code is
+     * fine (registers are typed consistently), the translation is not: `motion.snapshots.StateRecord`
+     * -- `SnapshotKt.overwritableRecord` got `lstore 4` (the snapshot id), then `astore 5` for the
+     * monitorenter copy, then `lload 4` reading a value whose high word had been replaced by a lock
+     * reference. Move those clobbering stores to fresh slots and follow their reads.
+     */
+    private static int repairWideLocalClobber(ClassNode node) {
+        int fixes = 0;
+        for (MethodNode method : node.methods) {
+            List<AbstractInsnNode> insns = new ArrayList<>();
+            for (AbstractInsnNode i = method.instructions.getFirst(); i != null; i = i.getNext()) insns.add(i);
+            Map<LabelNode, Integer> labelIndex = new HashMap<>();
+            for (int i = 0; i < insns.size(); i++) {
+                if (insns.get(i) instanceof LabelNode label) labelIndex.put(label, i);
+            }
+            Map<Integer, Integer> wideOwner = new HashMap<>(); // high slot -> low slot of a live wide
+            // A long/double *parameter* already occupies two slots at entry, and dex2jar parks a
+            // one-slot temporary on its high half (`put(ReportField, long)` -> `astore_3` over the
+            // parameter, then `lload_2` reads the lock reference: ASM-verified "Expected J, but found .").
+            int paramSlot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+            String seedOnly = System.getProperty("apk2win.seedOnly", "");
+            boolean seed = seedOnly.isEmpty() || node.name.contains(seedOnly);
+            for (Type arg : Type.getArgumentTypes(method.desc)) {
+                if (seed && arg.getSize() == 2) wideOwner.put(paramSlot + 1, paramSlot);
+                paramSlot += arg.getSize();
+            }
+            int nextSlot = method.maxLocals;
+            for (int i = 0; i < insns.size(); i++) {
+                AbstractInsnNode insn = insns.get(i);
+                if (insn instanceof IincInsnNode iinc) {
+                    if (!wideOwner.containsKey(iinc.var)) continue;
+                    // iinc on the high word of a live wide: illegal anyway, leave it alone.
+                    continue;
+                }
+                if (!(insn instanceof VarInsnNode var)) continue;
+                int op = var.getOpcode();
+                if (!isStore(op)) continue;
+                int slot = var.var;
+                if (isWideStore(op)) {
+                    wideOwner.remove(slot);
+                    wideOwner.remove(slot + 1);
+                    if (slot + 1 <= method.maxLocals) wideOwner.put(slot + 1, slot);
+                    continue;
+                }
+                if (wideOwner.containsKey(slot)) {
+                    int end = liveRangeEnd(insns, labelIndex, i, slot);
+                    if (end < 0) continue;
+                    int fresh = nextSlot++;
+                    var.var = fresh;
+                    for (int j = i + 1; j <= end; j++) {
+                        if (insns.get(j) instanceof VarInsnNode read
+                                && read.var == slot && isLoad(read.getOpcode())) {
+                            read.var = fresh;
+                        }
+                    }
+                    fixes++;
+                    if (Boolean.getBoolean("apk2win.debugWide")) {
+                        System.out.println("[apk2win] wide slot " + node.name + "." + method.name
+                                + method.desc + " " + slot + " -> " + fresh + " (reads to " + end + ")");
+                    }
+                    continue;
+                }
+                if (wideOwner.get(slot + 1) != null && wideOwner.get(slot + 1) == slot) {
+                    // The low word of a wide is overwritten: the wide (and its high word) is dead.
+                    wideOwner.remove(slot + 1);
+                }
+            }
+            if (nextSlot > method.maxLocals) method.maxLocals = nextSlot;
+        }
+        return fixes;
+    }
+
+    /**
+     * Finds the last instruction that reads {@code slot} after the store at {@code from}, or -1 when
+     * the range cannot be renamed safely (a preceding backward jump, a switch, or a slot write).
+     */
+    private static int liveRangeEnd(List<AbstractInsnNode> insns, Map<LabelNode, Integer> labelIndex,
+            int from, int slot) {
+        int end = from;
+        for (int j = from + 1; j < insns.size(); j++) {
+            AbstractInsnNode insn = insns.get(j);
+            if (insn instanceof VarInsnNode var) {
+                if (var.var == slot && isStore(var.getOpcode())) return end;
+                if (var.var == slot && isLoad(var.getOpcode())) end = j;
+                continue;
+            }
+            if (insn instanceof IincInsnNode iinc && iinc.var == slot) return end;
+            if (insn instanceof JumpInsnNode jump
+                    && labelIndex.getOrDefault(jump.label, Integer.MAX_VALUE) <= from) {
+                return -1; // a loop back into the range could read the old slot
+            }
+            if (insn instanceof TableSwitchInsnNode table) {
+                return -1;
+            }
+            if (insn instanceof LookupSwitchInsnNode lookup) {
+                return -1;
+            }
+        }
+        return end;
     }
 
     /** Modifiers the JVM accepts on a class; DEX also uses ACC_STATIC there for nested classes. */    private static final int JVM_CLASS_ACCESS = Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER
@@ -345,9 +597,125 @@ final class DexConverter {
         return next;
     }
 
-    private static byte[] writeClass(ClassNode node) {
+    /**
+     * Recomputes {@code StackMapTable} with the app's real class hierarchy. dex2jar translates DEX
+     * without knowing any supertype, so wherever a register is live across a branch it has to merge
+     * two unrelated types and emits `java/lang/Object`; the JVM then accepts that for interface
+     * targets (assignability to interfaces is not checked) but rejects class-typed ones, e.g.
+     * "Type 'java/lang/Object' is not assignable to 'androidx/work/WorkerFactory'" at
+     * `Configuration.<init>` bci 188. Recomputed frames name the true class, because each branch
+     * rewrites the register before the merge.
+     */
+    private static byte[] writeClass(ClassNode node, TypeHierarchy hierarchy, List<String> failures) {
+        try {
+            ClassWriter writer = new HierarchyWriter(ClassWriter.COMPUTE_FRAMES, hierarchy);
+            node.accept(writer);
+            return writer.toByteArray();
+        } catch (Throwable t) {
+            failures.add(node.name + ": " + t);
+            return writeClassMaxs(node);
+        }
+    }
+
+    /** Keeps the frames dex2jar computed; used when frame recomputation fails. */
+    private static byte[] writeClassMaxs(ClassNode node) {
         ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         node.accept(writer);
         return writer.toByteArray();
+    }
+
+    /** Superclass/interface table built from the converted jar itself, extended lazily from the JDK. */
+    private static final class TypeHierarchy {
+        private final Map<String, String> superName = new HashMap<>();
+        private final Map<String, List<String>> interfaces = new HashMap<>();
+        private final Set<String> interfaceTypes = new HashSet<>();
+
+        void add(String name, String superClass, String[] itfs, int access) {
+            if (name == null) return;
+            if (superClass != null) superName.put(name, superClass);
+            if (itfs != null && itfs.length > 0) interfaces.put(name, List.of(itfs));
+            if ((access & Opcodes.ACC_INTERFACE) != 0) interfaceTypes.add(name);
+        }
+
+        /** Adds the android.* hierarchy from the SDK stub jar (only android.*, the JDK resolves itself). */
+        void addJar(Path jar) throws IOException {
+            if (jar == null || !Files.isRegularFile(jar)) return;
+            try (ZipFile zip = new ZipFile(jar.toFile())) {
+                for (ZipEntry entry : java.util.Collections.list(zip.entries())) {
+                    String name = entry.getName();
+                    if (!name.startsWith("android/") || !name.endsWith(".class")) continue;
+                    try (java.io.InputStream in = zip.getInputStream(entry)) {
+                        ClassReader reader = new ClassReader(in);
+                        add(reader.getClassName(), reader.getSuperName(), reader.getInterfaces(), reader.getAccess());
+                    } catch (Throwable ignored) {
+                        // Malformed or unsupported stub: leaving it unknown only weakens merges.
+                    }
+                }
+            }
+        }
+
+        private void resolve(String name) {
+            if (superName.containsKey(name) || interfaceTypes.contains(name)) return;
+            if (name.startsWith("[")) return;
+            try {
+                Class<?> c = Class.forName(name.replace('/', '.'), false, ClassLoader.getPlatformClassLoader());
+                Class<?> s = c.getSuperclass();
+                List<String> itfs = new ArrayList<>();
+                for (Class<?> i : c.getInterfaces()) itfs.add(i.getName().replace('.', '/'));
+                add(name, s == null ? null : s.getName().replace('.', '/'),
+                        itfs.toArray(String[]::new), c.getModifiers() | (c.isInterface() ? Opcodes.ACC_INTERFACE : 0));
+            } catch (Throwable ignored) {
+                // Android-only types are not loadable from the host JVM; treating them as unknown
+                // is safe, it only makes merges less precise.
+            }
+        }
+
+        boolean isAssignable(String from, String to) {
+            if (from.equals(to) || to.equals("java/lang/Object")) return true;
+            if (from.startsWith("[") || to.startsWith("[")) return false;
+            resolve(from);
+            resolve(to);
+            java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+            Set<String> seen = new HashSet<>();
+            queue.add(from);
+            while (!queue.isEmpty()) {
+                String c = queue.poll();
+                if (!seen.add(c)) continue;
+                if (c.equals(to)) return true;
+                List<String> itfs = interfaces.get(c);
+                if (itfs != null) queue.addAll(itfs);
+                String s = superName.get(c);
+                if (s != null) queue.add(s);
+            }
+            return false;
+        }
+
+        String commonSuperClass(String a, String b) {
+            if (isAssignable(a, b)) return b;
+            if (isAssignable(b, a)) return a;
+            if (interfaceTypes.contains(a) || interfaceTypes.contains(b) || a.startsWith("[") || b.startsWith("[")) {
+                return "java/lang/Object";
+            }
+            String c = a;
+            while (c != null) {
+                if (isAssignable(b, c)) return c;
+                c = superName.get(c);
+            }
+            return "java/lang/Object";
+        }
+    }
+
+    private static final class HierarchyWriter extends ClassWriter {
+        private final TypeHierarchy hierarchy;
+
+        HierarchyWriter(int flags, TypeHierarchy hierarchy) {
+            super(flags);
+            this.hierarchy = hierarchy;
+        }
+
+        @Override
+        protected String getCommonSuperClass(String a, String b) {
+            return hierarchy.commonSuperClass(a, b);
+        }
     }
 }
