@@ -68,6 +68,10 @@ impl Log {
         if self.path.is_none() {
             return;
         }
+        // A number seen for the first time is written out immediately. Runs usually end in a
+        // crash or a kill, and the last couple of seconds would otherwise be lost -- precisely
+        // the window in which a run dies.
+        let is_new = !self.stats.contains_key(&nr);
         let stat = self.stats.entry(nr).or_default();
         stat.count += 1;
         if result < 0 {
@@ -82,7 +86,7 @@ impl Log {
         }
         stat.last_caller = caller.to_string();
         self.dirty = true;
-        if !self.written || self.last_flush.elapsed() >= FLUSH_INTERVAL {
+        if is_new || !self.written || self.last_flush.elapsed() >= FLUSH_INTERVAL {
             self.flush();
         }
     }

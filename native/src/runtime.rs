@@ -600,10 +600,18 @@ impl Runtime {
             56 => { // openat(dirfd, pathname, flags, mode)
                 let flags = a[2] as u32;
                 let access = flags & 3;
-                if a[0] as i64 != -100 || access == 3 {
+                // AT_FDCWD is -100, and bionic's fortify wrappers pass it as a 32-bit immediate
+                // (`mov w0, #-100`), which zero-extends to 0x0000_0000_ffff_ff9c. Comparing the
+                // full 64-bit register rejects every such call as EBADF, which is what made
+                // Termux's open("/dev/ptmx") fail.
+                let dirfd = a[0] as u32 as i32;
+                if dirfd != -100 || access == 3 {
                     fail(if access == 3 { 22 } else { 9 }) // EINVAL / EBADF
                 } else {
                     let guest = cpu.read_string(a[1])?;
+                    if self.verbose {
+                        eprintln!("[native] openat {guest:?} flags={flags:#x}");
+                    }
                     match self.open_guest_file(&guest, flags) {
                         Ok(fd) => fd as u64,
                         Err(e) => fail(io_errno(&e)),
@@ -680,7 +688,8 @@ impl Runtime {
             }
             79 => { // newfstatat(dirfd, pathname, statbuf, flags)
                 let flags = a[3] as u32;
-                if a[0] as i64 != -100 || flags & !0x100 != 0 {
+                // Same 32-bit AT_FDCWD as openat above.
+                if a[0] as u32 as i32 != -100 || flags & !0x100 != 0 {
                     fail(22)
                 } else {
                     let guest = cpu.read_string(a[1])?;
