@@ -1,0 +1,13 @@
+Name,Pkg,Source,Expect,WaitMs,Blocker
+hello,com.example.hello,samples\hello\hello.apk,ok,8000,
+hellojni,com.example.hellojni,samples\hellojni\hellojni.apk,ok,10000,
+activitymanager,com.activitymanager,example-apk\Activity Manager - v5.3.4.apk,ok,14000,
+installerx,com.rosan.installer.x,example-apk\InstallerX - v1.7.apk,ok,14000,
+fdroid,org.fdroid.fdroid,installed,ok,20000,
+editor,org.billthefarmer.editor,installed,ok,12000,
+libchecker,com.absinthe.libchecker,example-apk\LibChecker - v2.4.2.a14a5ec7.apk,xfail,14000,Unsafe
+devcheck,flar2.devcheck,example-apk\DevCheck - v6.61.apk,xfail,14000,libpairipcore.so
+breezy,org.breezyweather,example-apk\Breezy Weather - v6.1.1.apk,xfail,25000,cannot be cast to
+apotris,com.apotris.android,installed,probe,14000,
+termux,com.termux,installed,probe,14000,
+mesh,com.geeksville.mesh,installed,probe,14000,

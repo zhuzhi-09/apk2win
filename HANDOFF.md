@@ -217,4 +217,92 @@ InstallerX 1.7 仍是首帧 5.8 s（`startup: ... first frame 5.8s`），转换�
 
 结论：思路成立（`instrumenting 602/803 app package(s)`），但代价是 Robolectric 的 `ClassInstrumentor` 会把转换后的类再改写一遍，`k2.a.<init>(I)V`（构造器开头就是 `tableswitch`，`switch(i)` 后调 `Object.<init>`）被改写成非法字节码：`VerifyError: Expecting a stackmap frame at branch target 6`，字节码里 tableswitch 的 default/low/high 也被打乱（`18 / 21 / 0`）。这不是转换器的问题，是改写器在这个形态上出错。
 
-所以开关默认关闭（`-Dapk2win.instrumentAll`），默认行为与之前完全一致。下一步要么给改写器让路（类统一提升到 v52 且保证每个方法都有完整 StackMapTable），要么只对"跨 loader 断裂"的那几个包插桩，而不是全量。
+所以开关默认关闭（`-Dapk2win.instrumentAll`），默认行为与之前完全一致。下一步要么给改写器让路（类统一提升到 v52 且保证每个方法都有完整 StackMapTable），要么只对"跨 loader 断裂"的那几个包插桩，而不是全量。## M3.10 回归验收线，以及它当场抓到的两个退化
+
+方向确认：JVM 保留作哑执行引擎，砍掉的是 Robolectric 的**测试外壳**（沙箱 ClassLoader + 运行期插桩），Rust 侧继续往 bionic/binder 深挖。动工之前先把"已经跑通的样本"固化成一键回归——产出速度不是瓶颈，验证才是。
+
+### 1. 回归线
+
+`tools\regress.ps1` + `tools\regress\apps.csv` + `tools\regress\baseline\`。
+
+```
+.\tools\regress.ps1                  # 全量：install -> run -> 截图 -> 与基线比对
+.\tools\regress.ps1 -Only breezy     # 单样本
+.\tools\regress.ps1 -NoInstall       # 复用已转换产物（改运行时才用）
+.\tools\regress.ps1 -UpdateBaseline  # 接受当前截图为新基线
+```
+
+`apps.csv` 每行 `Name,Pkg,Source,Expect,WaitMs,Blocker`：
+
+- `Expect=ok`：必须到首帧，且截图与基线差异 ≤2%（逐像素取三通道最大差，>24 记为差异；时钟/光标/动画的几像素不算）。
+- `Expect=xfail`：必须**仍然失败**，且日志里仍含 `Blocker`。失败形态变了记 `DRIFT`，反而跑通了记 `FIXED`。
+- `Expect=probe`：只记录，摸清后再提升。
+
+`Source=installed` 表示用 `rootfs\data\app\<pkg>\base.apk` 当原始 APK（12 个已装包都有），先复制到 `.cache\regress\<stamp>\src\` 再 install，避免读写同一路径。产物落在 `.cache\regress\<stamp>\{logs,shots,src,summary.csv}`。有 `FAIL/DRIFT/SKIP` 则 exit 1。
+
+脚本纯 ASCII、PS 5.1 兼容（`Parser::ParseFile` 校验过）。
+
+### 2. 首跑就抓到三个问题
+
+手工抽查只盯着当前在改的样本，`activitymanager` 和 `fdroid` 早就坏了却没人发现：
+
+| 样本 | 现象 | 性质 |
+|---|---|---|
+| activitymanager | `VerifyError: Bad type on operand stack` @ `androidx/appcompat/widget/g1.n` | 真退化 |
+| fdroid | 无首帧、无异常、exit 10 | 真退化（异常被 ACRA 吞了） |
+| hellojni | `UnsatisfiedLinkError: a2w_native.dll: %1 is not a valid Win32 application` | 环境，见第 5 节 |
+
+### 3. 两个退化同一个根因：CHECKCAST 插错了位置
+
+`guardInvokespecial`（`d2ba743` 引入，为 DevCheck 的 R8 staticize 兜底）把 `CHECKCAST` 插在 `INVOKESPECIAL` **正前方**。但 receiver 在栈上位于**实参下面**，栈顶是最后一个实参：
+
+```
+static void n(g1, int[], int):        // appcompat
+  0: aload_0   1: aload_1   2: iload_2
+  3: checkcast g1                     // <- 作用在 int 上
+  6: invokespecial TextView.setAutoSizeTextTypeUniformWithPresetSizes([II)V
+```
+
+DevCheck 当时能过，是因为它那条 staticize 调用**恰好没有额外实参**（`onCreate()V`），栈顶就是 receiver。带参数的调用一律炸。
+
+修法（`DexConverter`）：
+
+- `receiverPush(call)`：从 call 往前回走，按 `Type.getArgumentsAndReturnSizes` 算出实参占几个槽，逐个减掉指令的栈增量，减到 0 之后的**下一条**压栈指令才是 receiver，`CHECKCAST` 插在它后面。遇到 label/jump/switch 或算不出栈效果的指令就放弃这条调用，不猜。
+- `stackDelta` / `primitiveDelta`：覆盖 load/store（含宽值）、数组、dup/pop、算术、转换、比较、字段与调用的栈效果；未知一律返回 null。
+- `alreadyAssignable`：receiver 是 `ALOAD 0` 且方法描述符里 param0 的声明类型本来就满足校验器时，**不插** cast。coroutines 里绝大多数 staticize super 调用属于这种（`ChannelFlowOperator` 调 `ChannelFlow.collect`），以前全是白插的噪声。
+
+**cast 目标是"当前类"，不是 call owner。** 这点绕了两次才回到原位，两次都是回归线当场拦下的：
+
+1. 第一版按 call owner 判定"本来就兼容"，`devcheck` 立刻 `DRIFT`：`MainApp.onCreate$001(Application)` 里 `invokespecial Application.onCreate()V`，校验器要求 receiver 可赋值给 **MainApp**（JVMS 对 ACC_SUPER 的 invokespecial 规则），不是 Application。按 call owner 判就会跳过 cast，DevCheck 从 `libpairipcore.so` 退化成 `VerifyError`。
+2. 第二版改成"call owner 是当前类的祖先才取当前类"，`fdroid` 又炸两处：Compose 的 `AndroidComposeView -> android/view/View`（`superClasses` 只有 app 类，走到 framework 就断，判不出祖先关系）、Room 的 `RepositoryDaoInt_Impl -> RepositoryDaoInt`（接口是 supertype 但不在**父类**链上）。
+
+最终规则回到原来的那条：**一律 cast 到当前类**（`owner.name`），只是位置改对了，外加"param0 声明类型已等于当前类或其子类就不插"。上面四个样本按这条全部成立：DevCheck 插 cast，Compose / appcompat / coroutines / Room 直接跳过。
+
+教训：`superClasses` 只是 app 内部的父类表，既不含 framework 也不含接口，拿它做"是否相关"的否定判断一定出错。xfail 样本的价值也在这里——它不只要求"仍然失败"，还要求"失败形态没变"，我自己这两次改坏都是它报出来的。
+
+验证：activitymanager 恢复首帧（列表正常），fdroid 恢复首帧（Search 页、Recent searches、Categories 全在）。
+
+### 4. 怎么把被吞掉的异常挖出来
+
+fdroid 的日志只到 `start ...` 就没了，exit 10。`-Dapk2win.traceExit` 在 JDK 21 上装不上（`UnsupportedOperationException: The Security Manager is deprecated`，加 `-Djava.security.manager=allow` 也没救回来）。改用 `-Dapk2win.hostJvmArgs=-Drobolectric.logging=stdout`，ACRA 自己的 `E/ACRA` 日志就把真凶打出来了：
+
+```
+ClassCastException: FlowKt__CollectKt$launchIn$1 cannot be cast to ChannelFlowOperator
+  at ChannelFlowOperator.collect$suspendImpl
+```
+
+同一个 loader，所以**不是**双加载器问题，就是上面那个 cast。教训：exit 10 = ACRA 收尾，先开 logcat 再猜。
+
+### 5. 环境：native 产物被清零，磁盘见底
+
+`native\target\release\a2w_native.dll` 是 **0 字节**（12/7 14:31:43），target 下所有 dll 副本同一时刻全被清零，cargo registry 缓存也只剩 61 MB。`apk2win.ps1` 只在 dll **不存在**时才重建，0 字节文件存在，所以不会自动修。
+
+重编失败于 `LNK1201: error writing to program database`——不是代码问题，是 **G: 盘只剩 0.96 GB**。依赖源本身完好（dynarmic 24 MB / boost 139 MB / rustup 597 MB / cmake 143 MB）。
+
+`G:\$RECYCLE.BIN` 占 **9.19 GB**。清空回收站即可腾出空间重编 native，但那是用户数据，未动。清掉的只有 Robolectric 每次运行留下的临时目录（`robolectric-AppHost_run*`、`robolectric-nativeruntime-assets`，可再生）。
+
+所以当前 hellojni 的 FAIL 是环境性的，`Expect` 仍保留 `ok`，不降级成 xfail 掩盖它。
+
+### 6. 样本状态
+
+`editor`（org.billthefarmer.editor）首帧 9.5 s、`apotris` 首帧 5.3 s，都是这轮才确认的，editor 已提升为 `ok`。apotris 暂留 probe：它是 native 应用，DLL 修好后画面会变，现在落基线没意义。termux 仍卡 credential-encrypted SharedPreferences，mesh 无帧无异常。

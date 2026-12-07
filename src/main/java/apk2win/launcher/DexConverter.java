@@ -34,12 +34,17 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.FrameNode;
 import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InnerClassNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.LineNumberNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -643,17 +648,178 @@ final class DexConverter {
      * first parameter stands in for {@code this}; calling {@code invokespecial MainApp.onCreate}
      * on a value typed {@code Application} then fails verification (DevCheck). A CHECKCAST to the
      * call target costs nothing at runtime and gives the verifier the type it wants.
+     *
+     * <p>The cast has to sit on the <em>receiver</em>, which is below the arguments on the stack.
+     * Inserting it right before the call casts the last argument instead: appcompat's
+     * {@code g1.n(g1, int[], int)} ended up casting an {@code int} and Activity Manager stopped
+     * verifying. Walk back over the argument pushes and insert after the receiver's own push.
      */
     private static void guardInvokespecial(ClassNode owner, Map<String, String> superClasses) {
         for (MethodNode method : owner.methods) {
             if ((method.access & Opcodes.ACC_STATIC) == 0) continue;
+            List<AbstractInsnNode[]> casts = new ArrayList<>();
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
                 if (!(insn instanceof MethodInsnNode call)) continue;
                 if (call.getOpcode() != Opcodes.INVOKESPECIAL || call.name.equals("<init>")) continue;
                 if (call.owner.equals(owner.name)) continue;
-                method.instructions.insertBefore(call, new TypeInsnNode(Opcodes.CHECKCAST, owner.name));
+                AbstractInsnNode receiver = receiverPush(call);
+                if (receiver == null) continue;
+                // The verifier wants the receiver assignable to the *current* class for a
+                // superclass (or super-interface) invokespecial, not to the declaring class:
+                // MainApp.onCreate$001(Application), Compose's AndroidComposeView -> View and
+                // Room's RepositoryDaoInt_Impl -> RepositoryDaoInt all need the current class.
+                if (alreadyAssignable(method, receiver, owner.name, superClasses)) continue;
+                casts.add(new AbstractInsnNode[] {receiver, new TypeInsnNode(Opcodes.CHECKCAST, owner.name)});
+            }
+            for (AbstractInsnNode[] pair : casts) {
+                method.instructions.insert(pair[0], pair[1]);
             }
         }
+    }
+
+    /**
+     * True when the receiver is parameter 0 and its declared type already satisfies the verifier,
+     * so no cast is needed. Most staticised super calls are of that shape ({@code ChannelFlowOperator}
+     * calling {@code ChannelFlow.collect}); casting there is pure noise.
+     */
+    private static boolean alreadyAssignable(MethodNode method, AbstractInsnNode receiver,
+            String required, Map<String, String> superClasses) {
+        if (!(receiver instanceof VarInsnNode load) || load.getOpcode() != Opcodes.ALOAD || load.var != 0) {
+            return false;
+        }
+        Type[] args = Type.getArgumentTypes(method.desc);
+        if (args.length == 0 || args[0].getSort() != Type.OBJECT) return false;
+        String declared = args[0].getInternalName();
+        return declared.equals(required) || isAncestor(required, declared, superClasses);
+    }
+
+    /**
+     * The instruction that pushed {@code call}'s receiver, found by walking back over exactly as
+     * many stack slots as the call's arguments occupy. Returns null when the walk meets something
+     * it cannot account for (a branch, or an opcode with no known stack effect), in which case the
+     * call is left alone rather than guessed at.
+     */
+    private static AbstractInsnNode receiverPush(MethodInsnNode call) {
+        int need = (Type.getArgumentsAndReturnSizes(call.desc) >> 2) - 1; // minus the receiver
+        AbstractInsnNode insn = call.getPrevious();
+        while (insn != null) {
+            if (insn instanceof LabelNode || insn instanceof JumpInsnNode
+                    || insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode) {
+                return null;
+            }
+            Integer delta = stackDelta(insn);
+            if (delta == null) {
+                if (insn instanceof FrameNode || insn instanceof LineNumberNode) {
+                    insn = insn.getPrevious();
+                    continue;
+                }
+                return null;
+            }
+            // Once the arguments are accounted for, the next push back is the receiver itself.
+            if (need == 0) return insn;
+            need -= delta;
+            if (need < 0) return null;
+            insn = insn.getPrevious();
+        }
+        return null;
+    }
+
+    /** Net stack effect of one instruction, or null when it is not a plain straight-line op. */
+    private static Integer stackDelta(AbstractInsnNode insn) {
+        if (insn instanceof VarInsnNode var) {
+            boolean wide = var.var >= 0 && (var.getOpcode() == Opcodes.LLOAD || var.getOpcode() == Opcodes.DLOAD
+                    || var.getOpcode() == Opcodes.LSTORE || var.getOpcode() == Opcodes.DSTORE);
+            int size = wide ? 2 : 1;
+            switch (var.getOpcode()) {
+                case Opcodes.ILOAD, Opcodes.FLOAD, Opcodes.ALOAD, Opcodes.LLOAD, Opcodes.DLOAD -> {
+                    return size;
+                }
+                case Opcodes.ISTORE, Opcodes.FSTORE, Opcodes.ASTORE, Opcodes.LSTORE, Opcodes.DSTORE -> {
+                    return -size;
+                }
+                default -> {
+                    return null; // RET
+                }
+            }
+        }
+        if (insn instanceof FieldInsnNode field) {
+            int size = fieldSize(field.desc);
+            return switch (field.getOpcode()) {
+                case Opcodes.GETSTATIC -> size;
+                case Opcodes.PUTSTATIC -> -size;
+                case Opcodes.GETFIELD -> size - 1;
+                case Opcodes.PUTFIELD -> -size - 1;
+                default -> null;
+            };
+        }
+        if (insn instanceof MethodInsnNode method) {
+            int sizes = Type.getArgumentsAndReturnSizes(method.desc);
+            int args = (sizes >> 2) - (method.getOpcode() == Opcodes.INVOKESTATIC ? 0 : 1);
+            return fieldSize(Type.getReturnType(method.desc).getDescriptor()) - args;
+        }
+        if (insn instanceof LdcInsnNode ldc) {
+            return (ldc.cst instanceof Long || ldc.cst instanceof Double) ? 2 : 1;
+        }
+        if (insn instanceof TypeInsnNode type) {
+            return switch (type.getOpcode()) {
+                case Opcodes.NEW -> 1;
+                case Opcodes.ANEWARRAY, Opcodes.NEWARRAY, Opcodes.CHECKCAST, Opcodes.INSTANCEOF -> 0;
+                default -> null;
+            };
+        }
+        if (insn instanceof IntInsnNode push) {
+            return push.getOpcode() == Opcodes.NEWARRAY ? 0 : 1;
+        }
+        if (insn instanceof IincInsnNode) return 0;
+        if (insn instanceof InsnNode) return primitiveDelta(insn.getOpcode());
+        return null; // labels, frames, line numbers
+    }
+
+    private static int fieldSize(String desc) {
+        return desc.equals("J") || desc.equals("D") ? 2 : 1;
+    }
+
+    /** Stack effect of the operand-free opcodes; null for the ones that need more context. */
+    private static Integer primitiveDelta(int op) {
+        if (op == Opcodes.NOP || op == Opcodes.I2F || op == Opcodes.F2I || op == Opcodes.I2B
+                || op == Opcodes.I2C || op == Opcodes.I2S || op == Opcodes.L2D || op == Opcodes.D2L
+                || op == Opcodes.INEG || op == Opcodes.FNEG || op == Opcodes.LNEG || op == Opcodes.DNEG
+                || op == Opcodes.ARRAYLENGTH || op == Opcodes.SWAP) return 0;
+        if (op == Opcodes.ACONST_NULL || (op >= Opcodes.ICONST_M1 && op <= Opcodes.ICONST_5)
+                || op == Opcodes.FCONST_0 || op == Opcodes.FCONST_1 || op == Opcodes.FCONST_2
+                || op == Opcodes.IALOAD || op == Opcodes.FALOAD || op == Opcodes.AALOAD
+                || op == Opcodes.BALOAD || op == Opcodes.CALOAD || op == Opcodes.SALOAD) {
+            return op >= Opcodes.IALOAD ? -1 : 1;
+        }
+        if (op == Opcodes.LCONST_0 || op == Opcodes.LCONST_1 || op == Opcodes.DCONST_0
+                || op == Opcodes.DCONST_1) return 2;
+        if (op == Opcodes.LALOAD || op == Opcodes.DALOAD) return 0;
+        if (op == Opcodes.ISTORE || op == Opcodes.FSTORE || op == Opcodes.ASTORE) return -1;
+        if (op == Opcodes.IASTORE || op == Opcodes.FASTORE || op == Opcodes.AASTORE
+                || op == Opcodes.BASTORE || op == Opcodes.CASTORE || op == Opcodes.SASTORE) return -3;
+        if (op == Opcodes.LASTORE || op == Opcodes.DASTORE) return -4;
+        if (op == Opcodes.POP) return -1;
+        if (op == Opcodes.POP2) return -2;
+        if (op == Opcodes.DUP || op == Opcodes.DUP_X1 || op == Opcodes.DUP_X2) return 1;
+        if (op == Opcodes.DUP2 || op == Opcodes.DUP2_X1 || op == Opcodes.DUP2_X2) return 2;
+        if (op >= Opcodes.IADD && op <= Opcodes.DREM) {
+            // int/float pairs first, then long/double pairs, in opcode order.
+            boolean wide = (op - Opcodes.IADD) % 4 >= 2;
+            return wide ? -2 : -1;
+        }
+        if (op >= Opcodes.ISHL && op <= Opcodes.IUSHR) return -1;
+        if (op >= Opcodes.LSHL && op <= Opcodes.LUSHR) return -1;
+        if (op >= Opcodes.IAND && op <= Opcodes.IXOR) return -1;
+        if (op >= Opcodes.LAND && op <= Opcodes.LXOR) return -2;
+        if (op == Opcodes.I2L || op == Opcodes.I2D || op == Opcodes.F2L || op == Opcodes.F2D) return 1;
+        if (op == Opcodes.L2I || op == Opcodes.L2F || op == Opcodes.D2I || op == Opcodes.D2F) return -1;
+        if (op == Opcodes.LCMP || op == Opcodes.DCMPL || op == Opcodes.DCMPG) return -3;
+        if (op == Opcodes.FCMPL || op == Opcodes.FCMPG) return -1;
+        if (op == Opcodes.IRETURN || op == Opcodes.FRETURN || op == Opcodes.ARETURN) return -1;
+        if (op == Opcodes.LRETURN || op == Opcodes.DRETURN) return -2;
+        if (op == Opcodes.RETURN) return 0;
+        if (op == Opcodes.ATHROW || op == Opcodes.MONITORENTER || op == Opcodes.MONITOREXIT) return -1;
+        return null;
     }
 
     /**
