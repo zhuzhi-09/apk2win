@@ -1046,31 +1046,69 @@ final class DexConverter {
         boolean changed = false;
         for (MethodNode method : owner.methods) {
             List<String> types = dexAllocations.getOrDefault(owner.name + "->" + method.name + method.desc, List.of());
-            int allocationIndex = 0;
+            if (types.isEmpty()) continue;
+            // Matching the two instruction streams by position alone is not safe: dex2jar drops a
+            // `new` now and then (Breezy's k9/a.j allocated y/q1 four times in the DEX and three
+            // times after translation), and it does not always keep their order either
+            // (androidx/work/q0.P emitted `new j0` before its MutableLiveData). Either way every
+            // later comparison misses and the rest of the method is silently left unfixed -- it
+            // kept `new b0/a` for an abstract class and `new Object` for a method returning
+            // androidx.work.d0, and the verifier rejected both. Claim whatever allocation is still
+            // free instead of walking a shared cursor.
+            List<String> remaining = new ArrayList<>(types);
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
                 if (!(insn instanceof TypeInsnNode allocation) || allocation.getOpcode() != Opcodes.NEW) continue;
-                if (allocationIndex >= types.size()) break;
-                String allocatedType = types.get(allocationIndex++);
                 String translatedType = allocation.desc;
-                if (allocatedType.equals(translatedType)) continue;
-                if (!translatedType.equals(superClasses.get(allocatedType))
-                        && !isAncestor(translatedType, allocatedType, superClasses)) continue;
-                // dex2jar also rewrites the allocation itself to the class whose constructor the
-                // DEX actually names, which is the same d8 merge seen from the other side: retarget
-                // the `new` back to the allocated class even when no DUP follows (a static field
-                // assignment, ca/f.<clinit>). The constructor call is then fixed up (and its
-                // forwarding constructor materialised) by retargetSuperclassInits / the post-pass.
-                allocation.desc = allocatedType;
-                changed = true;
-                AbstractInsnNode dup = nextOpcode(insn);
-                if (dup == null || dup.getOpcode() != Opcodes.DUP) continue;
-                MethodInsnNode call = findConstructorCall(dup.getNext(), translatedType);
+                int match = -1;
+                for (int i = 0; i < remaining.size(); i++) {
+                    if (relates(remaining.get(i), translatedType, superClasses)) {
+                        match = i;
+                        break;
+                    }
+                }
+                if (match < 0) continue;
+                String allocatedType = remaining.remove(match);
+                AbstractInsnNode next = nextOpcode(insn);
+                // The allocation either stays on the stack (DUP) or is parked in a local while its
+                // constructor arguments are computed. Both shapes are common; androidx/work/impl/
+                // model/f.invoke only uses the second, and skipping it left `new f` paired with
+                // `n1.<init>` -- d8's empty constructor merge that the JVM rejects.
+                MethodInsnNode call = null;
+                if (next != null && next.getOpcode() == Opcodes.DUP) {
+                    call = findConstructorCall(next.getNext(), translatedType, superClasses);
+                } else if (next instanceof VarInsnNode store && store.getOpcode() == Opcodes.ASTORE) {
+                    call = findStoredConstructorCall(store.var, next, translatedType, superClasses);
+                }
+                if (!allocatedType.equals(translatedType)) {
+                    // dex2jar also rewrites the allocation itself to the class whose constructor the
+                    // DEX actually names, which is the same d8 merge seen from the other side:
+                    // retarget the `new` back to the allocated class even when no DUP follows (a
+                    // static field assignment, ca/f.<clinit>). The constructor call is then fixed up
+                    // (and its forwarding constructor materialised) by retargetSuperclassInits /
+                    // the post-pass.
+                    allocation.desc = allocatedType;
+                    changed = true;
+                } else if (call != null && call.owner.equals(allocatedType)) {
+                    continue;
+                }
                 if (call == null || call.getOpcode() != Opcodes.INVOKESPECIAL) continue;
+                // JVMS requires the constructor named by `invokespecial` to be a member of the very
+                // class `new` initialised, while the DEX happily names an ancestor: `new-instance
+                // androidx/collection/f; invoke-direct androidx/collection/n1.<init>` is d8's empty
+                // constructor merging again, and the verifier rejects it as "Call to wrong <init>".
                 call.owner = allocatedType;
                 targets.computeIfAbsent(allocatedType, ignored -> new HashSet<>()).add(call.desc);
+                changed = true;
             }
         }
         return changed;
+    }
+
+    /** True when one of the two names can stand for the other in an allocation. */
+    private static boolean relates(String allocatedType, String translatedType, Map<String, String> superClasses) {
+        return allocatedType.equals(translatedType)
+                || translatedType.equals(superClasses.get(allocatedType))
+                || isAncestor(translatedType, allocatedType, superClasses);
     }
 
     private static void collectNewInstances(byte[] dex, Map<String, List<String>> allocations) {
@@ -1106,11 +1144,65 @@ final class DexConverter {
         return owner + "->" + method.getName() + method.getDesc();
     }
 
-    private static MethodInsnNode findConstructorCall(AbstractInsnNode insn, String owner) {
+    /**
+     * The constructor for an allocation that was stored in a local instead of duplicated:
+     * {@code new X; astore n; <arguments>; aload n; invokespecial <init>}. The call may name an
+     * ancestor of {@code owner} for the same reason {@link #findConstructorCall} allows it.
+     */
+    private static MethodInsnNode findStoredConstructorCall(int slot, AbstractInsnNode from,
+            String owner, Map<String, String> superClasses) {
+        for (AbstractInsnNode current = from.getNext(); current != null; current = current.getNext()) {
+            if (!(current instanceof VarInsnNode load) || load.getOpcode() != Opcodes.ALOAD
+                    || load.var != slot) {
+                continue;
+            }
+            for (AbstractInsnNode after = load.getNext(); after != null; after = after.getNext()) {
+                if (after instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESPECIAL
+                        && call.name.equals("<init>")) {
+                    if (call.owner.equals(owner) || isAncestor(call.owner, owner, superClasses)) return call;
+                    break;
+                }
+                // The arguments are loads and constants; another store means this was not the
+                // initialiser after all.
+                if (after instanceof VarInsnNode store && store.getOpcode() == Opcodes.ASTORE) break;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The {@code <init>} call that initialises a value just produced by {@code new}. The owner may
+     * be an ancestor of {@code owner}, which is what d8's empty constructor merging leaves behind
+     * and what the caller has to retarget.
+     *
+     * Allocations nest (`new A; dup; ...; new B; dup; ...; invokespecial B.<init>;
+     * invokespecial A.<init>`), so a plain forward scan reports the inner constructor as the
+     * outer one. Depth counting keeps them apart -- Breezy's org/breezyweather/i.e() was
+     * retargeted onto the wrong call for exactly that reason.
+     */
+    private static MethodInsnNode findConstructorCall(AbstractInsnNode insn, String owner,
+            Map<String, String> superClasses) {
+        int nested = 0;
         for (AbstractInsnNode current = insn; current != null; current = current.getNext()) {
+            if (current instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW) {
+                nested++;
+                continue;
+            }
             if (current instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESPECIAL
-                    && call.name.equals("<init>") && call.owner.equals(owner)) return call;
-            if (current instanceof VarInsnNode var && var.getOpcode() == Opcodes.ASTORE) return null;
+                    && call.name.equals("<init>")) {
+                if (nested > 0) {
+                    nested--;
+                    continue;
+                }
+                // At our own depth, keep going until a constructor that could be this allocation's:
+                // d8's merge leaves the owner pointing at an ancestor, which is still ours; anything
+                // else belongs to a sibling allocation and is not the call to retarget.
+                if (call.owner.equals(owner) || isAncestor(call.owner, owner, superClasses)) return call;
+                continue;
+            }
+            if (current instanceof VarInsnNode var && var.getOpcode() == Opcodes.ASTORE && nested == 0) {
+                return null;
+            }
         }
         return null;
     }
