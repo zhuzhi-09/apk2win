@@ -21,7 +21,7 @@ import org.robolectric.annotation.LooperMode;
  * and pumps a render/input loop into a Swing window.
  */
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 35, shadows = {ShadowFileUri.class, ShadowWindowsDatabasePath.class})
+@Config(sdk = 35, shadows = {ShadowFileUri.class, ShadowAppContext.class, ShadowAppInstaller.class})
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 public class AppHost {

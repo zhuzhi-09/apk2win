@@ -56,10 +56,10 @@ M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真�
 
 ## 构建与测试
 
-```powershell
+``powershell
 .\native\build.ps1                       # release 构建 a2w_native.dll
 .\native\build.ps1 test '--' '--nocapture'
-```
+``
 
 - 工具链不在 PATH 上，都在 build.ps1 里配置：
   - Rust：`G:\tools\rustup`、`G:\tools\cargo`
@@ -73,9 +73,9 @@ M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真�
 - C: 和 D: 几乎满了，所有东西放 G:。
 - 运行应用并截图：
 
-```powershell
+``powershell
 $env:APK2WIN_OPTS = '"-Dapk2win.script=wait:6000;shot:G:\tools\tmp\x.png;quit"'; .\apk2win.ps1 run com.example.hellojni
-```
+``
 
   脚本命令见 README（`tap:X,Y` 等）。
 
@@ -157,3 +157,19 @@ M3.7 F-Droid 真正跑通（doubao-dsf4.1）：上一轮"启动即静默 exit 10
 环境教训：这台机器的 PowerShell 是 5.1，`Set-Content -Encoding utf8` 会写出 BOM，javac 直接报 `illegal character: '\ufeff'`，改文件要用 `[IO.File]::WriteAllText(..., UTF8Encoding($false))`。另外残留的 java 进程会占住 `rootfs\data\app\<pkg>\base.apk`，导致 `install` 报 "being used by another process"，重装前先 `Stop-Process` 掉旧进程。
 
 遗留：ACRA 报告文件名含冒号这条在 Windows 上必然失败（要不要把 `:` 改成 `-` 或在宿主侧转义，尚未决定）；应用详情页顶部有 "No internet" 横幅（Robolectric 的 ConnectivityManager 认为无网络）；真实"安装 APK"流程未验证；`no_backup/androidx.work.workdb` 仍落在 Robolectric 每次运行新建的临时目录，不持久。
+
+M3.8 文件名、网络、帧时钟与服务宿主（doubao-dsf4.1）：前两项遗留（崩溃报告文件名、No internet 横幅）已修好并提交；第三项"真实安装"推进到"能下载、装不上"。
+
+1. Windows 非法文件名：ACRA 用 `yyyy-MM-dd'T'HH:mm:ss.SSS` + 时区拼崩溃报告名，冒号让写盘必然失败，失败后 `ProcessFinisher` 直接杀进程（表现为只打 banner 就 exit 10）。新增 `AndroidPaths.name(String)`，只对**路径最后一段**里的 Windows 非法字符（`: * ? " < > |` 与控制字符）替换成 `-`，保留盘符；`PathCallRewriter` 在 `File.<init>` 的三个 String 重载前插入 `INVOKESTATIC AndroidPaths.name`（栈效果不变）。用 `-Dapk2win.crashAfter=<ms>` 注入后台崩溃实测写出 `...\app_ACRA-unapproved\2026-12-07T18-15-09.399+0900.stacktrace`（1152 B，JSON 完整）。副作用：`path/native calls rewritten` 从 1255 升到 1279 个类；F-Droid 自己的 `CrashReportFileNameParser` 按 `yyyy-MM-dd'T'HH:mm:ss.SSSZZZZZ` 解析文件名，净化后解析不了（当前路径未触发）。
+
+2. 网络：`ShadowNetworkInfo.newInstance(CONNECTED, TYPE_WIFI, 0, true, true)` + `setActiveNetworkInfo`/`setNetworkInfo`/`setDefaultNetworkActive(true)`，再用 `ShadowNetwork.newInstance(TYPE_WIFI)` 建 network（`ShadowConnectivityManager.getActiveNetwork()` 是拿 active NetworkInfo 的 type 去 `netIdToNetwork` 查，id 必须是 TYPE_WIFI）+ `ShadowNetworkCapabilities` 加 WIFI/INTERNET/NOT_RESTRICTED/TRUSTED/NOT_METERED。结果：详情页"No internet"横幅消失，截图自动加载。
+
+3. 帧时钟：点 Install 后主线程在 `SnapshotKt.advanceGlobalSnapshot`/`ShadowDisplayEventReceiver.scheduleVsync` 里 100% CPU 卡死——Robolectric 默认 unpaused 时 vsync 回调内联执行并推进时钟，Compose 的不确定进度条在同一次回调里再要下一帧，livelock。`AppStorage.setUpFrameClock()` 设 `ShadowChoreographer.setFrameDelay(16ms)` + `setPaused(true)` 后恢复（`-Dapk2win.inlineVsync` 可回旧行为）。
+
+4. 服务宿主 `AppServices`：Robolectric 只记录 `startService` 的 intent，服务永不实例化，所以 WorkManager 的前台服务、`AppInstallService` 都不存在。按 `resolveService` 解析组件，用 `ServiceController.of(service, intent).create()` + `startCommand` 起服务，`stopService` 则 `destroy()`。服务必须活在主线程（`ServiceController.create` 会抛 `IllegalStateException: Expecting to be on main thread`），所以非主线程调用时 post 到主 Looper。
+
+5. 安装握手 `AppInstaller`：F-Droid 2.0 的 `SessionInstallManager.requestPreapproval` 会注册 `InstallBroadcastReceiver`（action `org.fdroid.install.SessionInstallManager.install`）、`PendingIntent.send()` 给系统安装器、然后挂起等广播——宿主没有系统安装器，于是永久卡在 `Starting`。`ShadowAppContext` 覆写 `ContextImpl.registerReceiver` 的四个重载，发现该 action 就读出 receiver 的私有 `sessionId` 字段、1 s 后回一条 `STATUS_SUCCESS` 广播（每个 session 只批准一次，commit 那次的回调留给应用自己处理）。
+
+验证：Discover→Search "mail"→Slow Mail→Install，状态依次 `Starting` → `PreApproved` → `Downloading` → `Installing` → `Error(msg=null)`；APK 真下载到 `rootfs\data\user\0\org.fdroid.fdroid\cache\c5d5d4...`（36 105 476 B，PK 头）。`ShadowAppInstaller`（`PackageInstaller` 的 shadow）跟踪到 `createSession -> 1`/`openSession 1`。卡点：`SessionInstallManager.install` 把文件写进 session 后 `commit(IntentSender)`，Robolectric 的 `ShadowSession.commit` 回来的状态被 F-Droid 判成失败（`InstallStateCannot find path 'Env:CUA_PACK_DIR' because it does not exist.(msg=null)`，无异常栈）。下一步就是让 commit 真正落到宿主：把 session 里写进去的 APK 交给转换器写进 `rootfs\data\app\<pkg>`（`base.apk` + `oat\app.jar`），再让 `PackageManager` 汇报已安装并发 `ACTION_PACKAGE_ADDED`。
+
+调试开关（新增）：`-Dapk2win.crashAfter=<ms>`（后台线程注入 RuntimeException）、`-Dapk2win.inlineVsync`（关掉 paused 帧时钟）。`-Dapk2win.hostJvmArgs=-Drobolectric.logging=stdout` 能看到应用自身日志（`D/DetailsPresenter` 的 installState 序列就是这么读出来的）。
