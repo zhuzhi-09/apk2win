@@ -57,8 +57,15 @@ public class AppHost {
         // crashes inside its own Application.onCreate, and ACRA installs its handler there too.
         boolean dumpUncaught = Boolean.getBoolean("apk2win.dumpUncaught");
         Thread.UncaughtExceptionHandler reporter = (t, e) -> {
-            System.err.println("[apk2win] uncaught in " + t.getName() + ": " + e);
-            e.printStackTrace();
+            try {
+                System.err.println("[apk2win] uncaught in " + t.getName() + ": " + e);
+                e.printStackTrace();
+            } catch (Throwable printing) {
+                // The handler itself runs when something is badly broken; at least name the thread
+                // and the throwable's class, which need no class lookup of their own.
+                System.err.println("[apk2win] uncaught in " + t.getName() + ": "
+                        + e.getClass().getName() + " | handler failed: " + printing.getClass().getName());
+            }
         };
         if (dumpUncaught) {
             Thread.setDefaultUncaughtExceptionHandler(reporter);
@@ -92,6 +99,7 @@ public class AppHost {
                 throw new RuntimeException("apk2win crash injection");
             }, "apk2win-injected-crash").start();
         }
+        unlockUser();
         ActivityStack stack = new ActivityStack(getClass().getClassLoader());
         stack.launch(new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
@@ -180,6 +188,29 @@ public class AppHost {
         window.close();
         stack.destroyAll();
         shadowOf(mainLooper).idle();
+    }
+
+    /**
+     * Robolectric boots with the user locked, and AOSP's {@code ContextImpl} refuses
+     * {@code getSharedPreferences} on credential-protected storage until it is unlocked — which
+     * Termux hits on its very first line of {@code onCreate}, so nothing on screen ever appears.
+     * Nothing in this runtime is encrypted or guarded by a lock screen, so say it is unlocked.
+     */
+    private static void unlockUser() {
+        try {
+            android.os.UserManager users = (android.os.UserManager) RuntimeEnvironment.getApplication()
+                    .getSystemService(android.content.Context.USER_SERVICE);
+            if (users == null) {
+                System.err.println("[apk2win] no UserManager to unlock");
+                return;
+            }
+            org.robolectric.shadows.ShadowUserManager shadow =
+                    org.robolectric.shadow.api.Shadow.extract(users);
+            shadow.setUserUnlocked(true);
+            System.out.println("[apk2win] user unlocked: " + users.isUserUnlocked());
+        } catch (Throwable t) {
+            System.err.println("[apk2win] cannot unlock user: " + t);
+        }
     }
 
     /**

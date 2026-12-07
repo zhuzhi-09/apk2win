@@ -66,6 +66,43 @@ final class AppServices {
         }
     }
 
+    /**
+     * Robolectric's bindService only replays the intent and calls
+     * {@code onServiceConnected(name, null)}; Termux dereferences that binder in its first
+     * statement and dies. Bind to the real instance instead: create it like startService does,
+     * ask it for its binder, and hand that over on the main thread.
+     */
+    static boolean bind(Intent intent, android.content.ServiceConnection connection, int flags) {
+        ResolveInfo info = RuntimeEnvironment.getApplication()
+                .getPackageManager().resolveService(intent, 0);
+        if (info == null || info.serviceInfo == null || info.serviceInfo.name == null) {
+            System.err.println("[apk2win] no service to bind: " + intent);
+            return false;
+        }
+        String name = info.serviceInfo.name;
+        ComponentName component = new ComponentName(info.serviceInfo.packageName, name);
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                ServiceController<Service> controller = RUNNING.get(name);
+                if (controller == null) {
+                    Class<?> type = Class.forName(name, false,
+                            RuntimeEnvironment.getApplication().getClassLoader());
+                    Service service = (Service) type.getDeclaredConstructor().newInstance();
+                    controller = ServiceController.of(service, intent);
+                    controller.create();
+                    RUNNING.put(name, controller);
+                }
+                android.os.IBinder binder = controller.get().onBind(intent);
+                System.out.println("[apk2win] service bound " + name + " -> " + binder);
+                connection.onServiceConnected(component, binder);
+            } catch (Throwable t) {
+                System.err.println("[apk2win] service bind failed: " + name + ": " + t);
+                t.printStackTrace();
+            }
+        });
+        return true;
+    }
+
     static boolean stop(Intent intent) {
         ComponentName component = intent.getComponent();
         if (component == null) return false;

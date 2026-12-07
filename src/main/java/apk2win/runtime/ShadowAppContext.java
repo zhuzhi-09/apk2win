@@ -22,6 +22,41 @@ import org.robolectric.shadows.ShadowContextImpl;
  */
 @Implements(className = "android.app.ContextImpl", isInAndroidSdk = false)
 public class ShadowAppContext extends ShadowContextImpl {
+    private static final java.util.Map<File, android.content.SharedPreferences> PREFS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    @org.robolectric.annotation.RealObject
+    private android.content.Context realContext;
+
+    /**
+     * Termux asks for its preferences in the first statement of {@code onCreate}. AOSP guards that
+     * call with {@code UserManager.isUserUnlockingOrUnlocked(myUserId)}; Robolectric answers from a
+     * per-user state table that stays "locked" no matter what {@code setUserUnlocked} does, and the
+     * guard cannot be reached from outside. Build the SharedPreferences here instead — the guard
+     * protects a disk that nothing on this host encrypts.
+     */
+    @Implementation
+    @Override
+    protected android.content.SharedPreferences getSharedPreferences(String name, int mode) {
+        File dir = new File(realContext.getDataDir(), "shared_prefs");
+        dir.mkdirs();
+        File file = new File(dir, name + ".xml");
+        return PREFS.computeIfAbsent(file, f -> openPreferences(f, mode));
+    }
+
+    private static android.content.SharedPreferences openPreferences(File file, int mode) {
+        try {
+            Class<?> impl = Class.forName("android.app.SharedPreferencesImpl", true,
+                    ShadowAppContext.class.getClassLoader());
+            java.lang.reflect.Constructor<?> constructor =
+                    impl.getDeclaredConstructor(File.class, int.class);
+            constructor.setAccessible(true);
+            return (android.content.SharedPreferences) constructor.newInstance(file, mode);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("cannot open " + file, e);
+        }
+    }
+
     private static final java.util.Set<BroadcastReceiver> WATCHED =
             java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
     private static final java.util.Set<Integer> APPROVED = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -48,6 +83,12 @@ public class ShadowAppContext extends ShadowContextImpl {
     protected ComponentName startForegroundService(Intent service) {
         ComponentName component = AppServices.start(service);
         return component != null ? component : super.startForegroundService(service);
+    }
+
+    @Implementation
+    @Override
+    public boolean bindService(Intent service, android.content.ServiceConnection connection, int flags) {
+        return AppServices.bind(service, connection, flags) || super.bindService(service, connection, flags);
     }
 
     @Implementation
