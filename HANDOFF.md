@@ -138,3 +138,22 @@ M3.6 F-Droid 启动链继续打通（doubao-dsf4.1）：修完 ACRA/WorkManager 
 现状：F-Droid 2.0.3 首帧 6.8 s，Discover / Search / My apps 三个页面可正常切换（截图 `.cache/shots/nav-search.png`、`nav-myapps.png`）。仓库同步（真实联网拉 index-v1）尚未验证。
 
 回退（doubao-dsf4.1）：第 3 条宽参数改动在 14:25 之后的构建上让 F-Droid 启动直接退出（无输出，exit 10），已从源码撤下，等磁盘腾出来再重编确认。
+
+M3.7 F-Droid 真正跑通（doubao-dsf4.1）：上一轮"启动即静默 exit 10"的根因不是转换器，而是 Robolectric 的 Windows 分支，加上一处新的宽槽冲突。
+
+1. 退出码 10 的来源已定位：`System.exit(10)` ← `org.acra.util.ProcessFinisher.killProcessAndExit` ← `ACRA ReportExecutor.execute`。即某个后台线程抛了未处理异常，ACRA 接管后按配置结束进程。它同时尝试把报告写成 `2026-12-07T17:13:11.486+0900.stacktrace`（Windows 非法文件名，含冒号）→ 写盘失败 → 直接 kill；随后 F-Droid 拉起 `CrashActivity` 去读这份报告，又抛 `FileNotFoundException`。所以 exit 10 只是 ACRA 的收尾动作，异常本身被吞掉了。
+2. 拿到真凶的办法：`-Dapk2win.dumpUncaught` 从 `HostMain.main` 里、应用启动**之前**就装自己的 `UncaughtExceptionHandler`，并开一个 5 ms 轮询的看门狗线程不断抢占（应用启动时会用 ACRA 覆盖默认 handler）。原来的"每帧重设"太晚——崩溃发生在 `Application.onCreate` 里（约 4.6 s），首帧还没出来。
+3. 真凶一：`org.robolectric.shadows.ShadowContextImpl.getDatabasePath` 的 "Windows is an abomination" 分支只按 `\` 切分，遇到用 `/` 写的绝对路径（Robolectric 给 WorkManager 的 `G:/…/org.fdroid.fdroid-dataDir/no_backup/androidx.work.workdb`）就 `substring(0, -1)`，抛 `StringIndexOutOfBoundsException`。新增本地 shadow `ShadowWindowsDatabasePath` 先把分隔符归一化。注意 `android.app.ContextImpl` 是隐藏类、不在编译类路径上，`@Implements` 必须用 `className` 字符串形式。
+4. 真凶二：`okhttp3/internal/http2/Http2Writer.{pushPromise,headers}` 里 DEX 把 monitor 引用塞进一个寄存器，后面又用同一对寄存器放宽值（`astore 10` / `monitorenter` / `lstore 9` / … / `aload 10`），JVM 校验器报 `Type long_2nd is not assignable to reference type`。`repairWideLocalClobber` 新增"把宽值挪走"的反向规则，但**只对 monitor 槽生效，且只在该 monitor 的 store 早于宽值 store 时生效**——否则会误伤（试过通用 liveness 判定：F-Droid 上从 4 处暴涨到 10,065 处，还把 `SnapshotKt.overwritableRecord` 改坏、启动直接 VerifyError）。现在宽槽修复 6 处：4 处旧的 + Http2Writer 的 2 处。
+
+验证（G:\apk2win、`APK2WIN_HOME` 已迁回项目根）：
+- 首帧 7.0–9.7 s，`run` 正常 exit 0，无 ACRA 报告。
+- 点 "Fetch repositories" 真联网同步成功，`rootfs\data\user\0\org.fdroid.fdroid\databases\fdroid_db` 187.9 MB，下次运行直接读缓存。
+- Discover 显示完整目录：New apps / Recently updated / Most downloaded / Categories，图标与缩略图（网络图片）都能渲染。
+- Search 输入 "mail" 出结果（Slow Mail、K-9 Mail、Tuta Mail…），应用详情页正常（作者、更新时间、Install 按钮、截图占位、Links）。
+
+调试开关（默认全关）：`-Dapk2win.dumpUncaught`（启动前装 crash reporter + 看门狗）、`-Dapk2win.traceExit`（打印并阻断 exit，需配 `-Djava.security.manager=allow`）、`-Dapk2win.debugHost`（子进程退出码与完整命令行）、`-Dapk2win.debugWide`（宽槽搬移打印）、`-Dapk2win.seedOnly=<类名>`（宽参数修复 A/B）。
+
+环境教训：这台机器的 PowerShell 是 5.1，`Set-Content -Encoding utf8` 会写出 BOM，javac 直接报 `illegal character: '\ufeff'`，改文件要用 `[IO.File]::WriteAllText(..., UTF8Encoding($false))`。另外残留的 java 进程会占住 `rootfs\data\app\<pkg>\base.apk`，导致 `install` 报 "being used by another process"，重装前先 `Stop-Process` 掉旧进程。
+
+遗留：ACRA 报告文件名含冒号这条在 Windows 上必然失败（要不要把 `:` 改成 `-` 或在宿主侧转义，尚未决定）；应用详情页顶部有 "No internet" 横幅（Robolectric 的 ConnectivityManager 认为无网络）；真实"安装 APK"流程未验证；`no_backup/androidx.work.workdb` 仍落在 Robolectric 每次运行新建的临时目录，不持久。
