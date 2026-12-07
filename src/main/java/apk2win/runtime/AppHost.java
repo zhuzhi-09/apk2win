@@ -65,6 +65,19 @@ public class AppHost {
         }
 
         AppStorage.setUp();
+        // Debug: -Dapk2win.crashAfter=<ms> throws on a background thread, which is how the crash
+        // reporter path (ACRA writing its report, then showing the crash screen) gets exercised.
+        long crashAfter = Long.getLong("apk2win.crashAfter", 0);
+        if (crashAfter > 0) {
+            new Thread(() -> {
+                try {
+                    Thread.sleep(crashAfter);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                throw new RuntimeException("apk2win crash injection");
+            }, "apk2win-injected-crash").start();
+        }
         ActivityStack stack = new ActivityStack(getClass().getClassLoader());
         stack.launch(new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)

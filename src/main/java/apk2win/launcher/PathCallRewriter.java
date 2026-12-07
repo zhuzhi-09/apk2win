@@ -32,6 +32,17 @@ final class PathCallRewriter {
                 return new MethodVisitor(Opcodes.ASM9, mv) {
                     @Override
                     public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
+                        // File names the app builds itself must be legal on Windows: ACRA names its
+                        // crash report after a timestamp ("17:13:11"), which Windows refuses to
+                        // create, so the report is never written and the app just dies.
+                        if (opcode == Opcodes.INVOKESPECIAL && owner.equals(FILE) && mName.equals("<init>")
+                                && (mDesc.equals("(Ljava/lang/String;)V")
+                                        || mDesc.equals("(Ljava/lang/String;Ljava/lang/String;)V")
+                                        || mDesc.equals("(Ljava/io/File;Ljava/lang/String;)V"))) {
+                            changed[0] = true;
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, HELPER, "name",
+                                    "(Ljava/lang/String;)Ljava/lang/String;", false);
+                        }
                         if (opcode == Opcodes.INVOKEVIRTUAL && owner.equals(FILE)
                                 && GETTERS.contains(mName) && mDesc.equals("()Ljava/lang/String;")) {
                             changed[0] = true;

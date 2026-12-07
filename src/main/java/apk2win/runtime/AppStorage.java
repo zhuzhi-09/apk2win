@@ -3,14 +3,25 @@ package apk2win.runtime;
 import android.app.Application;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.os.Environment;
 import java.io.File;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.Map;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.Shadows;
+import org.robolectric.shadows.ShadowChoreographer;
+import org.robolectric.shadows.ShadowConnectivityManager;
 import org.robolectric.shadows.ShadowEnvironment;
+import org.robolectric.shadows.ShadowNetwork;
+import org.robolectric.shadows.ShadowNetworkCapabilities;
+import org.robolectric.shadows.ShadowNetworkInfo;
 import org.robolectric.util.ReflectionHelpers;
 
 /**
@@ -36,6 +47,53 @@ final class AppStorage {
         ShadowEnvironment.setIsExternalStorageEmulated(true);
 
         relocateDataDir(app, "/data/user/0/" + pkg, "/data/user_de/0/" + pkg);
+        setUpNetwork(app);
+        setUpFrameClock();
+    }
+
+    /**
+     * Robolectric runs vsync callbacks inline by default: the callback advances the clock and runs
+     * immediately, so any endlessly repeating animation (Compose's indeterminate progress spinner,
+     * for one) re-requests the next frame inside the same callback and the main thread never
+     * returns - tapping "Install" in F-Droid hung there for minutes. In paused mode a frame callback
+     * is scheduled one frame interval ahead and fires when the looper clock advances, which is what
+     * our frame pump does anyway.
+     */
+    private static void setUpFrameClock() {
+        if (Boolean.getBoolean("apk2win.inlineVsync")) return;
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16));
+        ShadowChoreographer.setPaused(true);
+    }
+
+
+    /**
+     * Robolectric starts with no network at all, so apps that ask ConnectivityManager what they
+     * are running on show "No internet" banners even though the host is online. Publish one connected,
+     * validated Wi-Fi network: `getActiveNetwork()` looks the network up by the active NetworkInfo's
+     * type, so the shadow Network has to be keyed by TYPE_WIFI.
+     */
+    private static void setUpNetwork(Application app) {
+        ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        ShadowConnectivityManager shadow = Shadows.shadowOf(cm);
+
+        NetworkInfo wifi = ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED,
+                ConnectivityManager.TYPE_WIFI, 0, true /* available */, true /* connected */);
+        shadow.setActiveNetworkInfo(wifi);
+        shadow.setNetworkInfo(ConnectivityManager.TYPE_WIFI, wifi);
+        shadow.setDefaultNetworkActive(true);
+
+        Network network = ShadowNetwork.newInstance(ConnectivityManager.TYPE_WIFI);
+        shadow.addNetwork(network, wifi);
+
+        NetworkCapabilities capabilities = ShadowNetworkCapabilities.newInstance();
+        ShadowNetworkCapabilities shadowCapabilities = Shadows.shadowOf(capabilities);
+        shadowCapabilities.addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
+        shadowCapabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        shadowCapabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED);
+        shadowCapabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED);
+        shadowCapabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        shadow.setNetworkCapabilities(network, capabilities);
     }
 
     /**

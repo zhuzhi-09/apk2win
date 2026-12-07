@@ -53,4 +53,34 @@ public final class AndroidPaths {
     public static String valueOf(Object o) {
         return o instanceof File f ? toAndroid(f.toString()) : String.valueOf(o);
     }
+
+    /**
+     * Makes a file name legal on Windows. Android apps happily build names with ':' (a timestamp
+     * formatted with `HH:mm:ss` is the usual case) and Windows rejects them, which shows up as
+     * "The filename, directory name, or volume label syntax is incorrect". Only the last path
+     * segment is touched, and only the characters Windows forbids, so directories, drive letters
+     * and everything the app later reads back from disk stay consistent.
+     */
+    public static String name(String s) {
+        if (s == null || s.isEmpty()) return s;
+        int lastSep = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        int start = lastSep + 1;
+        if (lastSep < 0 && s.length() >= 2 && s.charAt(1) == ':') start = 2; // keep the drive letter
+        if (start >= s.length()) return s;
+        StringBuilder out = null;
+        for (int i = start; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c != ':' && c != '*' && c != '?' && c != '"' && c != '<' && c != '>' && c != '|'
+                    && c >= 0x20) {
+                if (out != null) out.append(c);
+                continue;
+            }
+            if (out == null) {
+                out = new StringBuilder(s.length());
+                out.append(s, 0, i);
+            }
+            out.append('-');
+        }
+        return out == null ? s : out.toString();
+    }
 }
