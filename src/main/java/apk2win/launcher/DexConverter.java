@@ -16,7 +16,9 @@ import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -196,6 +198,7 @@ final class DexConverter {
                     }
                 }
                 boolean fixed = fixDirectSuperclassInstantiations(node, superClasses, dexAllocations, syntheticConstructors);
+                if (retargetSuperclassInits(node, superClasses, syntheticConstructors)) fixed = true;
                 collectMissingConstructors(node, superClasses, interfaces, syntheticConstructors);
                 guardInvokespecial(node, superClasses);
                 int itfFixes = fixInterfaceCallSites(node, interfaces, superClasses, members, interfaceSupers);
@@ -211,45 +214,66 @@ final class DexConverter {
                 Files.write(p, writeClass(node, hierarchy, frameFailures));
                 if (out != in) rewritten++;
             }
+            // d8 merges a whole chain of empty constructors into the first one it finds, so a
+            // forwarding constructor often needs the same constructor on its own superclass:
+            // androidx.work.i0 -> a.a -> Object, or ca.f -> ca.i -> kotlinx.coroutines.x. Walk the
+            // chain and fill every missing link, stopping at the framework.
+            Deque<String[]> pending = new ArrayDeque<>();
             for (Map.Entry<String, Set<String>> entry : syntheticConstructors.entrySet()) {
-                String target = entry.getKey();
+                for (String desc : entry.getValue()) pending.add(new String[] {entry.getKey(), desc});
+            }
+            Set<String> synthesised = new HashSet<>();
+            while (!pending.isEmpty()) {
+                String[] item = pending.poll();
+                String target = item[0];
+                String desc = item[1];
+                if (!synthesised.add(target + "->" + desc)) continue;
                 Path p = fs.getPath("/" + target + ".class");
                 if (!Files.isRegularFile(p)) continue;
                 ClassNode node = new ClassNode();
                 new ClassReader(Files.readAllBytes(p)).accept(node, 0);
-                if (node.superName == null || (node.access & (Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT)) != 0) continue;
-                for (String desc : entry.getValue()) {
-                    boolean hasConstructor = node.methods.stream().anyMatch(m -> m.name.equals("<init>") && m.desc.equals(desc));
-                    if (hasConstructor) continue;
-                    // The forwarding body can only call a supertype constructor that exists. App
-                    // supertypes are in members; framework ones are not, and Object in particular
-                    // always has the no-arg constructor a synthetic empty constructor needs.
-                    Set<String> superMembers = members.getOrDefault(node.superName, Set.of());
-                    boolean superKnown = superClasses.containsKey(node.superName);
-                    if (!superMembers.contains("<init>" + desc)
-                            && (superKnown || desc.contains("(") && !desc.startsWith("()"))) {
+                // Only an interface cannot carry a constructor; an abstract class can, and d8
+                // relies on that when it drops an empty one from the super of a merged chain
+                // (Breezy Weather's a.a is abstract with no <init> at all).
+                if (node.superName == null || (node.access & Opcodes.ACC_INTERFACE) != 0) continue;
+                boolean hasConstructor = node.methods.stream().anyMatch(m -> m.name.equals("<init>") && m.desc.equals(desc));
+                if (hasConstructor) continue;
+                // The forwarding body can only call a supertype constructor that exists. Framework
+                // supertypes are trusted (the DEX was produced against a real framework, and
+                // java/lang/Enum.<init>(String,I)V is what every kotlin enum needs); app supertypes
+                // are known through members and can be filled in transitively.
+                Set<String> superMembers = members.getOrDefault(node.superName, Set.of());
+                boolean frameworkSuper = node.superName.startsWith("java/")
+                        || node.superName.startsWith("javax/")
+                        || node.superName.startsWith("android/");
+                boolean superReady = frameworkSuper || superMembers.contains("<init>" + desc)
+                        || jdkConstructorExists(node.superName, desc);
+                if (!superReady) {
+                    if (superClasses.containsKey(node.superName)) {
+                        pending.add(new String[] {node.superName, desc});
+                    } else {
                         System.err.println("[apk2win] no " + node.superName + ".<init>" + desc
                                 + " to forward to, skipping constructor for " + target);
                         continue;
                     }
-                    Type[] args = Type.getArgumentTypes(desc);
-                    MethodNode ctor = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", desc, null, null);
-                    InsnList code = ctor.instructions;
-                    code.add(new VarInsnNode(Opcodes.ALOAD, 0));
-                    int local = 1;
-                    int stack = 1;
-                    for (Type arg : args) {
-                        code.add(new VarInsnNode(arg.getOpcode(Opcodes.ILOAD), local));
-                        local += arg.getSize();
-                        stack += arg.getSize();
-                    }
-                    code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, node.superName, "<init>", desc, false));
-                    code.add(new InsnNode(Opcodes.RETURN));
-                    ctor.maxStack = stack;
-                    ctor.maxLocals = local;
-                    node.methods.add(ctor);
-                    constructorFixes++;
                 }
+                Type[] args = Type.getArgumentTypes(desc);
+                MethodNode ctor = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", desc, null, null);
+                InsnList code = ctor.instructions;
+                code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                int local = 1;
+                int stack = 1;
+                for (Type arg : args) {
+                    code.add(new VarInsnNode(arg.getOpcode(Opcodes.ILOAD), local));
+                    local += arg.getSize();
+                    stack += arg.getSize();
+                }
+                code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, node.superName, "<init>", desc, false));
+                code.add(new InsnNode(Opcodes.RETURN));
+                ctor.maxStack = stack;
+                ctor.maxLocals = local;
+                node.methods.add(ctor);
+                constructorFixes++;
                 Files.write(p, writeClass(node, hierarchy, frameFailures));
             }
         }
@@ -633,6 +657,134 @@ final class DexConverter {
     }
 
     /**
+     * d8/R8 sometimes emits {@code new-instance X} followed by {@code invoke-direct {v},
+     * LSuper;-><init>()V} where Super is X's direct superclass (Breezy Weather's
+     * {@code androidx.work.d0.a()} does it with {@code java/lang/Object}). DEX accepts that: its
+     * verifier only wants the receiver assignable to the declaring class. The JVM wants the
+     * constructor to be declared in the class being instantiated, and answers with
+     * {@code VerifyError: Call to wrong <init> method} while verifying the class.
+     *
+     * <p>dex2jar keeps DEX order, so the nearest {@code new} before the constructor call is the
+     * object being initialised. Retarget the call to the allocated type and let the post-pass
+     * materialise the forwarding constructor (which runs exactly the superclass body the DEX
+     * asked for).
+     */
+    private static boolean retargetSuperclassInits(ClassNode owner, Map<String, String> superClasses,
+            Map<String, Set<String>> targets) {
+        boolean changed = false;
+        for (MethodNode method : owner.methods) {
+            TypeInsnNode allocation = null;
+            boolean superCallSeen = false;
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+                if (breaksFlow(insn)) {
+                    // A pending allocation only counts inside one straight-line block; otherwise a
+                    // switch arm would inherit the previous arm's `new` (nc.b did exactly that and
+                    // got its super() call retargeted to the wrong class).
+                    allocation = null;
+                    continue;
+                }
+                if (insn instanceof TypeInsnNode fresh && fresh.getOpcode() == Opcodes.NEW) {
+                    allocation = fresh;
+                    continue;
+                }
+                if (!(insn instanceof MethodInsnNode call)) continue;
+                if (call.getOpcode() != Opcodes.INVOKESPECIAL || !call.name.equals("<init>")) continue;
+                if (method.name.equals("<init>") && !superCallSeen && isThisReceiver(call)) {
+                    // The other half of the same d8 trick, now inside the initializer itself: it
+                    // merges a constructor chain whose intermediate bodies are empty and calls a
+                    // grandparent (androidx.work.i0 extends a.a but its <init> calls
+                    // java/lang/Object.<init>). The JVM insists the first call from an initializer
+                    // goes to the direct superclass, so retarget it there and let the post-pass
+                    // fill in the forwarding constructor if that superclass lacks one.
+                    superCallSeen = true;
+                    if (!call.owner.equals(owner.name) && !call.owner.equals(owner.superName)
+                            && owner.superName != null && superClasses.containsKey(owner.superName)
+                            && isAncestor(call.owner, owner.name, superClasses)) {
+                        call.owner = owner.superName;
+                        targets.computeIfAbsent(owner.superName, ignored -> new HashSet<>()).add(call.desc);
+                        changed = true;
+                    }
+                    continue;
+                }
+                if (allocation == null) continue;
+                if (call.owner.equals(allocation.desc)) {
+                    // The pending `new` is initialised right here; a later <init> call in the same
+                    // block belongs to something else (yh.b builds a ja.i, then calls its super()).
+                    allocation = null;
+                    continue;
+                }
+                if (!superClasses.containsKey(allocation.desc)) continue;
+                String directSuper = superClasses.get(allocation.desc);
+                if (call.owner.equals(directSuper)) {
+                    // Normal case: the call already names the direct superclass.
+                } else if (isAncestor(call.owner, allocation.desc, superClasses)) {
+                    // d8 merged an empty chain again; the JVM wants the direct superclass here.
+                } else {
+                    continue;
+                }
+                call.owner = allocation.desc;
+                targets.computeIfAbsent(allocation.desc, ignored -> new HashSet<>()).add(call.desc);
+                allocation = null;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    /** True when {@code ancestor} sits in {@code cls}'s superclass chain. */
+    private static boolean isAncestor(String ancestor, String cls, Map<String, String> superClasses) {
+        String parent = superClasses.get(cls);
+        for (int guard = 0; parent != null && guard < 64; guard++) {
+            if (parent.equals(ancestor)) return true;
+            parent = superClasses.get(parent);
+        }
+        return false;
+    }
+
+    /** True when the host JVM's own {@code owner} declares {@code <init>desc}. */
+    private static boolean jdkConstructorExists(String owner, String desc) {
+        if (!owner.startsWith("java/")) return false;
+        try {
+            Class<?> ownerClass = Class.forName(owner.replace('/', '.'), false, ClassLoader.getPlatformClassLoader());
+            Type[] args = Type.getArgumentTypes(desc);
+            Class<?>[] params = new Class<?>[args.length];
+            for (int i = 0; i < args.length; i++) params[i] = hostType(args[i]);
+            ownerClass.getDeclaredConstructor(params);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Class<?> hostType(Type t) throws ClassNotFoundException {
+        return switch (t.getSort()) {
+            case Type.BOOLEAN -> boolean.class;
+            case Type.CHAR -> char.class;
+            case Type.BYTE -> byte.class;
+            case Type.SHORT -> short.class;
+            case Type.INT -> int.class;
+            case Type.FLOAT -> float.class;
+            case Type.LONG -> long.class;
+            case Type.DOUBLE -> double.class;
+            case Type.ARRAY -> Class.forName(t.getDescriptor().replace('/', '.'), false, ClassLoader.getPlatformClassLoader());
+            default -> Class.forName(t.getClassName(), false, ClassLoader.getPlatformClassLoader());
+        };
+    }
+
+    /** True when {@code call} initialises {@code this} (an {@code aload 0} right before it). */
+    private static boolean isThisReceiver(MethodInsnNode call) {
+        AbstractInsnNode prev = call.getPrevious();
+        return prev instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD && load.var == 0;
+    }
+
+    private static boolean breaksFlow(AbstractInsnNode insn) {
+        int op = insn.getOpcode();
+        return insn instanceof LabelNode || insn instanceof JumpInsnNode
+                || insn instanceof TableSwitchInsnNode || insn instanceof LookupSwitchInsnNode
+                || (op >= Opcodes.IRETURN && op <= Opcodes.RETURN) || op == Opcodes.ATHROW;
+    }
+
+    /**
      * R8 sometimes drops a constructor that its own code still calls, e.g. a singleton whose
      * {@code <clinit>} does {@code new X()} while the class carries no {@code <init>} at all
      * (LibChecker's {@code g3.a}). DEX tolerates that shape; the JVM answers with
@@ -663,16 +815,22 @@ final class DexConverter {
                 if (allocationIndex >= types.size()) break;
                 String allocatedType = types.get(allocationIndex++);
                 String translatedType = allocation.desc;
-                if (allocatedType.equals(translatedType)
-                        || !translatedType.equals(superClasses.get(allocatedType))) continue;
+                if (allocatedType.equals(translatedType)) continue;
+                if (!translatedType.equals(superClasses.get(allocatedType))
+                        && !isAncestor(translatedType, allocatedType, superClasses)) continue;
+                // dex2jar also rewrites the allocation itself to the class whose constructor the
+                // DEX actually names, which is the same d8 merge seen from the other side: retarget
+                // the `new` back to the allocated class even when no DUP follows (a static field
+                // assignment, ca/f.<clinit>). The constructor call is then fixed up (and its
+                // forwarding constructor materialised) by retargetSuperclassInits / the post-pass.
+                allocation.desc = allocatedType;
+                changed = true;
                 AbstractInsnNode dup = nextOpcode(insn);
                 if (dup == null || dup.getOpcode() != Opcodes.DUP) continue;
                 MethodInsnNode call = findConstructorCall(dup.getNext(), translatedType);
                 if (call == null || call.getOpcode() != Opcodes.INVOKESPECIAL) continue;
-                allocation.desc = allocatedType;
                 call.owner = allocatedType;
                 targets.computeIfAbsent(allocatedType, ignored -> new HashSet<>()).add(call.desc);
-                changed = true;
             }
         }
         return changed;

@@ -42,6 +42,11 @@ final class PathCallRewriter {
                             changed[0] = true;
                             super.visitMethodInsn(Opcodes.INVOKESTATIC, HELPER, "name",
                                     "(Ljava/lang/String;)Ljava/lang/String;", false);
+                            if (mDesc.equals("(Ljava/lang/String;)V")) {
+                                // "/proc/<pid>/cmdline" only exists on Android; map it to the rootfs.
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, HELPER, "virtual",
+                                        "(Ljava/lang/String;)Ljava/lang/String;", false);
+                            }
                         }
                         if (opcode == Opcodes.INVOKEVIRTUAL && owner.equals(FILE)
                                 && GETTERS.contains(mName) && mDesc.equals("()Ljava/lang/String;")) {

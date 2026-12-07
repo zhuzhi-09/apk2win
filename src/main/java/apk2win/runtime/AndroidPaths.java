@@ -61,6 +61,33 @@ public final class AndroidPaths {
      * segment is touched, and only the characters Windows forbids, so directories, drive letters
      * and everything the app later reads back from disk stay consistent.
      */
+    /**
+     * Serves the few procfs files apps actually read (the process name comes from
+     * {@code /proc/<pid>/cmdline}, e.g. Breezy Weather's "am I the main process" check) out of a
+     * {@code proc} directory on the rootfs. The file is materialised on first use, because the
+     * pid the app asks for is whatever {@code Process.myPid()} returned this run.
+     */
+    public static String virtual(String s) {
+        if (s == null || ROOT_DRIVE.isEmpty()) return s;
+        String p = s.replace('\\', '/');
+        if (!p.startsWith("/proc/") || !p.endsWith("/cmdline")) return s;
+        String mapped = (ROOT_DRIVE.endsWith(":") ? ROOT_DRIVE : ROOT_DRIVE + ":")
+                + "\\proc\\" + p.substring("/proc/".length()).replace('/', '\\');
+        java.io.File file = new java.io.File(mapped);
+        if (!file.isFile()) {
+            java.io.File parent = file.getParentFile();
+            if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
+                String process = System.getProperty("apk2win.package", "");
+                try {
+                    java.nio.file.Files.writeString(file.toPath(), process + "\n");
+                } catch (IOException ignored) {
+                    // The app's own read will report the real error if this did not work.
+                }
+            }
+        }
+        return mapped;
+    }
+
     public static String name(String s) {
         if (s == null || s.isEmpty()) return s;
         int lastSep = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
