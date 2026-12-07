@@ -65,6 +65,8 @@ pub struct Runtime {
     syscall_mmap_next: u64,
     fs_root: PathBuf,
     files: HashMap<i32, File>,
+    /// Guest mappings that share their pages with a host file (`mmap(MAP_SHARED, fd)`).
+    shared_maps: Vec<SharedMapping>,
     next_fd: i32,
     signal_actions: HashMap<u64, [u8; 32]>,
     signal_mask: u64,
@@ -74,6 +76,19 @@ pub struct Runtime {
 
 // Only used under the global runtime lock.
 unsafe impl Send for Runtime {}
+
+/// One `mmap(MAP_SHARED, fd)` window. The guest edits the pages in place; the runtime copies
+/// them back when the guest asks (`msync`) or when it unmaps. A real kernel would never need the
+/// copy, but here the guest memory is a host buffer that the file knows nothing about, and
+/// readers that go through the descriptor instead of the mapping have to see the same bytes.
+#[derive(Clone)]
+struct SharedMapping {
+    addr: u64,
+    size: u64,
+    fd: i32,
+    offset: u64,
+    writable: bool,
+}
 
 fn stub_code() -> [u8; 8] {
     let mut b = [0u8; 8];
@@ -113,6 +128,7 @@ impl Runtime {
             syscall_mmap_next: SYSCALL_MMAP_BASE,
             fs_root: fs_root.into().canonicalize().unwrap_or_default(),
             files: HashMap::new(),
+            shared_maps: Vec::new(),
             next_fd: 3,
             signal_actions: HashMap::new(),
             signal_mask: 0,
@@ -489,9 +505,20 @@ impl Runtime {
                     fail(22)
                 } else {
                     let size = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1));
-                    match size.filter(|&n| n != 0).map(|n| cpu.unmap(a[0], n)) {
-                        Some(Ok(())) => 0,
-                        _ => fail(22),
+                    match size.filter(|&n| n != 0) {
+                        None => fail(22),
+                        Some(size) => {
+                            // Shared pages go back to the file before the memory disappears.
+                            let end = a[0] + size;
+                            if let Err(e) = self.flush_shared(cpu, a[0], end) {
+                                return Ok(fail(io_errno(&e)));
+                            }
+                            self.shared_maps.retain(|m| !(m.addr >= a[0] && m.addr + m.size <= end));
+                            match cpu.unmap(a[0], size) {
+                                Ok(()) => 0,
+                                Err(_) => fail(22),
+                            }
+                        }
                     }
                 }
             }
@@ -503,8 +530,6 @@ impl Runtime {
                 let prot = a[2] as u32;
                 if len == 0 || !matches!(map_type, 1 | 2) || flags & 0x10 != 0 || a[5] & (GUEST_PAGE - 1) != 0 || a[2] & !7 != 0 {
                     fail(22)
-                } else if !anonymous && map_type != 2 {
-                    fail(38) // Shared file mappings are not backed through to the host file yet.
                 } else {
                     let size = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1));
                     if let Some(size) = size.filter(|&n| n <= (256 << 20)) {
@@ -528,6 +553,15 @@ impl Runtime {
                                         let write_result = if contents.is_empty() { Ok(()) } else { cpu.write(candidate, &contents) };
                                         let protect_result = if write_result.is_ok() { cpu.protect(candidate, size, prot) } else { write_result };
                                         if protect_result.is_ok() {
+                                            if !anonymous && map_type == 1 {
+                                                self.shared_maps.push(SharedMapping {
+                                                    addr: candidate,
+                                                    size,
+                                                    fd: a[4] as i32,
+                                                    offset: a[5],
+                                                    writable: prot & 2 != 0,
+                                                });
+                                            }
                                             self.syscall_mmap_next = end;
                                             candidate
                                         } else {
@@ -556,6 +590,21 @@ impl Runtime {
                     match size.filter(|&n| n != 0).map(|n| cpu.protect(a[0], n, prot)) {
                         Some(Ok(())) => 0,
                         _ => fail(22),
+                    }
+                }
+            }
+            227 => { // msync(addr, length, flags)
+                // Only the shared file windows have anything to write back; the flags are
+                // MS_ASYNC / MS_INVALIDATE / MS_SYNC and all of them end up in the same copy.
+                if a[1] == 0 || a[0] & (GUEST_PAGE - 1) != 0 || a[2] & !7 != 0 {
+                    fail(22)
+                } else {
+                    match a[0].checked_add(a[1]) {
+                        Some(end) => match self.flush_shared(cpu, a[0], end) {
+                            Ok(()) => 0,
+                            Err(e) => fail(io_errno(&e)),
+                        },
+                        None => fail(22),
                     }
                 }
             }
@@ -935,7 +984,7 @@ impl Runtime {
         }
         if flags & O_TRUNC != 0 { opts.truncate(true); }
         if flags & O_APPEND != 0 { opts.append(true); }
-        let file = opts.open(path)?;
+        let file = if path.is_dir() { open_directory(&path)? } else { opts.open(path)? };
         let fd = self.next_fd.max(3);
         self.next_fd = fd.checked_add(1).unwrap_or(3);
         self.files.insert(fd, file);
@@ -953,6 +1002,35 @@ impl Runtime {
         restore_result?;
         bytes.resize(size, 0);
         Ok(bytes)
+    }
+
+    /// Copies the guest pages in `[from, to)` back into every writable file window they overlap.
+    /// Skipping this leaves the guest and the host file disagreeing, which SQLite notices the
+    /// moment a reader looks at `-shm` through the descriptor instead of the mapping.
+    fn flush_shared(&mut self, cpu: &mut dyn Cpu, from: u64, to: u64) -> std::io::Result<()> {
+        let targets: Vec<SharedMapping> = self
+            .shared_maps
+            .iter()
+            .filter(|m| m.writable && m.addr < to && m.addr + m.size > from)
+            .cloned()
+            .collect();
+        for m in targets {
+            let lo = from.max(m.addr);
+            let hi = to.min(m.addr + m.size);
+            if hi <= lo {
+                continue;
+            }
+            let bytes = cpu
+                .read_vec(lo, (hi - lo) as usize)
+                .map_err(|_| std::io::Error::other("guest page unreadable"))?;
+            let file = self.files.get_mut(&m.fd).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+            let original = file.stream_position()?;
+            let position = m.offset + (lo - m.addr);
+            file.seek(SeekFrom::Start(position))?;
+            file.write_all(&bytes)?;
+            file.seek(SeekFrom::Start(original))?;
+        }
+        Ok(())
     }
 
     fn guest_path(&self, guest: &str) -> std::io::Result<PathBuf> {
@@ -1040,6 +1118,21 @@ fn write_guest_stat(cpu: &mut dyn Cpu, addr: u64, meta: &Metadata) -> Result<()>
         put64(&mut out, at + 8, ns as u64);
     }
     cpu.write(addr, &out)
+}
+
+/// Opens a directory, so that `fstat` can describe it. Windows' `CreateFile` refuses directories
+/// unless backup semantics are requested, and SQLite's `openDirectory` — the handle it holds to
+/// detect unlink races — treats that refusal as a fatal `SQLITE_CANTOPEN`.
+fn open_directory(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    opts.open(path)
 }
 
 fn io_errno(e: &std::io::Error) -> u64 {
