@@ -10,7 +10,6 @@ import java.time.Duration;
 import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
@@ -20,7 +19,7 @@ import org.robolectric.annotation.LooperMode;
  * Runs the APK inside Robolectric's sandbox (real AOSP framework code, native Skia graphics)
  * and pumps a render/input loop into a Swing window.
  */
-@RunWith(RobolectricTestRunner.class)
+@RunWith(Apk2winRunner.class)
 @Config(sdk = 35, shadows = {ShadowFileUri.class, ShadowAppContext.class, ShadowAppInstaller.class})
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)

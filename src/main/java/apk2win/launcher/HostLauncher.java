@@ -51,6 +51,8 @@ final class HostLauncher {
                 "-Drobolectric.dependency.dir=" + home.deps(),
                 "-Dapk2win.activity=" + app.activity(),
                 "-Dapk2win.package=" + app.pkg(),
+                // The runner reads this to instrument every package inside the converted jar.
+                "-Dapk2win.appJar=" + app.appJar(),
                 "-Dapk2win.nativeDll=" + home.nativeDll(),
                 // Android path, resolved inside the rootfs drive the host runs on.
                 "-Dapk2win.nativeLibDir=/data/app/" + app.pkg() + "/lib/arm64",
