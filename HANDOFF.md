@@ -370,3 +370,41 @@ ClassCastException: FlowKt__CollectKt$launchIn$1 cannot be cast to ChannelFlowOp
 2. 环境实现只需要这些能力：注册 shadow、建 `ActivityThread`/`LoadedApk`/`ContextImpl`、`setUpApplicationState`、`setUpPackageStorage`、`RuntimeEnvironment` 的静态装配。可以从 `AndroidTestEnvironment` 逐段抄，但**必须自己持有 `LoadedApk` 的 classloader**，保证它等于沙箱加载器。
 3. 宿主 `-cp` 去掉 `android-35-stubs.jar` 与 app.jar，app.jar 只进沙箱（`addURL` 或自己拼 URL 列表），这样宿主压根看不到 app 与 android 类，两个世界塌成一个。
 4. 完成上述三点后，Robolectric 只剩 shadow 库和 android-all 的代码量，JUnit runner、沙箱 Instrumentation、stub jar 全部可以删掉。
+
+## M3.12 单加载器落地：app 与 android 只剩一份
+
+### 1. 做法
+
+`app.jar` 不再进宿主 classpath，改由 `Apk2winRunner.configureSandbox` 反射调 `SandboxClassLoader.addURL` 挂到沙箱（`SandboxTestRunner.classBlock` 里调用，早于 `beforeTest`，所以早于 `Application` 创建——这正是 M3.11 第 3 节"我方代码来不及介入"的解法）。`config/` 目录仍留在宿主 `-cp`：它只有 `test_config.properties`，没有 class，宿主看不到就跑不成测试环境（撤掉会退化成 `org.robolectric.default` + `no handler for intent .../.MainActivity`）。
+
+第二个必须处理的点：`AndroidConfigurer` 无条件 `doNotAcquirePackage("kotlin.")`，app 自带的 67 个 `kotlin.*` 类于是又只从宿主加载，`NoClassDefFoundError: kotlin/jvm/internal/l`。新增 `AppAwareConfig extends InstrumentationConfiguration`，反射复制基类 9 个字段，只对 app.jar 里**确实存在**的 `kotlin.` 类返回 `shouldAcquire=true`。第一版放行整个 app.jar，F-Droid 立刻 `IllegalAccessError: org.bouncycastle.jcajce.provider.digest.KMacSpi`（app 在 `app` loader、`SHA3$Mappings` 在沙箱），收窄到 `kotlin.` 后恢复。
+
+宿主的 `android-35-stubs.jar` **不能撤**：把它挪到 `-Xbootclasspath/a:` 会让 hello 命中 `Stub!`（`android.os.BaseBundle.<init>` 抛 `RuntimeException: Stub!`），自建最小 stubs 又会在 `@Config` 成员默认值解析 `android.app.Application` 的继承链时 `TypeNotPresentException`。它只负责"让宿主的注解/反射看得见这些类型名"，沙箱对 android 类仍然优先取 android-all（否则一切都是 `Stub!`）。
+
+### 2. 结果
+
+回归五连 `PASS diff 0%`：hello / hellojni / activitymanager / installerx / fdroid / editor。特别是 **fdroid 的 bouncycastle 退化被这一改修好**（此前 `regress-sixth` 里还是 FAIL）。breezy 从 `ClassCastException` 一路推进到 `Application.onCreate`，说明双副本问题确实消失。
+
+`installerx` 有一次 `FAIL diff 12.99%`，截图停在"配置"页——是上一轮崩溃留下的 SharedPreferences 记住了 tab，重新 install（清 data）后 `PASS diff 0%`。教训：改运行时后要重装，不能 `-NoInstall` 复用数据目录。
+
+### 3. breezy 的新卡点：转换器把 `new` 的类型配错
+
+双加载器消失后，暴露的是一串 `VerifyError`，全部落在 `DexConverter.fixDirectSuperclassInstantiations`：DEX 允许 `new-instance X` + `invoke-direct Y.<init>`（Y 是祖先），dex2jar 把 `new` 改写成 Y，而且**会重排相邻两个 `new`**，于是"第 k 个 `new` 对应第 k 个 DEX 分配"这条规则在大 Compose 方法里就错了。
+
+逐个对上的三个站点（`tools\DexCode.java` vs `javap -c`）：
+
+| 站点 | 现象 | DEX | 字节码 |
+|---|---|---|---|
+| `androidx/work/impl/v.a` @1094 | `putfield o7/e.a` 收到 `nc/b` | `new-instance o7/e` + `Object.<init>` | `new java/lang/Object` |
+| `androidx/compose/animation/core/u.<init>(View)` @31 | `putfield a0.t` 收到 `yh/b` | `new-instance a0` + `yh/b.<init>` | `new yh/b`（`a0 extends yh/b`） |
+| `k2/a.apply` @2551 | 实参 `ArrayList` 不是 `pi/a` | `new-instance pi/a` + `pi/a.<init>(J)V` | `new java/util/ArrayList` + `ArrayList.<init>(J)V` |
+
+试过的修法：类型配对 + 用途配对（`requiredType` 从字段/溢出到局部变量再 `putfield` 的 owner 反推真正的类型），能把 `u(View)` 修对，但 `activitymanager`/`installerx`/`fdroid`/`libchecker` 四个样本立刻 `VerifyError` 退化（`j4.d.a` 里 `new IllegalStateException` 与 `new StringBuilder` 被对调）。**结论：靠 `new` 的类型和用途猜不可靠，必须回到 DEX 的寄存器流**（`new-instance vR,T` 后面跟的 `invoke-direct {vR,...}` 才是权威配对）。改动已存到分支 `wip/dex-new-typing`，`main` 回退到 c6 逻辑，回归恢复全绿。
+
+### 4. 拆外壳的下一步（规格已细化）
+
+M3.11 第 5 节那三条里，第 3 条（app.jar 只进沙箱）本段已完成。还剩：
+
+1. `HostMain` 不走 `JUnitCore`：`AppHost` 的 `@RunWith`/`@Config`/`@GraphicsMode`/`@LooperMode` 全部去掉。
+2. 自己装配环境。已确认可用的公开入口：`AndroidTestEnvironment(Sdk compileSdk, Sdk runtimeSdk, ShadowProvider[], TestEnvironmentLifecyclePlugin[])` 是 public 构造器，`setUpApplicationState(String, ConfigurationStrategy.Configuration, AndroidManifest)` 是 public 方法；`SandboxManager.SandboxBuilder.build(InstrumentationConfiguration, Sdk, Sdk, ResourcesMode.Mode, SQLiteMode.Mode)` 也能直接调。所以外壳不必重写环境，只要**自己持有 `Configuration` + `AndroidManifest` + `ShadowProvider[]` 并把 `LoadedApk` 的 classloader 钉成沙箱加载器**，剩下交给 `AndroidTestEnvironment`。
+3. 之后 `junit-4.13.2.jar`、`junit-4.18.1.jar`（Robolectric 的 JUnit 适配层）、`android-35-stubs.jar` 才可能真正删掉。

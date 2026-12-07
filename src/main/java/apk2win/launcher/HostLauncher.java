@@ -30,9 +30,29 @@ final class HostLauncher {
     static int run(Home home, AppRegistry.App app) throws IOException, InterruptedException {
         TempCleaner.clean(home.tmp());
         String javaExe = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
-        String classpath = String.join(File.pathSeparator,
-                System.getProperty("java.class.path"), app.appJar().toString(), app.config().toString(),
-                home.androidStubs().toString());
+        // The converted app must NOT be on the host class path. Everything on java.class.path is
+        // also visible to the parent of Robolectric's sandbox, and a class the parent can load is
+        // a second copy of the very class the sandbox defines — which turns every cast between the
+        // two into a ClassCastException. Apk2winRunner puts the app jar on the sandbox instead.
+        // -Dapk2win.splitLoader=true restores the old, duplicated layout for comparison.
+        boolean split = Boolean.getBoolean("apk2win.splitLoader");
+        List<String> classpathParts = new ArrayList<>();
+        classpathParts.add(System.getProperty("java.class.path"));
+        if (split) {
+            classpathParts.add(app.appJar().toString());
+        }
+        // The config dir holds only com/android/tools/test_config.properties, which Robolectric
+        // reads before the sandbox exists, so it has to stay with the host. It contains no classes.
+        classpathParts.add(app.config().toString());
+        // The config dir holds only com/android/tools/test_config.properties, which Robolectric
+        // reads before the sandbox exists, so it has to stay with the host. It contains no classes.
+        classpathParts.add(app.config().toString());
+        // The SDK stub jar gives the host the android type names it resolves outside the sandbox
+        // (@Config mentions android.app.Application). The sandbox still runs the real android-all:
+        // it searches that jar first for anything it acquires, and only delegates to this one for
+        // the packages Robolectric refuses to acquire.
+        classpathParts.add(home.androidStubs().toString());
+        String classpath = String.join(File.pathSeparator, classpathParts);
         List<String> cmd = new ArrayList<>(List.of(
                 javaExe,
                 // Keep the footprint small: this VM has little commit headroom.
@@ -51,8 +71,10 @@ final class HostLauncher {
                 "-Drobolectric.dependency.dir=" + home.deps(),
                 "-Dapk2win.activity=" + app.activity(),
                 "-Dapk2win.package=" + app.pkg(),
-                // The runner reads this to instrument every package inside the converted jar.
+                // The runner reads this to instrument every package inside the converted jar, and
+                // to put the jar on the sandbox (it is deliberately not on the host class path).
                 "-Dapk2win.appJar=" + app.appJar(),
+                "-Dapk2win.configDir=" + app.config(),
                 "-Dapk2win.nativeDll=" + home.nativeDll(),
                 // Android path, resolved inside the rootfs drive the host runs on.
                 "-Dapk2win.nativeLibDir=/data/app/" + app.pkg() + "/lib/arm64",
