@@ -305,4 +305,68 @@ ClassCastException: FlowKt__CollectKt$launchIn$1 cannot be cast to ChannelFlowOp
 
 ### 6. 样本状态
 
-`editor`（org.billthefarmer.editor）首帧 9.5 s、`apotris` 首帧 5.3 s，都是这轮才确认的，editor 已提升为 `ok`。apotris 暂留 probe：它是 native 应用，DLL 修好后画面会变，现在落基线没意义。termux 仍卡 credential-encrypted SharedPreferences，mesh 无帧无异常。
+`editor`（org.billthefarmer.editor）首帧 9.5 s、`apotris` 首帧 5.3 s，都是这轮才确认的，editor 已提升为 `ok`。apotris 暂留 probe：它是 native 应用，DLL 修好后画面会变，现在落基线没意义。termux 仍卡 credential-encrypted SharedPreferences，mesh 无帧无异常。## M3.11 磁盘修好、native 复活，以及双加载器的真正形状
+
+### 1. 环境恢复
+用户清出空间后（G: 从 0.96 GB 到 7.45 GB），native 编译仍然 `LNK1201`。排查顺序：
+
+- 最小复现：在 `native\target\linkprobe` 里用 cl.exe + link.exe /DEBUG 编译一个 `int main`，**成功写出 6.8 MB 的 pdb**。说明链接器和文件系统都没问题。
+- 真正的病根是那次"全部产物同一时刻变成 0 字节"留下的烂场：cargo 认为各 crate 已经构建好，linker 却无法覆盖那些 0 字节的 .pdb。
+- `Remove-Item native\target -Recurse -Force` 之后重建，`LNK1201` 消失。
+
+新出现的失败是另一回事：`unicorn-engine-sys` 的 bindgen 打不开 NDK 的 `libclang.dll`（`LoadLibraryExW failed`）。文件本身完好（75 MB），所以先绕开它：**只编 dynarmic 后端**。
+
+```
+.\native\build.ps1 --no-default-features --features dynarmic     # 3 分 10 秒
+```
+
+产出 `a2w_native.dll` = 4 411 392 字节。hellojni 立刻恢复：`Hello from arm64 native code! (aarch64, 64-bit)`、`add(40,2)=42`、`reverse("apk2win")=niw2kpa`。
+
+注意：`build.ps1` 里的 `$ErrorActionPreference='Continue'` 挡不住 PowerShell 把 cargo 的 stderr 包成 `NativeCommandError`，日志尾部会有一段吓人的红字，但 `Finished \`release\` profile` 才是结论。要干净的错误输出得用 `Start-Process -RedirectStandardError`。
+
+### 2. 双加载器的真正形状（此前判断错了两处）
+
+先用 `-Xlog:class+load=info:file=...` 全量记录一次 Breezy 启动（`.cache\logs\breezy-cls.txt`，10 551 条），再统计：
+
+| | 数量 |
+|---|---|
+| 由沙箱定义（`__JVM_DefineClass__`） | 3 450 |
+| 由宿主从 app.jar 加载 | 163 |
+| **两边都有（重复定义）** | **119** |
+
+关键在于 android 框架类也是两份：
+
+```
+[0.251s] android.app.Application source: file:/G:/apk2win/.deps/android-35-stubs.jar   ← 宿主
+[1.001s] android.app.Application source: __JVM_DefineClass__                          ← 沙箱
+[3.537s] android.view.View       source: __JVM_DefineClass__                          ← 沙箱
+[5.409s] android.view.View       source: file:/.../android-35-stubs.jar                ← 宿主
+```
+
+即：**宿主加载器手里是 SDK 的 stub jar（方法体为空），沙箱手里是真正的 android-all**。两份都能"加载成功"，于是出现了一个完整但不干活的第二世界。
+
+第二处误判：`InstrumentationConfiguration.shouldAcquire` 的默认返回值是 **true**（只有 `java.*`、`org.junit.*` 等被 `PACKAGES_TO_NEVER_ACQUIRE` 排除），并不是"只 acquire 少数包"。所以"把 app 的所有包加进 instrumentedPackages 才能消除双副本"这个结论是错的——`shouldAcquire` 根本不看 `instrumentedPackages`，它只看排除表。之前 `-Dapk2win.instrumentAll` 看起来有效，纯属它顺带改变了别的行为。
+
+第三处：`org.robolectric.shadows.ClassNameResolver` 本身是**沙箱加载**的（4.653s），它为 `getApplicationClass` 解析 `org.breezyweather.BreezyWeather` 时也确实走沙箱（4.655s 定义成功）。第二份（5.411s，来自 app.jar）是**之后**才出现的——由 `AppComponentFactory.instantiateApplication(LoadedApk.getClassLoader(), className)` 这类入口带出来的，那条路上的 classloader 是宿主。
+
+`Reflector` 里确实有 `ShadowContextImpl$ContextImplReflector.setClassLoader(ClassLoader)`，但它只能改 ContextImpl 的字段，改不了 LoadedApk，而且——
+
+### 3. 我方代码根本来不及介入
+
+在 `AppHost` 里加一个静态块（把 TCCL 钉到沙箱 + 打印 `[loaders]`），跑 Breezy 时 **一行都没打出来**，崩溃栈依旧是 `installAndCreateApplication ← beforeTest`。这说明 `Application` 的创建发生在沙箱加载 `AppHost` **之前**，所以任何写在 `AppHost.run()` 或它的静态初始化里的补救都太晚。
+
+结论：**双加载器不是"配置没调对"，而是 Robolectric 环境的创建顺序 + 宿主 stub jar 共同决定的**。要单加载器，必须自己接管 `setUpApplicationState` / `installAndCreateApplication` 这一段——也就是"拆外壳"本身。这也正好解释了为什么必须拆：
+
+- 宿主侧 `android-35-stubs.jar` 让 stub 版 android 类可以正常 resolve，于是跨世界的类型不匹配不会当场报错，而是拖到业务深处变成 `ClassCastException`；
+- 沙箱侧真正的 android-all + 插桩无法和宿主侧共存于同一个对象图。
+
+### 4. 状态
+回归全绿（`no regressions`）：hello / activitymanager / installerx / fdroid / editor 五个 `PASS diff 0%`，hellojni 恢复首帧，libchecker / devcheck / breezy 三个 xfail 形态未变，apotris 首帧 5.7 s（probe）。
+
+新增调试开关 `-Dapk2win.debugLoaders`（打印 AppHost 视角的加载器链与 TCCL）。它证明了自己跑不到，正好是第 3 节的证据。
+
+### 5. 下一步（拆外壳的具体规格）
+1. 不再走 JUnit：`HostMain` 直接构造 `SandboxClassLoader` + 自己的环境实现，不走 `RobolectricTestRunner`。
+2. 环境实现只需要这些能力：注册 shadow、建 `ActivityThread`/`LoadedApk`/`ContextImpl`、`setUpApplicationState`、`setUpPackageStorage`、`RuntimeEnvironment` 的静态装配。可以从 `AndroidTestEnvironment` 逐段抄，但**必须自己持有 `LoadedApk` 的 classloader**，保证它等于沙箱加载器。
+3. 宿主 `-cp` 去掉 `android-35-stubs.jar` 与 app.jar，app.jar 只进沙箱（`addURL` 或自己拼 URL 列表），这样宿主压根看不到 app 与 android 类，两个世界塌成一个。
+4. 完成上述三点后，Robolectric 只剩 shadow 库和 android-all 的代码量，JUnit runner、沙箱 Instrumentation、stub jar 全部可以删掉。

@@ -26,6 +26,20 @@ import org.robolectric.annotation.LooperMode;
 public class AppHost {
     private static final long FRAME_MS = 16;
 
+    /**
+     * A converted APK is on the host's classpath as well as the sandbox's, so anything that asks
+     * the context class loader for an app class gets a second copy from the host loader, and a
+     * cast between the two copies fails. Pin the context loader to whichever loader is running
+     * this class, as early as possible (this runs before the Robolectric environment is built).
+     */
+    static {
+        Thread.currentThread().setContextClassLoader(AppHost.class.getClassLoader());
+        if (Boolean.getBoolean("apk2win.debugLoaders")) {
+            System.out.println("[loaders] static init: AppHost -> " + AppHost.class.getClassLoader()
+                    + "  TCCL -> " + Thread.currentThread().getContextClassLoader());
+        }
+    }
+
     @Test
     public void run() throws Exception {
         String activityName = System.getProperty("apk2win.activity");
@@ -33,6 +47,7 @@ public class AppHost {
         Dimension sizeDp = parseSize(System.getProperty("apk2win.size", "420x780"));
 
         Timing.mark("sandbox ready");
+        if (Boolean.getBoolean("apk2win.debugLoaders")) printLoaders(pkg);
         ScreenWindow window = new ScreenWindow(pkg + "  [apk2win]", sizeDp.width, sizeDp.height);
         RuntimeEnvironment.setQualifiers(qualifiers(sizeDp, window.densityDpi()));
 
@@ -165,6 +180,31 @@ public class AppHost {
         window.close();
         stack.destroyAll();
         shadowOf(mainLooper).idle();
+    }
+
+    /**
+     * Debug: prints which class loader owns what, because a class that exists in two loaders turns
+     * a cast into a ClassCastException no matter how correct the bytecode is.
+     */
+    private static void printLoaders(String pkg) {
+        String[] names = {
+            "apk2win.runtime.AppHost", "org.robolectric.RuntimeEnvironment",
+            "org.robolectric.shadows.ShadowActivityThread",
+            "android.app.Application", "android.view.View",
+        };
+        for (String name : names) {
+            try {
+                Class<?> c = Class.forName(name, false, AppHost.class.getClassLoader());
+                System.out.println("[loaders] " + name + " -> " + c.getClassLoader());
+            } catch (Throwable t) {
+                System.out.println("[loaders] " + name + " -> " + t);
+            }
+        }
+        for (ClassLoader l = AppHost.class.getClassLoader(); l != null; l = l.getParent()) {
+            System.out.println("[loaders] chain: " + l);
+        }
+        System.out.println("[loaders] TCCL -> " + Thread.currentThread().getContextClassLoader());
+        System.out.println("[loaders] system -> " + ClassLoader.getSystemClassLoader());
     }
 
     /** Robolectric/Android resource qualifiers for a window of the given dp size and density. */
