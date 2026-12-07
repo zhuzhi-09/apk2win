@@ -9,5 +9,6 @@ pub mod heap;
 pub mod hle;
 pub mod jni;
 pub mod runtime;
+pub mod syscall_log;
 #[cfg(feature = "unicorn")]
 pub mod unicorn_cpu;

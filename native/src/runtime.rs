@@ -68,6 +68,8 @@ pub struct Runtime {
     next_fd: i32,
     signal_actions: HashMap<u64, [u8; 32]>,
     signal_mask: u64,
+    /// Traffic report for the syscall shim; inert unless `APK2WIN_SYSCALL_LOG` is set.
+    syscall_log: crate::syscall_log::Log,
 }
 
 // Only used under the global runtime lock.
@@ -114,6 +116,7 @@ impl Runtime {
             next_fd: 3,
             signal_actions: HashMap::new(),
             signal_mask: 0,
+            syscall_log: crate::syscall_log::Log::from_env(),
         };
         // Bionic (API 23) keeps one `pthread_internal_t` per guest thread and TPIDR_EL0 points
         // at its embedded TLS slot array (`&thread->tls[0]`, offset 0xb0):
@@ -384,11 +387,23 @@ impl Runtime {
     }
 
     /// Handles the Linux AArch64 syscall ABI (number in x8, arguments in x0..x5).
-    /// The current shim supports anonymous memory and basic process/time queries.
+    /// This wrapper exists only to feed the traffic report; the bodies live in `dispatch`.
     fn syscall(&mut self, cpu: &mut dyn Cpu, pc: u64) -> Result<u64> {
         let a = [cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)];
+        let nr = cpu.x(8) as u32;
+        let result = self.dispatch(nr, a, cpu, pc)?;
+        if self.syscall_log.enabled() {
+            let caller = self.describe(cpu.x(30));
+            self.syscall_log.record(nr, a, result as i64, &caller);
+        }
+        Ok(result)
+    }
+
+    /// The syscall bodies. The current shim supports anonymous memory, files under the guest
+    /// root, and basic process/time queries.
+    fn dispatch(&mut self, nr: u32, a: [u64; 6], cpu: &mut dyn Cpu, pc: u64) -> Result<u64> {
         let fail = |errno: u64| (0u64).wrapping_sub(errno);
-        Ok(match cpu.x(8) {
+        Ok(match nr {
             113 => { // clock_gettime(clockid, timespec*)
                 let d = if a[0] == 0 {
                     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
