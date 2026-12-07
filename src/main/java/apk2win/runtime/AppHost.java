@@ -27,10 +27,10 @@ public class AppHost {
     private static final long FRAME_MS = 16;
 
     /**
-     * A converted APK is on the host's classpath as well as the sandbox's, so anything that asks
-     * the context class loader for an app class gets a second copy from the host loader, and a
-     * cast between the two copies fails. Pin the context loader to whichever loader is running
-     * this class, as early as possible (this runs before the Robolectric environment is built).
+     * The app jar lives only in the sandbox now, but this class is defined twice (the host has it
+     * on its class path, and the sandbox acquires it too), so pin the context loader to whichever
+     * loader is running this class: anything that asks the context class loader for an app class
+     * then reaches the same classes the rest of the runtime sees.
      */
     static {
         Thread.currentThread().setContextClassLoader(AppHost.class.getClassLoader());

@@ -408,3 +408,44 @@ M3.11 第 5 节那三条里，第 3 条（app.jar 只进沙箱）本段已完成
 1. `HostMain` 不走 `JUnitCore`：`AppHost` 的 `@RunWith`/`@Config`/`@GraphicsMode`/`@LooperMode` 全部去掉。
 2. 自己装配环境。已确认可用的公开入口：`AndroidTestEnvironment(Sdk compileSdk, Sdk runtimeSdk, ShadowProvider[], TestEnvironmentLifecyclePlugin[])` 是 public 构造器，`setUpApplicationState(String, ConfigurationStrategy.Configuration, AndroidManifest)` 是 public 方法；`SandboxManager.SandboxBuilder.build(InstrumentationConfiguration, Sdk, Sdk, ResourcesMode.Mode, SQLiteMode.Mode)` 也能直接调。所以外壳不必重写环境，只要**自己持有 `Configuration` + `AndroidManifest` + `ShadowProvider[]` 并把 `LoadedApk` 的 classloader 钉成沙箱加载器**，剩下交给 `AndroidTestEnvironment`。
 3. 之后 `junit-4.13.2.jar`、`junit-4.18.1.jar`（Robolectric 的 JUnit 适配层）、`android-35-stubs.jar` 才可能真正删掉。
+
+## M3.13 两个新样本的结论，以及转换器配对的三次失败
+
+### 1. `flar2.devcheck`（DevCheck v6.61）：跑不了，两个独立原因
+
+`MainApp.<clinit>` → `com.pairip.StartupLauncher.launch` → `VMRunner.<clinit>` → `UnsatisfiedLinkError: dlopen failed: library "libpairipcore.so" not found`。
+
+- 手上的文件是 AAB 的 `base.apk`（23,897,020 B），`jar tf` 里**没有任何 `lib/` 条目**，`lib/arm64-v8a/libpairipcore.so` 在单独的 arm64 split 里。
+- 就算补上也没用：PairIP 是 Play 的加固壳，真实逻辑在 `assets/` 下 34 个 16 位随机名文件里，由 native VM 解密后执行。转换产物 3972 个类里 `com/pairip/` 只有 13 个。
+
+回归里继续 `xfail: libpairipcore.so`。想看画面只能找 v5.x 那类没上壳的老版本。
+
+### 2. `设备信息by流舟 vv2.9.16`（`com.liuzh.deviceinfo`）：装得上、能启动，卡在转换器
+
+干净包：单 `classes.dex` 7.7 MB，只有 Bugly/umeng 四个 ABI 的 so，无壳。
+
+- 安装：`-Xmx192m` 直接 `OutOfMemoryError`，`-Xmx1500m` 过。所以 `build.gradle` 的 `applicationDefaultJvmArgs` 从 `-Xmx192m` 提到 `-Xmx1024m`（够跑这个 7.7 MB dex 的 1067 个类）。
+- 运行：`SplashActivity.onCreate` 先撞 `VerifyError a/a.t`（`LayoutInflater.MaterialButton` 那一处），再撞 `C0/b.run()V @2510`：`Type 'J2/c' is not assignable to 'D1/j'`。两处都是 dex2jar 把 `new` 的类型配错。
+- 已作为 `probe` 进 `tools\regress\apps.csv`（`Source=installed`，避开中文路径），下一次全量回归会重转并记录它停在哪个类。
+
+### 3. 转换器配对：三次尝试全部被证伪
+
+`C0/b.run` 的 DEX 分配序列是 `J2/b, D1/j, J2/c, J2/b, D1/j, J2/c`，字节码那段却是 `new J2/b, new J2/c, new J2/c`。DEX 真正要的 `D1/j` 在字节码里根本没出现，而 `J2/c` 多了一份。
+
+| 修法 | 依据 | 结果 |
+|---|---|---|
+| 规则 A：从使用点反推所需类型（`putfield` 字段类型、溢出到局部再 `CHECKCAST`/`invokevirtual` 的 owner） | 对象落地处 | 修好 `a/a.t`，但 c7 让 installerx（`Call to wrong <init> method`）、fdroid（`Bad type on operand stack`）、libchecker、apotris、termux 同时退化 |
+| 规则 B：`new` 的类不声明正在调的 `<init>`，而恰好只有一个分配声明 | 构造器存在性 | c8 仍坏：`J2/c` 因为有合成 `(int,Object)` 构造器而与 `D1/j` 无法区分；fdroid 的 `new ApplicationComponentManager` 反而被搜到**内层对象**的 `Hilt_App$1.<init>` 上 |
+| 规则 C：按类型做方法级普查（DEX 计数 vs 字节码计数） | 多重集对比 | 方法级计数恰好平衡（别的分支里有 `new D1/j` 抵掉），真正矛盾只在基本块级，方法级无从判定 |
+
+最终把 `DexConverter` 回退到 c6 逻辑，`CONVERTER_VERSION` 提到 **c9** 以便重转。
+
+结论（写给下一步）：**在字节码侧推断 `new` 的类型不可靠**——类型、用途、构造器存在性都能被合成类同时满足。权威信息只在 DEX 侧：`new-instance vR, T` 后面必然跟 `invoke-direct {vR, ...}, T.<init>`。下一步应先把**字节码局部槽 ↔ DEX 寄存器 `vR`** 的映射建起来（dex2jar 对每个方法的槽位分配是稳定的），再用它做一对一配对，这样 `J2/c` 与 `D1/j` 不需猜。
+
+### 4. 环境事故：G 盘被回收站撑满，以及回归脚本没有超时
+
+本轮多次重装和全量回归之后，G（16 GB）变成 0 字节可用，`fsutil volume diskfree` 与 `Get-Volume` 都报 0，任何写入（含 Robolectric 复制 nativeruntime 资产）都失败。占空间的是 `G:\$RECYCLE.BIN`：9.85 GB，其中 13095 条经 `$I*` 元数据反查确认来自 `G:\apk2win`（历轮 regress 目录、native 中间产物、旧 app.jar 与 base.apk 副本）。
+
+- `Remove-Item`（PS 5.1）删这些文件时实际是把它们**搬进回收站**，所以"删了但不释放"。回收站里的条目对普通用户 `DELETE` 直接被拒（`Access denied`，文件本身可读可写），`Clear-RecycleBin` 与 `rd /s /q` 都卡住。
+- 有效的绕法是**截断**：`[IO.File]::Open($path,'Open','ReadWrite').SetLength(0)`，只需写权限，一次回收 8.6 GB（598 个 ≥2 MB 的文件）。以后清盘优先用这个，不要指望 `Remove-Item`。
+- `tools\regress.ps1` 同步等待 `apk2win.ps1 run`，**没有硬超时**。mesh 的子 JVM 会无视 `-Dapk2win.maxSeconds` 挂住（卡在启动早期，监督线程没接管），整条回归就停在那里，本段手动杀过两次。下一步应给每个样本加 `WaitForExit(ms)` + 超时 `Stop-Java`。

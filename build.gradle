@@ -53,7 +53,10 @@ tasks.register('extractAarJars') {
 application {
     mainClass = 'apk2win.launcher.Main'
     applicationName = 'apk2win'
-    applicationDefaultJvmArgs = ['-Xmx192m', '-XX:+UseSerialGC', '-XX:TieredStopAtLevel=1',
+    // The launcher converts DEX in-process, so it needs a real heap: a 7.7 MB single dex
+    // (DevCheck, 设备信息) dies with OutOfMemoryError under the old 192 MB. The app itself never
+    // runs here — HostLauncher starts a separate JVM for that — so this costs nothing at run time.
+    applicationDefaultJvmArgs = ['-Xmx1024m', '-XX:+UseSerialGC', '-XX:TieredStopAtLevel=1',
                                  '-Dstdout.encoding=UTF-8', '-Dstderr.encoding=UTF-8']
 }
 

@@ -44,9 +44,6 @@ final class HostLauncher {
         // The config dir holds only com/android/tools/test_config.properties, which Robolectric
         // reads before the sandbox exists, so it has to stay with the host. It contains no classes.
         classpathParts.add(app.config().toString());
-        // The config dir holds only com/android/tools/test_config.properties, which Robolectric
-        // reads before the sandbox exists, so it has to stay with the host. It contains no classes.
-        classpathParts.add(app.config().toString());
         // The SDK stub jar gives the host the android type names it resolves outside the sandbox
         // (@Config mentions android.app.Application). The sandbox still runs the real android-all:
         // it searches that jar first for anything it acquires, and only delegates to this one for

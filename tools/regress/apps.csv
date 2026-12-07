@@ -11,3 +11,4 @@ breezy,org.breezyweather,example-apk\Breezy Weather - v6.1.1.apk,xfail,25000,Ver
 apotris,com.apotris.android,installed,probe,14000,
 termux,com.termux,installed,probe,14000,
 mesh,com.geeksville.mesh,installed,probe,14000,
+deviceinfo,com.liuzh.deviceinfo,installed,probe,16000,
