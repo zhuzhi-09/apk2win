@@ -196,6 +196,8 @@ final class DexConverter {
                     }
                 }
                 boolean fixed = fixDirectSuperclassInstantiations(node, superClasses, dexAllocations, syntheticConstructors);
+                collectMissingConstructors(node, superClasses, interfaces, syntheticConstructors);
+                guardInvokespecial(node, superClasses);
                 int itfFixes = fixInterfaceCallSites(node, interfaces, superClasses, members, interfaceSupers);
                 if (itfFixes > 0) {
                     fixed = true;
@@ -219,6 +221,17 @@ final class DexConverter {
                 for (String desc : entry.getValue()) {
                     boolean hasConstructor = node.methods.stream().anyMatch(m -> m.name.equals("<init>") && m.desc.equals(desc));
                     if (hasConstructor) continue;
+                    // The forwarding body can only call a supertype constructor that exists. App
+                    // supertypes are in members; framework ones are not, and Object in particular
+                    // always has the no-arg constructor a synthetic empty constructor needs.
+                    Set<String> superMembers = members.getOrDefault(node.superName, Set.of());
+                    boolean superKnown = superClasses.containsKey(node.superName);
+                    if (!superMembers.contains("<init>" + desc)
+                            && (superKnown || desc.contains("(") && !desc.startsWith("()"))) {
+                        System.err.println("[apk2win] no " + node.superName + ".<init>" + desc
+                                + " to forward to, skipping constructor for " + target);
+                        continue;
+                    }
                     Type[] args = Type.getArgumentTypes(desc);
                     MethodNode ctor = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", desc, null, null);
                     InsnList code = ctor.instructions;
@@ -599,6 +612,43 @@ final class DexConverter {
             access &= ~Opcodes.ACC_FINAL;
         }
         return access;
+    }
+
+    /**
+     * R8 "staticises" an override by emitting {@code onCreate$001(Application)} as a method whose
+     * first parameter stands in for {@code this}; calling {@code invokespecial MainApp.onCreate}
+     * on a value typed {@code Application} then fails verification (DevCheck). A CHECKCAST to the
+     * call target costs nothing at runtime and gives the verifier the type it wants.
+     */
+    private static void guardInvokespecial(ClassNode owner, Map<String, String> superClasses) {
+        for (MethodNode method : owner.methods) {
+            if ((method.access & Opcodes.ACC_STATIC) == 0) continue;
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+                if (!(insn instanceof MethodInsnNode call)) continue;
+                if (call.getOpcode() != Opcodes.INVOKESPECIAL || call.name.equals("<init>")) continue;
+                if (call.owner.equals(owner.name)) continue;
+                method.instructions.insertBefore(call, new TypeInsnNode(Opcodes.CHECKCAST, owner.name));
+            }
+        }
+    }
+
+    /**
+     * R8 sometimes drops a constructor that its own code still calls, e.g. a singleton whose
+     * {@code <clinit>} does {@code new X()} while the class carries no {@code <init>} at all
+     * (LibChecker's {@code g3.a}). DEX tolerates that shape; the JVM answers with
+     * NoSuchMethodError. Collect every {@code invokespecial <init>} that points at an app class
+     * and let the post-pass materialise a forwarding constructor when the target lacks it.
+     */
+    private static void collectMissingConstructors(ClassNode owner, Map<String, String> superClasses,
+            Set<String> interfaces, Map<String, Set<String>> targets) {
+        for (MethodNode method : owner.methods) {
+            for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+                if (!(insn instanceof MethodInsnNode call)) continue;
+                if (call.getOpcode() != Opcodes.INVOKESPECIAL || !call.name.equals("<init>")) continue;
+                if (!superClasses.containsKey(call.owner) || interfaces.contains(call.owner)) continue;
+                targets.computeIfAbsent(call.owner, ignored -> new HashSet<>()).add(call.desc);
+            }
+        }
     }
 
     private static boolean fixDirectSuperclassInstantiations(ClassNode owner,
