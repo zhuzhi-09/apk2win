@@ -173,3 +173,42 @@ M3.8 文件名、网络、帧时钟与服务宿主（doubao-dsf4.1）：前两�
 验证：Discover→Search "mail"→Slow Mail→Install，状态依次 `Starting` → `PreApproved` → `Downloading` → `Installing` → `Error(msg=null)`；APK 真下载到 `rootfs\data\user\0\org.fdroid.fdroid\cache\c5d5d4...`（36 105 476 B，PK 头）。`ShadowAppInstaller`（`PackageInstaller` 的 shadow）跟踪到 `createSession -> 1`/`openSession 1`。卡点：`SessionInstallManager.install` 把文件写进 session 后 `commit(IntentSender)`，Robolectric 的 `ShadowSession.commit` 回来的状态被 F-Droid 判成失败（`InstallStateCannot find path 'Env:CUA_PACK_DIR' because it does not exist.(msg=null)`，无异常栈）。下一步就是让 commit 真正落到宿主：把 session 里写进去的 APK 交给转换器写进 `rootfs\data\app\<pkg>`（`base.apk` + `oat\app.jar`），再让 `PackageManager` 汇报已安装并发 `ACTION_PACKAGE_ADDED`。
 
 调试开关（新增）：`-Dapk2win.crashAfter=<ms>`（后台线程注入 RuntimeException）、`-Dapk2win.inlineVsync`（关掉 paused 帧时钟）。`-Dapk2win.hostJvmArgs=-Drobolectric.logging=stdout` 能看到应用自身日志（`D/DetailsPresenter` 的 installState 序列就是这么读出来的）。
+## M3.9 真实 APK 的第二批修缮：d8 合并构造器链 + procfs
+
+提交 `d0cbaf8`。目标是从"F-Droid 能启动"扩到"另一个真 App 能到首帧"，样本用 `example-apk/Breezy Weather - v6.1.1.apk`（纯 Kotlin + Compose + WorkManager + SQLite，2.1 MB so）。
+
+### 1. 四个连续的 VerifyError，全是 d8 合并构造器链
+d8/R8 会把"中间构造器体为空"的继承链合并，直接调用某个祖先的 `<init>`。DEX 允许（校验器只要求接收者可赋值给声明类），JVM 不允许（要求 `<init>` 声明在被实例化的类里、初始化方法的第一个调用指向直接父类）。四种表现：
+
+| 现象 | 样本 | 原始 DEX |
+|---|---|---|
+| `Call to wrong <init> method` | `androidx.work.d0.a()` | `new-instance Ld0;` + `invoke-direct Ljava/lang/Object;-><init>` |
+| `Bad <init> method call` | `androidx.work.i0.<init>(I)`（extends `a.a`） | 构造器里直接 `invoke-direct Ljava/lang/Object;-><init>` |
+| `NoSuchMethodError a.a.<init>` | 同上 | `a.a` 是抽象类、DEX 里**根本没有** `<init>` |
+| `Bad type on operand stack in putfield` | `ca.f.<clinit>` | `new-instance Lca/f;` + `invoke-direct Lkotlinx/coroutines/x;-><init>`（跨多级祖先） |
+
+修法集中在 `DexConverter`：
+- `retargetSuperclassInits`：把待初始化的 `new` 和它的 `<init>` 配对，调用改回被分配的类；初始化方法里对 `this` 的第一次调用改回直接父类。两处都可能指向**多级祖先**，所以用 `isAncestor` 沿 `superClasses` 走链，而不是只比直接父类。
+- 待定 `new` 在控制流边界（label/jump/switch/return/athrow）清空——`nc.b` 的 switch 第二个分支继承了第一个分支的 `new`，把 `super()` 改错了；同时也被"第一个匹配的构造器调用"消费掉（`yh.b` 先建 `ja.i` 再调自己的 `super()`）。
+- 合成构造器改为**传递式补齐**（`Deque` 工作队列），因为转发体自身也可能需要父类上的同名构造器：`i0 -> a.a -> Object`、`ca.f -> ca.i -> kotlinx.coroutines.x`。抽象类允许带构造器（只有接口跳过）；framework 父类信任；`java/` 父类用宿主 JVM 反射校验（`java/lang/Enum.<init>(String,I)V` 是每个 Kotlin enum 都要的）。
+- 合成数从 879（修复前）→ 1038 → 1082 → 1191 → 1298。
+
+### 2. procfs 垫片
+`BreezyWeather.onCreate` 读 `/proc/<pid>/cmdline` 判断"是不是主进程"，Windows 上抛 `FileNotFoundException`。`AndroidPaths.virtual` 把 `/proc/*/cmdline` 映射到 rootfs 上的 `proc` 目录并在首次访问时写入包名；`PathCallRewriter` 在 `File.<init>(String)` 前串上这一步。注意 `apk2win.rootDrive` 已经是带冒号的 `Y:`，拼路径要先去掉。
+
+### 3. 当前卡点：Robolectric 的双类加载器
+首/构造器类错误清零后，`BreezyWeather.onCreate` 深处抛
+`ClassCastException: kotlin.jvm.internal.e cannot be cast to p9.c`，
+两者都是 app.jar 里的类（`kotlin.jvm.internal.e` 实现 `p9.c`，即 Kotlin 的 `ClassReference` / `KClass`）。`-Xlog:class+load=info` 显示同一个 `p9.c` 被加载了两次：
+- `3.521s __JVM_DefineClass__`（Robolectric 沙箱，`SandboxClassLoader`/instrumented）
+- `3.769s file:.../app.jar`（宿主 system loader）
+
+`InstrumentationConfiguration.shouldAcquire` 只对 `android.*`、`R$` 等少数包返回 true，其余委托父加载器，所以 app 类大多走宿主；少数被沙箱"acquire"的定义出第二份，跨副本的 `KClass` 强转就炸。下一步两个方向：(a) 把 app 的包全部塞进 `@Config(instrumentedPackages=...)`，让所有 app 类只从沙箱来；(b) 让 app.jar 只出现在沙箱的 URL 列表、不进宿主 `-cp`。
+
+### 4. 工具
+`tools/DexCode.java`：直接从 APK 的 `classes*.dex` 打印某个方法的 dalvik 指令（`DexCodeVisitor` 全套 stmt 重写）。正是靠它把上面四种形态和 dex2jar 的输出对上的。
+`javac -encoding UTF-8 -cp <dex-*.jar 拼接> -d .cache\tools tools\DexCode.java`，
+`java -cp ".cache\tools;<同上>" DexCode <apk> 'Lca/f;' '<clinit>'`。
+
+### 5. 回归
+InstallerX 1.7 仍是首帧 5.8 s（`startup: ... first frame 5.8s`），转换器改动没有拖累已有样本。
