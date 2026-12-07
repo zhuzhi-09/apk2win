@@ -93,6 +93,16 @@ final class PathCallRewriter {
                                     "<init>", mDesc, false);
                             return;
                         }
+                        // Diagnostic only, and only for Termux: it does not override finish(), so
+                        // routing through the probe cannot skip an override elsewhere.
+                        if (opcode == Opcodes.INVOKEVIRTUAL && mDesc.equals("()V")
+                                && mName.equals("finish")
+                                && owner.equals("com/termux/app/TermuxActivity")) {
+                            changed[0] = true;
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "apk2win/runtime/FinishProbe", "finish",
+                                    "(Landroid/app/Activity;)V", false);
+                            return;
+                        }
                         if (opcode == Opcodes.INVOKESTATIC && owner.equals("com/termux/terminal/JNI")
                                 && mName.equals("createSubprocess")
                                 && mDesc.equals("(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;"
@@ -117,14 +127,6 @@ final class PathCallRewriter {
                                 super.visitMethodInsn(Opcodes.INVOKESTATIC, HELPER, "virtual",
                                         "(Ljava/lang/String;)Ljava/lang/String;", false);
                             }
-                        }
-                        if (opcode == Opcodes.INVOKEVIRTUAL && mName.equals("finish") && mDesc.equals("()V")
-                                && (owner.equals("android/app/Activity")
-                                        || owner.equals("com/termux/app/TermuxActivity"))) {
-                            changed[0] = true;
-                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "apk2win/runtime/FinishProbe", "finish",
-                                    "(Landroid/app/Activity;)V", false);
-                            return;
                         }
                         if (opcode == Opcodes.INVOKESTATIC && owner.equals("com/termux/terminal/JNI")
                                 && mName.equals("waitFor") && mDesc.equals("(I)I")) {
