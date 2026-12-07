@@ -431,18 +431,31 @@ impl Runtime {
             }
             25 => { // fcntl(fd, cmd, arg) -- POSIX record locks
                 // SQLite locks its database file through fcntl. There is one guest process writing
-                // to one host file, so no lock can ever conflict: reporting success is honest and
-                // keeps it off the "I cannot lock, so fail" path. F_DUPFD needs a real descriptor
-                // and is left unimplemented until something asks for it.
+                // to one host file, so no lock can ever conflict and the lock calls report success.
+                let fd = a[0] as i32;
                 let cmd = a[1] as i32;
-                if !self.files.contains_key(&(a[0] as i32)) {
+                if !self.files.contains_key(&fd) {
                     fail(9)
-                } else if (1..=7).contains(&cmd) {
-                    0
-                } else if cmd == 0 {
-                    fail(38) // F_DUPFD needs a real descriptor duplication
                 } else {
-                    fail(22)
+                    match cmd {
+                        1 | 2 | 4 => 0,   // F_GETFD / F_SETFD / F_SETFL
+                        3 => 2,           // F_GETFL: O_RDWR
+                        5 => {            // F_GETLK
+                            // struct flock64 on arm64: short l_type, short l_whence, then l_start
+                            // at 8, l_len at 16, l_pid at 24. Only l_type matters to the caller:
+                            // F_UNLCK (2) says nobody holds the region. Leaving it untouched made
+                            // SQLite read whatever the guest stack held, conclude a write lock was
+                            // held, and back off 89 times before failing with SQLITE_PROTOCOL.
+                            if a[2] != 0 {
+                                cpu.write(a[2], &2u16.to_le_bytes())?; // l_type = F_UNLCK
+                                cpu.write(a[2] + 24, &0i32.to_le_bytes())?; // l_pid = 0
+                            }
+                            0
+                        }
+                        // F_SETLK / F_SETLKW and their open-file-description variants
+                        6 | 7 | 37 | 38 => 0,
+                        _ => fail(22),
+                    }
                 }
             }
             29 => { // ioctl(fd, request, arg)
@@ -813,6 +826,9 @@ impl Runtime {
                     let _ = file.seek(SeekFrom::Start(here));
                     match result {
                         Ok(n) => {
+                            if self.verbose {
+                                eprintln!("[native] pread64 fd={fd} off={offset} want={count} got={n}");
+                            }
                             cpu.write(a[1], &buf[..n])?;
                             n as u64
                         }
@@ -836,7 +852,12 @@ impl Runtime {
                         .and_then(|_| file.write(&buf));
                     let _ = file.seek(SeekFrom::Start(here));
                     match result {
-                        Ok(n) => n as u64,
+                        Ok(n) => {
+                            if self.verbose {
+                                eprintln!("[native] pwrite64 fd={fd} off={offset} want={count} put={n}");
+                            }
+                            n as u64
+                        }
                         Err(e) => fail(io_errno(&e)),
                     }
                 } else {
@@ -844,6 +865,9 @@ impl Runtime {
                 }
             }
             46 => { // ftruncate(fd, length)
+                if self.verbose {
+                    eprintln!("[native] ftruncate fd={} len={}", a[0] as i32, a[1]);
+                }
                 match self.files.get(&(a[0] as i32)) {
                     Some(file) => match file.set_len(a[1]) {
                         Ok(()) => 0,
