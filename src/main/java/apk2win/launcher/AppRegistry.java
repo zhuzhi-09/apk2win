@@ -26,7 +26,7 @@ import javax.imageio.ImageIO;
  */
 final class AppRegistry {
     /** Bump when the conversion output changes; installed apps are then re-converted on launch. */
-    static final String CONVERTER_VERSION = "c9";
+    static final String CONVERTER_VERSION = "c14";
 
     /** An installed app. */
     record App(String pkg, String label, String versionName, long versionCode, String activity,

@@ -40,6 +40,7 @@ public final class NativeBridge {
     public static void loadLibrary(String name) {
         String dir = System.getProperty("apk2win.nativeLibDir", "");
         File so = new File(dir, "lib" + name + ".so");
+        System.err.println("[apk2win] loadLibrary " + name + " -> " + so);
         if (!so.isFile()) {
             throw new UnsatisfiedLinkError("dlopen failed: library \"lib" + name + ".so\" not found in " + dir);
         }
@@ -64,7 +65,13 @@ public final class NativeBridge {
     private static void loadFile(File so) {
         ensureDll();
         long t0 = System.nanoTime();
-        load0(so.getAbsolutePath());
+        try {
+            load0(so.getAbsolutePath());
+        } catch (Throwable e) {
+            // The app's own error path turns this into a dialog, which no headless run ever sees.
+            System.err.println("[apk2win] load " + so + " failed: " + e);
+            throw e;
+        }
         System.out.printf("[apk2win] loaded %s (arm64) in %d ms%n", so.getName(), (System.nanoTime() - t0) / 1_000_000);
     }
 

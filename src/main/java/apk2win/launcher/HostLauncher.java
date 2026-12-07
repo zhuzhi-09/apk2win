@@ -65,6 +65,9 @@ final class HostLauncher {
                 "-Dfile.encoding=UTF-8",
                 "-Dstdout.encoding=UTF-8",
                 "-Drobolectric.offline=true",
+                // UnsafeAccess reads sun.misc.Unsafe.theUnsafe; the module does not open that
+                // package to the unnamed module by default.
+                "--add-opens", "jdk.unsupported/sun.misc=ALL-UNNAMED",
                 "-Drobolectric.dependency.dir=" + home.deps(),
                 "-Dapk2win.activity=" + app.activity(),
                 "-Dapk2win.package=" + app.pkg(),

@@ -152,6 +152,11 @@ final class DexConverter {
             Map<String, Set<String>> members = new HashMap<>();
             Map<String, List<String>> interfaceSupers = new HashMap<>();
             TypeHierarchy hierarchy = new TypeHierarchy();
+            // Namespace of the HarmonyOS half of a cross-platform AAR. Nothing in the APK defines
+            // these types and the Android side never calls into them, but LibChecker's
+            // ServiceLoader setup resolves them while ya.e initialises, so a missing one kills the
+            // app. Stand-ins are generated after the loop; see collectOhosTypes.
+            Map<String, Boolean> ohosTypes = new HashMap<>();
             for (Path p : classes) {
                 ClassReader reader = new ClassReader(Files.readAllBytes(p));
                 superClasses.put(reader.getClassName(), reader.getSuperName());
@@ -179,9 +184,12 @@ final class DexConverter {
             Map<String, Set<String>> syntheticConstructors = new HashMap<>();
             for (Path p : classes) {
                 byte[] in = Files.readAllBytes(p);
-                byte[] out = NativeRewriter.rewrite(PathCallRewriter.rewrite(in));
+                byte[] out = NativeRewriter.rewrite(
+                        PathCallRewriter.rewrite(
+                                LooperLoopRewriter.rewrite(UnsafeGetRewriter.rewrite(in))));
                 ClassNode node = new ClassNode();
                 new ClassReader(out).accept(node, 0);
+                collectOhosTypes(node, ohosTypes);
                 int access = legalClassAccess(node.access);
                 boolean accessFixed = access != node.access;
                 if (accessFixed) {
@@ -219,6 +227,37 @@ final class DexConverter {
                 Files.write(p, writeClass(node, hierarchy, frameFailures));
                 if (out != in) rewritten++;
             }
+            // LibChecker ships a cross-platform AAR whose HarmonyOS adapters extend/interact with
+            // ohos types that an Android build never ships: `class gb/a extends ohos.app.
+            // AbilityContext` and `yc/a` calling `invokeinterface ohos.bundle.IBundleManager`.
+            // ya.e's static initialiser resolves those names through ServiceLoader, so the missing
+            // class takes the whole app down before a frame appears. The types are referenced only
+            // as supertypes and inside call sites -- nothing ever executes their bodies -- so an
+            // empty stand-in of the right shape keeps verification and loading happy.
+            for (Map.Entry<String, Boolean> entry : ohosTypes.entrySet()) {
+                String type = entry.getKey();
+                Path stubPath = fs.getPath("/" + type + ".class");
+                if (Files.isRegularFile(stubPath)) continue;
+                boolean iface = entry.getValue();
+                ClassWriter stub = new ClassWriter(0);
+                stub.visit(Opcodes.V1_8,
+                        Opcodes.ACC_PUBLIC | (iface ? Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT
+                                : Opcodes.ACC_SUPER),
+                        type, null, "java/lang/Object", null);
+                if (!iface) {
+                    MethodVisitor ctor = stub.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+                    ctor.visitCode();
+                    ctor.visitVarInsn(Opcodes.ALOAD, 0);
+                    ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+                    ctor.visitInsn(Opcodes.RETURN);
+                    ctor.visitMaxs(1, 1);
+                    ctor.visitEnd();
+                }
+                stub.visitEnd();
+                Files.createDirectories(stubPath.getParent());
+                Files.write(stubPath, stub.toByteArray());
+                System.err.println("[apk2win] stubbed " + type + (iface ? " (interface)" : ""));
+            }
             // d8 merges a whole chain of empty constructors into the first one it finds, so a
             // forwarding constructor often needs the same constructor on its own superclass:
             // androidx.work.i0 -> a.a -> Object, or ca.f -> ca.i -> kotlinx.coroutines.x. Walk the
@@ -250,7 +289,9 @@ final class DexConverter {
                 Set<String> superMembers = members.getOrDefault(node.superName, Set.of());
                 boolean frameworkSuper = node.superName.startsWith("java/")
                         || node.superName.startsWith("javax/")
-                        || node.superName.startsWith("android/");
+                        || node.superName.startsWith("android/")
+                        // already stubbed above with an empty <init>()V, so it is as good as one
+                        || node.superName.startsWith("ohos/");
                 boolean superReady = frameworkSuper || superMembers.contains("<init>" + desc)
                         || jdkConstructorExists(node.superName, desc);
                 if (!superReady) {
@@ -967,6 +1008,36 @@ final class DexConverter {
                 targets.computeIfAbsent(call.owner, ignored -> new HashSet<>()).add(call.desc);
             }
         }
+    }
+
+    /**
+     * Notes every {@code ohos/} type this class refers to, together with the shape it needs.
+     *
+     * Only the positions that pin the shape down are inspected: a supertype must be a class,
+     * an implemented interface must be an interface, and an invocation tells us which by its
+     * opcode. Types that appear only in a descriptor stay out of the map, so the stand-in for
+     * them is never created with a shape that would later fail verification -- if such a type
+     * is genuinely needed, the run names it and the next pass can pick it up.
+     */
+    private static void collectOhosTypes(ClassNode node, Map<String, Boolean> out) {
+        if (node.superName != null) noteOhosType(out, node.superName, false);
+        for (String itf : node.interfaces) noteOhosType(out, itf, true);
+        for (MethodNode method : node.methods) {
+            for (AbstractInsnNode insn : method.instructions) {
+                if (insn instanceof MethodInsnNode call) {
+                    noteOhosType(out, call.owner, call.getOpcode() == Opcodes.INVOKEINTERFACE);
+                } else if (insn instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW) {
+                    noteOhosType(out, type.desc, false);
+                }
+            }
+        }
+    }
+
+    /** A class-like reference wins over an interface one: getting that shape wrong is fatal. */
+    private static void noteOhosType(Map<String, Boolean> out, String type, boolean isInterface) {
+        if (type == null || !type.startsWith("ohos/")) return;
+        Boolean previous = out.get(type);
+        out.put(type, previous == null ? isInterface : (previous && isInterface));
     }
 
     private static boolean fixDirectSuperclassInstantiations(ClassNode owner,
