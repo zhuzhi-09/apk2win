@@ -44,6 +44,22 @@ public class ShadowAppContext extends ShadowContextImpl {
         return PREFS.computeIfAbsent(file, f -> openPreferences(f, mode));
     }
 
+    /**
+     * Termux finds its own context with {@code createPackageContext("com.termux", 0)} and calls
+     * {@code System.exit} when that comes back null. Robolectric has no package-manager entry for
+     * the package it was asked to launch by hand, so the lookup succeeds for our own package.
+     */
+    @Implementation
+    public android.content.Context createPackageContext(String packageName, int flags)
+            throws android.content.pm.PackageManager.NameNotFoundException {
+        System.err.println("[apk2win] createPackageContext(" + packageName + ") for "
+                + realContext.getPackageName());
+        if (packageName.equals(realContext.getPackageName())) {
+            return realContext;
+        }
+        throw new android.content.pm.PackageManager.NameNotFoundException(packageName);
+    }
+
     private static android.content.SharedPreferences openPreferences(File file, int mode) {
         try {
             Class<?> impl = Class.forName("android.app.SharedPreferencesImpl", true,

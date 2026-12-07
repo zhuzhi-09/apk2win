@@ -131,6 +131,18 @@ final class ActivityStack {
             }
         }
         for (Entry e : finished) {
+            System.out.println("[apk2win] activity finished: " + e.activity().getClass().getName());
+            if (Boolean.getBoolean("apk2win.appLog")) {
+                for (String field : new String[] {"mIsVisible", "mIsInvalidState", "mPreferences"}) {
+                    try {
+                        java.lang.reflect.Field f = e.activity().getClass().getDeclaredField(field);
+                        f.setAccessible(true);
+                        System.out.println("[apk2win]   " + field + " = " + f.get(e.activity()));
+                    } catch (ReflectiveOperationException ignored) {
+                        // a field this activity does not have
+                    }
+                }
+            }
             boolean wasTop = e == stack.peekFirst();
             stack.remove(e);
             destroy(e, !wasTop);

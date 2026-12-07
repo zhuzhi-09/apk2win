@@ -48,6 +48,16 @@ public class AppHost {
 
         Timing.mark("sandbox ready");
         if (Boolean.getBoolean("apk2win.debugLoaders")) printLoaders(pkg);
+        if (Boolean.getBoolean("apk2win.appLog")) {
+            // Robolectric swallows android.util.Log unless a stream is attached; apps that report
+            // their own failures only through Log.e look like silent exits without this.
+            try {
+                java.lang.reflect.Field f = Class.forName("org.robolectric.shadows.ShadowLog").getField("stream");
+                f.set(null, System.err);
+            } catch (Throwable ignored) {
+                System.err.println("[apk2win] ShadowLog.stream is unavailable: " + ignored);
+            }
+        }
         ScreenWindow window = new ScreenWindow(pkg + "  [apk2win]", sizeDp.width, sizeDp.height);
         RuntimeEnvironment.setQualifiers(qualifiers(sizeDp, window.densityDpi()));
 

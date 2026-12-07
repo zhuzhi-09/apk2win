@@ -67,6 +67,8 @@ pub struct Runtime {
     files: HashMap<i32, File>,
     /// Guest mappings that share their pages with a host file (`mmap(MAP_SHARED, fd)`).
     shared_maps: Vec<SharedMapping>,
+    /// Pids handed to `clone`; each one names a child this runtime does not actually run.
+    forked: u64,
     next_fd: i32,
     signal_actions: HashMap<u64, [u8; 32]>,
     signal_mask: u64,
@@ -129,7 +131,8 @@ impl Runtime {
             fs_root: fs_root.into().canonicalize().unwrap_or_default(),
             files: HashMap::new(),
             shared_maps: Vec::new(),
-            next_fd: 3,
+            forked: 0,
+            next_fd: 512,
             signal_actions: HashMap::new(),
             signal_mask: 0,
             syscall_log: crate::syscall_log::Log::from_env(),
@@ -475,11 +478,41 @@ impl Runtime {
                 }
             }
             29 => { // ioctl(fd, request, arg)
-                // Nothing here implements a driver ioctl; a database probing for sector size or
-                // terminal size has to see ENOTTY and fall back, which is what a real device does
-                // when it has no answer either.
-                fail(25)
+                // A database probing for sector size or a terminal asking for its geometry has
+                // to see ENOTTY when there is no answer, which is what a real device does. The
+                // pty requests are the exception: they are the contract Termux's libtermux.so
+                // uses to name and size the terminal it just opened at /dev/ptmx.
+                let request = a[1] as u32;
+                match request {
+                    0x8004_5430 => { // TIOCGPTN: the pty index behind a /dev/ptmx descriptor
+                        if a[2] != 0 { cpu.write_u32(a[2], 0)?; }
+                        0
+                    }
+                    0x4004_5431 => 0, // TIOCSPTLCK: unlock a pty that was never locked
+                    0x5413 => {       // TIOCGWINSZ: struct winsize { rows, cols, xpixel, ypixel }
+                        if a[2] != 0 {
+                            cpu.write(a[2], &[24, 0, 80, 0, 0, 0, 0, 0])?;
+                        }
+                        0
+                    }
+                    0x5414 => 0, // TIOCSWINSZ: the terminal model does not resize
+                    0x540e => 0, // TIOCSCTTY: there is no session to steal
+                    _ => fail(25),
+                }
             }
+            220 => { // clone: Termux forks to run its shell
+                // A forked child would need its own execution context, which the runtime does
+                // not have yet. Reporting a pid keeps the parent on its path and leaves the
+                // child branch unentered, which is exactly the branch that would exec a shell.
+                self.forked += 1;
+                std::process::id() as u64 * 100 + self.forked
+            }
+            260 => { // wait4(pid, status, options, rusage)
+                // Every pid clone handed out names a child that never exits, so a non-blocking
+                // wait reports that something is still running instead of "no such child".
+                if a[2] & 1 != 0 { 0 } else { fail(10) } // WNOHANG / ECHILD
+            }
+            129 => 0, // kill: the pids are bookkeeping only, nothing to signal
             172 | 178 => std::process::id() as u64, // getpid / gettid (single guest thread)
             174 | 175 => 10000, // getuid / geteuid
             176 | 177 => 10000, // getgid / getegid
@@ -959,6 +992,11 @@ impl Runtime {
     }
 
     fn open_guest_file(&mut self, guest: &str, flags: u32) -> std::io::Result<i32> {
+        // `/dev/ptmx` is a device the runtime owns, not a file under the guest root. The
+        // descriptor it returns is a real C runtime one: Termux hands it to a FileInputStream.
+        if guest == "/dev/ptmx" {
+            return crate::pty::open_pty();
+        }
         let path = self.guest_path(guest)?;
         const O_CREAT: u32 = 0x40;
         const O_EXCL: u32 = 0x80;
@@ -985,7 +1023,7 @@ impl Runtime {
         if flags & O_TRUNC != 0 { opts.truncate(true); }
         if flags & O_APPEND != 0 { opts.append(true); }
         let file = if path.is_dir() { open_directory(&path)? } else { opts.open(path)? };
-        let fd = self.next_fd.max(3);
+        let fd = self.next_fd.max(512);
         self.next_fd = fd.checked_add(1).unwrap_or(3);
         self.files.insert(fd, file);
         Ok(fd)

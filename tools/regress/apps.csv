@@ -9,6 +9,6 @@ libchecker,com.absinthe.libchecker,example-apk\LibChecker - v2.4.2.a14a5ec7.apk,
 devcheck,flar2.devcheck,example-apk\DevCheck - v6.61.apk,xfail,14000,libpairipcore.so
 breezy,org.breezyweather,example-apk\Breezy Weather - v6.1.1.apk,ok,25000,
 apotris,com.apotris.android,installed,probe,14000,
-termux,com.termux,installed,probe,14000,
+termux,com.termux,installed,ok,26000,
 mesh,com.geeksville.mesh,installed,probe,14000,
 deviceinfo,com.liuzh.deviceinfo,installed,probe,16000,

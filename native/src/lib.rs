@@ -8,6 +8,7 @@ pub mod fmt;
 pub mod heap;
 pub mod hle;
 pub mod jni;
+pub mod pty;
 pub mod runtime;
 pub mod syscall_log;
 #[cfg(feature = "unicorn")]

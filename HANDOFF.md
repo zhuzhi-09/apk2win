@@ -474,3 +474,50 @@ M3.11 第 5 节那三条里，第 3 条（app.jar 只进沙箱）本段已完成
 4. **剩下的缺口是 WAL 的 `-shm`**。日志显示 `ftruncate` 把 `-wal` 截到 3 字节后，按 4096 步长逐页写 1 字节，接着要 `mmap` 这块共享内存——而 shim 的 `mmap` 只做匿名映射（`flags=0x22, fd=-1`）。这不是一行的修补，需要**文件映射**这一层（`mmap(MAP_SHARED, fd)` + `msync` + `munmap` 回写）。`tools\regress\apps.csv` 里 breezy 的 blocker 写的是 `sqlite nativeOpen`，实际停在 WAL 阶段。
 
 上一章"在字节码侧推断 `new` 的类型不可靠"仍然成立，但现在有了更省的做法：**不推断类型，只认领 DEX 的那一份分配**，一对一匹配不需要槽位映射。
+
+## M3.16 Termux 打通：会话自杀、伪造描述符，最后把终端搬进 JVM
+
+`com.termux` 0.118.3 现在进到终端（绿字 `Welcome to Termux!`、`$` 提示符、底部 ESC/CTRL/ALT/方向键栏），过程 15 秒以上不再自杀，回归里已从 `probe` 提升为 `ok`（`diff 0%`，首帧 26.3 s）。三层，每一层都在上一个修好后才露出来。
+
+### 1. 会话不是读失败，是 waitFor 立刻返回
+
+先前的判断（"reader 读不到 → session 结束 → service stopSelf → unbind → finish"）链对了但起点错了。真正的原因在 `TerminalSession$3`：
+
+```
+0: getfield mShellPid
+7: invokestatic com/termux/terminal/JNI.waitFor:(I)I
+10: istore_1
+...
+30: Handler.obtainMessage(4, Integer.valueOf(pid)) → sendMessage
+```
+
+`waitFor` 一返回就发 message 4，主线程 `onSessionFinished → removeFinishedSession → finishActivityIfNotFinishing`。我们的 syscall 层 `wait4` 对假 pid 立即回 `ECHILD`，所以**无论 pty 好不好，会话都会在一帧之内结束**。
+
+定位手段值得留着：`FinishProbe.finish(Activity)` 在 `PathCallRewriter` 里替换 `INVOKEVIRTUAL finish()V`，先把堆栈打出来再调真 `finish()`。注意 dex 里 `TermuxActivity.this.finish()` 的 owner 是 **`com/termux/app/TermuxActivity`** 而不是 `android/app/Activity`，只按后者匹配会一条都改不到、堆栈什么都不打（第一次就是这么白跑的）。
+
+修法：`JNI.waitFor` 重定向到 `PtyProcess.waitFor`，睡到应用退出为止。
+
+### 2. 伪造的 `FileDescriptor` 读不出数据
+
+`TerminalSession.wrapFileDescriptor` 只写 `FileDescriptor#fd`。Windows JDK 的读取路径优先看 `handle`，新对象是 0（不是 -1），`handleval()` 于是不回落 `_get_osfhandle(fd)`，第一次 `read` 就失败。`PtyFd.wrap` 把 `handle` 设成 `-1L` 是对的，但即便这样 CRT 描述符表这一环仍不可靠——native 侧 `_open_osfhandle` 出来的 fd 与 JVM 内部 `FileInputStream` 实际走的句柄不是一回事，容忍度太低，不值得继续调。
+
+### 3. 终端整体搬进 JVM
+
+`PtyStream` 用一对 `PipedInputStream`/`PipedOutputStream` 表示一个会话：`createSubprocess` 返回一个 id（101 起），并起一个 daemon 线程扮演 shell（欢迎语、回显、退格、`clear`/`help`/`echo`/`exit` 内建，其他命令回 `command not found`）。转换器把
+
+- `INVOKESTATIC com/termux/terminal/JNI.createSubprocess(...)I` → `PtyStream.createSubprocess(...)I`（同签名，顺手把 `pid[0]` 填一个像样的值）；
+- `com/termux/terminal/TerminalSession$1` 和 `$2` 里的 `NEW java/io/FileInputStream` / `FileOutputStream` → `PtyInputStream` / `PtyOutputStream`，构造器同为 `(FileDescriptor)`，内部按 descriptor 的 `fd` 数值查会话，查不到就回落到真文件流；
+- 这两个线程里 `invokevirtual FileInputStream/FileOutputStream.*` 的 owner 改到 `InputStream`/`OutputStream`（改类后 receiver 类型变了，不改 owner 直接 `Bad type on operand stack`）。
+
+两个必须知道的坑：
+
+1. **改 `NEW` 会连带栈帧失效。** 原 `StackMapTable` 里还是 `java/io/FileInputStream`，`ClassWriter(reader, 0)` 原样保留就报 `VerifyError: Bad type on operand stack`。只对 `TerminalSession$1/$2` 这两个类切到 `COMPUTE_FRAMES`（自定义 `getCommonSuperClass` 在类不在 classpath 时回落 `Object`），其余类保持原帧不动。
+2. **`--add-opens java.base/java.io=ALL-UNNAMED` 必须留着**，`PtyFd.number()` 要读 `fd` 私有字段。
+
+### 4. 诊断开关的收敛
+
+`FinishProbe` 的堆栈、`ActivityStack` 的字段 dump 现在都只在 `-Dapk2win.appLog=true` 时输出，正常跑不再刷屏。`native/src/pty.rs` 与 `runtime.rs` 的 pty/`clone`/`wait4`/`kill` 部分保留（`/dev/ptmx` 仍是设备层入口），但当前链路不再经过它。
+
+### 5. 还没做的
+
+`bash` 本身没有 fork 出来——现在的 shell 是 Java 侧模拟的。要真跑命令仍需 guest 多进程（fork 复制 CPU 实例 + `execve` 加载 guest ELF），`usr/bin/ls` 与 `usr/lib/libc++_shared.so` 也缺，那是下一阶段的事。另外 `G:\data` 到 `rootfs\data` 的 junction 是手工建的，尚未写进初始化流程。
