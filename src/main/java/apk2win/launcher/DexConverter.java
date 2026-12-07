@@ -404,6 +404,7 @@ final class DexConverter {
                 if (insns.get(i) instanceof LabelNode label) labelIndex.put(label, i);
             }
             Map<Integer, Integer> wideOwner = new HashMap<>(); // high slot -> low slot of a live wide
+            Map<Integer, Integer> monitorStore = monitorStores(insns);
             // A long/double *parameter* already occupies two slots at entry, and dex2jar parks a
             // one-slot temporary on its high half (`put(ReportField, long)` -> `astore_3` over the
             // parameter, then `lload_2` reads the lock reference: ASM-verified "Expected J, but found .").
@@ -427,6 +428,40 @@ final class DexConverter {
                 if (!isStore(op)) continue;
                 int slot = var.var;
                 if (isWideStore(op)) {
+                    // The mirror image of the case handled below: a long/double written over slots
+                    // that still hold a live *monitor* reference. DEX reuses the monitor's register
+                    // for a wide temporary (`astore 10`, `monitorenter`, `lstore 9`, ..., `aload 10`),
+                    // which is fine on Dalvik (the pair is only ever read as halves) but fails the
+                    // JVM verifier: "Type long_2nd is not assignable to reference type".
+                    // Only monitor slots are relocated here: a general "is the slot still live" test
+                    // misfires on ordinary register reuse (it rewrote 10k sites on F-Droid alone).
+                    // Only when the monitor reference was established *before* this wide store: if the
+                    // monitor store comes later, the rule below moves that store instead, which is
+                    // cheaper and keeps the wide where the rest of the code expects it.
+                    int monitorAt = monitorStore.getOrDefault(slot, monitorStore.getOrDefault(slot + 1, -1));
+                    if (monitorAt >= 0 && monitorAt < i
+                            && (monitorRefLiveAfter(insns, labelIndex, i, slot)
+                                    || monitorRefLiveAfter(insns, labelIndex, i, slot + 1))) {
+                        int end = wideLiveEnd(insns, i, slot);
+                        if (end > i) {
+                            int fresh = nextSlot;
+                            nextSlot += 2;
+                            var.var = fresh;
+                            for (int j = i + 1; j <= end; j++) {
+                                if (insns.get(j) instanceof VarInsnNode read
+                                        && read.var == slot && isLoad(read.getOpcode())) {
+                                    read.var = fresh;
+                                }
+                            }
+                            wideOwner.put(fresh + 1, fresh);
+                            fixes++;
+                            if (Boolean.getBoolean("apk2win.debugWide")) {
+                                System.out.println("[apk2win] wide slot " + node.name + "." + method.name
+                                        + method.desc + " " + slot + " -> " + fresh + " (moved off a live monitor)");
+                            }
+                            continue;
+                        }
+                    }
                     wideOwner.remove(slot);
                     wideOwner.remove(slot + 1);
                     if (slot + 1 <= method.maxLocals) wideOwner.put(slot + 1, slot);
@@ -458,6 +493,50 @@ final class DexConverter {
             if (nextSlot > method.maxLocals) method.maxLocals = nextSlot;
         }
         return fixes;
+    }
+
+    /** Slot -> index of the store that produced the monitor reference (`...; store N; monitorenter`). */
+    private static Map<Integer, Integer> monitorStores(List<AbstractInsnNode> insns) {
+        Map<Integer, Integer> stores = new HashMap<>();
+        for (int i = 0; i < insns.size(); i++) {
+            if (!(insns.get(i) instanceof InsnNode insn) || insn.getOpcode() != Opcodes.MONITORENTER) continue;
+            for (int j = i - 1; j >= 0 && j >= i - 4; j--) {
+                if (insns.get(j) instanceof VarInsnNode var && isStore(var.getOpcode())) {
+                    stores.put(var.var, j);
+                    break;
+                }
+            }
+        }
+        return stores;
+    }
+
+    /** True when the monitor reference in {@code slot} is read again after the store at {@code from}. */
+    private static boolean monitorRefLiveAfter(List<AbstractInsnNode> insns, Map<LabelNode, Integer> labelIndex,
+            int from, int slot) {
+        for (int j = from + 1; j < insns.size(); j++) {
+            AbstractInsnNode insn = insns.get(j);
+            if (insn instanceof VarInsnNode var && var.var == slot) {
+                return isLoad(var.getOpcode());
+            }
+            if (insn instanceof JumpInsnNode jump
+                    && labelIndex.getOrDefault(jump.label, Integer.MAX_VALUE) <= from) {
+                return false; // a loop back into the range could read the old slot
+            }
+        }
+        return false;
+    }
+
+    /** Last instruction that still reads the wide value stored at {@code from}; nothing past a re-store. */
+    private static int wideLiveEnd(List<AbstractInsnNode> insns, int from, int slot) {
+        int end = from;
+        for (int j = from + 1; j < insns.size(); j++) {
+            AbstractInsnNode insn = insns.get(j);
+            if (insn instanceof VarInsnNode var) {
+                if ((var.var == slot || var.var == slot + 1) && isStore(var.getOpcode())) return end;
+                if (var.var == slot && isLoad(var.getOpcode())) end = j;
+            }
+        }
+        return end;
     }
 
     /**

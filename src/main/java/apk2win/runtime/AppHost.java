@@ -21,7 +21,7 @@ import org.robolectric.annotation.LooperMode;
  * and pumps a render/input loop into a Swing window.
  */
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 35, shadows = {ShadowFileUri.class})
+@Config(sdk = 35, shadows = {ShadowFileUri.class, ShadowWindowsDatabasePath.class})
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 public class AppHost {
@@ -37,22 +37,39 @@ public class AppHost {
         ScreenWindow window = new ScreenWindow(pkg + "  [apk2win]", sizeDp.width, sizeDp.height);
         RuntimeEnvironment.setQualifiers(qualifiers(sizeDp, window.densityDpi()));
 
+        // Debug: catch background-thread crashes ourselves instead of letting the app's crash
+        // reporter swallow the message (a broken reporter only shows up as "VerifyError thrown
+        // from the UncaughtExceptionHandler"). It must be armed *before* launch, because the app
+        // crashes inside its own Application.onCreate, and ACRA installs its handler there too.
+        boolean dumpUncaught = Boolean.getBoolean("apk2win.dumpUncaught");
+        Thread.UncaughtExceptionHandler reporter = (t, e) -> {
+            System.err.println("[apk2win] uncaught in " + t.getName() + ": " + e);
+            e.printStackTrace();
+        };
+        if (dumpUncaught) {
+            Thread.setDefaultUncaughtExceptionHandler(reporter);
+            Thread watchdog = new Thread(() -> {
+                while (true) {
+                    if (Thread.getDefaultUncaughtExceptionHandler() != reporter) {
+                        Thread.setDefaultUncaughtExceptionHandler(reporter);
+                    }
+                    try {
+                        Thread.sleep(5);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }, "apk2win-uncaught-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
+        }
+
         AppStorage.setUp();
         ActivityStack stack = new ActivityStack(getClass().getClassLoader());
         stack.launch(new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setClassName(pkg, activityName), -1);
         Timing.mark("activity created");
-
-        // Debug: catch background-thread crashes ourselves instead of letting the app's crash
-        // reporter swallow the message (a broken reporter shows up only as "VerifyError thrown
-        // from the UncaughtExceptionHandler").
-        if (Boolean.getBoolean("apk2win.dumpUncaught")) {
-            Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
-                System.err.println("[apk2win] uncaught in " + t.getName() + ": " + e);
-                e.printStackTrace();
-            });
-        }
 
         InputRouter input = new InputRouter();
         Renderer renderer = new Renderer();

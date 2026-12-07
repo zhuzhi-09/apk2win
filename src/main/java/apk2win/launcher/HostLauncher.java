@@ -84,7 +84,14 @@ final class HostLauncher {
                     .start();
             proc.getOutputStream().close();
             tee(proc.getInputStream(), console, logOut);
-            return proc.waitFor();
+            int code = proc.waitFor();
+            if (Boolean.getBoolean("apk2win.debugHost")) {
+                String line = "[apk2win] host exit " + code + "  cmd=" + String.join(" ", cmd) + "\n";
+                console.print(line);
+                logOut.write(line);
+                logOut.flush();
+            }
+            return code;
         }
     }
 
