@@ -449,3 +449,28 @@ M3.11 第 5 节那三条里，第 3 条（app.jar 只进沙箱）本段已完成
 - `Remove-Item`（PS 5.1）删这些文件时实际是把它们**搬进回收站**，所以"删了但不释放"。回收站里的条目对普通用户 `DELETE` 直接被拒（`Access denied`，文件本身可读可写），`Clear-RecycleBin` 与 `rd /s /q` 都卡住。
 - 有效的绕法是**截断**：`[IO.File]::Open($path,'Open','ReadWrite').SetLength(0)`，只需写权限，一次回收 8.6 GB（598 个 ≥2 MB 的文件）。以后清盘优先用这个，不要指望 `Remove-Item`。
 - `tools\regress.ps1` 同步等待 `apk2win.ps1 run`，**没有硬超时**。mesh 的子 JVM 会无视 `-Dapk2win.maxSeconds` 挂住（卡在启动早期，监督线程没接管），整条回归就停在那里，本段手动杀过两次。下一步应给每个样本加 `WaitForExit(ms)` + 超时 `Stop-Java`。
+
+
+## M3.14 LibChecker 打通：Unsafe、主循环防护、ohos 桩
+
+`com.absinthe.libchecker` 2.4.2 现在到首帧（`first frame 20.8s`），画面与基线 `diff 0%`，回归里已从 `xfail` 提升为 `ok`。它之前是三件套里最难的一个，卡点全在 `Application` 启动阶段，分四层剥掉：
+
+1. **`sun.misc.Unsafe`**。`org.lsposed.hiddenapibypass` 的 `<clinit>` 用反射拿 `Unsafe`（`Class.getDeclaredMethod("getUnsafe")`），所以改 `INVOKESTATIC` 打不中。`UnsafeGetRewriter` 改成把**类字面量**换成 `apk2win.runtime.UnsafeAccess`，那个类的字段和方法沿用 JDK 的同名同签名，于是库自己的反射查得到；`--add-opens jdk.unsupported/sun.misc=ALL-UNNAMED` 让它读到真的那个。
+2. **`Looper.loop()` 死循环**。防闪退库会往主 looper post 一个 `while (true) { try { Looper.loop(); } catch {} }`。真机上这是"重启主循环"，这里主循环由 `AppHost` 驱动，嵌套的那层永远不返回——libchecker 就挂在 `RuntimeEnvironment.setQualifiers` 里 idle 的时候。`LooperSupport.loop()` 在主线程直接返回，`LooperLoopRewriter` 再把跳回自身的那条 `goto` 改成 `return`，否则空转会烧满一个核。
+3. **`ohos/` 命名空间**。一个跨平台 AAR 把鸿蒙那一半留在 DEX 里，`ya.e` 的 `ServiceLoader` 在初始化时解析 `ohos.app.AbilityContext`，Android 包里根本没有这个类。转换器现在给**每个被引用的 `ohos/` 类型造桩**，类还是接口由引用方式决定（`extends` / `invokeinterface` / `NEW`），并把 `ohos/` 当作框架父类来转发构造器。注意 `gb/a` 是 `class gb/a extends ohos.app.AbilityContext`、`yc/a` 又继承 `gb/a` 并把 `this` 传给接受该类型的调用，所以**不能**把 `gb/a` 改成继承 `Object`——那样 `yc/a` 校验失败（试过，报 `Bad type on operand stack`）。
+
+接入顺序变成 `NativeRewriter(PathCallRewriter(LooperLoopRewriter(UnsafeGetRewriter(in))))`，`CONVERTER_VERSION` 到 c14。
+
+## M3.15 Breezy 越过 VerifyError，卡在 WAL 的共享内存
+
+`org.breezyweather` 6.1.1 现在过了全部字节码校验，进到打开数据库，最后停在 `PRAGMA journal_mode` 的 `SQLITE_IOERR_SHORT_READ`。中间四层：
+
+1. **`new`/`<init>` 配对的三种错位**（都是 d8 把空构造器合并到祖先造成的）：
+   - DEX 分配序列按**位置**对齐不可靠：dex2jar 会丢一条 `new`（`k9/a.j` 里 `y/q1` DEX 四次、字节码三次），而且**顺序也会换**（`androidx/work/q0.P` 先出 `new j0` 再出 `MutableLiveData`）。第一次对不上之后整段静默跳过，留下 `new b0/a`（抽象类）和 `new Object`（方法返回 `androidx.work.d0`）。改成认领剩余未匹配项。
+   - `invokespecial` 可以指向祖先而 `new` 本身没错：`new-instance androidx/collection/f; invoke-direct androidx/collection/n1.<init>` 被 JVM 判 `Call to wrong <init>`。这时即使 `new` 不用改，也要把构造器改到分配的类。
+   - 构造器不一定能从 `new` 的 `DUP` 后面找到：dex2jar 会把对象存进局部槽再算参数（`new; astore; ...; aload; invokespecial`），`androidx/work/impl/model/f.invoke` 只用这一种形态。补了这种配对，并且**嵌套分配要按深度跳过**，否则外层会被配上内层的构造器（`org/breezyweather/i.e()` 就是这样错了一轮）。
+2. **native 侧一批文件 syscall**（全部由 `APK2WIN_SYSCALL_LOG` 逐个暴露）：`pread64`/`pwrite64`(67/68)、`gettimeofday`(169)、`fcntl`(25)、`ioctl`(29 → ENOTTY)、`fsync`/`fdatasync`(81/82)、`unlinkat`/`renameat`/`mkdirat`(34/35/38)、`nanosleep`(101)。
+3. **`F_GETLK` 必须写回裁决**。打点显示 97 次 `fcntl` 全部成功、却重试了 89 次 `nanosleep`：`F_GETLK` 是"把结果写进 `struct flock`"的调用，我们返回 0 却没填，SQLite 读到栈上的垃圾就认定有别的进程持写锁。arm64 的 `struct flock64` 是 `short l_type, short l_whence` 之后 8 字节对齐的 `l_start@8 / l_len@16 / l_pid@24`，写 `l_type = F_UNLCK` 即可。
+4. **剩下的缺口是 WAL 的 `-shm`**。日志显示 `ftruncate` 把 `-wal` 截到 3 字节后，按 4096 步长逐页写 1 字节，接着要 `mmap` 这块共享内存——而 shim 的 `mmap` 只做匿名映射（`flags=0x22, fd=-1`）。这不是一行的修补，需要**文件映射**这一层（`mmap(MAP_SHARED, fd)` + `msync` + `munmap` 回写）。`tools\regress\apps.csv` 里 breezy 的 blocker 写的是 `sqlite nativeOpen`，实际停在 WAL 阶段。
+
+上一章"在字节码侧推断 `new` 的类型不可靠"仍然成立，但现在有了更省的做法：**不推断类型，只认领 DEX 的那一份分配**，一对一匹配不需要槽位映射。
