@@ -212,3 +212,9 @@ d8/R8 会把"中间构造器体为空"的继承链合并，直接调用某个祖
 
 ### 5. 回归
 InstallerX 1.7 仍是首帧 5.8 s（`startup: ... first frame 5.8s`），转换器改动没有拖累已有样本。
+### 6. 双加载器的第一次尝试（提交 `99ee4e0`）
+思路：把 app.jar 里的**每个包**都加进 Robolectric 的 `instrumentedPackages`，逼沙箱成为 app 类的唯一来源（`Apk2winRunner` 读 `-Dapk2win.appJar` 枚举包名，`HostLauncher` 传该属性）。
+
+结论：思路成立（`instrumenting 602/803 app package(s)`），但代价是 Robolectric 的 `ClassInstrumentor` 会把转换后的类再改写一遍，`k2.a.<init>(I)V`（构造器开头就是 `tableswitch`，`switch(i)` 后调 `Object.<init>`）被改写成非法字节码：`VerifyError: Expecting a stackmap frame at branch target 6`，字节码里 tableswitch 的 default/low/high 也被打乱（`18 / 21 / 0`）。这不是转换器的问题，是改写器在这个形态上出错。
+
+所以开关默认关闭（`-Dapk2win.instrumentAll`），默认行为与之前完全一致。下一步要么给改写器让路（类统一提升到 v52 且保证每个方法都有完整 StackMapTable），要么只对"跨 loader 断裂"的那几个包插桩，而不是全量。
