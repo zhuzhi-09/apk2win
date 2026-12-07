@@ -2,7 +2,9 @@ package apk2win.launcher;
 
 import com.googlecode.d2j.dex.Dex2jar;
 import com.googlecode.d2j.Method;
+import com.googlecode.d2j.reader.BaseDexFileReader;
 import com.googlecode.d2j.reader.DexFileReader;
+import com.googlecode.d2j.reader.MultiDexFileReader;
 import com.googlecode.d2j.reader.Op;
 import com.googlecode.d2j.visitors.DexClassVisitor;
 import com.googlecode.d2j.visitors.DexCodeVisitor;
@@ -28,6 +30,7 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InnerClassNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -47,12 +50,23 @@ final class DexConverter {
         URI uri = URI.create("jar:" + tmp.toUri());
         try (ZipFile zip = new ZipFile(apk.toFile());
              FileSystem fs = FileSystems.newFileSystem(uri, Map.of("create", "true"))) {
+            List<byte[]> dexes = new ArrayList<>();
             for (int i = 1; ; i++) {
                 ZipEntry dex = zip.getEntry(i == 1 ? "classes.dex" : "classes" + i + ".dex");
                 if (dex == null) break;
                 byte[] bytes = ResourceNames.readAll(zip.getInputStream(dex));
                 collectNewInstances(bytes, dexAllocations);
-                Dex2jar.from(bytes)
+                dexes.add(bytes);
+            }
+            // One reader over all dex files: a call site in classes.dex to an interface declared in
+            // classes2.dex would otherwise be translated as invoke-virtual on a class, and the JVM
+            // rejects it ("must be InterfaceMethodref constant"). Multi-dex apps (Kotlin, Hilt, ACRA)
+            // hit this immediately.
+            List<DexFileReader> readers = new ArrayList<>();
+            for (byte[] bytes : dexes) readers.add(new DexFileReader(bytes));
+            BaseDexFileReader reader = readers.size() == 1 ? readers.get(0) : new MultiDexFileReader(readers);
+            {
+                Dex2jar.from(reader)
                         .reUseReg(false)
                         .topoLogicalSort()
                         // Debug line/local-variable tables are not used by the runtime and can
@@ -79,6 +93,21 @@ final class DexConverter {
                         })
                         .to(fs.getPath("/"));
             }
+            // ServiceLoader providers live in META-INF/services inside the APK; dex2jar only writes
+            // classes, so without them kotlinx-coroutines cannot find its Main dispatcher and
+            // ACRA/other service-based frameworks stay broken ("Module with the Main dispatcher is
+            // missing").
+            int services = 0;
+            for (var entries = zip.entries(); entries.hasMoreElements(); ) {
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName();
+                if (entry.isDirectory() || !name.startsWith("META-INF/services/")) continue;
+                Path target = fs.getPath("/" + name);
+                Files.createDirectories(target.getParent());
+                Files.write(target, ResourceNames.readAll(zip.getInputStream(entry)));
+                services++;
+            }
+            if (services > 0) System.out.println("[apk2win] copied " + services + " service registration(s)");
         }
         if (!failures.isEmpty()) {
             System.err.println("[apk2win] dex2jar: " + failures.size() + " method(s) failed to convert:");
@@ -92,13 +121,17 @@ final class DexConverter {
     private static void rewritePathCalls(URI jar, Map<String, List<String>> dexAllocations) throws IOException {
         int rewritten = 0;
         int constructorFixes = 0;
+        int accessFixes = 0;
+        int interfaceFixes = 0;
         try (FileSystem fs = FileSystems.newFileSystem(jar, Map.of());
              var paths = Files.walk(fs.getPath("/"))) {
             List<Path> classes = paths.filter(x -> x.toString().endsWith(".class")).toList();
             Map<String, String> superClasses = new HashMap<>();
+            Set<String> interfaces = new HashSet<>();
             for (Path p : classes) {
                 ClassReader reader = new ClassReader(Files.readAllBytes(p));
                 superClasses.put(reader.getClassName(), reader.getSuperName());
+                if ((reader.getAccess() & Opcodes.ACC_INTERFACE) != 0) interfaces.add(reader.getClassName());
             }
             Map<String, Set<String>> syntheticConstructors = new HashMap<>();
             for (Path p : classes) {
@@ -106,9 +139,34 @@ final class DexConverter {
                 byte[] out = NativeRewriter.rewrite(PathCallRewriter.rewrite(in));
                 ClassNode node = new ClassNode();
                 new ClassReader(out).accept(node, 0);
+                int access = legalClassAccess(node.access);
+                boolean accessFixed = access != node.access;
+                if (accessFixed) {
+                    // DEX keeps ACC_STATIC (and inner-class modifiers) on the class itself, which the
+                    // JVM rejects with "Illegal class modifiers". Kotlin reflection hit this first.
+                    node.access = access;
+                    accessFixes++;
+                }
+                // The InnerClasses attribute repeats those DEX-only modifiers for the class's own
+                // entry, and HotSpot validates them too (the error then names the *outer* class:
+                // "Illegal class modifiers in class .../KClassImpl: 0x419" came from its
+                // KClassImpl$WhenMappings entry, not from KClassImpl itself).
+                for (InnerClassNode inner : node.innerClasses) {
+                    int fixedAccess = legalInnerAccess(inner);
+                    if (fixedAccess != inner.access) {
+                        inner.access = fixedAccess;
+                        accessFixed = true;
+                        accessFixes++;
+                    }
+                }
                 boolean fixed = fixDirectSuperclassInstantiations(node, superClasses, dexAllocations, syntheticConstructors);
-                if (out != in || fixed) {
-                    Files.write(p, fixed ? writeClass(node) : out);
+                int itfFixes = fixInterfaceCallSites(node, interfaces);
+                if (itfFixes > 0) {
+                    fixed = true;
+                    interfaceFixes += itfFixes;
+                }
+                if (out != in || fixed || accessFixed) {
+                    Files.write(p, (fixed || accessFixed) ? writeClass(node) : out);
                 }
                 if (out != in) rewritten++;
             }
@@ -144,7 +202,72 @@ final class DexConverter {
             }
         }
         if (rewritten > 0) System.out.println("[apk2win] path/native calls rewritten in " + rewritten + " class(es)");
+        if (accessFixes > 0) System.out.println("[apk2win] class access flags normalized in " + accessFixes + " class(es)");
+        if (interfaceFixes > 0) System.out.println("[apk2win] interface call sites fixed in " + interfaceFixes + " instruction(s)");
         if (constructorFixes > 0) System.out.println("[apk2win] synthesized " + constructorFixes + " DEX-compatible constructor(s)");
+    }
+
+    /**
+     * Rewrites call sites whose owner is an interface declared in this app. DEX has a single
+     * invoke-virtual opcode, and dex2jar keeps it when the receiver's static type is an interface
+     * it did not resolve, so the JVM then complains "must be InterfaceMethodref constant"
+     * (seen with org.acra.plugins.Plugin.enabled).
+     */
+    private static int fixInterfaceCallSites(ClassNode node, Set<String> interfaces) {
+        int fixes = 0;
+        for (MethodNode method : node.methods) {
+            for (AbstractInsnNode insn : method.instructions) {
+                if (!(insn instanceof MethodInsnNode call) || !interfaces.contains(call.owner)) continue;
+                switch (call.getOpcode()) {
+                    case Opcodes.INVOKEVIRTUAL -> {
+                        call.setOpcode(Opcodes.INVOKEINTERFACE);
+                        call.itf = true;
+                        fixes++;
+                    }
+                    case Opcodes.INVOKESTATIC, Opcodes.INVOKESPECIAL -> {
+                        if (!call.itf) {
+                            call.itf = true;
+                            fixes++;
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        }
+        return fixes;
+    }
+
+    /** Modifiers the JVM accepts on a class; DEX also uses ACC_STATIC there for nested classes. */    private static final int JVM_CLASS_ACCESS = Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER
+            | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT | Opcodes.ACC_SYNTHETIC
+            | Opcodes.ACC_ANNOTATION | Opcodes.ACC_ENUM | Opcodes.ACC_RECORD;
+
+    private static int legalInnerAccess(InnerClassNode inner) {
+        int access = inner.access & (Opcodes.ACC_PUBLIC | Opcodes.ACC_PRIVATE | Opcodes.ACC_PROTECTED
+                | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT
+                | Opcodes.ACC_SYNTHETIC | Opcodes.ACC_ANNOTATION | Opcodes.ACC_ENUM);
+        // Local and anonymous classes are not members, so they cannot be static or access-flagged.
+        if (inner.outerName == null) {
+            access &= ~(Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE | Opcodes.ACC_PROTECTED);
+        }
+        if ((access & Opcodes.ACC_INTERFACE) != 0) {
+            access = (access & ~Opcodes.ACC_FINAL) | Opcodes.ACC_ABSTRACT;
+        } else if ((access & Opcodes.ACC_FINAL) != 0 && (access & Opcodes.ACC_ABSTRACT) != 0) {
+            // Kotlin's `WhenMappings` holder is emitted as final+abstract by DEX; the JVM refuses it.
+            access &= ~Opcodes.ACC_FINAL;
+        }
+        return access;
+    }
+
+    private static int legalClassAccess(int access) {
+        access &= JVM_CLASS_ACCESS;
+        if ((access & Opcodes.ACC_INTERFACE) != 0) {
+            access &= ~Opcodes.ACC_FINAL;
+            access |= Opcodes.ACC_ABSTRACT;
+        } else if ((access & Opcodes.ACC_FINAL) != 0 && (access & Opcodes.ACC_ABSTRACT) != 0) {
+            // "final abstract" is not a legal JVM combination; nothing can extend it either way.
+            access &= ~Opcodes.ACC_FINAL;
+        }
+        return access;
     }
 
     private static boolean fixDirectSuperclassInstantiations(ClassNode owner,

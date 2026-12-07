@@ -113,6 +113,17 @@ M3.5 bionic 主线程 TLS（doubao-dsf4.1）：此前 libc.so 初始化在 `pthr
 
 M3.5 验证（doubao-dsf4.1）：`.\native\build.ps1 test --no-default-features --features unicorn` 与 `--features dynarmic` 均通过，hellojni 的 bionic 加载与 fib(30) 恢复，并新增 `bionic_thread_layout_*` 回归测试锁定结构偏移。hellojni 应用（真实 JVM + APK 路径）输出 `Hello from arm64 native code!`、`add(40,2)=42`、`reverse("apk2win")=niw2kpa`，截图 `.cache/shots/hellojni-tls.png`。Apotris（`APK2WIN_CPU=unicorn`、`APK2WIN_NATIVE_TRACE=1`、`-Dapk2win.hostJvmArgs=-Xmx512m`）完整跑完 `libmain.so` 的 DT_INIT/DT_INIT_ARRAY、`JNI_OnLoad` 返回 0x10004、SDL 的 SetupJNI/AUDIO/CONTROLLER，首帧 5.1 秒，日志中已无未实现 syscall；截图 `.cache/shots/apotris-tls3.png` 显示 Apotris 的触屏手柄（上方游戏画面仍黑，属 M4 的 GLES）。Apotris 在 UI 线程跑 `nativeRunMain`，暂不需要 `clone`/`pthread_create`，线程支持仍是下一步。默认的双后端构建（`.\native\build.ps1`）也用 dynarmic 复跑了一次：`libmain.so` 178 ms 完成加载，首帧 5.8 s，截图 `.cache/shots/apotris-dynarmic.png`。
 
+M3.5 第二个真实应用：F-Droid 客户端（doubao-dsf4.1）：从 `f-droid.org/F-Droid.apk` 下载 2.0.3（12,774,751 字节，SHA-256 `DAC55A0D17B1EDF7E7286B48CFBD70C7C52FBB32A00AF062C68830A437C47959`），安装大 APK 需 `APK2WIN_OPTS='"-Xmx900m"'`（启动器默认 `-Xmx192m`，dex2jar 阶段会 OOM）。这个应用大、多 dex、纯 Kotlin，一次暴露了 DEX→JVM 转换的四个真实缺陷，现已全部修正（提交 `fix(launcher)`）：
+
+1. class 文件类级修饰符：DEX 把 `ACC_STATIC` 之类带在类上，JVM 直接 `ClassFormatError`。新增 `legalClassAccess` 归一化类级标志。
+2. `InnerClasses` 属性里重复了同一套修饰符，HotSpot 也会校验，此时报错信息指向的是**外部类**：`Illegal class modifiers in class .../KClassImpl: 0x419` 实际来自它内部的 `KClassImpl$WhenMappings` 条目（`0x0419` = `final + abstract + static`）。新增 `legalInnerAccess`：非成员类去掉 static/private/protected，接口去 final 补 abstract，`final+abstract` 去 final。本次 F-Droid 归一化了 7,362 处。
+3. dex2jar 只输出 class，APK 里的 `META-INF/services/*` 全丢，导致 `kotlinx-coroutines` 找不到 Main dispatcher（`Module with the Main dispatcher is missing`），ACRA 等 ServiceLoader 框架同样失效。转换时改为把 12 个服务注册文件一起复制进 jar。
+4. 之前按 `classesN.dex` 逐个调用 dex2jar，跨 dex 的接口调用被译成 `invoke-virtual`，运行时报 `IncompatibleClassChangeError: ... must be InterfaceMethodref constant`（`org.acra.plugins.Plugin.enabled`）。改为用 `MultiDexFileReader` 一次性读入所有 dex 再转换，另加 `fixInterfaceCallSites` 兜底（本次修正 823 条 invoke 指令）。
+
+结果：F-Droid 2.0.3 现在能完成安装、dex 转换、Hilt 依赖注入与 ACRA 初始化，跑到 `App.onCreate` 之后，才在新位置失败——`VerifyError`（`androidx/work/Configuration.<init>` @188，`java/lang/Object` 与 `androidx/work/WorkerFactory` 冲突）。这是 dex2jar 复用寄存器导致局部变量类型合并成 `Object` 的老问题，需要按寄存器拆局部变量（与 Meshtastic 的 `VerifyError` 同源），属下一里程碑。
+
+回归（doubao-dsf4.1）：用新转换器重装并启动 F-Droid Editor 1.98 正常，首帧 5.8 s，截图 `.cache/shots/editor-check2.png`；Apotris 与 hellojni 未受影响（转换与 native 层无交集）。F-Droid 日志在 `.cache/logs/fdroid-run7.out.txt`。
+
 ## 已知小问题
 
 - Robolectric 的虚拟时钟让应用自己测的耗时显示为 0 ms。
