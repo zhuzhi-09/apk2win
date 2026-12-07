@@ -416,6 +416,41 @@ impl Runtime {
                 0
             }
             160 => fail(38), // uname: utsname is not populated yet
+            169 => { // gettimeofday(timeval*, timezone*)
+                // struct timeval on arm64 is two 64-bit longs, unlike the 32-bit-userland layout
+                // the name suggests. libsqlite3x stalled inside PRAGMA journal_mode without it.
+                if a[0] != 0 {
+                    let d = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    cpu.write_u64(a[0], d.as_secs())?;
+                    cpu.write_u64(a[0] + 8, d.subsec_micros() as u64)?;
+                }
+                // The timezone argument is obsolete and always passed as NULL.
+                0
+            }
+            25 => { // fcntl(fd, cmd, arg) -- POSIX record locks
+                // SQLite locks its database file through fcntl. There is one guest process writing
+                // to one host file, so no lock can ever conflict: reporting success is honest and
+                // keeps it off the "I cannot lock, so fail" path. F_DUPFD needs a real descriptor
+                // and is left unimplemented until something asks for it.
+                let cmd = a[1] as i32;
+                if !self.files.contains_key(&(a[0] as i32)) {
+                    fail(9)
+                } else if (1..=7).contains(&cmd) {
+                    0
+                } else if cmd == 0 {
+                    fail(38) // F_DUPFD needs a real descriptor duplication
+                } else {
+                    fail(22)
+                }
+            }
+            29 => { // ioctl(fd, request, arg)
+                // Nothing here implements a driver ioctl; a database probing for sector size or
+                // terminal size has to see ENOTTY and fall back, which is what a real device does
+                // when it has no answer either.
+                fail(25)
+            }
             172 | 178 => std::process::id() as u64, // getpid / gettid (single guest thread)
             174 | 175 => 10000, // getuid / geteuid
             176 | 177 => 10000, // getgid / getegid
@@ -618,6 +653,89 @@ impl Runtime {
                     }
                 }
             }
+            101 => { // nanosleep(req, rem)
+                // SQLite backs off and retries when its locking protocol sees contention; without
+                // this the retry loop cannot run and journal_mode reports SQLITE_PROTOCOL.
+                let secs = cpu.read_u64(a[0])?;
+                let nanos = cpu.read_u64(a[0] + 8)?;
+                std::thread::sleep(std::time::Duration::new(secs, nanos.min(999_999_999) as u32));
+                if a[1] != 0 {
+                    cpu.write_u64(a[1], 0)?;
+                    cpu.write_u64(a[1] + 8, 0)?;
+                }
+                0
+            }
+            34 => { // mkdirat(dirfd, pathname, mode)
+                let dirfd = a[0] as u32 as i32;
+                if dirfd != -100 {
+                    fail(9)
+                } else {
+                    let guest = cpu.read_string(a[1])?;
+                    match self.guest_path(&guest) {
+                        Ok(path) => match std::fs::create_dir(&path) {
+                            Ok(()) => 0,
+                            Err(e) => fail(io_errno(&e)),
+                        },
+                        Err(e) => fail(io_errno(&e)),
+                    }
+                }
+            }
+            35 => { // unlinkat(dirfd, pathname, flags)
+                // SQLite removes its journal and its -wal/-shm companions this way; leaving it
+                // unimplemented turned every commit into "disk I/O error".
+                let dirfd = a[0] as u32 as i32;
+                let flags = a[2] as u32;
+                if dirfd != -100 {
+                    fail(9)
+                } else {
+                    let guest = cpu.read_string(a[1])?;
+                    match self.guest_path(&guest) {
+                        Ok(path) => {
+                            let removed = if flags & 0x200 != 0 { // AT_REMOVEDIR
+                                std::fs::remove_dir(&path)
+                            } else {
+                                std::fs::remove_file(&path)
+                            };
+                            match removed {
+                                Ok(()) => 0,
+                                Err(e) => fail(io_errno(&e)),
+                            }
+                        }
+                        Err(e) => fail(io_errno(&e)),
+                    }
+                }
+            }
+            38 => { // renameat(olddirfd, oldname, newdirfd, newname)
+                let olddirfd = a[0] as u32 as i32;
+                let newdirfd = a[2] as u32 as i32;
+                if olddirfd != -100 || newdirfd != -100 {
+                    fail(9)
+                } else {
+                    let from = cpu.read_string(a[1])?;
+                    let to = cpu.read_string(a[3])?;
+                    match (self.guest_path(&from), self.guest_path(&to)) {
+                        (Ok(from), Ok(to)) => match std::fs::rename(&from, &to) {
+                            Ok(()) => 0,
+                            Err(e) => fail(io_errno(&e)),
+                        },
+                        (Err(e), _) | (_, Err(e)) => fail(io_errno(&e)),
+                    }
+                }
+            }
+            81 | 82 => { // fsync / fdatasync(fd)
+                // SQLite flushes this way after a schema change; without it the locale pragma
+                // reports "Failed to change locale" and the connection never finishes opening.
+                match self.files.get(&(a[0] as i32)) {
+                    Some(file) => {
+                        let flushed = if nr == 82 { file.sync_data() } else { file.sync_all() };
+                        match flushed {
+                            Ok(()) => 0,
+                            Err(e) => fail(io_errno(&e)),
+                        }
+                    }
+                    None => fail(9),
+                }
+            }
             57 => { // close(fd)
                 let fd = a[0] as i32;
                 if self.files.remove(&fd).is_some() { 0 } else { fail(9) }
@@ -670,6 +788,54 @@ impl Runtime {
                 } else if let Some(file) = self.files.get_mut(&fd) {
                     let buf = cpu.read_vec(a[1], count as usize)?;
                     match file.write(&buf) {
+                        Ok(n) => n as u64,
+                        Err(e) => fail(io_errno(&e)),
+                    }
+                } else {
+                    fail(9)
+                }
+            }
+            67 => { // pread64(fd, buf, count, offset)
+                let fd = a[0] as i32;
+                let count = a[2];
+                let offset = a[3];
+                if count > 16 * 1024 * 1024 {
+                    fail(22)
+                } else if let Some(file) = self.files.get_mut(&fd) {
+                    // Plain File has no positional read on both platforms, and the callers of
+                    // pread64 depend on the file offset not moving (libsqlite3x reads the database
+                    // header this way while it is still building the connection).
+                    let here = file.stream_position().unwrap_or(0);
+                    let mut buf = vec![0u8; count as usize];
+                    let result = file
+                        .seek(SeekFrom::Start(offset))
+                        .and_then(|_| file.read(&mut buf));
+                    let _ = file.seek(SeekFrom::Start(here));
+                    match result {
+                        Ok(n) => {
+                            cpu.write(a[1], &buf[..n])?;
+                            n as u64
+                        }
+                        Err(e) => fail(io_errno(&e)),
+                    }
+                } else {
+                    fail(9)
+                }
+            }
+            68 => { // pwrite64(fd, buf, count, offset)
+                let fd = a[0] as i32;
+                let count = a[2];
+                let offset = a[3];
+                if count > 16 * 1024 * 1024 {
+                    fail(22)
+                } else if let Some(file) = self.files.get_mut(&fd) {
+                    let buf = cpu.read_vec(a[1], count as usize)?;
+                    let here = file.stream_position().unwrap_or(0);
+                    let result = file
+                        .seek(SeekFrom::Start(offset))
+                        .and_then(|_| file.write(&buf));
+                    let _ = file.seek(SeekFrom::Start(here));
+                    match result {
                         Ok(n) => n as u64,
                         Err(e) => fail(io_errno(&e)),
                     }
