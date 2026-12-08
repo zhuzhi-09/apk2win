@@ -13,7 +13,8 @@ import java.util.stream.Stream;
  * Prunes what Robolectric leaves in the temp dir. Its native runtime copies ~160 MB of fonts
  * into robolectric-nativeruntime-assets/fonts-&lt;hash&gt;, where the hash includes the runtime
  * jar's modification time, so every reinstall of the jars (e.g. each build) leaves a new copy.
- * Per-run directories (the extracted native DLL, test dirs) also pile up when a run is killed.
+ * Per-run directories (the extracted native DLL, test dirs) also pile up when a run is killed,
+ * and Conscrypt's extracted DLL piles up after every run.
  * Anything still in use by a running app is locked by Windows and simply skipped.
  */
 final class TempCleaner {
@@ -34,7 +35,10 @@ final class TempCleaner {
                     String n = p.getFileName().toString();
                     boolean perRun = n.matches("robolectric-nativeruntime\\d+")
                             || n.startsWith("robolectric-no-test-yet") || n.startsWith("robolectric-AppHost_run");
-                    if (perRun && Files.getLastModifiedTime(p).toMillis() < cutoff) tryDelete(p);
+                    // Conscrypt extracts its JNI DLL under a fresh name on every start and cannot
+                    // delete it on exit. A DLL a running app still uses is locked, so no age check.
+                    boolean conscrypt = n.startsWith("conscrypt_openjdk_jni-") && n.endsWith(".dll");
+                    if (conscrypt || (perRun && Files.getLastModifiedTime(p).toMillis() < cutoff)) tryDelete(p);
                 }
             }
         } catch (IOException e) {

@@ -79,6 +79,11 @@ function Compare-Shot([string]$a, [string]$b) {
     return [math]::Round(100.0 * $diff / $total, 2)
 }
 
+function Get-ShotSize([string]$path) {
+    $img = [System.Drawing.Image]::FromFile($path)
+    try { return '' + $img.Width + 'x' + $img.Height } finally { $img.Dispose() }
+}
+
 function Stop-Java {
     Get-Process java -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
@@ -99,7 +104,9 @@ foreach ($app in $apps) {
     $apk = $null
     if ($app.Source -eq 'installed') {
         $installed = Join-Path $root (Join-Path 'rootfs\data\app' (Join-Path $pkg 'base.apk'))
-        if (Test-Path -LiteralPath $installed) {
+        if ($NoInstall) {
+            if (Test-Path -LiteralPath $installed) { $apk = $installed }
+        } elseif (Test-Path -LiteralPath $installed) {
             $apk = Join-Path $srcDir ($pkg + '.apk')
             Copy-Item -LiteralPath $installed -Destination $apk -Force
         }
@@ -155,6 +162,10 @@ foreach ($app in $apps) {
                 $status = 'FAIL'; $detail = 'no screenshot'
             } elseif (-not (Test-Path -LiteralPath $baseline)) {
                 $status = 'NEW'; $detail = 'no baseline yet'
+            } elseif (($size = Get-ShotSize $shot) -ne ($baseSize = Get-ShotSize $baseline)) {
+                # The window shrinks to the desktop's work area, e.g. while the on-screen
+                # keyboard is open; comparing pixels then only reports noise.
+                $status = 'FAIL'; $detail = "size $size, baseline $baseSize (window clipped by the work area?)"
             } else {
                 $diff = Compare-Shot $baseline $shot
                 if ($diff -le 2.0) { $status = 'PASS'; $detail = "diff $diff%" }
@@ -189,6 +200,8 @@ foreach ($app in $apps) {
 }
 
 $results | Export-Csv -LiteralPath (Join-Path $out 'summary.csv') -NoTypeInformation -Encoding UTF8
+# The copied APKs are only needed while installing (about 100 MB per run); keep logs and shots.
+Remove-Item -LiteralPath $srcDir -Recurse -Force -ErrorAction SilentlyContinue
 Write-Output ''
 Write-Output ("run: " + $out)
 $bad = @($results | Where-Object { $_.Status -eq 'FAIL' -or $_.Status -eq 'DRIFT' -or $_.Status -eq 'SKIP' })
