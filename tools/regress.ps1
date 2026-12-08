@@ -145,7 +145,9 @@ foreach ($app in $apps) {
         # The first exception line is the signature of a failure; it is what -Blocker matches.
         $crash = ''
         foreach ($line in ($text -split "`n")) {
-            if ($line -match '^\s*((java|javax|android|kotlin|kotlinx|dalvik)[\w\.\$]*(Exception|Error)[^\r\n]*)') {
+            # "Exception in thread "main" java.lang.OutOfMemoryError" counts too (mesh died that way
+            # in the launcher and was reported as "no frame, no exception").
+            if ($line -match '^\s*(?:Exception in thread "[^"]*"\s+)?((java|javax|android|kotlin|kotlinx|dalvik)[\w\.\$]*(Exception|Error)[^\r\n]*)') {
                 $crash = $Matches[1].Trim()
                 break
             }

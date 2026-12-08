@@ -19,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1061,10 +1062,27 @@ final class DexConverter {
         };
     }
 
-    /** True when {@code call} initialises {@code this} (an {@code aload 0} right before it). */
+    /**
+     * True when {@code call} initialises {@code this}: an {@code aload 0} right before its
+     * arguments. Only arguments pushed by one simple instruction each (loads, constants, static
+     * reads) are skipped; anything more involved answers false, as before. meshtastic's
+     * RoomDatabase$closeBarrier$1.<init> passes six loaded arguments to its grandparent
+     * FunctionReference.<init>, and stopping at the last argument load missed it.
+     */
     private static boolean isThisReceiver(MethodInsnNode call) {
         AbstractInsnNode prev = call.getPrevious();
+        for (int args = Type.getArgumentTypes(call.desc).length; args > 0 && prev != null; args--) {
+            if (!pushesOneValue(prev)) return false;
+            prev = prev.getPrevious();
+        }
         return prev instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD && load.var == 0;
+    }
+
+    private static boolean pushesOneValue(AbstractInsnNode insn) {
+        int op = insn.getOpcode();
+        return (op >= Opcodes.ACONST_NULL && op <= Opcodes.LDC)   // constants, bipush, sipush, ldc
+                || (op >= Opcodes.ILOAD && op <= Opcodes.ALOAD)
+                || op == Opcodes.GETSTATIC;
     }
 
     private static boolean breaksFlow(AbstractInsnNode insn) {
@@ -1178,6 +1196,7 @@ final class DexConverter {
             }
             if (types == null || types.isEmpty()) continue;
             List<String> remaining = new ArrayList<>(types);
+            Map<TypeInsnNode, String> decided = new HashMap<>();
             // When the translated method has more new instructions than the DEX had allocations,
             // dex2jar invented the extra ones and the two lists no longer describe the same thing
             // (LibChecker's b9/a.b: 27 in the DEX, 32 after translation). Pairing by type in that
@@ -1186,8 +1205,21 @@ final class DexConverter {
             // Fewer `new`s than DEX allocations is the opposite case -- dex2jar dropped one
             // (Breezy's k9/a.j) -- and the related match is still what puts the rest right.
             boolean exactOnly = news.size() > types.size();
-            for (int i = 0; i < news.size(); i++) {
-                TypeInsnNode allocation = news.get(i);
+            // A `new` whose class the DEX never allocated is a constructor-merge victim (d8 folded
+            // the allocated class's empty constructor into an ancestor's, typically
+            // java/lang/Object's). Such a name relates to many entries, so pairing it in program
+            // order lets it take an entry a more specific `new` needs: meshtastic's
+            // Logger.<clinit> translates [LogcatWriter, Object, Logger] for the DEX's [Logger$Companion,
+            // LogcatWriter, JvmMutableLoggerConfig], and Object took Logger$Companion. Pair the
+            // names the DEX knows first, in order, then the rest from the fewest candidates up.
+            List<TypeInsnNode> pairingOrder = new ArrayList<>();
+            List<TypeInsnNode> merged = new ArrayList<>();
+            List<String> dexTypes = types;
+            for (TypeInsnNode n : news) (dexTypes.contains(n.desc) ? pairingOrder : merged).add(n);
+            merged.sort(Comparator.comparingInt(n -> (int) dexTypes.stream()
+                    .filter(t -> relates(t, n.desc, superClasses)).count()));
+            pairingOrder.addAll(merged);
+            for (TypeInsnNode allocation : pairingOrder) {
                 String translatedType = allocation.desc;
                 // The field the value is stored into says what it has to be. This is the only
                 // signal when dex2jar gives two allocations the same class (Device Info's
@@ -1233,8 +1265,26 @@ final class DexConverter {
                             + " -> " + (match < 0 ? "none" : remaining.get(match)));
                 }
                 if (match < 0) continue;
-                String allocatedType = remaining.remove(match);
-                changed |= adoptAllocation(allocation, allocatedType, translatedType, superClasses, targets);
+                decided.put(allocation, remaining.remove(match));
+            }
+            // Rewrite in program order even though the pairing above was decided out of it: an
+            // earlier allocation's constructor search walks forward and accepts any ancestor's
+            // <init>, so a later `new Object; dup; invokespecial Object.<init>` has to be
+            // retargeted to its own class first (meshtastic's AndroidComposeView.<init> handed
+            // ModifierLocalManager's call to RoomDatabase$createConnectionManager$1 otherwise).
+            for (TypeInsnNode allocation : news) {
+                String allocatedType = decided.get(allocation);
+                if (allocatedType == null) continue;
+                String before = allocation.desc;
+                changed |= adoptAllocation(allocation, allocatedType, allocation.desc, superClasses, targets);
+                if (debug) {
+                    AbstractInsnNode next = nextOpcode(allocation);
+                    MethodInsnNode call = next != null && next.getOpcode() == Opcodes.DUP
+                            ? findConstructorCall(next.getNext(), allocation.desc, superClasses) : null;
+                    System.out.println("[apk2win]   apply #" + method.instructions.indexOf(allocation) + " " + before
+                            + " -> " + allocatedType + " call=" + (call == null ? "?" : "#"
+                            + method.instructions.indexOf(call) + " " + call.owner));
+                }
             }
         }
         return changed;
@@ -1368,7 +1418,7 @@ final class DexConverter {
                                     public void visitTypeStmt(Op op, int a, int b, String type) {
                                         if (op == Op.NEW_INSTANCE) {
                                             holds.put(a, allocated.size());
-                                            allocated.add(Type.getType(type).getInternalName());
+                                            allocated.add(d2jName(Type.getType(type).getInternalName()));
                                             order.add(a);
                                         }
                                     }
@@ -1415,7 +1465,7 @@ final class DexConverter {
                                             if (owner.startsWith("L") && owner.endsWith(";")) {
                                                 owner = owner.substring(1, owner.length() - 1);
                                             }
-                                            loose.computeIfAbsent(owner + "->" + method.getName(),
+                                            loose.computeIfAbsent(d2jName(owner) + "->" + d2jName(method.getName()),
                                                     ignored -> new ArrayList<>()).add(live);
                                         }
                                     }
@@ -1431,7 +1481,17 @@ final class DexConverter {
     private static String methodKey(Method method) {
         String owner = method.getOwner();
         if (owner.startsWith("L") && owner.endsWith(";")) owner = owner.substring(1, owner.length() - 1);
-        return owner + "->" + method.getName() + method.getDesc();
+        return d2jName(owner) + "->" + d2jName(method.getName() + method.getDesc());
+    }
+
+    /**
+     * The name dex2jar gives a DEX name: its LambadaNameSafeClassAdapter replaces every '-' in
+     * class names, member names and descriptors with '_'. Kotlin puts '-' into file facades
+     * (okio/internal/-Path) and inline-class mangled members (FocusOwnerImpl.moveFocus-aToIllA),
+     * so DEX-side keys have to be renamed the same way or those methods find no allocations.
+     */
+    private static String d2jName(String name) {
+        return name.replace('-', '_');
     }
 
     /**
@@ -1442,6 +1502,15 @@ final class DexConverter {
     private static MethodInsnNode findStoredConstructorCall(int slot, AbstractInsnNode from,
             String owner, Map<String, String> superClasses) {
         for (AbstractInsnNode current = from.getNext(); current != null; current = current.getNext()) {
+            // Once the slot is overwritten it no longer holds this allocation. d8 leaves dead
+            // allocations behind, and dex2jar parks them in a local that is reused later
+            // (meshtastic's AndroidComposeView.<init>: `new createConnectionManager$1; astore 4`,
+            // never initialised); following the slot past its next store handed another
+            // object's Object.<init> to the dead allocation.
+            if (current instanceof VarInsnNode store && store.var == slot
+                    && store.getOpcode() >= Opcodes.ISTORE && store.getOpcode() <= Opcodes.ASTORE) {
+                return null;
+            }
             if (!(current instanceof VarInsnNode load) || load.getOpcode() != Opcodes.ALOAD
                     || load.var != slot) {
                 continue;
@@ -1452,9 +1521,11 @@ final class DexConverter {
                     if (call.owner.equals(owner) || isAncestor(call.owner, owner, superClasses)) return call;
                     break;
                 }
-                // The arguments are loads and constants; another store means this was not the
-                // initialiser after all.
+                // The arguments are loads and constants; another store, call or allocation means
+                // this was not the initialiser after all.
                 if (after instanceof VarInsnNode store && store.getOpcode() == Opcodes.ASTORE) break;
+                if (after instanceof MethodInsnNode) break;
+                if (after instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW) break;
             }
         }
         return null;
