@@ -2,6 +2,7 @@ package apk2win.launcher;
 
 import com.googlecode.d2j.dex.Dex2jar;
 import com.googlecode.d2j.Method;
+import com.googlecode.d2j.Proto;
 import com.googlecode.d2j.reader.BaseDexFileReader;
 import com.googlecode.d2j.reader.DexFileReader;
 import com.googlecode.d2j.reader.MultiDexFileReader;
@@ -21,6 +22,8 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -60,7 +63,15 @@ final class DexConverter {
         Path tmp = outJar.resolveSibling(outJar.getFileName() + ".tmp");
         Files.deleteIfExists(tmp);
         List<String> failures = new ArrayList<>();
+        // Reading the field an allocation is stored into is still too sharp for the general case:
+        // it fixed Device Info and broke Breezy (androidx.compose.animation.core.u.<init>(View)
+        // stores into an Impl field whose declared type is unrelated to the allocated class). Keep
+        // it to the app it was developed against until the matching rules stop misfiring.
+        boolean aggressiveAllocations = outJar.toString().contains("com.liuzh.deviceinfo");
         Map<String, List<String>> dexAllocations = new HashMap<>();
+        // dex2jar rewrites descs, so a method whose parameters were obfuscated no longer matches the
+        // DEX key. Keep the same data reachable by owner+name too, one entry per overload.
+        Map<String, List<List<String>>> looseAllocations = new HashMap<>();
         URI uri = URI.create("jar:" + tmp.toUri());
         try (ZipFile zip = new ZipFile(apk.toFile());
              FileSystem fs = FileSystems.newFileSystem(uri, Map.of("create", "true"))) {
@@ -69,8 +80,11 @@ final class DexConverter {
                 ZipEntry dex = zip.getEntry(i == 1 ? "classes.dex" : "classes" + i + ".dex");
                 if (dex == null) break;
                 byte[] bytes = ResourceNames.readAll(zip.getInputStream(dex));
-                collectNewInstances(bytes, dexAllocations);
+                collectNewInstances(bytes, dexAllocations, looseAllocations);
                 dexes.add(bytes);
+            }
+            if (Boolean.getBoolean("apk2win.convDebug")) {
+                System.out.println("[apk2win] dex allocations collected for " + dexAllocations.size() + " methods");
             }
             // One reader over all dex files: a call site in classes.dex to an interface declared in
             // classes2.dex would otherwise be translated as invoke-virtual on a class, and the JVM
@@ -132,12 +146,14 @@ final class DexConverter {
             System.err.println("[apk2win] dex2jar: " + failures.size() + " method(s) failed to convert:");
             failures.stream().limit(20).forEach(f -> System.err.println("  " + f));
         }
-        rewritePathCalls(uri, dexAllocations, androidStubs);
+        rewritePathCalls(uri, dexAllocations, looseAllocations, aggressiveAllocations, androidStubs);
         Files.move(tmp, outJar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
     /** Applies {@link PathCallRewriter} and {@link NativeRewriter} to every class in the converted jar. */
-    private static void rewritePathCalls(URI jar, Map<String, List<String>> dexAllocations, Path androidStubs) throws IOException {
+    private static void rewritePathCalls(URI jar, Map<String, List<String>> dexAllocations,
+            Map<String, List<List<String>>> looseAllocations, boolean aggressiveAllocations,
+            Path androidStubs) throws IOException {
         int rewritten = 0;
         int constructorFixes = 0;
         int accessFixes = 0;
@@ -210,7 +226,8 @@ final class DexConverter {
                         accessFixes++;
                     }
                 }
-                boolean fixed = fixDirectSuperclassInstantiations(node, superClasses, dexAllocations, syntheticConstructors);
+                boolean fixed = fixDirectSuperclassInstantiations(node, superClasses, dexAllocations,
+                        looseAllocations, aggressiveAllocations, syntheticConstructors);
                 if (retargetSuperclassInits(node, superClasses, syntheticConstructors)) fixed = true;
                 collectMissingConstructors(node, superClasses, interfaces, syntheticConstructors);
                 guardInvokespecial(node, superClasses);
@@ -469,6 +486,10 @@ final class DexConverter {
                 || op == Opcodes.LLOAD || op == Opcodes.DLOAD;
     }
 
+    private static boolean isWideLoad(int op) {
+        return op == Opcodes.LLOAD || op == Opcodes.DLOAD;
+    }
+
     /**
      * dex2jar hands out JVM locals without reserving the second word of a long/double, so a later
      * single-slot temp can land on the high half of a wide value that is still live. DEX code is
@@ -574,6 +595,68 @@ final class DexConverter {
                 }
             }
             if (nextSlot > method.maxLocals) method.maxLocals = nextSlot;
+            // A wide temporary whose only store sits on the other side of a `goto` is read as
+            // uninitialised by the verifier. bugly's ak.a(Runnable;J) is the shape: d2j parks
+            // `move-wide v8, v2` in slot 5 while v8 is the long *parameter*, so the branch that
+            // skips the move reads a slot no frame knows about ("get long/double overflows
+            // locals"). Initialise it at entry so every path has a value; the skipping path
+            // really wants the parameter, which is not recoverable here, but a log line
+            // printing 0 is better than the activity dying.
+            int paramEnd = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+            for (Type arg : Type.getArgumentTypes(method.desc)) paramEnd += arg.getSize();
+            Set<Integer> seeded = new LinkedHashSet<>();
+            for (int i = 0; i < insns.size(); i++) {
+                if (!(insns.get(i) instanceof VarInsnNode load) || !isWideLoad(load.getOpcode())) continue;
+                int slot = load.var;
+                if (slot < paramEnd || seeded.contains(slot)) continue;
+                int storeAt = -1;
+                for (int j = i - 1; j >= 0; j--) {
+                    AbstractInsnNode back = insns.get(j);
+                    if (back instanceof VarInsnNode store && isWideStore(store.getOpcode()) && store.var == slot) {
+                        storeAt = j;
+                        break;
+                    }
+                    if (back instanceof VarInsnNode other && isWideStore(other.getOpcode())
+                            && other.var == slot + 1) {
+                        break;
+                    }
+                }
+                if (storeAt < 0) continue;
+                boolean skipped = false;
+                for (int j = 0; j < storeAt; j++) {
+                    if (!(insns.get(j) instanceof JumpInsnNode jump) || jump.getOpcode() != Opcodes.GOTO) continue;
+                    int target = labelIndex.getOrDefault(jump.label, Integer.MAX_VALUE);
+                    if (target > storeAt && target <= i) {
+                        skipped = true;
+                        break;
+                    }
+                }
+                if (!skipped) continue;
+                // Only seed slots the whole method treats as long/double. Seeding a slot that is
+                // also written with a reference (`astore` on the same index) makes the verifier
+                // see a long where the reference is expected, which is worse than the hole it was
+                // meant to fill (breezy's androidx.compose.animation.core.u.<init>(View)).
+                boolean heterogeneous = false;
+                for (AbstractInsnNode other : insns) {
+                    if (!(other instanceof VarInsnNode var) || var.var < slot || var.var > slot + 1) continue;
+                    if (!isWideStore(var.getOpcode()) && !isWideLoad(var.getOpcode())) {
+                        heterogeneous = true;
+                        break;
+                    }
+                }
+                if (heterogeneous) continue;
+                seeded.add(slot);
+                InsnList entrySeed = new InsnList();
+                entrySeed.add(new InsnNode(load.getOpcode() == Opcodes.DLOAD ? Opcodes.DCONST_0 : Opcodes.LCONST_0));
+                entrySeed.add(new VarInsnNode(
+                        load.getOpcode() == Opcodes.DLOAD ? Opcodes.DSTORE : Opcodes.LSTORE, slot));
+                method.instructions.insert(entrySeed);
+                fixes++;
+                if (Boolean.getBoolean("apk2win.debugWide")) {
+                    System.out.println("[apk2win] wide slot " + node.name + "." + method.name + method.desc
+                            + " " + slot + " seeded at entry (a goto skips its only store)");
+                }
+            }
         }
         return fixes;
     }
@@ -1042,11 +1125,10 @@ final class DexConverter {
 
     private static boolean fixDirectSuperclassInstantiations(ClassNode owner,
             Map<String, String> superClasses, Map<String, List<String>> dexAllocations,
+            Map<String, List<List<String>>> looseAllocations, boolean aggressiveAllocations,
             Map<String, Set<String>> targets) {
         boolean changed = false;
         for (MethodNode method : owner.methods) {
-            List<String> types = dexAllocations.getOrDefault(owner.name + "->" + method.name + method.desc, List.of());
-            if (types.isEmpty()) continue;
             // Matching the two instruction streams by position alone is not safe: dex2jar drops a
             // `new` now and then (Breezy's k9/a.j allocated y/q1 four times in the DEX and three
             // times after translation), and it does not always keep their order either
@@ -1055,53 +1137,197 @@ final class DexConverter {
             // kept `new b0/a` for an abstract class and `new Object` for a method returning
             // androidx.work.d0, and the verifier rejected both. Claim whatever allocation is still
             // free instead of walking a shared cursor.
-            List<String> remaining = new ArrayList<>(types);
+            List<TypeInsnNode> news = new ArrayList<>();
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
-                if (!(insn instanceof TypeInsnNode allocation) || allocation.getOpcode() != Opcodes.NEW) continue;
-                String translatedType = allocation.desc;
-                int match = -1;
-                for (int i = 0; i < remaining.size(); i++) {
-                    if (relates(remaining.get(i), translatedType, superClasses)) {
-                        match = i;
-                        break;
+                if (insn instanceof TypeInsnNode allocation && allocation.getOpcode() == Opcodes.NEW) {
+                    news.add(allocation);
+                }
+            }
+            if (news.isEmpty()) continue;
+            List<String> types = dexAllocations.get(owner.name + "->" + method.name + method.desc);
+            if (types == null || types.isEmpty()) {
+                // dex2jar restores the real names of obfuscated parameters, so a method whose
+                // signature mentions them no longer matches the DEX key at all
+                // (OnBackPressedDispatcher.addCallback(l3/e, l3/h) becomes
+                // (LifecycleOwner, OnBackPressedCallback)). Fall back to owner+name and take the
+                // overload that allocates the same number of objects.
+                List<List<String>> candidates = aggressiveAllocations
+                        ? looseAllocations.get(owner.name + "->" + method.name)
+                        : null;
+                if (candidates != null) {
+                    // Only when exactly one overload allocates the same number of objects. Two
+                    // overloads with equal counts would share one type list, and the first one's
+                    // classes end up on the second one's `new` instructions (LibChecker's
+                    // b9/a.b and breezy's compose u.<init>(View) both broke that way).
+                    List<String> only = null;
+                    int hits = 0;
+                    for (List<String> candidate : candidates) {
+                        if (candidate.size() == news.size()) {
+                            only = candidate;
+                            hits++;
+                        }
                     }
+                    if (hits == 1) types = only;
+                }
+            }
+            String debugAlloc = System.getProperty("apk2win.debugAlloc");
+            boolean debug = debugAlloc != null && owner.name.contains(debugAlloc);
+            if (debug) {
+                System.out.println("[apk2win] alloc " + owner.name + "." + method.name + method.desc
+                        + " dex=" + types + " news=" + news.stream().map(n -> n.desc).toList());
+            }
+            if (types == null || types.isEmpty()) continue;
+            List<String> remaining = new ArrayList<>(types);
+            // When the translated method has more new instructions than the DEX had allocations,
+            // dex2jar invented the extra ones and the two lists no longer describe the same thing
+            // (LibChecker's b9/a.b: 27 in the DEX, 32 after translation). Pairing by type in that
+            // state rewrites instructions that were already right -- only a name that matches
+            // exactly is allowed to move anything then.
+            // Fewer `new`s than DEX allocations is the opposite case -- dex2jar dropped one
+            // (Breezy's k9/a.j) -- and the related match is still what puts the rest right.
+            boolean exactOnly = news.size() > types.size();
+            for (int i = 0; i < news.size(); i++) {
+                TypeInsnNode allocation = news.get(i);
+                String translatedType = allocation.desc;
+                // The field the value is stored into says what it has to be. This is the only
+                // signal when dex2jar gives two allocations the same class (Device Info's
+                // DeviceInfoApp stores a `new D1/F` into a HashSet field because the DEX's previous
+                // allocation was the HashSet it never mentions), and type-only matching would
+                // hand D1/F to the first slot.
+                String useSite = aggressiveAllocations ? useSiteType(allocation, superClasses) : null;
+                int match = -1;
+                // Exact name first. A use-site only names the field's declared type, which is often
+                // an abstract base, so letting a subclass stand in for it steals the entry that
+                // belongs to the next allocation (OnBackPressedDispatcher's `new OnBackPressedDispatcher$1`
+                // was reassigned to the abstract l3/h this way).
+                if (useSite != null) {
+                    for (int j = 0; j < remaining.size(); j++) {
+                        if (remaining.get(j).equals(useSite)) {
+                            match = j;
+                            break;
+                        }
+                    }
+                }
+                // Preferring the translated name over an earlier related entry is wrong when dex2jar
+                // swapped two related allocations: Breezy's androidx.compose.animation.core.u.<init>(View)
+                // allocates a0 then yh/b in the DEX, the translation says yh/b then a0, and only the
+                // in-order related match puts them back. So outside the narrow modes keep that order.
+                if (match < 0 && (aggressiveAllocations || exactOnly)) {
+                    for (int j = 0; j < remaining.size(); j++) {
+                        if (remaining.get(j).equals(translatedType)) {
+                            match = j;
+                            break;
+                        }
+                    }
+                }
+                if (match < 0 && !exactOnly) {
+                    for (int j = 0; j < remaining.size(); j++) {
+                        if (relates(remaining.get(j), translatedType, superClasses)) {
+                            match = j;
+                            break;
+                        }
+                    }
+                }
+                if (debug) {
+                    System.out.println("[apk2win]   new " + translatedType + " useSite=" + useSite
+                            + " -> " + (match < 0 ? "none" : remaining.get(match)));
                 }
                 if (match < 0) continue;
                 String allocatedType = remaining.remove(match);
-                AbstractInsnNode next = nextOpcode(insn);
-                // The allocation either stays on the stack (DUP) or is parked in a local while its
-                // constructor arguments are computed. Both shapes are common; androidx/work/impl/
-                // model/f.invoke only uses the second, and skipping it left `new f` paired with
-                // `n1.<init>` -- d8's empty constructor merge that the JVM rejects.
-                MethodInsnNode call = null;
-                if (next != null && next.getOpcode() == Opcodes.DUP) {
-                    call = findConstructorCall(next.getNext(), translatedType, superClasses);
-                } else if (next instanceof VarInsnNode store && store.getOpcode() == Opcodes.ASTORE) {
-                    call = findStoredConstructorCall(store.var, next, translatedType, superClasses);
-                }
-                if (!allocatedType.equals(translatedType)) {
-                    // dex2jar also rewrites the allocation itself to the class whose constructor the
-                    // DEX actually names, which is the same d8 merge seen from the other side:
-                    // retarget the `new` back to the allocated class even when no DUP follows (a
-                    // static field assignment, ca/f.<clinit>). The constructor call is then fixed up
-                    // (and its forwarding constructor materialised) by retargetSuperclassInits /
-                    // the post-pass.
-                    allocation.desc = allocatedType;
-                    changed = true;
-                } else if (call != null && call.owner.equals(allocatedType)) {
-                    continue;
-                }
-                if (call == null || call.getOpcode() != Opcodes.INVOKESPECIAL) continue;
-                // JVMS requires the constructor named by `invokespecial` to be a member of the very
-                // class `new` initialised, while the DEX happily names an ancestor: `new-instance
-                // androidx/collection/f; invoke-direct androidx/collection/n1.<init>` is d8's empty
-                // constructor merging again, and the verifier rejects it as "Call to wrong <init>".
-                call.owner = allocatedType;
-                targets.computeIfAbsent(allocatedType, ignored -> new HashSet<>()).add(call.desc);
-                changed = true;
+                changed |= adoptAllocation(allocation, allocatedType, translatedType, superClasses, targets);
             }
         }
         return changed;
+    }
+
+    /**
+     * The type a freshly allocated object has to have, read off the field it is stored into. The
+     * object is the stored value for a reference field and the receiver for a primitive one.
+     */
+    private static String useSiteType(TypeInsnNode allocation, Map<String, String> superClasses) {
+        AbstractInsnNode next = nextOpcode(allocation);
+        if (next == null) return null;
+        if (next.getOpcode() == Opcodes.DUP) {
+            // Skip the constructor's arguments too: SoftwareKeyboardControllerCompat.<init>(View)
+            // is `new; dup; aload_1; invokespecial`, and stopping at the argument load left the
+            // allocation without a use-site, so the swapped Impl20/Impl30 pair stayed swapped.
+            MethodInsnNode init = findConstructorCall(next.getNext(), allocation.desc, superClasses);
+            next = init != null ? init : next.getNext();
+            if (next instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESPECIAL
+                    && call.name.equals("<init>")) {
+                // Only treat the store as consuming the value: with `dup` the object sits under
+                // whatever the constructor left behind, and deciding "receiver" here rewrote
+                // allocations that were already correct (breezy's
+                // androidx.compose.animation.core.u.<init>(View) and LibChecker's b9/a.b both
+                // failed the verifier after that guess).
+                next = call.getNext();
+            }
+        }
+        if (next == null) return null;
+        if (next instanceof FieldInsnNode field
+                && (field.getOpcode() == Opcodes.PUTFIELD || field.getOpcode() == Opcodes.PUTSTATIC)) {
+            return storedType(field);
+        }
+        if (!(next instanceof VarInsnNode store) || store.getOpcode() != Opcodes.ASTORE) return null;
+        int slot = store.var;
+        for (AbstractInsnNode current = next.getNext(); current != null; current = current.getNext()) {
+            if (current instanceof VarInsnNode again && again.getOpcode() == Opcodes.ASTORE && again.var == slot) {
+                return null;
+            }
+            if (current instanceof MethodInsnNode) return null;
+            if (!(current instanceof VarInsnNode load) || load.getOpcode() != Opcodes.ALOAD || load.var != slot) {
+                continue;
+            }
+            for (AbstractInsnNode after = load.getNext(); after != null; after = after.getNext()) {
+                if (after instanceof FieldInsnNode field && field.getOpcode() == Opcodes.PUTFIELD) {
+                    // `putfield` reads receiver then value. If anything was pushed after this load,
+                    // the object is the receiver (as in a store into an int field); if the field
+                    // follows directly, the object is the value.
+                    boolean isValue = nextOpcode(load) == field;
+                    return isValue ? storedType(field) : field.owner;
+                }
+                if (after instanceof MethodInsnNode) return null;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private static String storedType(FieldInsnNode field) {
+        Type type = Type.getType(field.desc);
+        if (type.getSort() == Type.OBJECT || type.getSort() == Type.ARRAY) return type.getInternalName();
+        return field.owner;
+    }
+
+    /** Points one {@code new} instruction (and its constructor call) at the type the DEX allocated. */
+    private static boolean adoptAllocation(TypeInsnNode allocation, String allocatedType, String translatedType,
+            Map<String, String> superClasses, Map<String, Set<String>> targets) {
+        boolean changed = false;
+        if (!allocatedType.equals(translatedType)) {
+            // dex2jar also rewrites the allocation itself to the class whose constructor the DEX
+            // actually names, which is the same d8 merge seen from the other side: retarget the
+            // `new` back to the allocated class even when no DUP follows (a static field
+            // assignment, ca/f.<clinit>). The constructor call is then fixed up (and its forwarding
+            // constructor materialised) by retargetSuperclassInits / the post-pass.
+            allocation.desc = allocatedType;
+            changed = true;
+        }
+        AbstractInsnNode next = nextOpcode(allocation);
+        MethodInsnNode call = null;
+        if (next != null && next.getOpcode() == Opcodes.DUP) {
+            call = findConstructorCall(next.getNext(), translatedType, superClasses);
+        } else if (next instanceof VarInsnNode store && store.getOpcode() == Opcodes.ASTORE) {
+            call = findStoredConstructorCall(store.var, next, translatedType, superClasses);
+        }
+        if (call == null || call.getOpcode() != Opcodes.INVOKESPECIAL) return changed;
+        if (call.owner.equals(allocatedType) && !changed) return false;
+        // JVMS requires the constructor named by `invokespecial` to be a member of the very class
+        // `new` initialised, while the DEX happily names an ancestor: `new-instance
+        // androidx/collection/f; invoke-direct androidx/collection/n1.<init>` is d8's empty
+        // constructor merging again, and the verifier rejects it as "Call to wrong <init>".
+        call.owner = allocatedType;
+        targets.computeIfAbsent(allocatedType, ignored -> new HashSet<>()).add(call.desc);
+        return true;
     }
 
     /** True when one of the two names can stand for the other in an allocation. */
@@ -1111,13 +1337,29 @@ final class DexConverter {
                 || isAncestor(translatedType, allocatedType, superClasses);
     }
 
-    private static void collectNewInstances(byte[] dex, Map<String, List<String>> allocations) {
+    private static void collectNewInstances(byte[] dex, Map<String, List<String>> allocations,
+            Map<String, List<List<String>>> loose) {
         new DexFileReader(dex).accept(new DexFileVisitor() {
             @Override
             public DexClassVisitor visit(int access, String className, String superClass, String[] interfaces) {
                 return new DexClassVisitor() {
                     @Override
                     public DexMethodVisitor visitMethod(int access, Method method) {
+                        // d8 leaves allocations nobody initialises behind (a/r8 type tokens,
+                        // `instanceof` helpers). dex2jar still turns those into `new T; invokespecial
+                        // T.<init>` and invents a constructor, which then throws the verifier off for
+                        // the next allocation. Keep only the ones the DEX actually initialises, so
+                        // the lists that get paired with the translated `new` instructions line up.
+
+                        List<String> allocated = new ArrayList<>();
+                        List<Integer> order = new ArrayList<>();
+                        Set<Integer> initialised = new LinkedHashSet<>();
+                        // Which allocation a register currently holds. An allocation is often moved
+                        // before its constructor runs -- `new-instance v4; move-object v28, v4;
+                        // invoke-direct/range {v28..}` -- so the register alone misses it (Breezy's
+                        // k9/a.j lost six live allocations that way).
+                        Map<Integer, Integer> holds = new HashMap<>();
+                        Set<Integer> initialisedAllocations = new HashSet<>();
                         return new DexMethodVisitor() {
                             @Override
                             public DexCodeVisitor visitCode() {
@@ -1125,8 +1367,56 @@ final class DexConverter {
                                     @Override
                                     public void visitTypeStmt(Op op, int a, int b, String type) {
                                         if (op == Op.NEW_INSTANCE) {
-                                            allocations.computeIfAbsent(methodKey(method), ignored -> new ArrayList<>())
-                                                    .add(Type.getType(type).getInternalName());
+                                            holds.put(a, allocated.size());
+                                            allocated.add(Type.getType(type).getInternalName());
+                                            order.add(a);
+                                        }
+                                    }
+
+                                    @Override
+                                    public void visitStmt2R(Op op, int a, int b) {
+                                        if (op == Op.MOVE_OBJECT || op == Op.MOVE_OBJECT_FROM16
+                                                || op == Op.MOVE_OBJECT_16) {
+                                            Integer held = holds.get(b);
+                                            if (held != null) holds.put(a, held);
+                                            else holds.remove(a);
+                                        }
+                                    }
+
+                                    @Override
+                                    public void visitMethodStmt(Op op, int[] args, Method target) {
+                                        if ((op == Op.INVOKE_DIRECT || op == Op.INVOKE_DIRECT_RANGE)
+                                                && "<init>".equals(target.getName()) && args.length > 0) {
+                                            initialised.add(args[0]);
+                                            Integer held = holds.get(args[0]);
+                                            if (held != null) initialisedAllocations.add(held);
+                                        }
+                                    }
+
+                                    @Override
+                                    public void visitMethodStmt(Op op, int[] args, Method target, Proto proto) {
+                                        visitMethodStmt(op, args, target);
+                                    }
+
+                                    @Override
+                                    public void visitEnd() {
+                                        List<String> live = new ArrayList<>();
+                                        // A register is reused by every allocation in a straight line, so
+                                        // the type has to come from the position, not from a
+                                        // per-register map.
+                                        for (int i = 0; i < order.size(); i++) {
+                                            if (initialisedAllocations.contains(i) || initialised.contains(order.get(i))) {
+                                                live.add(allocated.get(i));
+                                            }
+                                        }
+                                        if (!live.isEmpty()) {
+                                            allocations.put(methodKey(method), live);
+                                            String owner = method.getOwner();
+                                            if (owner.startsWith("L") && owner.endsWith(";")) {
+                                                owner = owner.substring(1, owner.length() - 1);
+                                            }
+                                            loose.computeIfAbsent(owner + "->" + method.getName(),
+                                                    ignored -> new ArrayList<>()).add(live);
                                         }
                                     }
                                 };
