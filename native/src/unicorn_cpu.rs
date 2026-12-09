@@ -154,6 +154,43 @@ macro_rules! impl_cpu {
             fn run(&mut self, pc: u64, until: u64, traps: &mut dyn Traps) -> Result<()> {
                 run_engine(self.$($uc)+.borrow_mut_engine(), pc, until, traps)
             }
+            // The engine crashes when a host thread other than its creator drives it.
+            fn supports_threads(&self) -> bool { false }
+            fn save_context(&self) -> crate::cpu::CpuContext {
+                let uc = &self.$($uc)+;
+                let mut c = crate::cpu::CpuContext::default();
+                for i in 0..31 { c.x[i] = uc.reg_read(xreg(i)).unwrap_or(0); }
+                for i in 0..32 {
+                    let q = uc.reg_read_long(RegisterARM64::Q0 as i32 + i as i32).unwrap_or_default();
+                    if q.len() >= 16 {
+                        c.v[2 * i] = u64::from_le_bytes(q[..8].try_into().unwrap());
+                        c.v[2 * i + 1] = u64::from_le_bytes(q[8..16].try_into().unwrap());
+                    }
+                }
+                c.sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
+                c.pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+                c.tpidr = uc.reg_read(RegisterARM64::TPIDR_EL0).unwrap_or(0);
+                c.pstate = uc.reg_read(RegisterARM64::NZCV).unwrap_or(0) as u32;
+                c.fpcr = uc.reg_read(RegisterARM64::FPCR).unwrap_or(0) as u32;
+                c.fpsr = uc.reg_read(RegisterARM64::FPSR).unwrap_or(0) as u32;
+                c
+            }
+            fn load_context(&mut self, c: &crate::cpu::CpuContext) {
+                let uc = &mut self.$($uc)+;
+                for i in 0..31 { let _ = uc.reg_write(xreg(i), c.x[i]); }
+                for i in 0..32 {
+                    let mut q = [0u8; 16];
+                    q[..8].copy_from_slice(&c.v[2 * i].to_le_bytes());
+                    q[8..].copy_from_slice(&c.v[2 * i + 1].to_le_bytes());
+                    let _ = uc.reg_write_long(RegisterARM64::Q0 as i32 + i as i32, &q);
+                }
+                let _ = uc.reg_write(RegisterARM64::SP, c.sp);
+                let _ = uc.reg_write(RegisterARM64::PC, c.pc);
+                let _ = uc.reg_write(RegisterARM64::TPIDR_EL0, c.tpidr);
+                let _ = uc.reg_write(RegisterARM64::NZCV, c.pstate as u64);
+                let _ = uc.reg_write(RegisterARM64::FPCR, c.fpcr as u64);
+                let _ = uc.reg_write(RegisterARM64::FPSR, c.fpsr as u64);
+            }
         }
     };
 }
@@ -181,7 +218,27 @@ fn run_engine(uc: &mut Unicorn<'_, HookData>, pc: u64, until: u64, traps: &mut d
     let ptr: *mut (dyn Traps + '_) = traps;
     let ptr: *mut (dyn Traps + 'static) = unsafe { std::mem::transmute(ptr) };
     let saved = uc.get_data_mut().traps.replace(ptr);
-    let r = uc.emu_start(pc, until, 0, 0);
+    // Unicorn cannot be halted from another thread the way dynarmic can, so it runs in time
+    // slices: whenever one ends short of `until`, other guest threads get a turn.
+    const SLICE_US: u64 = 10_000;
+    let mut start = pc;
+    let r = loop {
+        let r = uc.emu_start(start, until, SLICE_US, 0);
+        let data = uc.get_data_mut();
+        if r.is_err() || data.error.is_some() || data.mem_fault.is_some() {
+            break r;
+        }
+        let now = uc.reg_read(RegisterARM64::PC).unwrap_or(until);
+        if now == until {
+            break r;
+        }
+        let mut view = UcView { uc: &mut *uc };
+        if let Err(e) = traps.preempted(&mut view) {
+            uc.get_data_mut().error = Some(e);
+            break r;
+        }
+        start = uc.reg_read(RegisterARM64::PC).unwrap_or(now);
+    };
     let data = uc.get_data_mut();
     data.traps = saved;
     if let Some(e) = data.error.take() {

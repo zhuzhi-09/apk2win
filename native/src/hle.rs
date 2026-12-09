@@ -416,7 +416,7 @@ pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
     rt.export(cpu, "__stack_chk_fail", |_, _| err("stack corruption detected (__stack_chk_fail)"))?;
     rt.export(cpu, "__errno", |rt, _| Ok(rt.errno_addr))?;
     rt.export(cpu, "getpid", |_, _| Ok(std::process::id() as u64))?;
-    rt.export(cpu, "gettid", |_, _| Ok(std::process::id() as u64))?;
+    rt.export(cpu, "gettid", |rt, _| Ok(rt.cur.tid as u64))?;
     rt.export(cpu, "getuid", |_, _| Ok(10000))?;
     rt.export(cpu, "time", |_, cpu| {
         let t = now().as_secs();
@@ -452,13 +452,14 @@ pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
         }
         Ok(0)
     })?;
-    rt.export(cpu, "usleep", |_, cpu| {
-        std::thread::sleep(std::time::Duration::from_micros(cpu.x(0)));
+    rt.export(cpu, "usleep", |rt, cpu| {
+        let d = std::time::Duration::from_micros(cpu.x(0));
+        rt.sleep(cpu, d);
         Ok(0)
     })?;
-    rt.export(cpu, "nanosleep", |_, cpu| {
+    rt.export(cpu, "nanosleep", |rt, cpu| {
         let (s, ns) = (cpu.read_u64(cpu.x(0))?, cpu.read_u64(cpu.x(0) + 8)?);
-        std::thread::sleep(std::time::Duration::new(s, ns as u32));
+        rt.sleep(cpu, std::time::Duration::new(s, ns.min(999_999_999) as u32));
         Ok(0)
     })?;
     rt.export(cpu, "sysconf", |_, cpu| {

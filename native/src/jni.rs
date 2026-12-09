@@ -317,6 +317,51 @@ pub fn setup(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
     Ok(())
 }
 
+/// The real JavaVM, recorded by the first native call from Java (none in tests).
+static JVM: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+pub fn remember_vm(env: JEnv) {
+    if env.is_null() || !JVM.load(std::sync::atomic::Ordering::Acquire).is_null() {
+        return;
+    }
+    let mut vm: *mut c_void = std::ptr::null_mut();
+    if jcall!(env, GET_JAVA_VM, fn(*mut *mut c_void) -> i32, &mut vm) == 0 {
+        JVM.store(vm, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Calls entry `idx` of the real JavaVM's invoke interface.
+fn vm_call(idx: usize, env_out: *mut JEnv) -> i32 {
+    let vm = JVM.load(std::sync::atomic::Ordering::Acquire);
+    if vm.is_null() {
+        return -1;
+    }
+    unsafe {
+        let table = *(vm as *const *const *const c_void);
+        if idx == 5 {
+            let fp: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*table.add(idx));
+            fp(vm)
+        } else {
+            let fp: unsafe extern "system" fn(*mut c_void, *mut JEnv, *mut c_void) -> i32 = std::mem::transmute(*table.add(idx));
+            fp(vm, env_out, std::ptr::null_mut())
+        }
+    }
+}
+
+/// Gives a guest thread's host thread a real JNIEnv (null without a JVM). Call it without the
+/// runtime lock: attaching can wait for the JVM.
+pub fn attach_current_thread() -> JEnv {
+    let mut env: JEnv = std::ptr::null_mut();
+    vm_call(7, &mut env); // AttachCurrentThreadAsDaemon
+    env
+}
+
+pub fn detach_current_thread(env: JEnv) {
+    if !env.is_null() {
+        vm_call(5, std::ptr::null_mut());
+    }
+}
+
 fn vm_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
     let i = rt.current - rt.jni.vm_base;
     match i {
@@ -547,7 +592,7 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
             let m = rt.jni.method_info(x(2))?;
             let (real, params) = (m.real, m.params.clone());
             let args = call_args(rt, cpu, 3, n - NEW_OBJECT, &params)?;
-            let o = jcall!(env, NEW_OBJECT + 2, fn(JObj, *mut c_void, *const u64) -> JObj, class, real, args.as_ptr());
+            let o = rt.unlocked(cpu, || jcall!(env, NEW_OBJECT + 2, fn(JObj, *mut c_void, *const u64) -> JObj, class, real, args.as_ptr()));
             Ok(rt.jni.new_local(o))
         }
         GET_OBJECT_CLASS => {
@@ -586,11 +631,12 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
             let args = call_args(rt, cpu, first, v, &params)?;
             // Always use the jvalue ("A") variant of the real function.
             let idx = base + (n - base) / 3 * 3 + 2;
-            let raw = if nonvirtual {
+            // Java code may run for long or wait for other threads: let guest threads run meanwhile.
+            let raw = rt.unlocked(cpu, || if nonvirtual {
                 real_call(env, idx, t, a, class, real, args.as_ptr(), true)
             } else {
                 real_call(env, idx, t, a, real, std::ptr::null_mut(), args.as_ptr(), false)
-            };
+            });
             Ok(guest_return(rt, cpu, t, raw))
         }
         n if (GET_FIELD..GET_FIELD + 9).contains(&n) || (GET_STATIC_FIELD..GET_STATIC_FIELD + 9).contains(&n) => {
@@ -740,7 +786,10 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
             rt.jni.natives.retain(|k, _| k.0 != cname);
             Ok(0)
         }
-        MONITOR_ENTER => Ok(jcall!(env, MONITOR_ENTER, fn(JObj) -> i32, rt.jni.real(x(1))?) as i64 as u64),
+        MONITOR_ENTER => {
+            let o = rt.jni.real(x(1))?;
+            Ok(rt.unlocked(cpu, || jcall!(env, MONITOR_ENTER, fn(JObj) -> i32, o)) as i64 as u64)
+        }
         MONITOR_EXIT => Ok(jcall!(env, MONITOR_EXIT, fn(JObj) -> i32, rt.jni.real(x(1))?) as i64 as u64),
         GET_JAVA_VM => {
             cpu.write_u64(x(1), rt.jni.vm_addr)?;

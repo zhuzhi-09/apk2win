@@ -4,7 +4,7 @@
 //! code again (nested `run`). `run` stops when the guest executes the svc at `until`, which is why
 //! the runtime places an `svc` at its return address.
 
-use crate::cpu::{err, Cpu, CpuError, Result, Traps};
+use crate::cpu::{err, Cpu, CpuContext, CpuError, Preempter, Result, Traps};
 use std::ffi::{c_char, c_void, CStr};
 
 #[repr(C)]
@@ -32,6 +32,20 @@ extern "C" {
     fn a2w_dyn_set_tpidr(c: *mut Raw, v: u64);
     fn a2w_dyn_run(c: *mut Raw, svc: *mut u32) -> i32;
     fn a2w_dyn_take_error(c: *mut Raw) -> *const c_char;
+    fn a2w_dyn_preempt(c: *mut Raw);
+    fn a2w_dyn_save(c: *mut Raw, out: *mut CpuContext);
+    fn a2w_dyn_load(c: *mut Raw, ctx: *const CpuContext);
+}
+
+struct RawPtr(*mut Raw);
+// a2w_dyn_preempt only raises an atomic halt flag, which dynarmic allows from any thread.
+unsafe impl Send for RawPtr {}
+unsafe impl Sync for RawPtr {}
+
+impl RawPtr {
+    fn preempt(&self) {
+        unsafe { a2w_dyn_preempt(self.0) }
+    }
 }
 
 pub struct DynarmicCpu {
@@ -129,7 +143,12 @@ impl Cpu for DynarmicCpu {
         unsafe { a2w_dyn_set_pc(self.raw, pc) };
         loop {
             let mut imm = 0u32;
-            if unsafe { a2w_dyn_run(self.raw, &mut imm) } != 0 {
+            let code = unsafe { a2w_dyn_run(self.raw, &mut imm) };
+            if code == 2 {
+                traps.preempted(self)?;
+                continue;
+            }
+            if code != 0 {
                 let msg = unsafe { CStr::from_ptr(a2w_dyn_take_error(self.raw)) }.to_string_lossy().into_owned();
                 return Err(CpuError(msg));
             }
@@ -143,6 +162,19 @@ impl Cpu for DynarmicCpu {
             // A nested run inside the handler moved PC; continue where this one stopped.
             unsafe { a2w_dyn_set_pc(self.raw, resume) };
         }
+    }
+
+    fn save_context(&self) -> CpuContext {
+        let mut ctx = CpuContext::default();
+        unsafe { a2w_dyn_save(self.raw, &mut ctx) };
+        ctx
+    }
+    fn load_context(&mut self, ctx: &CpuContext) {
+        unsafe { a2w_dyn_load(self.raw, ctx) }
+    }
+    fn preempter(&self) -> Option<Preempter> {
+        let p = RawPtr(self.raw);
+        Some(Box::new(move || p.preempt()))
     }
 }
 

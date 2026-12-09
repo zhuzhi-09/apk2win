@@ -11,5 +11,6 @@ pub mod jni;
 pub mod pty;
 pub mod runtime;
 pub mod syscall_log;
+pub mod threads;
 #[cfg(feature = "unicorn")]
 pub mod unicorn_cpu;

@@ -42,7 +42,38 @@ pub fn err<T>(msg: impl Into<String>) -> Result<T> {
 /// Called when the guest executes `svc`. `pc` is the address of the svc instruction itself.
 pub trait Traps {
     fn svc(&mut self, cpu: &mut dyn Cpu, imm: u32, pc: u64) -> Result<()>;
+    /// The backend stopped because another host thread asked for the CPU (see `Cpu::preempter`).
+    fn preempted(&mut self, _cpu: &mut dyn Cpu) -> Result<()> {
+        Ok(())
+    }
 }
+
+/// One guest thread's complete register state. Guest threads take turns on one CPU, and each
+/// switch saves the outgoing thread's state and loads the incoming one's.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CpuContext {
+    pub x: [u64; 31],
+    /// v0..v31 as (low, high) halves.
+    pub v: [u64; 64],
+    pub sp: u64,
+    pub pc: u64,
+    pub tpidr: u64,
+    pub pstate: u32,
+    pub fpcr: u32,
+    pub fpsr: u32,
+    pub pad: u32,
+}
+
+impl Default for CpuContext {
+    fn default() -> Self {
+        CpuContext { x: [0; 31], v: [0; 64], sp: 0, pc: 0, tpidr: 0, pstate: 0, fpcr: 0, fpsr: 0, pad: 0 }
+    }
+}
+
+/// Stops a running guest from another host thread; the backend's `run` then calls
+/// `Traps::preempted`.
+pub type Preempter = Box<dyn Fn() + Send + Sync>;
 
 pub trait Cpu {
     /// General purpose register x0..x30 (n = 31 reads as zero).
@@ -65,6 +96,17 @@ pub trait Cpu {
 
     /// Runs from `pc` until execution reaches `until`. Traps are delivered to `traps`.
     fn run(&mut self, pc: u64, until: u64, traps: &mut dyn Traps) -> Result<()>;
+
+    fn save_context(&self) -> CpuContext;
+    fn load_context(&mut self, ctx: &CpuContext);
+    /// Whether other host threads may drive this backend (guest threads need that).
+    fn supports_threads(&self) -> bool {
+        true
+    }
+    /// A handle other host threads can use to interrupt `run`, if the backend supports it.
+    fn preempter(&self) -> Option<Preempter> {
+        None
+    }
 
     // Convenience accessors built on read/write.
     fn read_u8(&self, addr: u64) -> Result<u8> {

@@ -22,13 +22,17 @@ public class MainActivity extends Activity {
     /** Pure computation, for measuring the CPU backend. */
     public static native long fib(int n);
 
+    /** pthreads: mutex, condvar, join, and a JNI call from a native thread. */
+    public static native String threads(int n);
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.main);
         final TextView text = findViewById(R.id.text);
         text.setText(stringFromJNI() + "\nadd(40, 2) = " + add(40, 2)
-                + "\nreverse(\"apk2win\") = " + reverse("apk2win"));
+                + "\nreverse(\"apk2win\") = " + reverse("apk2win")
+                + "\n" + threads(4));
         findViewById(R.id.run).setOnClickListener(v -> {
             long t0 = SystemClock.elapsedRealtime();
             long r = fib(30);

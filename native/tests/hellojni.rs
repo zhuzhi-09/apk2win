@@ -78,3 +78,50 @@ fn fib_dynarmic() {
     let mut cpu = a2w_native::dynarmic_cpu::DynarmicCpu::new().unwrap();
     fib_on(&mut cpu, &so, "dynarmic");
 }
+
+/// Guest pthreads: four workers contend on a mutex, pass a token round with a condvar, exit and
+/// are joined. `apk2win_threads` returns the counter plus 1 000 000 when the ring order held.
+fn threads_on(cpu: &mut dyn Cpu, so: &Path, backend: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs");
+    let mut rt = Runtime::new_with_fs_root(cpu, root).unwrap();
+    rt.skip_jni_onload = true;
+    let gil = rt.gil.clone();
+    gil.acquire();
+    rt.enter(cpu, std::ptr::null_mut()).unwrap();
+    rt.load_library(cpu, so).unwrap();
+    let f = *rt.lib_by_name("libhellojni.so").unwrap().exports.get("apk2win_threads").unwrap();
+    let t = std::time::Instant::now();
+    let r = rt.call(cpu, f, &[4]).unwrap() as i64;
+    eprintln!("threads(4) under {backend}: {r} in {:?}", t.elapsed());
+    assert_eq!(r, 1_040_000, "{backend}");
+    // Every worker has been joined; the last ones may still be leaving their host threads.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.live_threads.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        assert!(std::time::Instant::now() < deadline, "{backend}: threads did not finish");
+        rt.sleep(cpu, std::time::Duration::from_millis(1));
+    }
+    gil.release();
+}
+
+#[cfg(feature = "dynarmic")]
+#[test]
+fn threads_dynarmic() {
+    let Some(so) = sample() else { return };
+    let mut cpu = a2w_native::dynarmic_cpu::DynarmicCpu::new().unwrap();
+    threads_on(&mut cpu, &so, "dynarmic");
+}
+
+/// Unicorn cannot be driven from several host threads, so it refuses to start guest threads;
+/// pthread_create then fails and the sample reports step -2 instead of hanging or crashing.
+#[cfg(feature = "unicorn")]
+#[test]
+fn threads_unicorn_refused() {
+    let Some(so) = sample() else { return };
+    let mut cpu = a2w_native::unicorn_cpu::UnicornCpu::new().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs");
+    let mut rt = Runtime::new_with_fs_root(&mut cpu, root).unwrap();
+    rt.skip_jni_onload = true;
+    rt.load_library(&mut cpu, &so).unwrap();
+    let f = *rt.lib_by_name("libhellojni.so").unwrap().exports.get("apk2win_threads").unwrap();
+    assert_eq!(rt.call(&mut cpu, f, &[4]).unwrap() as i64, -6);
+}

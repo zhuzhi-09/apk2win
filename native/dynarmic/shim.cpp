@@ -13,6 +13,7 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,6 +40,8 @@ constexpr u64 kPages = kSpace >> kPageBits;
 
 constexpr auto kHaltSvc = Dynarmic::HaltReason::UserDefined1;
 constexpr auto kHaltError = Dynarmic::HaltReason::UserDefined2;
+// Requested from another host thread (a2w_dyn_preempt) when a guest thread waits for its turn.
+constexpr auto kHaltPreempt = Dynarmic::HaltReason::UserDefined3;
 
 struct Cpu;
 
@@ -324,7 +327,7 @@ u64 a2w_dyn_get_tpidr(Cpu* c) { return c->tpidr; }
 void a2w_dyn_set_tpidr(Cpu* c, u64 v) { c->tpidr = v; }
 
 /// Runs from the current PC. Returns 0 after an `svc` (immediate in *svc; PC is past the svc),
-/// 1 on an error (see a2w_dyn_error).
+/// 1 on an error (see a2w_dyn_error), 2 when another thread asked for the CPU (a2w_dyn_preempt).
 int a2w_dyn_run(Cpu* c, u32* svc) {
     for (;;) {
         auto r = c->jit->Run();
@@ -336,6 +339,10 @@ int a2w_dyn_run(Cpu* c, u32* svc) {
             c->jit->ClearHalt(kHaltSvc);
             *svc = c->svc;
             return 0;
+        }
+        if ((r & kHaltPreempt) != Dynarmic::HaltReason{}) {
+            c->jit->ClearHalt(kHaltPreempt);
+            return 2;
         }
         // Other halt reasons (cache invalidation) just resume.
         c->jit->ClearHalt(r);
@@ -351,4 +358,51 @@ const char* a2w_dyn_take_error(Cpu* c) {
     return last.c_str();
 }
 
+/// Asks the running JIT to stop at the next block boundary; a2w_dyn_run then returns 2. Safe to
+/// call from any host thread. If the JIT is not running, the next a2w_dyn_run returns 2 at once.
+void a2w_dyn_preempt(Cpu* c) { c->jit->HaltExecution(kHaltPreempt); }
+
+/// Everything that makes up one guest thread's CPU state, so several guest threads can take
+/// turns on one JIT (and share its code cache).
+struct A2wContext {
+    u64 x[31];
+    u64 v[64];
+    u64 sp, pc, tpidr;
+    u32 pstate, fpcr, fpsr, pad;
+};
+
+void a2w_dyn_save(Cpu* c, A2wContext* out) {
+    auto x = c->jit->GetRegisters();
+    std::memcpy(out->x, x.data(), sizeof out->x);
+    auto v = c->jit->GetVectors();
+    for (int i = 0; i < 32; i++) {
+        out->v[2 * i] = v[i][0];
+        out->v[2 * i + 1] = v[i][1];
+    }
+    out->sp = c->jit->GetSP();
+    out->pc = c->jit->GetPC();
+    out->tpidr = c->tpidr;
+    out->pstate = c->jit->GetPstate();
+    out->fpcr = c->jit->GetFpcr();
+    out->fpsr = c->jit->GetFpsr();
+}
+
+void a2w_dyn_load(Cpu* c, const A2wContext* in) {
+    std::array<u64, 31> x;
+    std::memcpy(x.data(), in->x, sizeof in->x);
+    c->jit->SetRegisters(x);
+    std::array<Dynarmic::A64::Vector, 32> v;
+    for (int i = 0; i < 32; i++) v[i] = {in->v[2 * i], in->v[2 * i + 1]};
+    c->jit->SetVectors(v);
+    c->jit->SetSP(in->sp);
+    c->jit->SetPC(in->pc);
+    c->tpidr = in->tpidr;
+    c->jit->SetPstate(in->pstate);
+    c->jit->SetFpcr(in->fpcr);
+    c->jit->SetFpsr(in->fpsr);
+    // A load-exclusive of the previous thread must not let this one's store-exclusive succeed.
+    c->jit->ClearExclusiveState();
+}
+
 }  // extern "C"
+

@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use crate::threads::{FutexWaiter, Gil, GuestThread};
 
 // Guest address space layout.
 pub const STUB_BASE: u64 = 0x1000_0000;
@@ -74,6 +76,21 @@ pub struct Runtime {
     signal_mask: u64,
     /// Traffic report for the syscall shim; inert unless `APK2WIN_SYSCALL_LOG` is set.
     syscall_log: crate::syscall_log::Log,
+    /// Taken by whichever host thread runs guest code; see `threads`.
+    pub gil: Arc<Gil>,
+    /// The guest thread running now. Saved and restored with the CPU registers by `unlocked`.
+    pub cur: GuestThread,
+    /// Guest identities of host threads that call into the guest (the first gets the main one).
+    host_threads: HashMap<std::thread::ThreadId, GuestThread>,
+    main_thread: Option<GuestThread>,
+    /// A host thread is inside the guest as the main thread (possibly blocked, lock released).
+    main_in_use: bool,
+    futexes: HashMap<u64, Vec<Arc<FutexWaiter>>>,
+    next_tid: u32,
+    /// Threads started by the guest's `clone` that have not exited yet.
+    pub live_threads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set by `exit` in a spawned thread: the error that unwinds it is the thread's normal end.
+    thread_exiting: bool,
 }
 
 // Only used under the global runtime lock.
@@ -136,7 +153,17 @@ impl Runtime {
             signal_actions: HashMap::new(),
             signal_mask: 0,
             syscall_log: crate::syscall_log::Log::from_env(),
+            gil: Arc::new(Gil::default()),
+            cur: GuestThread { tid: std::process::id(), tls: 0, stack_top: STACK_TOP, clear_tid: 0, spawned: false },
+            host_threads: HashMap::new(),
+            main_thread: None,
+            main_in_use: false,
+            futexes: HashMap::new(),
+            next_tid: std::process::id() + 1,
+            live_threads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            thread_exiting: false,
         };
+        rt.gil.set_preempter(cpu.preempter());
         // Bionic (API 23) keeps one `pthread_internal_t` per guest thread and TPIDR_EL0 points
         // at its embedded TLS slot array (`&thread->tls[0]`, offset 0xb0):
         //   tls[0] = self, tls[1] = thread, tls[2] = errno, tls[3] = kernel args (preinit),
@@ -145,23 +172,8 @@ impl Runtime {
         // here, so the runtime builds the structure itself. Getting it wrong is fatal: libc's
         // `__pthread_internal_add` writes `thread->prev` at +0x8, so a self-referential slot 1
         // ends up zeroing the thread pointer that pthread_getspecific/setspecific read.
-        const BIONIC_THREAD_TLS_OFFSET: u64 = 0xb0;
-        const BIONIC_TLS_SLOTS: u64 = 7;
-        const BIONIC_PTHREAD_KEY_COUNT: u64 = 141; // 12 libc keys + jemalloc + PTHREAD_KEYS_MAX
-        const BIONIC_THREAD_SIZE: u64 =
-            BIONIC_THREAD_TLS_OFFSET + BIONIC_TLS_SLOTS * 8 + BIONIC_PTHREAD_KEY_COUNT * 16 + 512;
-        let thread = rt.alloc_data(BIONIC_THREAD_SIZE, 16);
-        let tls = thread + BIONIC_THREAD_TLS_OFFSET;
         let tid = std::process::id();
-        cpu.write_u32(thread + 0x10, tid)?; // tid (gettid reads this, not the syscall)
-        cpu.write_u32(thread + 0x14, tid)?; // cached_pid (getpid falls back to the syscall if 0)
-        // pthread_attr_t: flags, stack_base, stack_size, guard_size, sched_policy, priority.
-        cpu.write_u64(thread + 0x20, STACK_TOP - STACK_SIZE)?;
-        cpu.write_u64(thread + 0x28, STACK_SIZE)?;
-        cpu.write_u64(thread + 0x30, GUEST_PAGE)?;
-        cpu.write_u64(thread + 0xa8, 0)?; // mmap_size: the main thread struct is not mmap-owned
-        cpu.write_u64(tls, tls)?; // TLS_SLOT_SELF
-        cpu.write_u64(tls + 8, thread)?; // TLS_SLOT_THREAD_ID
+        let tls = rt.new_bionic_thread(cpu, STACK_TOP - STACK_SIZE, STACK_SIZE, tid)?;
         let program = rt.alloc_data(32, 8);
         cpu.write(program, b"/system/bin/apk2win\0")?;
         let argv = rt.alloc_data(16, 8);
@@ -191,10 +203,296 @@ impl Runtime {
         // `__libc_preinit` clears the slot before running the libc constructors.
         cpu.write_u64(tls + 24, kernel_args)?;
         cpu.set_tpidr(tls);
+        rt.cur.tls = tls;
+        rt.main_thread = Some(rt.cur.clone());
         rt.errno_addr = rt.alloc_data(8, 8);
         crate::hle::register(&mut rt, cpu)?;
         crate::jni::setup(&mut rt, cpu)?;
         Ok(rt)
+    }
+
+    /// Builds bionic's per-thread structure for a thread the guest's libc did not create itself
+    /// (the main thread, and host threads that call in), and returns its TPIDR_EL0 value.
+    fn new_bionic_thread(&mut self, cpu: &mut dyn Cpu, stack_base: u64, stack_size: u64, tid: u32) -> Result<u64> {
+        const BIONIC_THREAD_TLS_OFFSET: u64 = 0xb0;
+        const BIONIC_TLS_SLOTS: u64 = 7;
+        const BIONIC_PTHREAD_KEY_COUNT: u64 = 141; // 12 libc keys + jemalloc + PTHREAD_KEYS_MAX
+        const BIONIC_THREAD_SIZE: u64 =
+            BIONIC_THREAD_TLS_OFFSET + BIONIC_TLS_SLOTS * 8 + BIONIC_PTHREAD_KEY_COUNT * 16 + 512;
+        let thread = self.alloc_data(BIONIC_THREAD_SIZE, 16);
+        let tls = thread + BIONIC_THREAD_TLS_OFFSET;
+        cpu.write_u32(thread + 0x10, tid)?; // tid (gettid reads this, not the syscall)
+        cpu.write_u32(thread + 0x14, std::process::id())?; // cached_pid (getpid falls back to the syscall if 0)
+        // pthread_attr_t: flags, stack_base, stack_size, guard_size, sched_policy, priority.
+        cpu.write_u64(thread + 0x20, stack_base)?;
+        cpu.write_u64(thread + 0x28, stack_size)?;
+        cpu.write_u64(thread + 0x30, GUEST_PAGE)?;
+        cpu.write_u64(thread + 0xa8, 0)?; // mmap_size: the main thread struct is not mmap-owned
+        cpu.write_u64(tls, tls)?; // TLS_SLOT_SELF
+        cpu.write_u64(tls + 8, thread)?; // TLS_SLOT_THREAD_ID
+        Ok(tls)
+    }
+
+    /// Prepares the runtime for a call from a host (Java) thread, which holds the lock and is
+    /// about to call into the guest at depth 0. Host threads enter as the guest's main thread,
+    /// the one bionic knows (its thread list backs pthread_kill, so abort() needs it). Only
+    /// while that identity is taken by a thread blocked inside the guest does another host
+    /// thread get one of its own (stack, TLS, tid), kept for its later calls of that kind.
+    pub fn enter(&mut self, cpu: &mut dyn Cpu, env: crate::jni::JEnv) -> Result<()> {
+        let main = self.main_thread.clone().expect("main thread");
+        let t = if !self.main_in_use {
+            self.main_in_use = true;
+            main
+        } else {
+            let me = std::thread::current().id();
+            match self.host_threads.get(&me) {
+                Some(t) => t.clone(),
+                None => {
+                    const HOST_STACK: u64 = 0x10_0000;
+                    let base = self.map_anywhere(cpu, HOST_STACK + GUEST_PAGE)? + GUEST_PAGE;
+                    let tid = self.new_tid();
+                    let tls = self.new_bionic_thread(cpu, base, HOST_STACK, tid)?;
+                    let t = GuestThread { tid, tls, stack_top: base + HOST_STACK, clear_tid: 0, spawned: false };
+                    self.host_threads.insert(me, t.clone());
+                    t
+                }
+            }
+        };
+        self.cur = t;
+        self.depth = 0;
+        self.current = 0;
+        self.jni.env = env;
+        self.jni.locals.clear();
+        Ok(())
+    }
+
+    /// The end of a call that `enter` began.
+    pub fn leave(&mut self) {
+        if self.main_thread.as_ref().is_some_and(|m| m.tls == self.cur.tls) {
+            self.main_in_use = false;
+        }
+        self.jni.locals.clear();
+    }
+
+    fn new_tid(&mut self) -> u32 {
+        let t = self.next_tid;
+        self.next_tid += 1;
+        t
+    }
+
+    /// Maps fresh anonymous memory from the mmap area.
+    fn map_anywhere(&mut self, cpu: &mut dyn Cpu, size: u64) -> Result<u64> {
+        let base = self.syscall_mmap_next;
+        cpu.map(base, size)?;
+        self.syscall_mmap_next = base + size;
+        Ok(base)
+    }
+
+    /// Runs `f` without the lock, so other guest threads (and host threads calling in) can run
+    /// meanwhile; this thread's registers and runtime state are put back afterwards. `f` must
+    /// not touch the runtime or guest memory. Without the lock held (tests that never start
+    /// threads), `f` simply runs.
+    pub fn unlocked<T>(&mut self, cpu: &mut dyn Cpu, f: impl FnOnce() -> T) -> T {
+        unsafe { Self::unlocked_raw(self, cpu, f) }
+    }
+
+    /// The body of `unlocked`. It takes a raw pointer on purpose: other threads change the
+    /// runtime while the lock is released, and a `&mut self` here would let the compiler assume
+    /// they cannot (it then dropped the restore of `cur` as a store of an unchanged value).
+    #[inline(never)]
+    unsafe fn unlocked_raw<T>(this: *mut Runtime, cpu: &mut dyn Cpu, f: impl FnOnce() -> T) -> T {
+        let gil = (*this).gil.clone();
+        if !gil.held_by_me() {
+            return f();
+        }
+        let ctx = cpu.save_context();
+        let saved = (
+            (*this).cur.clone(),
+            (*this).depth,
+            (*this).current,
+            (*this).jni.env,
+            std::mem::take(&mut (*this).jni.locals),
+        );
+        gil.release();
+        let r = f();
+        gil.acquire();
+        let this = std::hint::black_box(this);
+        (*this).cur = saved.0;
+        (*this).depth = saved.1;
+        (*this).current = saved.2;
+        (*this).jni.env = saved.3;
+        (*this).jni.locals = saved.4;
+        cpu.load_context(&ctx);
+        r
+    }
+
+    /// `clone(CLONE_VM | CLONE_THREAD, ...)`: starts a guest thread on a new host thread. It
+    /// begins just past the `svc` with the parent's registers, x0 = 0 and the given stack/TLS.
+    fn spawn_thread(&mut self, cpu: &mut dyn Cpu, a: [u64; 6], pc: u64) -> Result<u64> {
+        const CLONE_SETTLS: u64 = 0x0008_0000;
+        const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+        const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+        const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+        let (flags, stack, ptid, tls, ctid) = (a[0], a[1], a[2], a[3], a[4]);
+        if !cpu.supports_threads() {
+            self.warn_once("clone-thread", || "this CPU backend cannot run guest threads; clone fails with EAGAIN".into());
+            return Ok((0u64).wrapping_sub(11));
+        }
+        let tid = self.new_tid();
+        if flags & CLONE_PARENT_SETTID != 0 {
+            cpu.write_u32(ptid, tid)?;
+        }
+        if flags & CLONE_CHILD_SETTID != 0 {
+            cpu.write_u32(ctid, tid)?;
+        }
+        let mut ctx = cpu.save_context();
+        ctx.x[0] = 0;
+        ctx.pc = pc + 4;
+        if stack != 0 {
+            ctx.sp = stack;
+        }
+        if flags & CLONE_SETTLS != 0 {
+            ctx.tpidr = tls;
+        }
+        let thread = GuestThread {
+            tid,
+            tls: ctx.tpidr,
+            stack_top: ctx.sp,
+            clear_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+            spawned: true,
+        };
+        if self.verbose {
+            eprintln!("[native] thread {tid} starts at {} (sp {:#x})", self.describe(ctx.pc), ctx.sp);
+        }
+        let task = SpawnedThread {
+            rt: self as *mut Runtime,
+            cpu: unsafe { std::mem::transmute::<*mut dyn Cpu, *mut (dyn Cpu + 'static)>(cpu as *mut dyn Cpu) },
+            ctx,
+            thread,
+        };
+        self.live_threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::Builder::new()
+            .name(format!("guest-{tid}"))
+            .stack_size(8 << 20)
+            .spawn(move || task.run())
+            .map_err(|e| crate::cpu::CpuError(format!("cannot start a host thread: {e}")))?;
+        Ok(tid as u64)
+    }
+
+    /// futex(2) for guest threads. Waiting gives up the lock; the check of the futex word and
+    /// the registration as a waiter happen under it, so no wake can slip in between.
+    fn futex(&mut self, cpu: &mut dyn Cpu, a: [u64; 6]) -> Result<u64> {
+        const FUTEX_WAIT: u64 = 0;
+        const FUTEX_WAKE: u64 = 1;
+        const FUTEX_REQUEUE: u64 = 3;
+        const FUTEX_CMP_REQUEUE: u64 = 4;
+        const FUTEX_WAIT_BITSET: u64 = 9;
+        const FUTEX_WAKE_BITSET: u64 = 10;
+        const FUTEX_CLOCK_REALTIME: u64 = 256;
+        let fail = |errno: u64| Ok((0u64).wrapping_sub(errno));
+        let addr = a[0];
+        let op = a[1] & 127;
+        if self.verbose {
+            let word = cpu.read_u32(addr).unwrap_or(0);
+            eprintln!("[native] t{} ({:?}) futex({addr:#x}={word:#x}, op {op}, {:#x}, {:#x})", self.cur.tid, std::thread::current().name(), a[2], a[3]);
+        }
+        match op {
+            FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+                if cpu.read_u32(addr)? != a[2] as u32 {
+                    return fail(11); // EAGAIN
+                }
+                let bitset = if op == FUTEX_WAIT_BITSET { a[5] as u32 } else { u32::MAX };
+                let deadline = if a[3] == 0 {
+                    None
+                } else {
+                    let secs = cpu.read_u64(a[3])?;
+                    let nanos = cpu.read_u64(a[3] + 8)?.min(999_999_999);
+                    let t = std::time::Duration::new(secs, nanos as u32);
+                    let now = std::time::Instant::now();
+                    if op == FUTEX_WAIT {
+                        Some(now + t)
+                    } else {
+                        // Absolute, on CLOCK_REALTIME or CLOCK_MONOTONIC as clock_gettime reports them.
+                        let clock = if a[1] & FUTEX_CLOCK_REALTIME != 0 {
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+                        } else {
+                            monotonic()
+                        };
+                        Some(now + t.saturating_sub(clock))
+                    }
+                };
+                if deadline.is_none() && self.live_threads.load(std::sync::atomic::Ordering::SeqCst) == 0 && !self.cur.spawned {
+                    // Nobody else runs guest code that could wake this thread; waiting would
+                    // hang the caller for good. Report an interrupted wait, as before threads.
+                    return fail(4);
+                }
+                let w = Arc::new(FutexWaiter::new(bitset));
+                self.futexes.entry(addr).or_default().push(w.clone());
+                let woken = self.unlocked(cpu, || w.wait(deadline));
+                if woken {
+                    Ok(0)
+                } else {
+                    if let Some(list) = self.futexes.get_mut(&addr) {
+                        list.retain(|x| !Arc::ptr_eq(x, &w));
+                    }
+                    fail(110) // ETIMEDOUT
+                }
+            }
+            FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+                let bitset = if op == FUTEX_WAKE_BITSET { a[5] as u32 } else { u32::MAX };
+                Ok(self.futex_wake(addr, a[2] as u32 as usize, bitset) as u64)
+            }
+            FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+                if op == FUTEX_CMP_REQUEUE && cpu.read_u32(addr)? != a[5] as u32 {
+                    return fail(11);
+                }
+                let woken = self.futex_wake(addr, a[2] as u32 as usize, u32::MAX);
+                let limit = a[3] as u32 as usize;
+                let moved: Vec<_> = match self.futexes.get_mut(&addr) {
+                    Some(list) => {
+                        let n = limit.min(list.len());
+                        list.drain(..n).collect()
+                    }
+                    None => Vec::new(),
+                };
+                let n = moved.len();
+                self.futexes.entry(a[4]).or_default().extend(moved);
+                Ok((woken + n) as u64)
+            }
+            _ => fail(38),
+        }
+    }
+
+    fn futex_wake(&mut self, addr: u64, max: usize, bitset: u32) -> usize {
+        let Some(list) = self.futexes.get_mut(&addr) else { return 0 };
+        let mut n = 0;
+        list.retain(|w| {
+            if n < max && w.bitset & bitset != 0 {
+                w.wake();
+                n += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if list.is_empty() {
+            self.futexes.remove(&addr);
+        }
+        n
+    }
+
+    /// The end of a spawned thread: CLONE_CHILD_CLEARTID wakes whoever joins it.
+    fn finish_thread(&mut self, cpu: &mut dyn Cpu) {
+        let ctid = self.cur.clear_tid;
+        if ctid != 0 && cpu.write_u32(ctid, 0).is_ok() {
+            self.futex_wake(ctid, usize::MAX, u32::MAX);
+        }
+        self.live_threads.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Sleeps without holding the lock.
+    pub fn sleep(&mut self, cpu: &mut dyn Cpu, d: std::time::Duration) {
+        self.unlocked(cpu, || std::thread::sleep(d));
     }
 
     /// Bump-allocates static guest data (never freed).
@@ -370,7 +668,10 @@ impl Runtime {
         let saved_x: Vec<u64> = if self.depth > 0 { (0..31).map(|i| cpu.x(i)).collect() } else { Vec::new() };
         let saved_d: Vec<u64> = if self.depth > 0 { (0..32).map(|i| cpu.d(i)).collect() } else { Vec::new() };
         let saved_sp = cpu.sp();
-        let top = if self.depth > 0 { (saved_sp - 128) & !15 } else { STACK_TOP - 64 };
+        if self.depth == 0 {
+            cpu.set_tpidr(self.cur.tls);
+        }
+        let top = if self.depth > 0 { (saved_sp - 128) & !15 } else { self.cur.stack_top - 64 };
         let sp = (top - stack.len() as u64 * 8) & !15;
         for (i, v) in stack.iter().enumerate() {
             cpu.write_u64(sp + i as u64 * 8, *v)?;
@@ -427,8 +728,7 @@ impl Runtime {
                 let d = if a[0] == 0 {
                     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
                 } else {
-                    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                    START.get_or_init(std::time::Instant::now).elapsed()
+                    monotonic()
                 };
                 cpu.write_u64(a[1], d.as_secs())?;
                 cpu.write_u64(a[1] + 8, d.subsec_nanos() as u64)?;
@@ -500,6 +800,7 @@ impl Runtime {
                     _ => fail(25),
                 }
             }
+            220 if a[0] & 0x1_0100 == 0x1_0100 => self.spawn_thread(cpu, a, pc)?, // clone(CLONE_VM | CLONE_THREAD)
             220 => { // clone: Termux forks to run its shell
                 // A forked child would need its own execution context, which the runtime does
                 // not have yet. Reporting a pid keeps the parent on its path and leaves the
@@ -515,18 +816,37 @@ impl Runtime {
             129 => 0, // kill: the pids are bookkeeping only, nothing to signal
             131 => { // tgkill(tgid, tid, sig): bionic's abort() signals its own thread
                 let ours = std::process::id() as u64;
-                if a[0] == ours && a[1] == ours && matches!(a[2], 6 | 9 | 11) {
+                if a[0] == ours && (a[1] == ours || a[1] == self.cur.tid as u64) && matches!(a[2], 6 | 9 | 11) {
                     // SIGABRT / SIGKILL / SIGSEGV to ourselves would end the process. Unwind
                     // the native call instead, so the app crashes as a Java exception rather
                     // than spinning on in a library that already gave up (Flutter's FATAL).
                     return err(format!("native code raised signal {} at {}", a[2], self.describe(pc)));
                 }
+                let me = self.cur.tid;
+                self.warn_once(&format!("tgkill{}", a[2]), || format!("tgkill({}, {}, {}) from thread {me} ignored", a[0], a[1], a[2]));
                 0
             }
-            93 | 94 => { // exit / exit_group: the guest wants to terminate the process
-                return err(format!("native code called exit({}) at {}", a[0] as i32, self.describe(pc)));
+            93 if self.cur.spawned => { // exit: ends only this thread
+                self.thread_exiting = true;
+                return err("thread exit");
             }
-            172 | 178 => std::process::id() as u64, // getpid / gettid (single guest thread)
+            93 | 94 => { // exit / exit_group: the guest wants to terminate the process
+                return err(format!("native code called exit({}) at {} (lr {})", a[0] as i32, self.describe(pc), self.describe(cpu.x(30))));
+            }
+            172 => std::process::id() as u64, // getpid
+            178 => self.cur.tid as u64,       // gettid
+            96 => { // set_tid_address(tidptr)
+                self.cur.clear_tid = a[0];
+                self.cur.tid as u64
+            }
+            132 => { // sigaltstack(ss, old_ss): signals are never delivered, so no stack is used
+                if a[1] != 0 {
+                    cpu.write(a[1], &[0u8; 24])?;
+                    cpu.write_u32(a[1] + 8, 2)?; // SS_DISABLE
+                }
+                0
+            }
+            99 => 0, // set_robust_list: robust futexes only matter when a thread dies holding a lock
             174 | 175 => 10000, // getuid / geteuid
             176 | 177 => 10000, // getgid / getegid
             214 => { // brk
@@ -655,19 +975,13 @@ impl Runtime {
                 }
             }
             233 => 0, // madvise: advisory only for this runtime.
-            24 => 0, // sched_yield: guest code currently runs serially.
-            98 => { // futex: only the current, single guest thread can be observed.
-                const FUTEX_WAIT: u64 = 0;
-                const FUTEX_WAKE: u64 = 1;
-                const FUTEX_PRIVATE_FLAG: u64 = 128;
-                match a[1] & !FUTEX_PRIVATE_FLAG {
-                    FUTEX_WAIT => {
-                        if cpu.read_u32(a[0])? == a[2] as u32 { fail(4) } else { fail(11) }
-                    }
-                    FUTEX_WAKE => 0,
-                    _ => fail(38),
+            24 => { // sched_yield: let another guest thread have the CPU
+                if self.gil.contended() {
+                    self.unlocked(cpu, std::thread::yield_now);
                 }
+                0
             }
+            98 => self.futex(cpu, a)?,
             134 => { // rt_sigaction: retain dispositions; signal delivery is not emulated.
                 const SIGKILL: u64 = 9;
                 const SIGSTOP: u64 = 19;
@@ -766,11 +1080,28 @@ impl Runtime {
                 // this the retry loop cannot run and journal_mode reports SQLITE_PROTOCOL.
                 let secs = cpu.read_u64(a[0])?;
                 let nanos = cpu.read_u64(a[0] + 8)?;
-                std::thread::sleep(std::time::Duration::new(secs, nanos.min(999_999_999) as u32));
+                self.sleep(cpu, std::time::Duration::new(secs, nanos.min(999_999_999) as u32));
                 if a[1] != 0 {
                     cpu.write_u64(a[1], 0)?;
                     cpu.write_u64(a[1] + 8, 0)?;
                 }
+                0
+            }
+            115 => { // clock_nanosleep(clock, flags, req, rem)
+                let secs = cpu.read_u64(a[2])?;
+                let nanos = cpu.read_u64(a[2] + 8)?.min(999_999_999);
+                let t = std::time::Duration::new(secs, nanos as u32);
+                let d = if a[1] & 1 != 0 { // TIMER_ABSTIME
+                    let now = if a[0] == 0 {
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+                    } else {
+                        monotonic()
+                    };
+                    t.saturating_sub(now)
+                } else {
+                    t
+                };
+                self.sleep(cpu, d);
                 0
             }
             34 => { // mkdirat(dirfd, pathname, mode)
@@ -1211,6 +1542,53 @@ fn pure_virtual_called(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
     ))
 }
 
+/// CLOCK_MONOTONIC as the guest sees it (clock_gettime and futex timeouts agree).
+pub fn monotonic() -> std::time::Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+/// A guest thread's host side: what `spawn_thread` hands to the new host thread.
+struct SpawnedThread {
+    rt: *mut Runtime,
+    cpu: *mut dyn Cpu,
+    ctx: crate::cpu::CpuContext,
+    thread: GuestThread,
+}
+
+// The pointers are only used while holding the runtime's lock.
+unsafe impl Send for SpawnedThread {}
+
+impl SpawnedThread {
+    fn run(self) {
+        let (rt, cpu) = unsafe { (&mut *self.rt, &mut *self.cpu) };
+        let gil = rt.gil.clone();
+        let env = crate::jni::attach_current_thread();
+        gil.acquire();
+        rt.cur = self.thread;
+        rt.depth = 1;
+        rt.current = 0;
+        rt.jni.env = env;
+        rt.jni.locals.clear();
+        rt.thread_exiting = false;
+        cpu.load_context(&self.ctx);
+        let pc = self.ctx.pc;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu.run(pc, RET_ADDR, &mut *rt)))
+            .unwrap_or_else(|_| err("panic in the runtime"));
+        if let Err(e) = r {
+            if !rt.thread_exiting {
+                let (pc, lr) = (cpu.pc(), cpu.x(30));
+                eprintln!("[native] thread {} died: {e}\n  in {} (lr {})", rt.cur.tid, rt.describe(pc), rt.describe(lr));
+            }
+        }
+        rt.thread_exiting = false;
+        rt.jni.locals.clear();
+        rt.finish_thread(cpu);
+        gil.release();
+        crate::jni::detach_current_thread(env);
+    }
+}
+
 impl Traps for Runtime {
     fn svc(&mut self, cpu: &mut dyn Cpu, imm: u32, pc: u64) -> Result<()> {
         if imm == SVC_HLE && pc >= STUB_BASE && pc < STUB_BASE + STUB_SIZE {
@@ -1229,5 +1607,12 @@ impl Traps for Runtime {
             return Ok(());
         }
         err(format!("svc #{imm} (x8 = {}) at {} is not supported yet", cpu.x(8), self.describe(pc)))
+    }
+
+    fn preempted(&mut self, cpu: &mut dyn Cpu) -> Result<()> {
+        if self.gil.contended() {
+            self.unlocked(cpu, std::thread::yield_now);
+        }
+        Ok(())
     }
 }

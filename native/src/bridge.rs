@@ -5,6 +5,7 @@ use crate::jni::{jcall, java_string, JEnv, JObj};
 use crate::runtime::Runtime;
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
 
 struct Native {
@@ -12,7 +13,9 @@ struct Native {
     rt: Runtime,
 }
 
-static NATIVE: Mutex<Option<Native>> = Mutex::new(None);
+/// Created on first use and never freed: guest threads keep pointers into it.
+static NATIVE: AtomicPtr<Native> = AtomicPtr::new(std::ptr::null_mut());
+static CREATE: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
@@ -33,7 +36,24 @@ fn throw(env: JEnv, class: &str, msg: &str) {
     }
 }
 
-/// Runs `f` with the runtime (created on first use) under the global lock, turning errors and
+fn native() -> Result<*mut Native, CpuError> {
+    let p = NATIVE.load(Ordering::Acquire);
+    if !p.is_null() {
+        return Ok(p);
+    }
+    let _g = CREATE.lock().unwrap_or_else(|p| p.into_inner());
+    let p = NATIVE.load(Ordering::Acquire);
+    if !p.is_null() {
+        return Ok(p);
+    }
+    let mut cpu = crate::cpu::new_cpu()?;
+    let rt = Runtime::new(cpu.as_mut())?;
+    let p = Box::into_raw(Box::new(Native { cpu, rt }));
+    NATIVE.store(p, Ordering::Release);
+    Ok(p)
+}
+
+/// Runs `f` with the runtime (created on first use) holding the guest lock, turning errors and
 /// panics into Java exceptions.
 fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, CpuError>) -> T {
     if INSIDE.with(|c| c.get()) {
@@ -41,22 +61,25 @@ fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, C
             "apk2win: a native method was called from inside native code (nested calls are not supported yet)");
         return T::default();
     }
+    crate::jni::remember_vm(env);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut guard = NATIVE.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.is_none() {
-            let mut cpu = crate::cpu::new_cpu()?;
-            let rt = Runtime::new(cpu.as_mut())?;
-            *guard = Some(Native { cpu, rt });
+        let p = native()?;
+        let gil = unsafe { (*p).rt.gil.clone() };
+        gil.acquire();
+        // Ends the call even if `f` panics, so the lock is never left held.
+        struct Leave(*mut Native);
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                INSIDE.with(|c| c.set(false));
+                let n = unsafe { &mut *self.0 };
+                n.rt.leave();
+                n.rt.gil.clone().release();
+            }
         }
-        let n = guard.as_mut().unwrap();
-        let prev_env = std::mem::replace(&mut n.rt.jni.env, env);
-        let locals = n.rt.jni.locals.len();
+        let _leave = Leave(p);
+        let n = unsafe { &mut *p };
         INSIDE.with(|c| c.set(true));
-        let r = f(n);
-        INSIDE.with(|c| c.set(false));
-        n.rt.jni.locals.truncate(locals);
-        n.rt.jni.env = prev_env;
-        r
+        n.rt.enter(n.cpu.as_mut(), env).and_then(|_| f(n))
     }));
     match result {
         Ok(Ok(v)) => v,
@@ -65,7 +88,6 @@ fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, C
             T::default()
         }
         Err(p) => {
-            INSIDE.with(|c| c.set(false));
             let msg = p.downcast_ref::<String>().cloned()
                 .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "panic".into());

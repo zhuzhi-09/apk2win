@@ -698,6 +698,22 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 第二关：`libflutter.so` 要用 NDK 的 `ALooper_*`（未实现）→ FATAL → bionic `abort()`。`abort` 走 `tgkill(SIGABRT)` 和 `exit_group`，原生层原来不支持，进程既不崩也不退，主线程卡死，回归也卡死。现在 `tgkill` 给自己发 SIGABRT/SIGKILL/SIGSEGV，以及 `exit`/`exit_group`，都会让原生调用以错误返回，表现为 Java 异常崩溃。
 - 要让 Flutter 真跑起来，至少还要 ALooper、timerfd、eventfd、线程，以及 GPU 表面（Skia/Impeller）。
 
+## M3.26 原生多线程（客体 pthread）
+
+原生层原来只有一个客体线程：`clone` 只假装 fork，`futex` 只看得到自己。Flutter 一启动就要开 UI/raster/IO 线程，所以先补线程。
+
+- 模型：每个客体线程对应一个宿主线程，但同一时刻只有一个在跑客体代码或碰 runtime，持有 `threads::Gil`（公平的排号锁）的那个。所有线程共用一个 dynarmic JIT 和代码缓存，拿到锁的线程先装回自己的寄存器（`Cpu::save_context`/`load_context`，含 x0-x30、v0-v31 全 128 位、SP/PC/TPIDR、NZCV、FPCR/FPSR；切换时清独占监视器）。
+- 让出锁的时机：futex 等待、`nanosleep`/`clock_nanosleep`/`usleep`、`sched_yield`，以及客体调 Java（`Call*Method`、`NewObject`、`MonitorEnter`）期间。另一个线程等锁超过 2 ms 时会 `HaltExecution` 停掉正在跑的 JIT（`a2w_dyn_preempt`），对方在块边界让出，所以客体自旋等待也不会卡死。
+- `clone(CLONE_VM|CLONE_THREAD)`：新宿主线程从 svc 下一条开始跑，x0=0、栈和 TLS 取自参数；支持 `CLONE_SETTLS`、`PARENT_SETTID`、`CHILD_SETTID`、`CHILD_CLEARTID`（退出时清零并 futex 唤醒，`pthread_join` 靠它）。线程里的 `exit` 只结束该线程，`exit_group` 仍然报错。线程崩溃只打日志、结束该线程。
+- futex：WAIT/WAKE/WAIT_BITSET/WAKE_BITSET/REQUEUE/CMP_REQUEUE，带相对或绝对超时；检查值和登记等待者都在锁内完成，不会漏唤醒。没有任何其他客体线程时，无超时的等待仍按以前返回 EINTR，免得单线程的调用方永远挂住。
+- 新增 syscall：`gettid` 按线程、`set_tid_address`、`set_robust_list`、`sigaltstack`、`clock_nanosleep`。
+- 线程身份：Java 线程调进来默认用客体主线程的身份。这是 bionic 自己线程表里登记过的那个，`abort()` → `raise` → `pthread_kill(pthread_self())` 要查这张表，查不到会落到 `_exit(1)`。只有主身份正被一个阻塞在原生代码里的线程占着时，别的 Java 线程才另配栈、TLS 和 tid（`Runtime::enter`/`leave`）。新线程通过真实 JavaVM 的 `AttachCurrentThreadAsDaemon` 拿自己的 JNIEnv（JavaVM 在第一次原生调用时用 `GetJavaVM` 记下）。
+- 坑：锁一放开，别的线程就会改 runtime。`unlocked` 若用 `&mut self`，编译器认定这段时间没人改，把"恢复 `cur`"当成写回原值删掉了（症状：线程切换后 tid 一直是最后启动的那个线程，`pthread_join` 永远等不到）。现在放锁的地方 `unlocked_raw` 只拿裸指针。
+- 原生调用 panic 时，锁由 drop guard 释放；被创建的线程里 panic 会被捕获。
+- Unicorn（调试后端）换宿主线程驱动会崩，所以它拒绝开线程（clone 返回 EAGAIN），并改成每 10 ms 一个时间片。
+- 验证：hellojni 新增 `apk2win_threads` / `threads(4)`：4 个线程抢互斥锁各加 10000 次，再用条件变量按环形顺序传 3 轮令牌；另有一个主线程忙等、靠抢占才能结束的用例，以及一个原生线程 Attach 到 JVM 调 `Integer.toHexString`。`native\build.ps1 test` 通过（dynarmic 跑 4 线程约 25 ms，加上忙等用例约 80 ms）；`--features unicorn` 通过（Unicorn 应拒绝开线程）。应用里显示 `threads(4) = 1040000, java from a thread: beef`，hellojni 基线截图已更新。
+- PiliPlus 仍停在 `ALooper_*` 未实现，下一步是 ALooper（接上 Java 主线程的 Looper、`addFd` 回调）、timerfd、eventfd、epoll。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。
