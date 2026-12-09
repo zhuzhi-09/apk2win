@@ -43,6 +43,11 @@ final class ActivityStack {
         }
     }
 
+    // PackageManager's hidden constants for Activity.requestPermissions().
+    private static final String REQUEST_PERMISSIONS = "android.content.pm.action.REQUEST_PERMISSIONS";
+    private static final String PERMISSION_NAMES = "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES";
+    private static final String PERMISSION_RESULTS = "android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS";
+
     /** First element is the top of the stack. */
     private final LinkedList<Entry> stack = new LinkedList<>();
     private final ClassLoader loader;
@@ -65,6 +70,10 @@ final class ActivityStack {
     void launch(Intent intent, int requestCode) {
         ComponentName cn = resolve(intent);
         Entry caller = stack.peekFirst();
+        if (REQUEST_PERMISSIONS.equals(intent.getAction())) {
+            answerPermissionRequest(caller, intent);
+            return;
+        }
         if (cn == null || !cn.getPackageName().equals(app.getPackageName())) {
             openExternally(intent);
             if (caller != null && requestCode >= 0) {
@@ -107,6 +116,27 @@ final class ActivityStack {
         stack.addFirst(new Entry(controller, resolved, requestCode));
     }
 
+    /**
+     * Runtime permission requests: there is no permission dialog, so answer like a user who
+     * declines. Permissions the app already holds (granted at install) stay granted. Without an
+     * answer the app waits for onRequestPermissionsResult forever.
+     */
+    private void answerPermissionRequest(Entry caller, Intent request) {
+        String[] names = request.getStringArrayExtra(PERMISSION_NAMES);
+        if (names == null) names = new String[0];
+        int[] results = new int[names.length];
+        for (int i = 0; i < names.length; i++) {
+            results[i] = app.checkSelfPermission(names[i]);
+        }
+        System.out.println("[apk2win] permission request answered: " + java.util.Arrays.toString(names)
+                + " -> " + java.util.Arrays.toString(results));
+        if (caller == null) return;
+        Intent answer = new Intent()
+                .putExtra(PERMISSION_NAMES, names)
+                .putExtra(PERMISSION_RESULTS, results);
+        shadowOf(caller.activity()).receiveResult(request, Activity.RESULT_OK, answer);
+    }
+
     /** Applies startActivity()/finish() calls made since the last frame. */
     void update() {
         if (stack.isEmpty()) return;
@@ -119,6 +149,15 @@ final class ActivityStack {
             launch(next.intent, next.requestCode);
         }
         shadowOf(app).clearNextStartedActivities();
+
+        // Requested relaunches (Activity.recreate()). A recreated activity may ask again, e.g.
+        // when it only then sees the configuration it wants; a device would loop the same way.
+        for (Entry e : stack) {
+            for (int guard = 0; guard < 4 && !e.activity().isFinishing()
+                    && ShadowActivityRecreate.takeRecreateRequest(e.activity()); guard++) {
+                ShadowActivityRecreate.relaunch(e.controller::recreate);
+            }
+        }
 
         // Finished activities. Non-top ones just go away; the top one hands its result down.
         boolean topFinished = false;

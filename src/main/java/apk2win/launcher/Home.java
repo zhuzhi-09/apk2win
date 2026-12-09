@@ -74,7 +74,14 @@ final class Home {
         }
         StringBuilder stamp = new StringBuilder(LeanFramework.VERSION).append('\n')
                 .append(Files.size(src)).append(' ').append(Files.getLastModifiedTime(src).toMillis()).append('\n');
-        shadowJars.stream().map(p -> p.getFileName().toString()).sorted().forEach(n -> stamp.append(n).append('\n'));
+        // Name, size and time of every jar: a shadow added to any of them (our own included)
+        // must keep its call sites going through Robolectric's dispatch.
+        java.util.List<String> jarStamps = new java.util.ArrayList<>();
+        for (Path p : shadowJars) {
+            if (!Files.isRegularFile(p)) continue;
+            jarStamps.add(p.getFileName() + " " + Files.size(p) + " " + Files.getLastModifiedTime(p).toMillis());
+        }
+        jarStamps.stream().sorted().forEach(n -> stamp.append(n).append('\n'));
         Path stampFile = dir.resolve("stamp.txt");
         if (Files.isRegularFile(jar) && Files.isRegularFile(stampFile)
                 && Files.readString(stampFile).equals(stamp.toString())) {

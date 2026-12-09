@@ -623,7 +623,7 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 
 保守规则：native（flags = 1）一律保留；方法名与该类**任一** shadow（所有 picker 候选、所有 SDK 范围、沿 shadow 父类链）的 `@Implementation`/`@Filter` 方法名相同的保留（只比名字，不比签名）。另外 `$$robo$init` 里的 `bootstrapInit`：类及其框架父类链上都没有 shadow 时，Robolectric 存的是 `ShadowWrangler.NO_SHADOW` 这个没人比较的哨兵，改成存 `null`。静态初始化走的是普通调用 `RobolectricInternals.classInitializing`，拦截器（`bootstrapIntrinsic`）不动。
 
-结果：272767 个调用点改直接调用，保留 8780 个（4143 有 shadow、4637 native）；28496 个类去掉 shadow 创建、3953 个保留。生成约 30 秒，放在 `.cache/lean/`（`stamp.txt` 记录版本、源 jar 大小与时间、shadow jar 名单，变了就重建）。
+结果：272767 个调用点改直接调用，保留 8780 个（4143 有 shadow、4637 native）；28496 个类去掉 shadow 创建、3953 个保留。生成约 30 秒，放在 `.cache/lean/`（`stamp.txt` 记录版本、源 jar 与每个 shadow jar 的大小和时间，变了就重建；最初只记 jar 名，新增的 shadow 不会触发重建，M3.19 修掉）。
 
 | | 首帧（第二次起） | 加载类数 | LambdaForm |
 |---|---|---|---|
@@ -631,3 +631,13 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 | Breezy 原版 → 精简 | 6.5 → 5.4 s | 19.7k → 15.5k | 7265 → 3075 |
 
 去掉 shadow 创建对 LambdaForm 数几乎没影响（3094 → 3075），剩下的主要来自保留的 shadow/native 调用点和应用自己的 lambda。下一步可以把保留的 shadow 调用点也离线直接绑定到 shadow 方法（要处理 picker、`__constructor__`、`@RealObject` 注入），或把 native 调用点绑定到 Robolectric 的 native 实现。
+
+## M3.19 Breezy 的重建循环与权限请求
+
+用户在 Breezy 里设了按地点昼夜切换深色模式之后，每次启动都在 `ActivityController.recreate` 里 NPE（关掉精简框架也一样）。
+
+- 起因：`HomeFragment` 在 `onStart` 里给 AppCompat 设本地夜间模式，AppCompat 对同一个 Activity 调了**两次** `recreate()`。Robolectric 的 `ShadowActivity.recreate` 每次都往主 looper 投一个 `controller.recreate()`，第二个把刚重建好的新 Activity 又重建一遍；而且是在 `setup()` 的 `visible()` idle 里嵌套执行。
+- 即使只执行一次、放到顶层：`controller.recreate()` 在 `visible()` 之后马上 `windowFocusChanged()`，要新窗口的 `ViewRootImpl`；我们的 vsync 是暂停的（`AppStorage.setUpFrameClock`，帧回调推迟 16 ms），idle 不推进时钟，第一次 traversal 不发生，`requireNonNull` 失败。
+- 修法 `ShadowActivityRecreate`（继承 `ShadowActivity`）：`recreate()` 只记一个请求（同一实例多次调用合并，与真机一致）；`ActivityStack.update()` 每帧在顶层执行重建；重建期间 shadow `Activity.makeVisible()`，窗口一加上就直接调 `ViewRootImpl.doTraversal()`。原方法用自定义 `@ForType(Activity.class)` + `@Direct` 调（Robolectric 的 `ActivityReflector.makeVisible` 不是 `@Direct`，会递归）。
+- 运行时权限请求（`android.content.pm.action.REQUEST_PERMISSIONS`）以前被当成外部 intent 丢掉，应用一直等结果（用户看到“黑屏”）。现在按 `checkSelfPermission` 的结果立即回复，相当于用户拒绝；安装时已授予的照常授予。
+- `Home.frameworkDeps()` 的戳改为记录每个 shadow jar 的大小和时间：新加的 `makeVisible` shadow 要求精简框架保留这个调用点。代价是每次重新构建 apk2win 后首次启动要多约 30 秒重建 `.cache/lean`。

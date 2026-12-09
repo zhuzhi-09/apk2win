@@ -20,7 +20,8 @@ import org.robolectric.annotation.LooperMode;
  * and pumps a render/input loop into a Swing window.
  */
 @RunWith(Apk2winRunner.class)
-@Config(sdk = 35, shadows = {ShadowFileUri.class, ShadowAppContext.class, ShadowAppInstaller.class})
+@Config(sdk = 35, shadows = {ShadowFileUri.class, ShadowAppContext.class, ShadowAppInstaller.class,
+        ShadowActivityRecreate.class})
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 public class AppHost {
