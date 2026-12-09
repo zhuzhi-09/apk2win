@@ -4,6 +4,12 @@
 #include <string.h>
 #include <android/log.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <time.h>
+#include <android/looper.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #define TAG "hellojni"
@@ -126,6 +132,66 @@ __attribute__((visibility("default"))) long apk2win_threads(int n) {
     int ok = s.order_len == n * s.rounds;
     for (int i = 0; ok && i < s.order_len; i++) ok = s.order[i] == i % n;
     return s.counter + (ok ? 1000000 : 0);
+}
+
+/* Descriptors the runtime emulates: a looper thread with a timerfd callback, eventfd + epoll
+ * across threads, a pipe, and ALooper_wake. Returns a bit per step that worked (15 = all). */
+static int timer_callbacks;
+
+static int on_timer(int fd, int events, void *data) {
+    uint64_t n;
+    if (read(fd, &n, sizeof n) == sizeof n) timer_callbacks++;
+    return 1;
+}
+
+static ALooper *volatile woken_looper;
+
+static void *looper_thread(void *arg) {
+    long ok = 0;
+    ALooper *l = ALooper_prepare(0);
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ALooper_addFd(l, tfd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, on_timer, NULL);
+    struct itimerspec ts = {{0, 0}, {0, 5 * 1000 * 1000}};
+    timerfd_settime(tfd, 0, &ts, NULL);
+    if (ALooper_pollOnce(2000, NULL, NULL, NULL) == ALOOPER_POLL_CALLBACK && timer_callbacks == 1) ok |= 1;
+    woken_looper = l;
+    if (ALooper_pollOnce(2000, NULL, NULL, NULL) == ALOOPER_POLL_WAKE) ok |= 8;
+    close(tfd);
+    return (void *) ok;
+}
+
+static void *write_later(void *arg) {
+    usleep(10000);
+    uint64_t v = 7;
+    write((int) (long) arg, &v, sizeof v);
+    return NULL;
+}
+
+__attribute__((visibility("default"))) long apk2win_io(void) {
+    long ok = 0;
+    pthread_t lt, wt;
+    if (pthread_create(&lt, NULL, looper_thread, NULL) != 0) return -1;
+
+    int efd = eventfd(0, EFD_CLOEXEC);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 42};
+    epoll_ctl(ep, EPOLL_CTL_ADD, efd, &ev);
+    pthread_create(&wt, NULL, write_later, (void *) (long) efd);
+    struct epoll_event got;
+    uint64_t v = 0;
+    if (epoll_wait(ep, &got, 1, 2000) == 1 && got.data.u64 == 42 && read(efd, &v, sizeof v) == 8 && v == 7) ok |= 2;
+    pthread_join(wt, NULL);
+
+    int p[2];
+    char buf[4] = {0};
+    if (pipe(p) == 0 && write(p[1], "hi", 2) == 2 && read(p[0], buf, 4) == 2 && buf[0] == 'h') ok |= 4;
+
+    while (!woken_looper) usleep(1000);
+    usleep(5000);
+    ALooper_wake(woken_looper);
+    void *r;
+    pthread_join(lt, &r);
+    return ok | (long) r;
 }
 
 static JavaVM *g_vm;

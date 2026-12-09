@@ -714,6 +714,17 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 验证：hellojni 新增 `apk2win_threads` / `threads(4)`：4 个线程抢互斥锁各加 10000 次，再用条件变量按环形顺序传 3 轮令牌；另有一个主线程忙等、靠抢占才能结束的用例，以及一个原生线程 Attach 到 JVM 调 `Integer.toHexString`。`native\build.ps1 test` 通过（dynarmic 跑 4 线程约 25 ms，加上忙等用例约 80 ms）；`--features unicorn` 通过（Unicorn 应拒绝开线程）。应用里显示 `threads(4) = 1040000, java from a thread: beef`，hellojni 基线截图已更新。
 - PiliPlus 仍停在 `ALooper_*` 未实现，下一步是 ALooper（接上 Java 主线程的 Looper、`addFd` 回调）、timerfd、eventfd、epoll。
 
+## M3.27 ALooper、timerfd/eventfd/epoll/pipe、dlopen（PiliPlus 走到 EGL）
+
+- `native/src/io.rs`：不是文件的描述符（timerfd、eventfd、epoll、pipe）都放在 `Io` 里，它有自己的锁和条件变量，不在客体锁下。任何可能让描述符就绪的改动（settime、eventfd/pipe 写入、`ALooper_wake`、addFd、close）都会 notify。等待方重新检查，否则睡到最近的定时器到期。所以宿主线程不拿客体锁也能等。
+- syscall：`eventfd2`、`timerfd_create/settime/gettime`（含绝对时间和周期）、`epoll_create1/ctl/pwait`（arm64 的 `epoll_event` 是 16 字节）、`ppoll`（普通文件视为总是就绪）、`pipe2`，以及这些描述符上的 read/write/close/fcntl（O_NONBLOCK 按描述符记）。阻塞读和等待都在 `unlocked` 里进行。不认识的描述符（socket 等）一律视为永不就绪。
+- `native/src/looper.rs`：NDK 的 `ALooper_forThread/prepare/acquire/release/wake/addFd/removeFd/pollOnce/pollAll`，按客体线程 tid 一个 looper。引擎线程（Flutter 的 UI、raster、IO）自己调 `pollOnce` 跑循环。主线程的 looper 在 Android 上就是 Java 主 Looper 的原生部分，这里改由 Java 驱动：`NativeBridge` 第一次加载 .so 后启动守护线程 `apk2win-alooper`，它在 `waitMainLooper`（不拿客体锁）里等主 looper 有就绪 fd 或被唤醒，再往主 Handler post 一个 `pollMainLooper`，在主线程上跑回调。Flutter 的 platform task runner 靠这条路。
+- `dlopen` 不再返回假句柄 1：会真加载库（绝对路径按 rootfs 解析；裸名字先找已加载库所在目录，再找 `/system/lib64`），返回库基址作为句柄。`dlsym` 按句柄查该库导出，`RTLD_DEFAULT`/全局句柄则走全局解析；`dlerror` 有真实消息。运行时自己实现的系统库返回全局句柄。Flutter 靠它打开 `libapp.so`（Dart AOT 快照）。
+- 客体主线程的 tid 不再等于 pid。bionic 把 tid==pid 的线程当进程初始线程，去 `/proc/self/maps` 找栈；这里没有这个文件，Dart VM 的 `pthread_getattr_np` 就会失败（"Failed to retrieve stack bounds"）。换个 tid 后，bionic 改读线程结构里记下的栈范围。`cached_pid` 仍是 pid（之前写成了 tid，非主线程的 `getpid()` 会错）。
+- 另加 syscall：`getrlimit`/`prlimit64`、`setpriority`/`getpriority`、`getrandom`。
+- 验证：hellojni 新增 `apk2win_io`：线程里用 ALooper + timerfd 回调、跨线程的 eventfd + epoll、pipe 读写、`ALooper_wake`，四项全过（`io_dynarmic`）。
+- PiliPlus 现在的进度：Dart VM 起来了，引擎线程和 shell 都建好了，停在 `eglGetDisplay` 未实现（应用关闭了 Impeller，走 Skia GL）→ `Could not create an Android GL environment` → FATAL。下一步二选一：真做 EGL/GLES（M4），或者先让 Flutter 走软件渲染（`--enable-software-rendering`，通过 `ANativeWindow_lock/unlockAndPost` 把像素交给 Java 侧的 Surface）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

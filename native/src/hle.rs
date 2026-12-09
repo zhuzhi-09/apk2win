@@ -108,6 +108,9 @@ macro_rules! math1f {
     };
 }
 
+/// dlopen(NULL) and the libraries the runtime implements itself.
+pub const GLOBAL_HANDLE: u64 = 1;
+
 pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
     // --- memory -------------------------------------------------------------------------
     rt.export(cpu, "malloc", |rt, cpu| {
@@ -504,12 +507,35 @@ pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
     })?;
 
     // --- libdl --------------------------------------------------------------------------
-    rt.export(cpu, "dlopen", |_, _| Ok(1))?;
+    // dlopen loads the library (Flutter opens its AOT snapshot, libapp.so, this way) and
+    // returns its base address as the handle. System libraries the runtime provides itself get
+    // the global handle, so dlsym on them finds the host functions.
+    rt.export(cpu, "dlopen", |rt, cpu| {
+        if cpu.x(0) == 0 {
+            return Ok(GLOBAL_HANDLE);
+        }
+        let name = cpu.read_string(cpu.x(0))?;
+        match rt.dlopen(cpu, &name) {
+            Ok(h) => Ok(h),
+            Err(e) => {
+                rt.set_dlerror(cpu, &format!("dlopen failed: {e}"))?;
+                Ok(0)
+            }
+        }
+    })?;
     rt.export(cpu, "dlclose", |_, _| Ok(0))?;
-    rt.export(cpu, "dlerror", |_, _| Ok(0))?;
+    rt.export(cpu, "dlerror", |rt, _| Ok(rt.take_dlerror()))?;
     rt.export(cpu, "dlsym", |rt, cpu| {
-        let name = cpu.read_string(cpu.x(1))?;
-        rt.resolve(cpu, &name, true)
+        let (handle, name) = (cpu.x(0), cpu.read_string(cpu.x(1))?);
+        let found = if handle == GLOBAL_HANDLE || handle == 0 || handle == u64::MAX {
+            rt.resolve(cpu, &name, true)?
+        } else {
+            rt.libs.iter().find(|l| l.base == handle).and_then(|l| l.exports.get(&name).copied()).unwrap_or(0)
+        };
+        if found == 0 {
+            rt.set_dlerror(cpu, &format!("undefined symbol: {name}"))?;
+        }
+        Ok(found)
     })?;
 
     // --- libm ---------------------------------------------------------------------------

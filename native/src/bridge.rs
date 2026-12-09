@@ -212,3 +212,23 @@ pub extern "system" fn Java_apk2win_runtime_NativeBridge_callJ(env: JEnv, _cls: 
 pub extern "system" fn Java_apk2win_runtime_NativeBridge_callL(env: JEnv, _cls: JObj, f: i64, shorty: JObj, thiz: JObj, raw: JObj, refs: JObj) -> JObj {
     call(env, f, shorty, thiz, raw, refs) as *mut c_void
 }
+
+/// static native boolean waitMainLooper(int ms): waits, without the guest lock, until the Java
+/// main thread's ALooper has a ready descriptor or was woken. False after `ms` without that.
+#[no_mangle]
+pub extern "system" fn Java_apk2win_runtime_NativeBridge_waitMainLooper(_env: JEnv, _cls: JObj, ms: i32) -> u8 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms.max(0) as u64);
+    let p = NATIVE.load(Ordering::Acquire);
+    if p.is_null() {
+        std::thread::sleep(std::time::Duration::from_millis(ms.max(0) as u64));
+        return 0;
+    }
+    let io = unsafe { (*p).rt.io.clone() };
+    io.wait(Some(deadline), |st, now| st.main_ready(now)) as u8
+}
+
+/// static native int pollMainLooper(): runs the ready callbacks of the main thread's ALooper.
+#[no_mangle]
+pub extern "system" fn Java_apk2win_runtime_NativeBridge_pollMainLooper(env: JEnv, _cls: JObj) -> i32 {
+    with_native(env, |n| crate::looper::poll_main(&mut n.rt, n.cpu.as_mut()))
+}

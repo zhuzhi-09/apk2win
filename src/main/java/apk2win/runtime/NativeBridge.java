@@ -22,6 +22,48 @@ public final class NativeBridge {
     private static native long find(String className, String name, String desc);
     private static native long callJ(long fn, String shorty, Object thiz, long[] raw, Object[] refs);
     private static native Object callL(long fn, String shorty, Object thiz, long[] raw, Object[] refs);
+    private static native boolean waitMainLooper(int ms);
+    private static native int pollMainLooper();
+
+    private static volatile boolean watcherStarted;
+
+    /**
+     * On Android the main thread's ALooper is the native side of the Java main Looper, so
+     * descriptors that native code adds to it (Flutter's platform task timer) get serviced by the
+     * main loop. Here a daemon thread waits in native code until one is ready and has the main
+     * thread run the callbacks.
+     */
+    private static void startLooperWatcher() {
+        if (watcherStarted) return;
+        synchronized (NativeBridge.class) {
+            if (watcherStarted) return;
+            watcherStarted = true;
+        }
+        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        java.util.concurrent.atomic.AtomicBoolean posted = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread t = new Thread(() -> {
+            try {
+                while (true) {
+                    if (!waitMainLooper(1000)) continue;
+                    if (posted.compareAndSet(false, true)) {
+                        main.post(() -> {
+                            try {
+                                pollMainLooper();
+                            } finally {
+                                posted.set(false);
+                            }
+                        });
+                    }
+                    // Still ready until the main thread has run the callbacks.
+                    while (posted.get()) Thread.sleep(1);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "apk2win-alooper");
+        t.setDaemon(true);
+        t.start();
+    }
 
     private static void ensureDll() {
         if (dllLoaded) return;
@@ -67,6 +109,7 @@ public final class NativeBridge {
         long t0 = System.nanoTime();
         try {
             load0(so.getAbsolutePath());
+            startLooperWatcher();
         } catch (Throwable e) {
             // The app's own error path turns this into a dialog, which no headless run ever sees.
             System.err.println("[apk2win] load " + so + " failed: " + e);

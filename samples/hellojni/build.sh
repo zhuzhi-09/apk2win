@@ -8,7 +8,7 @@ JAR=$SDK/platforms/android-35/android.jar
 CC="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.cmd"
 cd "$(dirname "$0")"
 rm -rf build && mkdir -p build/gen build/classes build/dex build/lib/arm64-v8a
-"$CC" -shared -fPIC -O2 -Wall -o build/lib/arm64-v8a/libhellojni.so jni/hellojni.c -llog
+"$CC" -shared -fPIC -O2 -Wall -o build/lib/arm64-v8a/libhellojni.so jni/hellojni.c -llog -landroid
 "$BT/aapt2" compile --dir res -o build/res.zip
 "$BT/aapt2" link -o build/unaligned.apk -I "$JAR" --manifest AndroidManifest.xml --java build/gen build/res.zip
 javac -nowarn -source 8 -target 8 -bootclasspath "$(cygpath -w "$JAR");$(cygpath -w "$BT/core-lambda-stubs.jar")" -d build/classes $(find src build/gen -name "*.java") 2>&1 | grep -v "^warning" || true

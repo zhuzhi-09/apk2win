@@ -10,6 +10,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use crate::threads::{FutexWaiter, Gil, GuestThread};
 
 // Guest address space layout.
@@ -89,6 +90,12 @@ pub struct Runtime {
     next_tid: u32,
     /// Threads started by the guest's `clone` that have not exited yet.
     pub live_threads: Arc<std::sync::atomic::AtomicUsize>,
+    /// timerfd / eventfd / epoll descriptors and ALooper state, shared without the guest lock.
+    pub io: Arc<crate::io::Io>,
+    /// Folders of the libraries loaded so far: where dlopen looks for a bare library name.
+    lib_dirs: Vec<PathBuf>,
+    dlerror_buf: u64,
+    dlerror_set: bool,
     /// Set by `exit` in a spawned thread: the error that unwinds it is the thread's normal end.
     thread_exiting: bool,
 }
@@ -162,6 +169,10 @@ impl Runtime {
             next_tid: std::process::id() + 1,
             live_threads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             thread_exiting: false,
+            io: Arc::new(crate::io::Io::default()),
+            lib_dirs: Vec::new(),
+            dlerror_buf: 0,
+            dlerror_set: false,
         };
         rt.gil.set_preempter(cpu.preempter());
         // Bionic (API 23) keeps one `pthread_internal_t` per guest thread and TPIDR_EL0 points
@@ -172,7 +183,12 @@ impl Runtime {
         // here, so the runtime builds the structure itself. Getting it wrong is fatal: libc's
         // `__pthread_internal_add` writes `thread->prev` at +0x8, so a self-referential slot 1
         // ends up zeroing the thread pointer that pthread_getspecific/setspecific read.
-        let tid = std::process::id();
+        // Not the pid: bionic treats the thread whose tid equals the pid as the process's
+        // initial thread and finds its stack through /proc/self/maps, which does not exist
+        // here. Any other tid reads the stack bounds recorded below (pthread_getattr_np, used
+        // by the Dart VM).
+        let tid = rt.new_tid();
+        rt.cur.tid = tid;
         let tls = rt.new_bionic_thread(cpu, STACK_TOP - STACK_SIZE, STACK_SIZE, tid)?;
         let program = rt.alloc_data(32, 8);
         cpu.write(program, b"/system/bin/apk2win\0")?;
@@ -207,6 +223,7 @@ impl Runtime {
         rt.main_thread = Some(rt.cur.clone());
         rt.errno_addr = rt.alloc_data(8, 8);
         crate::hle::register(&mut rt, cpu)?;
+        crate::looper::register(&mut rt, cpu)?;
         crate::jni::setup(&mut rt, cpu)?;
         Ok(rt)
     }
@@ -272,6 +289,45 @@ impl Runtime {
             self.main_in_use = false;
         }
         self.jni.locals.clear();
+    }
+
+    /// dlopen(name): a library already loaded, one the runtime implements, or a file found by
+    /// absolute guest path or, for a bare name, beside the libraries loaded so far.
+    pub fn dlopen(&mut self, cpu: &mut dyn Cpu, name: &str) -> Result<u64> {
+        let file = name.rsplit('/').next().unwrap_or(name).to_string();
+        if let Some(l) = self.lib_by_name(&file) {
+            return Ok(l.base);
+        }
+        if SYSTEM_LIBS.contains(&file.as_str()) || file == "libc.so" || file == "libm.so" {
+            return Ok(crate::hle::GLOBAL_HANDLE);
+        }
+        let mut candidates = Vec::new();
+        if name.starts_with('/') {
+            candidates.push(self.fs_root.join(name.trim_start_matches('/')));
+        } else {
+            candidates.extend(self.lib_dirs.iter().map(|d| d.join(name)));
+            candidates.push(self.fs_root.join("system/lib64").join(name));
+        }
+        let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+            return err(format!("library \"{name}\" not found"));
+        };
+        self.load_library(cpu, &path)?;
+        self.lib_by_name(&file).map(|l| l.base).ok_or_else(|| crate::cpu::CpuError(format!("{name} did not load")))
+    }
+
+    pub fn set_dlerror(&mut self, cpu: &mut dyn Cpu, msg: &str) -> Result<()> {
+        if self.dlerror_buf == 0 {
+            self.dlerror_buf = self.alloc_data(512, 8);
+        }
+        let mut b = msg.as_bytes()[..msg.len().min(510)].to_vec();
+        b.push(0);
+        cpu.write(self.dlerror_buf, &b)?;
+        self.dlerror_set = true;
+        Ok(())
+    }
+
+    pub fn take_dlerror(&mut self) -> u64 {
+        if std::mem::take(&mut self.dlerror_set) { self.dlerror_buf } else { 0 }
     }
 
     fn new_tid(&mut self) -> u32 {
@@ -580,6 +636,9 @@ impl Runtime {
         }
         let bytes = std::fs::read(path).or_else(|e| err(format!("cannot read {}: {e}", path.display())))?;
         let dir: PathBuf = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if !self.lib_dirs.contains(&dir) {
+            self.lib_dirs.push(dir.clone());
+        }
 
         let size = elf::image_size(&bytes)?;
         let base = self.next_lib;
@@ -722,6 +781,9 @@ impl Runtime {
     /// The syscall bodies. The current shim supports anonymous memory, files under the guest
     /// root, and basic process/time queries.
     fn dispatch(&mut self, nr: u32, a: [u64; 6], cpu: &mut dyn Cpu, pc: u64) -> Result<u64> {
+        if let Some(r) = self.special_syscall(nr, a, cpu)? {
+            return Ok(r);
+        }
         let fail = |errno: u64| (0u64).wrapping_sub(errno);
         Ok(match nr {
             113 => { // clock_gettime(clockid, timespec*)
@@ -843,6 +905,32 @@ impl Runtime {
                 if a[1] != 0 {
                     cpu.write(a[1], &[0u8; 24])?;
                     cpu.write_u32(a[1] + 8, 2)?; // SS_DISABLE
+                }
+                0
+            }
+            278 => { // getrandom(buf, len, flags)
+                let len = (a[1] as usize).min(1 << 20);
+                let mut out = Vec::with_capacity(len + 8);
+                use std::hash::{BuildHasher, Hasher};
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                while out.len() < len {
+                    h.write_usize(out.len());
+                    out.extend_from_slice(&h.finish().to_le_bytes());
+                }
+                cpu.write(a[0], &out[..len])?;
+                len as u64
+            }
+            140 | 141 => 0, // setpriority / getpriority: scheduling hints only
+            163 | 261 => { // getrlimit(resource, rlim) / prlimit64(pid, resource, new, old)
+                let (resource, out) = if nr == 163 { (a[0], a[1]) } else { (a[1], a[3]) };
+                let (cur, max) = match resource {
+                    3 => (8 << 20, u64::MAX),  // RLIMIT_STACK
+                    7 => (4096, 4096),         // RLIMIT_NOFILE
+                    _ => (u64::MAX, u64::MAX), // RLIM_INFINITY
+                };
+                if out != 0 {
+                    cpu.write_u64(out, cur)?;
+                    cpu.write_u64(out + 8, max)?;
                 }
                 0
             }
@@ -1333,6 +1421,325 @@ impl Runtime {
                 fail(38) // ENOSYS
             }
         })
+    }
+
+    /// Syscalls on descriptors that live in `io` (timerfd, eventfd, epoll), and ppoll. Returns
+    /// None for everything else.
+    fn special_syscall(&mut self, nr: u32, a: [u64; 6], cpu: &mut dyn Cpu) -> Result<Option<u64>> {
+        use crate::io::{Special, EPOLLIN, EPOLLOUT};
+        use std::time::Instant;
+        let fail = |errno: u64| Ok(Some((0u64).wrapping_sub(errno)));
+        let fd = a[0] as i32;
+        let is_special = matches!(nr, 25 | 57 | 63 | 64) && self.io.lock().fds.contains_key(&fd);
+        match nr {
+            59 => { // pipe2(fds[2], flags)
+                let (r, w) = (self.alloc_fd(), self.alloc_fd());
+                let mut st = self.io.lock();
+                let id = st.next_pipe;
+                st.next_pipe += 1;
+                st.pipes.insert(id, (Default::default(), true));
+                st.fds.insert(r, Special::PipeRead { id });
+                st.fds.insert(w, Special::PipeWrite { id });
+                if a[1] & 0x800 != 0 {
+                    st.nonblock.insert(r);
+                    st.nonblock.insert(w);
+                }
+                drop(st);
+                cpu.write_u32(a[0], r as u32)?;
+                cpu.write_u32(a[0] + 4, w as u32)?;
+                Ok(Some(0))
+            }
+            25 if is_special => { // fcntl
+                let mut st = self.io.lock();
+                Ok(Some(match a[1] {
+                    1 | 2 => 0, // F_GETFD / F_SETFD
+                    3 => 2 | if st.nonblock.contains(&fd) { 0x800 } else { 0 }, // F_GETFL
+                    4 => { // F_SETFL
+                        if a[2] & 0x800 != 0 { st.nonblock.insert(fd); } else { st.nonblock.remove(&fd); }
+                        0
+                    }
+                    _ => (0u64).wrapping_sub(22),
+                }))
+            }
+            19 => { // eventfd2(initval, flags)
+                let fd = self.alloc_fd();
+                let sp = Special::Event { count: a[0] & 0xffff_ffff, semaphore: a[1] & 1 != 0 };
+                let mut st = self.io.lock();
+                st.fds.insert(fd, sp);
+                if a[1] & 0x800 != 0 { st.nonblock.insert(fd); }
+                Ok(Some(fd as u64))
+            }
+            85 => { // timerfd_create(clockid, flags)
+                let fd = self.alloc_fd();
+                let sp = Special::Timer { deadline: None, interval: Duration::ZERO, realtime: a[0] == 0 };
+                let mut st = self.io.lock();
+                st.fds.insert(fd, sp);
+                if a[1] & 0x800 != 0 { st.nonblock.insert(fd); }
+                Ok(Some(fd as u64))
+            }
+            86 | 87 => { // timerfd_settime(fd, flags, new, old) / timerfd_gettime(fd, cur)
+                let old_addr = if nr == 86 { a[3] } else { a[1] };
+                let mut st = self.io.lock();
+                let Some(Special::Timer { deadline, interval, realtime, .. }) = st.fds.get_mut(&fd) else {
+                    return fail(22);
+                };
+                let now = Instant::now();
+                if old_addr != 0 {
+                    let left = deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(now));
+                    let mut b = [0u8; 32];
+                    b[0..8].copy_from_slice(&interval.as_secs().to_le_bytes());
+                    b[8..16].copy_from_slice(&(interval.subsec_nanos() as u64).to_le_bytes());
+                    b[16..24].copy_from_slice(&left.as_secs().to_le_bytes());
+                    b[24..32].copy_from_slice(&(left.subsec_nanos() as u64).to_le_bytes());
+                    cpu.write(old_addr, &b)?;
+                }
+                if nr == 86 {
+                    let spec = cpu.read_vec(a[2], 32)?;
+                    let word = |i: usize| u64::from_le_bytes(spec[i * 8..i * 8 + 8].try_into().unwrap());
+                    let ts = |s: u64, ns: u64| Duration::new(s, ns.min(999_999_999) as u32);
+                    *interval = ts(word(0), word(1));
+                    let value = ts(word(2), word(3));
+                    *deadline = if value.is_zero() {
+                        None
+                    } else if a[1] & 1 != 0 { // TFD_TIMER_ABSTIME
+                        let clock = if *realtime {
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+                        } else {
+                            monotonic()
+                        };
+                        Some(now + value.saturating_sub(clock))
+                    } else {
+                        Some(now + value)
+                    };
+                    drop(st);
+                    self.io.notify();
+                }
+                Ok(Some(0))
+            }
+            20 => { // epoll_create1(flags)
+                let fd = self.alloc_fd();
+                self.io.lock().fds.insert(fd, Special::Epoll { interest: HashMap::new() });
+                Ok(Some(fd as u64))
+            }
+            21 => { // epoll_ctl(epfd, op, fd, event)
+                let (op, target) = (a[1], a[2] as i32);
+                let ev = if a[3] != 0 { (cpu.read_u32(a[3])?, cpu.read_u64(a[3] + 8)?) } else { (0, 0) };
+                let mut st = self.io.lock();
+                let Some(Special::Epoll { interest }) = st.fds.get_mut(&fd) else { return fail(9) };
+                match op {
+                    1 => { if interest.insert(target, ev).is_some() { return fail(17) } }
+                    2 => { if interest.remove(&target).is_none() { return fail(2) } }
+                    3 => { if interest.insert(target, ev).is_none() { return fail(2) } }
+                    _ => return fail(22),
+                }
+                drop(st);
+                self.io.notify();
+                Ok(Some(0))
+            }
+            22 => { // epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask)
+                let (out, max, timeout) = (a[1], a[2] as usize, a[3] as i32);
+                let deadline = (timeout >= 0).then(|| Instant::now() + Duration::from_millis(timeout as u64));
+                let collect = |st: &crate::io::IoState, now: Instant| -> (Vec<(u32, u64)>, Option<Instant>) {
+                    let Some(Special::Epoll { interest }) = st.fds.get(&fd) else { return (Vec::new(), None) };
+                    let mut v = Vec::new();
+                    let mut next = None;
+                    for (&f, &(want, data)) in interest {
+                        let (r, n) = st.poll(f, now);
+                        let got = r & (want | 0x18); // plus EPOLLERR | EPOLLHUP
+                        if got != 0 && v.len() < max {
+                            v.push((got, data));
+                        }
+                        next = crate::io::earliest(next, n);
+                    }
+                    (v, next)
+                };
+                if !matches!(self.io.lock().fds.get(&fd), Some(Special::Epoll { .. })) {
+                    return fail(9);
+                }
+                let mut events = collect(&self.io.lock(), Instant::now()).0;
+                if events.is_empty() && timeout != 0 {
+                    let io = self.io.clone();
+                    self.unlocked(cpu, || io.wait(deadline, |st, now| {
+                        let (v, next) = collect(st, now);
+                        (!v.is_empty(), next)
+                    }));
+                    events = collect(&self.io.lock(), Instant::now()).0;
+                }
+                for (i, (ev, data)) in events.iter().enumerate() {
+                    cpu.write_u32(out + i as u64 * 16, *ev)?;
+                    cpu.write_u64(out + i as u64 * 16 + 8, *data)?;
+                }
+                Ok(Some(events.len() as u64))
+            }
+            73 => { // ppoll(fds, nfds, timeout*, sigmask)
+                let (fds_addr, n) = (a[0], a[1] as usize);
+                let deadline = if a[2] == 0 {
+                    None
+                } else {
+                    let t = Duration::new(cpu.read_u64(a[2])?, cpu.read_u64(a[2] + 8)?.min(999_999_999) as u32);
+                    Some(Instant::now() + t)
+                };
+                let mut want = Vec::with_capacity(n);
+                for i in 0..n {
+                    let fd = cpu.read_u32(fds_addr + i as u64 * 8)? as i32;
+                    let ev = cpu.read_u16(fds_addr + i as u64 * 8 + 4)? as u32;
+                    // Files are always ready; this module's descriptors report their state.
+                    want.push((fd, ev, self.files.contains_key(&fd)));
+                }
+                let check = |st: &crate::io::IoState, now: Instant| -> (Vec<u32>, Option<Instant>) {
+                    let mut next = None;
+                    let got = want.iter().map(|&(fd, ev, file)| {
+                        if fd < 0 { return 0; }
+                        let r = if file { EPOLLIN | EPOLLOUT } else {
+                            let (r, n) = st.poll(fd, now);
+                            next = crate::io::earliest(next, n);
+                            r
+                        };
+                        r & ev // POLLIN = EPOLLIN, POLLOUT = EPOLLOUT
+                    }).collect();
+                    (got, next)
+                };
+                let mut got = check(&self.io.lock(), Instant::now()).0;
+                let poll_only = a[2] != 0 && cpu.read_u64(a[2])? == 0 && cpu.read_u64(a[2] + 8)? == 0;
+                if got.iter().all(|&r| r == 0) && !poll_only {
+                    let io = self.io.clone();
+                    self.unlocked(cpu, || io.wait(deadline, |st, now| {
+                        let (g, next) = check(st, now);
+                        (g.iter().any(|&r| r != 0), next)
+                    }));
+                    got = check(&self.io.lock(), Instant::now()).0;
+                }
+                for (i, r) in got.iter().enumerate() {
+                    cpu.write(fds_addr + i as u64 * 8 + 6, &(*r as u16).to_le_bytes())?;
+                }
+                Ok(Some(got.iter().filter(|&&r| r != 0).count() as u64))
+            }
+            57 if is_special => { // close
+                let mut st = self.io.lock();
+                match st.fds.remove(&fd) {
+                    Some(Special::PipeWrite { id }) => {
+                        if let Some(p) = st.pipes.get_mut(&id) { p.1 = false; }
+                    }
+                    Some(Special::PipeRead { id }) => { st.pipes.remove(&id); }
+                    _ => {}
+                }
+                st.nonblock.remove(&fd);
+                for l in st.loopers.values_mut() {
+                    l.fds.retain(|f| f.fd != fd);
+                }
+                drop(st);
+                self.io.notify();
+                Ok(Some(0))
+            }
+            63 if is_special => { // read
+                let pipe = match self.io.lock().fds.get(&fd) { Some(Special::PipeRead { id }) => Some(*id), _ => None };
+                if let Some(id) = pipe {
+                    loop {
+                        let mut st = self.io.lock();
+                        let nonblock = st.nonblock.contains(&fd);
+                        let Some((buf, open)) = st.pipes.get_mut(&id) else { return Ok(Some(0)) };
+                        if !buf.is_empty() {
+                            let n = (a[2] as usize).min(buf.len());
+                            let bytes: Vec<u8> = buf.drain(..n).collect();
+                            drop(st);
+                            cpu.write(a[1], &bytes)?;
+                            self.io.notify();
+                            return Ok(Some(n as u64));
+                        }
+                        if !*open {
+                            return Ok(Some(0));
+                        }
+                        drop(st);
+                        if nonblock {
+                            return fail(11);
+                        }
+                        let io = self.io.clone();
+                        self.unlocked(cpu, || io.wait(None, |st, now| (st.poll(fd, now).0 & EPOLLIN != 0, None)));
+                    }
+                }
+                if a[2] < 8 {
+                    return fail(22);
+                }
+                loop {
+                    let now = Instant::now();
+                    let mut st = self.io.lock();
+                    let nonblock = st.nonblock.contains(&fd);
+                    let value = match st.fds.get_mut(&fd) {
+                        Some(Special::Timer { deadline, interval, .. }) => {
+                            let v = match *deadline {
+                                Some(d) if d <= now => {
+                                    let mut n = 1u64;
+                                    if interval.is_zero() {
+                                        *deadline = None;
+                                    } else {
+                                        let behind = now.duration_since(d).as_nanos() / interval.as_nanos();
+                                        n += behind as u64;
+                                        *deadline = Some(d + *interval * n as u32);
+                                    }
+                                    Some(n)
+                                }
+                                _ => None,
+                            };
+                            v
+                        }
+                        Some(Special::Event { count, semaphore }) => {
+                            let v = if *count == 0 {
+                                None
+                            } else if *semaphore {
+                                *count -= 1;
+                                Some(1)
+                            } else {
+                                Some(std::mem::take(count))
+                            };
+                            v
+                        }
+                        _ => return fail(22),
+                    };
+                    drop(st);
+                    if let Some(v) = value {
+                        cpu.write_u64(a[1], v)?;
+                        return Ok(Some(8));
+                    }
+                    if nonblock {
+                        return fail(11);
+                    }
+                    let io = self.io.clone();
+                    self.unlocked(cpu, || io.wait(None, |st, now| {
+                        let (r, next) = st.poll(fd, now);
+                        (r & EPOLLIN != 0, next)
+                    }));
+                }
+            }
+            64 if is_special => { // write
+                let pipe = match self.io.lock().fds.get(&fd) { Some(Special::PipeWrite { id }) => Some(*id), _ => None };
+                if let Some(id) = pipe {
+                    let bytes = cpu.read_vec(a[1], (a[2] as usize).min(1 << 20))?;
+                    let mut st = self.io.lock();
+                    let Some((buf, _)) = st.pipes.get_mut(&id) else { return fail(32) }; // EPIPE
+                    buf.extend(bytes.iter());
+                    drop(st);
+                    self.io.notify();
+                    return Ok(Some(bytes.len() as u64));
+                }
+                if a[2] < 8 {
+                    return fail(22);
+                }
+                let v = cpu.read_u64(a[1])?;
+                let mut st = self.io.lock();
+                let Some(Special::Event { count, .. }) = st.fds.get_mut(&fd) else { return fail(22) };
+                *count = count.saturating_add(v);
+                drop(st);
+                self.io.notify();
+                Ok(Some(8))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn alloc_fd(&mut self) -> i32 {
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        fd
     }
 
     fn open_guest_file(&mut self, guest: &str, flags: u32) -> std::io::Result<i32> {
