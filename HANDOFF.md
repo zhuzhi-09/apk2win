@@ -590,3 +590,29 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 2. 减少 indy：Robolectric 的预插桩 jar 是 `-i7`（invokedynamic）版本，7000 多个 LambdaForm 是它的代价。若有非 indy 的插桩方式或自己离线插桩，可能省掉一大块沙箱时间和元空间。
 3. 只加载用得到的东西：bcprov（498 类）、conscrypt、JUnit 外壳都在启动路径上，可按需延迟。
 4. 解决动态 CDS 的崩溃（换 JDK 版本验证，或保证录制时把相关框架类全部加载）后再考虑默认开。
+
+### 不插桩行不行：插桩用量统计（`tools/ShadowScan.java`）
+
+完全不插桩不行：框架里的 native 方法、system_server 里的服务、硬件初始化都靠 shadow 顶替。但 Robolectric 的预插桩 jar 是**全量**拦截，统计（SDK 35）：
+
+| 项 | 数量 |
+|---|---|
+| android-all 类 / 方法 | 53162 / 876324 |
+| 被改成 indy 分派桩的方法（原体改名 `$$robo$$…`） | 约 32 万（286184 个原体） |
+| indy 调用点 | 330245：方法分派 243477、静态 38070、构造/`__robo_data__` 初始化 32449、拦截器（intrinsic）1894，其余是普通 lambda/字符串拼接 |
+| 带 `__robo_data__`（每个对象挂一个 shadow 实例的槽）的类 | 32449 |
+| SDK 35 生效的 shadow（含 apk2win 自己的 3 个） | 603 个，落在 **536 个类**上 |
+| `@Implementation` 方法 | **3767** |
+
+也就是说，**约 99% 的分派桩查完 shadow 发现没有，再调回原方法**；运行时那 7000 多个 LambdaForm 就是这些桩链接时生成的。只拦截有 shadow 的方法、并且离线直接绑定（`invokestatic` 到 shadow 实现）就能省掉绝大部分。
+
+离线绑定要处理的特殊情况：
+
+- **shadowPicker：106 个**，几乎全是图形（legacy / native 两套）、`Looper`/`MessageQueue`/`SystemClock`（legacy / paused）、`AssetManager`（二进制 / 旧版）、SQLite。我们的运行模式是固定的，离线时按当前配置选定即可。
+- **shadow 类继承另一个 shadow：110 个**，绑定时要沿 shadow 的父类链找实现。
+- **`__constructor__` 实现 48 个、`__staticInitializer__` 实现 17 个**：构造器和静态初始化也要能被替换。
+- **有实例状态的 shadow 244 个、`@RealObject` 251 个**：这些类及其子类的对象仍需要挂 shadow 实例；其余 3 万多个类的 `__robo_data__` 初始化可以去掉。
+- `@Resetter` 198 个：测试之间重置用，我们不重置，可忽略。
+- `looseSignatures`、`callThroughByDefault=false`、`inheritImplementationMethods`：SDK 35 下都是 0。
+- 1894 个拦截器调用点（`System.nanoTime` 等换成虚拟时钟之类）要保留，但同样可以离线改成直接调用。
+- `reflector` 的 `@Direct` 调用按 `$$robo$$` 名字找原体，所以被 shadow 的方法要保持现在的改名方式。
