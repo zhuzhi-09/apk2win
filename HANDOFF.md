@@ -555,3 +555,38 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 - `-Dapk2win.directTranslate=false` 退回 dex2jar；`-Dapk2win.directDebug=true` 打印退回的方法和原因；`-Dapk2win.directTrace=<类->方法>` 打印逐条指令的推断状态。
 - dex2jar 专用的修补（`new` 配对、宽槽播种、`retargetSuperclassInits`）现在**跳过直接翻译的方法**，只作用于退回 dex2jar 的那些。等更多样本验证没有退回后，可以整体删掉。
 - 管理器和快捷方式启动 `run` 用 `-Xmx1024m`（升级转换器后首次 `run` 会重转）。
+
+## M3.18 启动剖析：时间和内存花在哪
+
+用户觉得"太重"，先量。数字都是这台机器上 `-Dapk2win.script=wait:N;quit` 跑出来的 `[apk2win] startup:` 行，内存是轮询 `Get-Process java` 的峰值。
+
+| 应用 | 首帧 | 应用 JVM 峰值工作集 |
+|---|---|---|
+| hello | 4.7 s | 336 MB |
+| Editor | 4.8 s | 343 MB |
+| Breezy Weather | 6.5 s | 440 MB |
+| Meshtastic | 6.0 s | 446 MB |
+
+启动器 JVM 约 45 MB。启动后空闲 CPU 接近 0，没有忙等。
+
+**Breezy 的时间线**：JVM 起来 0.3 s → 沙箱就绪约 3.3 s → `onCreate` 结束约 5.6 s → 首帧约 6.5 s。用 jstack 每 200 ms 采样一次（JFR 在这里几乎采不到样本：时间都在 VM 内部，执行采样器会跳过 `_thread_in_vm` 的线程），沙箱阶段的样本几乎都落在 `SandboxClassLoader.loadClass → maybeInstrumentClass → getByteCode / getResource / defineClass`：从 jar 读字节、查资源（含目录 URL 的文件存在检查）、定义类。`-Xlog:class+load` 统计：共约 1.97 万个类，其中 7559 个由沙箱 `defineClass`，**7265 个是 invokedynamic 生成的 LambdaForm 隐藏类**（Robolectric 预插桩的 android-all 里每个可 shadow 的调用点都走 indy），JDK 自身 3084 个，bcprov 498 个。
+
+**试过的 JVM 开关**（Breezy，各跑两次）：
+
+| 开关 | 首帧 | 结论 |
+|---|---|---|
+| 无 | 6.4–6.6 s | 基线 |
+| `-XX:-BytecodeVerificationRemote` | 5.9–6.1 s | 省 0.5 s，但丢掉校验这层保护，不值 |
+| 静态 CDS（只含 JDK 与宿主 jar 的类 + 预生成的 LambdaForm holder） | 6.0 s | 省 0.3–0.5 s，安全，34 MB |
+| 动态 CDS（`-XX:+AutoCreateSharedArchive`，含沙箱类） | 4.6 s（共享归档 5.0 s） | 省 1.5–2 s，**但会崩 JVM** |
+
+动态 CDS 的崩溃：用 hello 录的归档跑 Termux，`android.widget.Scroller` 从归档加载，它的 `new Scroller$ViscousFluidInterpolator`（hello 没用到、未归档）在解析时 `EXCEPTION_ACCESS_VIOLATION`（`jvm.dll+0x146fe0`，读 `0x6c`）。用 Termux 自己录的归档则正常（5.3 → 4.0 s），所以问题是**归档里的自定义加载器类去解析一个不在归档里的类**——任何应用走到录制时没走过的路径都可能触发。JDK 21.0.13，本机没有别的 JDK 可对比。首次录制那一跑也很慢（约 15–20 s）。
+
+所以 `-Dapk2win.cds=true` 只作为实验开关保留（共享归档 `.cache/cds/host.jsa`），默认关。为了让所有应用能共用一个归档，`test_config.properties` 不再放到宿主类路径上：`Apk2winRunner.getBuildSystemApiProperties()` 直接从 `-Dapk2win.configDir` 读。
+
+**往下减重的方向**（按收益/风险排序）：
+
+1. 静态 CDS 默认开：安全、省约 0.4 s，需要一个生成步骤（录 classlist → `-Xshare:dump`），可以在安装时或首次启动后台做。
+2. 减少 indy：Robolectric 的预插桩 jar 是 `-i7`（invokedynamic）版本，7000 多个 LambdaForm 是它的代价。若有非 indy 的插桩方式或自己离线插桩，可能省掉一大块沙箱时间和元空间。
+3. 只加载用得到的东西：bcprov（498 类）、conscrypt、JUnit 外壳都在启动路径上，可按需延迟。
+4. 解决动态 CDS 的崩溃（换 JDK 版本验证，或保证录制时把相关框架类全部加载）后再考虑默认开。

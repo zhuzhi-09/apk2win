@@ -41,9 +41,10 @@ final class HostLauncher {
         if (split) {
             classpathParts.add(app.appJar().toString());
         }
-        // The config dir holds only com/android/tools/test_config.properties, which Robolectric
-        // reads before the sandbox exists, so it has to stay with the host. It contains no classes.
-        classpathParts.add(app.config().toString());
+        // The app's config dir (com/android/tools/test_config.properties) is not on the class
+        // path: Apk2winRunner reads it from -Dapk2win.configDir, so the host class path is the
+        // same for every app and they can share one class data sharing archive.
+        boolean cds = Boolean.getBoolean("apk2win.cds");
         // The SDK stub jar gives the host the android type names it resolves outside the sandbox
         // (@Config mentions android.app.Application). The sandbox still runs the real android-all:
         // it searches that jar first for anything it acquires, and only delegates to this one for
@@ -82,6 +83,14 @@ final class HostLauncher {
                 // Android path, resolved inside the rootfs drive the host runs on.
                 "-Dapk2win.nativeLibDir=/data/app/" + app.pkg() + "/lib/arm64",
                 "-cp", classpath));
+        if (cds) {
+            // Experimental: archives sandbox classes too, which can crash JDK 21 when an archived
+            // class resolves one that was not archived (README, Performance). The first run
+            // records the archive and is several times slower.
+            Path dir = Files.createDirectories(home.tmp().getParent().resolve("cds"));
+            cmd.add(cmd.indexOf("-cp"), "-XX:+AutoCreateSharedArchive");
+            cmd.add(cmd.indexOf("-cp"), "-XX:SharedArchiveFile=" + dir.resolve("host.jsa"));
+        }
         // Extra host JVM flags for experiments, e.g. -Dapk2win.hostJvmArgs="-Xlog:gc".
         String extra = System.getProperty("apk2win.hostJvmArgs", "").trim();
         if (!extra.isEmpty()) cmd.addAll(cmd.indexOf("-cp"), List.of(extra.split("\\s+")));

@@ -34,6 +34,25 @@ public class Apk2winRunner extends RobolectricTestRunner {
         super(testClass);
     }
 
+    /**
+     * The app's resource paths. Robolectric looks for them as a class path resource; reading them
+     * from the app's config dir instead keeps the host class path the same for every app, so all
+     * apps share one class data sharing archive.
+     */
+    @Override
+    protected java.util.Properties getBuildSystemApiProperties() {
+        String config = System.getProperty("apk2win.configDir");
+        if (config == null) return super.getBuildSystemApiProperties();
+        java.util.Properties props = new java.util.Properties();
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(
+                Path.of(config, "com", "android", "tools", "test_config.properties"))) {
+            props.load(in);
+        } catch (IOException e) {
+            throw new IllegalStateException("cannot read the app's test_config.properties", e);
+        }
+        return props;
+    }
+
     /** Attaches the converted app to the sandbox, which is the only loader that will see it. */
     @Override
     protected void configureSandbox(Sandbox sandbox, FrameworkMethod method) {
