@@ -16,8 +16,14 @@ import java.util.List;
 
 /**
  * Starts the app host JVM (Robolectric sandbox + window) for an installed app. Its output goes
- * to the console and to .cache/logs/&lt;pkg&gt;.log, so a crash can be inspected even when the
- * app was started from the manager or a shortcut.
+ * to .cache/logs/&lt;pkg&gt;.log, so a crash can be inspected even when the app was started from
+ * the manager or a shortcut.
+ *
+ * <p>From a console the launcher stays, copies the output there too and returns the app's exit
+ * code (scripts and the regression line rely on that). Without one (a shortcut runs javaw) or
+ * with -Dapk2win.detach=true (the manager) it hands over and exits once the app JVM is started,
+ * so a running app is one process, not two: the app JVM appends to the log itself and removes
+ * the rootfs drive mapping when it exits.
  */
 final class HostLauncher {
     private HostLauncher() {}
@@ -26,7 +32,13 @@ final class HostLauncher {
         return home.logs().resolve(pkg + ".log");
     }
 
-    /** Runs the app until its window closes; returns the host's exit code. */
+    /** Printed when the launcher hands over; the manager reads the pid from it. */
+    static final String HANDED_OVER = "[apk2win] app process ";
+
+    /**
+     * Runs the app until its window closes and returns the host's exit code; or, detached,
+     * returns 0 as soon as the host is started.
+     */
     static int run(Home home, AppRegistry.App app) throws IOException, InterruptedException {
         TempCleaner.clean(home.tmp());
         String javaExe = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
@@ -103,6 +115,7 @@ final class HostLauncher {
         }
 
         Path log = logFile(home, app.pkg());
+        if (detached()) return runDetached(home, app, cmd, log);
         try (RootFs rootfs = RootFs.open(home.rootfs(), app.pkg());
              Writer logOut = Files.newBufferedWriter(log, StandardCharsets.UTF_8)) {
             PrintStream console = System.out;
@@ -129,6 +142,40 @@ final class HostLauncher {
                 logOut.flush();
             }
             return code;
+        }
+    }
+
+    /** No console to copy output to (javaw), or asked to hand over. */
+    private static boolean detached() {
+        if (Boolean.getBoolean("apk2win.detach")) return true;
+        return ProcessHandle.current().info().command()
+                .map(c -> c.toLowerCase(java.util.Locale.ROOT).endsWith("javaw.exe"))
+                .orElse(false);
+    }
+
+    private static int runDetached(Home home, AppRegistry.App app, List<String> cmd, Path log)
+            throws IOException {
+        RootFs rootfs = RootFs.open(home.rootfs(), app.pkg());
+        try {
+            Files.writeString(log, "[apk2win] " + app.pkg() + " " + app.versionName()
+                    + "  rootfs " + rootfs.dir + " mapped as " + rootfs.drive + "\n", StandardCharsets.UTF_8);
+            cmd.add("-Dapk2win.rootDrive=" + rootfs.drive);
+            // The host removes the drive mapping when it exits (RootFs.releaseFromHost).
+            cmd.add("-Dapk2win.rootDir=" + rootfs.dir);
+            cmd.add("-Dapk2win.t0=" + java.lang.management.ManagementFactory.getRuntimeMXBean().getStartTime());
+            cmd.add("-Dapk2win.launcherDoneAt=" + System.currentTimeMillis());
+            cmd.add("apk2win.runtime.HostMain");
+            Process proc = new ProcessBuilder(cmd)
+                    .directory(new File(rootfs.drive + "\\"))
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile()))
+                    .redirectInput(ProcessBuilder.Redirect.from(new File("NUL")))
+                    .start();
+            rootfs.handOver(proc.pid());
+            System.out.println(HANDED_OVER + proc.pid());
+            return 0;
+        } finally {
+            rootfs.close(); // no-op once handed over; unmaps if starting failed
         }
     }
 

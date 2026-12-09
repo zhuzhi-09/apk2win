@@ -12,6 +12,15 @@ public final class HostMain {
     public static void main(String[] args) {
         // Timing lives in the sandbox (a different class loader); hand the timestamp over.
         System.setProperty("apk2win.hostUpAt", Long.toString(System.currentTimeMillis()));
+        // Started by a launcher that handed over and exited (HostLauncher): the rootfs drive
+        // mapping is ours to remove now.
+        String rootDir = System.getProperty("apk2win.rootDir");
+        if (rootDir != null) {
+            String drive = System.getProperty("apk2win.rootDrive");
+            Runtime.getRuntime().addShutdownHook(new Thread(
+                    () -> apk2win.launcher.RootFs.releaseFromHost(java.nio.file.Path.of(rootDir), drive),
+                    "apk2win-rootfs-release"));
+        }
         // Debug: an app that kills its own process exits silently, which hides both the crash and
         // its cause. -Dapk2win.traceExit=true (with -Djava.security.manager=allow) turns that into
         // a stack trace instead of a dead JVM.
@@ -36,8 +45,14 @@ public final class HostMain {
             System.err.println("[apk2win] app crashed:");
             System.err.println(f.getTrace());
         }
-        System.exit(result.wasSuccessful() ? 0 : 1);
+        int code = result.wasSuccessful() ? 0 : 1;
+        // The manager reads this from the log of an app it no longer has a process handle with
+        // an exit code for (the launcher handed over).
+        System.out.println(EXIT_CODE + code);
+        System.exit(code);
     }
+
+    public static final String EXIT_CODE = "[apk2win] exit code ";
 
     /**
      * Reports uncaught background-thread exceptions ourselves, and keeps doing so: the app

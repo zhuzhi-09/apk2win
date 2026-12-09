@@ -122,7 +122,7 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 
 - **首帧约 4 到 5.5 秒**（hello 约 3.9 秒，Breezy Weather 约 5.4 秒）。应用 JVM 只用 C1 编译器：启动阶段几千个框架类都只执行一次，C2 优化根本来不及回本。
 - **精简框架**：Robolectric 的预插桩 android-all 把约 32 万个框架方法都改成"先查 shadow 再调原方法"的 invokedynamic 桩，而真有 shadow 的方法不到 4000 个。`LeanFramework` 把没有 shadow 的 27 万个调用点改成直接调用原方法，首次运行时生成到 `.cache/lean/`（约 30 秒；之后只有框架 jar 或 apk2win 自身的 jar 变了才重建）。Breezy 首帧 6.5 → 5.4 秒，加载的类从 1.97 万降到 1.55 万。`-Dapk2win.leanFramework=false` 退回原版 jar。
-- **内存**：应用进程峰值约 340 MB（hello、Editor）到 450 MB（Breezy、Meshtastic），启动器进程约 45 MB。
+- **内存**：应用进程峰值约 290 MB（hello、Editor）到 415 MB（Breezy）。从快捷方式或管理器启动时，启动器把应用交给应用进程后就退出，运行中只有这一个进程；从终端 `apk2win.ps1 run` 启动时启动器（约 45 MB）留下来转发输出和退出码。
 - 启动剖析（Breezy）：JVM 启动 0.3 秒；Robolectric 沙箱就绪约 3 秒，几乎全花在沙箱类加载器读取、定义框架类上（共加载约 1.97 万个类，其中约 7100 个是 invokedynamic 生成的 LambdaForm）；应用 `onCreate` 约 2.3 秒；首帧绘制约 0.9 秒。启动后空闲 CPU 接近 0。
 - `-Dapk2win.cds=true`（实验）：用 JDK 的 AppCDS 动态归档，Breezy 首帧 6.5 → 4.6 秒；但 JDK 21 下，归档里的沙箱类解析一个未归档的类时会让 JVM 崩溃（Termux 复现），默认关闭。
 - **画面没变化时不重画**：通过 View 脏标记、布局请求、窗口变化、ViewRootImpl 绘制回调判断，另有每秒一次的兜底重画。

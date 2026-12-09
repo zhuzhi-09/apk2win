@@ -20,17 +20,18 @@ import java.util.stream.Stream;
  * </pre>
  * The directory is mapped to a drive letter with {@code subst} and the app JVM runs with that
  * drive as its current drive, so Android-style absolute paths ("/storage/emulated/0/x.txt")
- * resolve inside it without any path translation. Running launchers register themselves in
- * /data/system/apk2win-users; the last one to exit removes the mapping.
+ * resolve inside it without any path translation. The processes using the mapping register
+ * themselves in /data/system/apk2win-users (a launcher, or the app JVM it handed over to); the
+ * last one to exit removes the mapping.
  */
-final class RootFs implements AutoCloseable {
+public final class RootFs implements AutoCloseable {
     private static final List<String> SHARED_DIRS = List.of(
             "Alarms", "DCIM", "Documents", "Download", "Movies", "Music",
             "Notifications", "Pictures", "Podcasts", "Ringtones");
 
     final Path dir;
     final String drive; // e.g. "R:"
-    private final Path userMarker;
+    private Path userMarker;
 
     private RootFs(Path dir, String drive, Path userMarker) {
         this.dir = dir;
@@ -75,21 +76,47 @@ final class RootFs implements AutoCloseable {
         }
     }
 
+    /**
+     * Makes another process (the app JVM) the user of the mapping in place of this one, which
+     * can then exit; that process calls {@link #release} when it ends.
+     */
+    void handOver(long pid) throws IOException {
+        Path marker = userMarker.resolveSibling(Long.toString(pid));
+        Files.writeString(marker, Files.readString(userMarker));
+        Files.deleteIfExists(userMarker);
+        userMarker = null;
+    }
+
     @Override
     public void close() {
+        if (userMarker == null) return; // handed over
+        release(userMarker, drive);
+    }
+
+    /**
+     * Called by an app JVM a launcher handed the mapping over to, as it exits: unregisters it and
+     * removes the mapping unless another process still uses it.
+     */
+    public static void releaseFromHost(Path dir, String drive) {
+        Path marker = dir.resolve("data/system/apk2win-users")
+                .resolve(Long.toString(ProcessHandle.current().pid()));
+        release(marker, drive);
+    }
+
+    private static void release(Path marker, String drive) {
         try {
-            Files.deleteIfExists(userMarker);
-            if (otherUsersAlive()) return;
+            Files.deleteIfExists(marker);
+            if (otherUsersAlive(marker.getParent())) return;
             run("subst", drive, "/D");
         } catch (IOException | InterruptedException e) {
             System.err.println("[apk2win] could not unmap " + drive + ": " + e);
         }
     }
 
-    /** True if another live launcher still uses the mapping; stale markers are cleaned up. */
-    private boolean otherUsersAlive() throws IOException {
+    /** True if another live process still uses the mapping; stale markers are cleaned up. */
+    private static boolean otherUsersAlive(Path users) throws IOException {
         boolean alive = false;
-        try (Stream<Path> s = Files.list(userMarker.getParent())) {
+        try (Stream<Path> s = Files.list(users)) {
             for (Path p : s.toList()) {
                 long pid;
                 try {
@@ -133,7 +160,9 @@ final class RootFs implements AutoCloseable {
     }
 
     private static int run(String... cmd) throws IOException, InterruptedException {
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        // Not from the mapped drive: the app JVM unmaps the drive it is running on.
+        Process p = new ProcessBuilder(cmd).directory(new java.io.File(System.getenv("SystemRoot")))
+                .redirectErrorStream(true).start();
         p.getInputStream().readAllBytes();
         return p.waitFor();
     }

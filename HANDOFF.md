@@ -647,3 +647,13 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 用户自己用过 Breezy、DevInfo 之后，回归把它们报成 FAIL（截图 99.8%、46% 不同），其实只是数据变了。`tools\regress.ps1` 现在在每个样本运行前把它在 rootfs 里的数据（`data/user/0/<pkg>`、`data/user_de/0/<pkg>`、`storage/emulated/0/Android/data/<pkg>`）改名挪到 `.cache\regress\stash`，跑完挪回（同盘改名，瞬间完成）；运行留下的数据也改名挪走，结束时尽力删除。脚本中途被杀时数据留在 stash，下次运行开头先还原。
 
 两个样本的首次运行不是我们要测的：Termux 首次要装 bootstrap（从零装还不支持，基线靠的是手工放进去的 `usr`），F-Droid 首次要联网拉软件库（截图取决于网速）。`apps.csv` 新增 `Data` 列，这两个标 `seed`：从 `.cache\regress\seed\<pkg>` 的固定副本起步，副本在第一次运行时从当时的数据复制（F-Droid 约 181 MB），要重取就删掉那个目录。InstallerX 的基线换成首次启动的用户协议弹窗。
+
+## M3.20 启动器交接后退出
+
+运行中的应用原来是两个 JVM：启动器（约 46 MB）只是在等应用进程退出，顺带把输出抄到控制台和日志、最后卸载 rootfs 的 subst 盘符。现在没有控制台（快捷方式跑的是 javaw）或带 `-Dapk2win.detach=true`（管理器）时，启动器启动应用进程后就退出：
+
+- 应用进程的输出直接追加到 `.cache/logs/<pkg>.log`，结束前写一行 `[apk2win] exit code N`，管理器从日志里读退出码。
+- `data/system/apk2win-users` 里的登记换成应用进程的 pid（`RootFs.handOver`）；应用进程退出时由关闭钩子 `RootFs.releaseFromHost` 注销，最后一个用户执行 `subst X: /D`。实测进程当前目录在该盘上也能卸载（`subst` 从 `%SystemRoot%` 启动）。被强杀时盘符会留着，下次启动复用，和以前启动器被杀一样。
+- 管理器从启动器输出的 `[apk2win] app process <pid>` 拿到应用进程句柄，用它判断运行状态。
+- 从终端 `apk2win.ps1 run` 启动时行为不变（回归、计时脚本依赖输出和退出码）。
+

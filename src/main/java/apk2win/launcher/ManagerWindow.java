@@ -15,8 +15,11 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.geom.RoundRectangle2D;
 import java.awt.image.BufferedImage;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -62,7 +65,7 @@ final class ManagerWindow {
         return t;
     });
     /** Running app processes by package (launcher processes started from this window). */
-    private final Map<String, Process> running = new HashMap<>();
+    private final Map<String, ProcessHandle> running = new HashMap<>();
     /** Last exit code by package, for apps that ended while the manager was open. */
     private final Map<String, Integer> lastExit = new HashMap<>();
     private final Map<String, ImageIcon> iconCache = new HashMap<>();
@@ -235,27 +238,48 @@ final class ManagerWindow {
                     "-XX:TieredStopAtLevel=1", "-cp", System.getProperty("java.class.path"),
                     "apk2win.launcher.Main", "run", app.pkg());
             pb.environment().put("APK2WIN_HOME", home.dir.toString());
-            // The launcher writes the app's output to its log file; nothing to read here.
-            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectErrorStream(true);
-            Process p = pb.start();
+            // The launcher hands over to the app process and exits (HostLauncher, detached); it
+            // prints that process's pid, and the app's output goes to its log file.
+            pb.command().add(pb.command().indexOf("-cp"), "-Dapk2win.detach=true");
+            pb.redirectErrorStream(true);
+            Process launcher = pb.start();
+            launcher.getOutputStream().close();
+            ProcessHandle launcherHandle = launcher.toHandle();
             synchronized (running) {
-                running.put(app.pkg(), p);
+                running.put(app.pkg(), launcherHandle);
                 lastExit.remove(app.pkg());
             }
             setStatus("正在启动 " + app.label() + "（首次启动约 15 秒）…");
-            p.onExit().thenAccept(done -> {
-                synchronized (running) {
-                    running.remove(app.pkg());
-                    lastExit.put(app.pkg(), done.exitValue());
+            Thread reader = new Thread(() -> {
+                ProcessHandle host = null;
+                try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                        launcher.getInputStream(), Charset.defaultCharset()))) {
+                    for (String line; (line = in.readLine()) != null; ) {
+                        if (line.startsWith(HostLauncher.HANDED_OVER)) {
+                            long pid = Long.parseLong(line.substring(HostLauncher.HANDED_OVER.length()).trim());
+                            host = ProcessHandle.of(pid).orElse(null);
+                        }
+                    }
+                } catch (IOException | NumberFormatException e) {
+                    // the launcher's exit code below still tells whether it failed
                 }
-                setStatus(done.exitValue() == 0
-                        ? app.label() + " 已退出"
-                        : app.label() + " 异常退出（代码 " + done.exitValue() + "），可点“查看日志”");
-                SwingUtilities.invokeLater(() -> {
-                    list.repaint();
-                    updateDetails();
-                });
-            });
+                int launcherExit;
+                try {
+                    launcherExit = launcher.waitFor();
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (host == null) {
+                    appExited(app, launcherExit);
+                } else {
+                    synchronized (running) {
+                        running.put(app.pkg(), host);
+                    }
+                    host.onExit().thenAccept(done -> appExited(app, exitCodeFromLog(app.pkg())));
+                }
+            }, "apk2win-launch-" + app.pkg());
+            reader.setDaemon(true);
+            reader.start();
             list.repaint();
             updateDetails();
         } catch (IOException e) {
@@ -377,9 +401,39 @@ final class ManagerWindow {
 
     private boolean isRunning(String pkg) {
         synchronized (running) {
-            Process p = running.get(pkg);
+            ProcessHandle p = running.get(pkg);
             return p != null && p.isAlive();
         }
+    }
+
+    private void appExited(AppRegistry.App app, int code) {
+        synchronized (running) {
+            running.remove(app.pkg());
+            lastExit.put(app.pkg(), code);
+        }
+        setStatus(code == 0
+                ? app.label() + " 已退出"
+                : app.label() + " 异常退出" + (code > 0 ? "（代码 " + code + "）" : "") + "，可点“查看日志”");
+        SwingUtilities.invokeLater(() -> {
+            list.repaint();
+            updateDetails();
+        });
+    }
+
+    /** The app process's exit code, which it logs last; -1 if it ended without (killed, crashed). */
+    private int exitCodeFromLog(String pkg) {
+        try {
+            List<String> lines = Files.readAllLines(HostLauncher.logFile(home, pkg), java.nio.charset.StandardCharsets.UTF_8);
+            for (int i = lines.size() - 1; i >= 0; i--) {
+                String line = lines.get(i);
+                if (line.startsWith(apk2win.runtime.HostMain.EXIT_CODE)) {
+                    return Integer.parseInt(line.substring(apk2win.runtime.HostMain.EXIT_CODE.length()).trim());
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // fall through
+        }
+        return -1;
     }
 
     private boolean refuseIfRunning(AppRegistry.App app) {
@@ -406,7 +460,8 @@ final class ManagerWindow {
                 exit = lastExit.get(app.pkg());
             }
             state = exit != null && exit != 0
-                    ? "<span style='color:#c62828'>上次异常退出（代码 " + exit + "）</span>" : "未运行";
+                    ? "<span style='color:#c62828'>上次异常退出" + (exit > 0 ? "（代码 " + exit + "）" : "") + "</span>"
+                    : "未运行";
         }
         String nativeNote = app.hasNativeCode()
                 ? "<br><span style='color:#ef6c00'>" + esc(app.nativeNote()) + "</span>" : "";
