@@ -1,4 +1,4 @@
-# 交接说明（2026-12-07）
+# 交接说明（2026-12-09）
 
 给接手的 agent：先读 README.md（架构、用法、路线图），再读本文件。用中文回复用户；每个里程碑提交一次；在合适的检查点提醒用户压缩上下文。每条改动记录末尾用（doubao-dsf4.1）署名。
 
@@ -24,7 +24,7 @@
 | M3.3f2 bionic 实际加载与 Native smoke test | 完成（hellojni 的 bionic 加载、JNI 字符串与 fib(30) 验证通过；doubao-dsf4.1） |
 | M3.3g 多线程 CPU/运行时支持 | 未开始 |
 | M3.4 嵌套调用（原生→Java→原生） | 未开始 |
-| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（Apotris 已完成 bionic 初始化、`JNI_OnLoad` 与 JNI 注册，首帧 5.1s；游戏画面待 M4 的 GLES。Meshtastic 仍有 Robolectric VerifyError；doubao-dsf4.1） |
+| M3.5 跑通一个带 .so 的 F-Droid 应用 | 进行中（Apotris 首帧 4.7s，游戏画面待 M4 的 GLES；Meshtastic 首帧 6.3s，见 M3.17） |
 | M4 图形：GLES → ANGLE → D3D11（Windows 原生路线，用户已认可） | 未开始 |
 
 M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真机约 5 ms。hellojni 在应用里四项调用都正确（截图验证过）。
@@ -521,3 +521,37 @@ M3.11 第 5 节那三条里，第 3 条（app.jar 只进沙箱）本段已完成
 ### 5. 还没做的
 
 `bash` 本身没有 fork 出来——现在的 shell 是 Java 侧模拟的。要真跑命令仍需 guest 多进程（fork 复制 CPU 实例 + `execve` 加载 guest ELF），`usr/bin/ls` 与 `usr/lib/libc++_shared.so` 也缺，那是下一阶段的事。另外 `G:\data` 到 `rootfs\data` 的 junction 是手工建的，尚未写进初始化流程。
+
+## M3.17 自研方法体翻译器：不再修 dex2jar 的 IR
+
+Device Info（`26c44e9`）和 Meshtastic（`508fa8d`）连着两轮都在修同一类问题：dex2jar 把 DEX 翻成它自己的中间表示再出字节码，`new` 和构造器的配对、宽类型局部槽、`-` 被改名成 `_` 都会在这一步丢信息，我们只能事后从字节码猜回来。Meshtastic 的 `CotXmlParser.parse` 更是让 dex2jar 的寄存器分配吃掉 1 GB 以上（`9e98f54` 先加了按方法的 OOM 兜底）。于是换路线：**方法体自己逐条翻译，dex2jar 只出类骨架**（`5744aca`，converter c66）。
+
+### 1. DirectTranslator 的做法
+
+- **一个 DEX 寄存器按类型拆成多个 JVM 局部**（I/F/J/D/L 各一个），类型由一个小的数据流推断决定（掩码求交）。不需要像 dex2jar 那样先合并寄存器再拆。
+- **未初始化对象原样放在局部里**。JVM 允许 `new` 的结果存进局部，`invokespecial <init>` 会初始化所有副本，所以分配和构造器**天然配对**，前面几轮的配对补丁对这些方法都不再需要。
+- **异常范围按指令切**：try 块里每条可能抛异常的指令单独一段 JVM 范围，在它第一次写局部之前结束。这和 ART 的语义一致（处理器只合并可抛指令执行前的状态）；不这样做 Breezy 会报 23 个 `Method owner expected Class found Object`。
+- **活跃性分析 + 按使用次数重排局部编号**：常量和 move 只写之后真会读的那种类型，大方法才装得下，ASM 算栈帧也不会超 `ComputeLimits`（后处理阶段的上限也已调高）。
+- **大的 `fill-array-data`** 用 Latin-1 字符串常量分块存，运行时经 `java.nio` 解码，避免方法体超 64 KB。
+- **数组元素类型等推断收敛后才定**，否则 `Exif.toString` 这类方法会在中途按 null 数组选错类型。
+
+翻译不了的方法（`invoke-custom`、`const-method-handle` 等）退回 dex2jar；dex2jar 也失败或 OOM 的，写成抛 `RuntimeException("apk2win: ... was not converted")` 的桩方法，而不是让整个类加载失败。
+
+### 2. 结果
+
+| | 直接翻译 | 转换耗时 |
+|---|---|---|
+| Breezy Weather | 61706/61706 方法 | 26 s → 13 s |
+| Meshtastic | 95546/95546 方法 | 136 s → 60 s |
+
+Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok 样本 `diff 0%`，devcheck 仍是预期失败（`libpairipcore.so`），apotris、mesh 是 probe。
+
+### 3. 顺带修的 LibChecker 回归
+
+`UnsafeGetRewriter` 原来靠"`ldc "getUnsafe"` 紧挨着反射调用"来认 hiddenapibypass 的写法，新翻译器出的字节码顺序不同就漏了（`SecurityException: Unsafe`）。现在改成：只要类的常量池提到 `sun/misc/Unsafe`，就把其中的 `Class.getDeclaredMethod/getMethod/getDeclaredField/getField` 改成调 `UnsafeAccess` 的同名静态方法，问到 `Unsafe` 的 `getUnsafe`/`theUnsafe` 时返回我们的，其余转给 JDK。
+
+### 4. 开关与遗留
+
+- `-Dapk2win.directTranslate=false` 退回 dex2jar；`-Dapk2win.directDebug=true` 打印退回的方法和原因；`-Dapk2win.directTrace=<类->方法>` 打印逐条指令的推断状态。
+- dex2jar 专用的修补（`new` 配对、宽槽播种、`retargetSuperclassInits`）现在**跳过直接翻译的方法**，只作用于退回 dex2jar 的那些。等更多样本验证没有退回后，可以整体删掉。
+- 管理器和快捷方式启动 `run` 用 `-Xmx1024m`（升级转换器后首次 `run` 会重转）。

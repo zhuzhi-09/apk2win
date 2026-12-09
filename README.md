@@ -4,12 +4,14 @@
 
 当前进度：**M2 完成，M3 进行中**。纯 Java 的 APK 能当作普通 Windows 窗口程序运行，F-Droid 上的真实应用 Editor（`org.billthefarmer.editor`）已经跑通：打字、保存文件、菜单、对话框都能用。应用可以在管理器里安装、启动、卸载，也能创建桌面快捷方式。带 arm64-v8a 原生库（`.so`）的应用也能运行了：原生代码在模拟的 ARM64 CPU 上执行，示例 `samples/hellojni` 的 JNI 调用全部可用。真实的 bionic（API 23 `libc.so`）现在也能完成主线程初始化和构造：Apotris 的 `libmain.so` 跑完构造函数、`JNI_OnLoad` 和 SDL 初始化，应用约 5 秒显示首帧（游戏画面还需要 M4 的 GLES）。
 
+DEX → JVM 字节码现在由自研的 `DirectTranslator` 逐条指令翻译（converter c66），不再经过 dex2jar 的中间表示：Breezy Weather、Meshtastic 的全部方法都直接翻译，转换时间分别从 26 秒降到 13 秒、136 秒降到 60 秒，Meshtastic 也因此到了首帧。回归样本里 LibChecker、Breezy Weather、Termux、Device Info 等 10 个应用画面与基线一致。
+
 ## 工作原理
 
 ```
 APK ──► launcher（普通 JVM）
          ├─ 二进制 AndroidManifest.xml → 文本 XML（AxmlDecoder + resources.arsc 名称表）
-         ├─ classes*.dex → JVM 字节码 app.jar（dex2jar），再把 File 路径相关调用改写成 Android 形式
+         ├─ classes*.dex → JVM 字节码 app.jar（自研 DirectTranslator 逐条翻译方法体，dex2jar 只出类骨架），再把 File 路径相关调用改写成 Android 形式
          ├─ rootfs/ 用 subst 映射成一个盘符（虚拟设备的 "/"）
          └─ 在该盘符上启动子 JVM ──► Robolectric 沙箱（真实 AOSP 框架代码，SDK 35）
               ├─ 原生图形模式：Skia/HWUI 的 Windows x64 DLL
@@ -106,6 +108,9 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 | `apk2win.debugInput=true` | 打印按键路由过程 |
 | `apk2win.hostJvmArgs="..."` | 给应用进程追加 JVM 参数，用于实验 |
 | `apk2win.managerShot=文件.png` | 管理器测试用：截取窗口后退出（可配合 `apk2win.managerSelect=包名`） |
+| `apk2win.directTranslate=false` | 转换时退回 dex2jar 翻译方法体（新转换器出问题时临时用；改了要删掉旧 `oat/` 或升版本才会重转） |
+| `apk2win.directDebug=true` | 转换时打印每个退回 dex2jar 的方法及原因 |
+| `apk2win.directTrace=类->方法` | 转换时打印匹配方法每条指令的寄存器推断状态 |
 
 脚本命令（坐标是帧像素）：`wait:毫秒`、`tap:X,Y`、`swipe:X1,Y1,X2,Y2`、`scroll:X,Y,格数`、`text:文字`（非 ASCII 用 `\uXXXX`）、`key:[ctrl+|shift+|alt+]按键名`（AWT VK 名，如 ENTER、A）、`back`、`resize:WxH`、`shot:文件.png`（Android 帧）、`winshot:文件.png`（窗口实际显示的画面）、`dump`（View 树）、`windows`（窗口列表）、`quit`。
 
