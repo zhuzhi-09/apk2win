@@ -19,7 +19,7 @@ $env:A2W_BOOST = Get-Setting 'A2W_BOOST' "$tools\src\boost"
 $env:RUSTUP_HOME = "$tools\rustup"
 $env:CARGO_HOME = "$tools\cargo"
 $llvm = "$ndk\toolchains\llvm\prebuilt\windows-x86_64"
-# unicorn-engine-sys runs bindgen, which needs libclang: the NDK ships one.
+# unicorn-engine-sys (only with --features unicorn) runs bindgen, which needs libclang: the NDK ships one.
 $env:LIBCLANG_PATH = "$llvm\bin"
 $clangVer = (Get-ChildItem "$llvm\lib\clang" | Select-Object -First 1).Name
 $env:BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-pc-windows-msvc -resource-dir " + ("$llvm\lib\clang\$clangVer" -replace '\\', '/')

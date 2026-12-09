@@ -34,7 +34,7 @@ $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 
 $env:APK2WIN_HOME = $root
-if (-not $env:JAVA_HOME) { $env:JAVA_HOME = 'C:\Users\zhuzhi\.jdks\jdk-21' }
+# apk2win.ps1 picks a JDK 21+ for each run (JAVA_HOME, else ~\.jdks).
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $out = Join-Path $root (Join-Path '.cache\regress' $stamp)

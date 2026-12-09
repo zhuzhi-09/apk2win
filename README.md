@@ -170,4 +170,10 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
   - `pthread_create` 等线程函数还没有实现。
   - libc 只模拟了常用的一部分。
 - Robolectric 的 `SystemClock` 是虚拟时钟，在一帧之内不走，所以应用自己测的耗时会显示为 0 毫秒。
-- Unicorn 使用 GPL-2.0 许可证。默认构建的 a2w_native.dll 链接了它，分发时要遵守 GPL。dynarmic 是 0BSD 许可证；用 `.\native\build.ps1 --no-default-features --features dynarmic` 构建出的 DLL 不含 Unicorn，没有这个约束。
+- Unicorn 后端默认不编进去（它是 GPL-2.0）。调试要用的话：`.\native\build.ps1 --features unicorn`，这样编出的 DLL 要按 GPL 分发。
+
+## 许可证
+
+apk2win 以 [Apache License 2.0](LICENSE) 发布，第三方组件见 [NOTICE](NOTICE)。
+
+`tools/regress/baseline/` 里的截图是各应用在 apk2win 里的运行画面，只用作回归测试基线，界面版权归各应用作者所有。

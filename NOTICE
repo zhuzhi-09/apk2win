@@ -1,0 +1,20 @@
+apk2win
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project builds on the following third-party software. Each is fetched at build
+time (Gradle, Cargo, or the scripts under native/) and is not redistributed in this
+repository; it remains under its own license.
+
+Java side
+  Robolectric 4.18.1 ............ Apache License 2.0 (includes the Android framework jar,
+                                   Apache License 2.0, from the Android Open Source Project)
+  dex2jar (de.femtopedia) 2.4.39  Apache License 2.0
+  ASM 9.11.1 ..................... BSD 3-Clause
+  JUnit 4.13.2 ................... Eclipse Public License 1.0 (used as Robolectric's runner)
+
+Native side (native/)
+  dynarmic (azahar-emu fork) ..... 0BSD, built with Boost headers (Boost Software License 1.0)
+  goblin ......................... MIT
+  Unicorn Engine ................. GPL-2.0; optional and off by default (--features unicorn).
+                                   A DLL built with it must be distributed under the GPL.
+  Android bionic libraries ....... fetched by native/fetch-bionic.ps1, see native/BIONIC-NOTICE.md

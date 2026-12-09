@@ -13,11 +13,11 @@ unicorn-engine = { version = "2", default-features = false, features = ["arch_aa
 goblin = { version = "0.10", default-features = false, features = ["std", "elf64", "elf32", "endian_fd"] }
 
 [features]
-default = ["dynarmic", "unicorn"]
+default = ["dynarmic"]
 # The dynarmic JIT backend, 0BSD (needs the dynarmic and Boost sources, see build.ps1).
 dynarmic = []
-# The Unicorn backend for debugging (GPL-2.0). Leave it out for a GPL-free DLL:
-#   build.ps1 --no-default-features --features dynarmic
+# The Unicorn backend for debugging (GPL-2.0), off by default so the DLL stays Apache-2.0
+# compatible. A debug build with it: build.ps1 --features unicorn
 unicorn = ["dep:unicorn-engine"]
 
 [build-dependencies]

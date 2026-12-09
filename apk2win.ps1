@@ -11,7 +11,13 @@ $root = $PSScriptRoot
 $release = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'release' } else { $null }
 if (-not $release -or -not (Test-Path $release) -or
     -not ((Get-Content $release -Raw) -match 'JAVA_VERSION="(2[1-9]|[3-9]\d)')) {
-    $env:JAVA_HOME = 'C:\Users\zhuzhi\.jdks\jdk-21'
+    # Fall back to a JDK 21+ that IntelliJ / Gradle toolchains put under ~\.jdks.
+    $jdk = Get-ChildItem (Join-Path $env:USERPROFILE '.jdks') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { (Test-Path (Join-Path $_.FullName 'release')) -and
+            ((Get-Content (Join-Path $_.FullName 'release') -Raw) -match 'JAVA_VERSION="(2[1-9]|[3-9]\d)') } |
+        Sort-Object Name -Descending | Select-Object -First 1
+    if (-not $jdk) { throw 'apk2win needs JDK 21 or newer: set JAVA_HOME to one.' }
+    $env:JAVA_HOME = $jdk.FullName
 }
 $launcher = Join-Path $root 'build\install\apk2win\bin\apk2win.bat'
 if (-not (Test-Path $launcher)) {

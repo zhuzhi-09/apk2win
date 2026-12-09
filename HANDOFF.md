@@ -67,7 +67,7 @@ M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真�
   - VS Build Tools：`D:\BuildTools`
   - Windows SDK：`D:\Windows Kits\10`
   - NDK：`G:\android-sdk\ndk\30.0.16248370`
-  - JDK 21：`C:\Users\zhuzhi\.jdks\jdk-21`
+  - JDK 21：`%USERPROFILE%\.jdks\jdk-21`（`apk2win.ps1` 在 JAVA_HOME 不是 21+ 时自动去这里找）
 - dynarmic 源码在 `G:\tools\src\dynarmic`（azahar-emu fork，子模块已拉取），Boost 头文件在 `G:\tools\src\boost`。
 - 机器内存很紧（约 6.4 GB）。cl.exe 编译 dynarmic 时会堆溢出，要用 `$env:CARGO_BUILD_JOBS='1'`；预编译头已关闭。如果 Ninja 在配置阶段崩溃，删掉 `native\target\release\build\a2w-native\<hash>\out\build` 再编。
 - C: 和 D: 几乎满了，所有东西放 G:。
@@ -690,3 +690,15 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - `android.view.animation.Animation`（fragment 事务的进出场动画）按 `View.getDrawingTime()` 推进，也就是 `AttachInfo.mDrawingTime`。这个值由 ViewRootImpl 在它自己绘制前设置，`Renderer` 直接调 `decor.draw(canvas)`，它就一直是 0。
 - 现在 `Renderer` 每次画图层前都把它设成 `SystemClock.uptimeMillis()`。
 - 调试辅助：自动化脚本的 `dump` 会额外列出 alpha、位移、缩放、背景、裁剪和挂着的 Animation；新增 `hide:类名`，把这个类的视图全部设成透明，用来排查是谁画的。
+
+## M3.25 PiliPlus 探测、框架类型层级、原生 abort（converter c68）
+
+- 新增探测项 PiliPlus 2.2.1（Flutter，`com.example.piliplus`）。
+- 第一关是 VerifyError：`au.onMethodCall` 里 `JSONException` 和 `NoSuchFieldException` 两个 catch 分支汇合，类型层级只收录了 stub jar 的 `android/`，求不出 `org/json/JSONException` 的父类，汇合结果成了 Object。现在 stub 里除 `java/`、`javax/` 外都收录，应用自带的同名类优先。
+- 第二关：`libflutter.so` 要用 NDK 的 `ALooper_*`（未实现）→ FATAL → bionic `abort()`。`abort` 走 `tgkill(SIGABRT)` 和 `exit_group`，原生层原来不支持，进程既不崩也不退，主线程卡死，回归也卡死。现在 `tgkill` 给自己发 SIGABRT/SIGKILL/SIGSEGV，以及 `exit`/`exit_group`，都会让原生调用以错误返回，表现为 Java 异常崩溃。
+- 要让 Flutter 真跑起来，至少还要 ALooper、timerfd、eventfd、线程，以及 GPU 表面（Skia/Impeller）。
+
+## 开源准备
+
+- Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。
+- 去掉仓库里写死的个人 JDK 路径：`apk2win.ps1` 先看 JAVA_HOME，不是 21+ 时到 `%USERPROFILE%\.jdks` 里找。
