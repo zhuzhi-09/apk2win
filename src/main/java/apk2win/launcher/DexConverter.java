@@ -1786,16 +1786,25 @@ final class DexConverter {
             if ((access & Opcodes.ACC_INTERFACE) != 0) interfaceTypes.add(name);
         }
 
-        /** Adds the android.* hierarchy from the SDK stub jar (only android.*, the JDK resolves itself). */
+        /**
+         * Adds the framework hierarchy from the SDK stub jar: everything but java.* and javax.*,
+         * which the JDK resolves itself. org.json, org.xml, dalvik.* ... count too: PiliPlus
+         * merges a JSONException handler with a NoSuchFieldException one, and without
+         * JSONException's parents that merge fell back to Object (VerifyError on getMessage()).
+         */
         void addJar(Path jar) throws IOException {
             if (jar == null || !Files.isRegularFile(jar)) return;
             try (ZipFile zip = new ZipFile(jar.toFile())) {
                 for (ZipEntry entry : java.util.Collections.list(zip.entries())) {
                     String name = entry.getName();
-                    if (!name.startsWith("android/") || !name.endsWith(".class")) continue;
+                    if (!name.endsWith(".class") || name.startsWith("java/") || name.startsWith("javax/")
+                            || name.startsWith("META-INF/")) continue;
                     try (java.io.InputStream in = zip.getInputStream(entry)) {
                         ClassReader reader = new ClassReader(in);
-                        add(reader.getClassName(), reader.getSuperName(), reader.getInterfaces(), reader.getAccess());
+                        // The app's own copy of a class (bundled org.json, say) wins.
+                        String cls = reader.getClassName();
+                        if (superName.containsKey(cls) || interfaceTypes.contains(cls)) continue;
+                        add(cls, reader.getSuperName(), reader.getInterfaces(), reader.getAccess());
                     } catch (Throwable ignored) {
                         // Malformed or unsupported stub: leaving it unknown only weakens merges.
                     }

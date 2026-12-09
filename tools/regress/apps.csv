@@ -12,3 +12,4 @@ apotris,com.apotris.android,installed,probe,14000,,
 termux,com.termux,installed,ok,26000,,seed
 mesh,com.geeksville.mesh,installed,probe,14000,,
 deviceinfo,com.liuzh.deviceinfo,installed,ok,26000,,
+piliplus,com.example.piliplus,example-apk\PiliPlus - v2.2.1.apk,probe,20000,,

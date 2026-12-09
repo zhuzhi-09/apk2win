@@ -513,6 +513,19 @@ impl Runtime {
                 if a[2] & 1 != 0 { 0 } else { fail(10) } // WNOHANG / ECHILD
             }
             129 => 0, // kill: the pids are bookkeeping only, nothing to signal
+            131 => { // tgkill(tgid, tid, sig): bionic's abort() signals its own thread
+                let ours = std::process::id() as u64;
+                if a[0] == ours && a[1] == ours && matches!(a[2], 6 | 9 | 11) {
+                    // SIGABRT / SIGKILL / SIGSEGV to ourselves would end the process. Unwind
+                    // the native call instead, so the app crashes as a Java exception rather
+                    // than spinning on in a library that already gave up (Flutter's FATAL).
+                    return err(format!("native code raised signal {} at {}", a[2], self.describe(pc)));
+                }
+                0
+            }
+            93 | 94 => { // exit / exit_group: the guest wants to terminate the process
+                return err(format!("native code called exit({}) at {}", a[0] as i32, self.describe(pc)));
+            }
             172 | 178 => std::process::id() as u64, // getpid / gettid (single guest thread)
             174 | 175 => 10000, // getuid / geteuid
             176 | 177 => 10000, // getgid / getegid
