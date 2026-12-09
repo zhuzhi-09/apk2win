@@ -673,3 +673,12 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 - 管理器图标：安装时只能解出 PNG/JPEG 位图和位图组成的自适应图标，WebP、矢量图标显示字母占位。现在应用首帧后由应用自己用框架画一遍图标（`runtime.AppIcon`，`PackageManager.getApplicationIcon` → 192 px PNG），仅在 `icon.png` 不存在时；Breezy、Apotris、Meshtastic 已补上。没设图标的（两个 Hello 示例）仍是字母。
 - 管理器：交接后状态栏显示"已启动"，去掉过时的"首次启动约 15 秒"；窗口 800×660、格子 136 高，两行名字和第三行都能显示；应用退出时丢掉图标缓存，新画的图标立刻可见。
 
+
+## M3.23 R8 内联构造器：`new X` + 祖先 `<init>`（converter c67）
+
+Breezy 设置页一开就崩：`ClassCastException: androidx.collection.x0 cannot be cast to String`（`v3.v.g`，NavGraph 构建时读 `NavDestinationImpl.route`）。
+
+- R8 把多个类横向合并成 `androidx.compose.ui.node.o3`（字段全是 `Object`），`NavDestination` 的构造里直接 `new-instance o3` + `invoke-direct Object.<init>()`，再自己逐个填字段，`route`（`o3.e`）留空。ART 接受这种写法。
+- 翻译器按"d8 合并空构造链"处理，把调用改成 `o3.<init>()V`。可 o3 本来就有一个同签名的构造器（Compose 那一份），它把 `e` 填成空的 `x0`，于是 route 变成了 map。
+- 修法（`DirectTranslator.invoke`）：`new X` 后调用的是祖先的 `<init>(D)`，且 X 自己在 DEX 里已声明 `<init>(D)` 时，改调 `X.<init>(D, Void)` 并传 null。`DexConverter` 的构造器补全环节识别结尾的 `Ljava/lang/Void;` 标记，生成只转发到直接父类 `<init>(D)` 的合成构造器（父类缺的话照旧沿链补）。X 没有同签名构造器时行为不变。
+- 只改了直译路径；dex2jar 回退路径（`retargetSuperclassInits`）还是旧逻辑。

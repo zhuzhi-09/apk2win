@@ -466,6 +466,11 @@ final class DexConverter {
                 if (node.superName == null || (node.access & Opcodes.ACC_INTERFACE) != 0) continue;
                 boolean hasConstructor = node.methods.stream().anyMatch(m -> m.name.equals("<init>") && m.desc.equals(desc));
                 if (hasConstructor) continue;
+                // A bypass constructor (trailing Void marker) runs only the superclass body.
+                String bypassSuffix = DirectTranslator.BYPASS_MARKER + ")V";
+                boolean bypass = desc.endsWith(bypassSuffix);
+                String superDesc = bypass
+                        ? desc.substring(0, desc.length() - bypassSuffix.length()) + ")V" : desc;
                 // The forwarding body can only call a supertype constructor that exists. Framework
                 // supertypes are trusted (the DEX was produced against a real framework, and
                 // java/lang/Enum.<init>(String,I)V is what every kotlin enum needs); app supertypes
@@ -476,19 +481,20 @@ final class DexConverter {
                         || node.superName.startsWith("android/")
                         // already stubbed above with an empty <init>()V, so it is as good as one
                         || node.superName.startsWith("ohos/");
-                boolean superReady = frameworkSuper || superMembers.contains("<init>" + desc)
-                        || jdkConstructorExists(node.superName, desc);
+                boolean superReady = frameworkSuper || superMembers.contains("<init>" + superDesc)
+                        || jdkConstructorExists(node.superName, superDesc);
                 if (!superReady) {
                     if (superClasses.containsKey(node.superName)) {
-                        pending.add(new String[] {node.superName, desc});
+                        pending.add(new String[] {node.superName, superDesc});
                     } else {
                         System.err.println("[apk2win] no " + node.superName + ".<init>" + desc
                                 + " to forward to, skipping constructor for " + target);
                         continue;
                     }
                 }
-                Type[] args = Type.getArgumentTypes(desc);
-                MethodNode ctor = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", desc, null, null);
+                Type[] args = Type.getArgumentTypes(superDesc);
+                MethodNode ctor = new MethodNode(Opcodes.ACC_PUBLIC | (bypass ? Opcodes.ACC_SYNTHETIC : 0),
+                        "<init>", desc, null, null);
                 InsnList code = ctor.instructions;
                 code.add(new VarInsnNode(Opcodes.ALOAD, 0));
                 int local = 1;
@@ -498,10 +504,10 @@ final class DexConverter {
                     local += arg.getSize();
                     stack += arg.getSize();
                 }
-                code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, node.superName, "<init>", desc, false));
+                code.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, node.superName, "<init>", superDesc, false));
                 code.add(new InsnNode(Opcodes.RETURN));
                 ctor.maxStack = stack;
-                ctor.maxLocals = local;
+                ctor.maxLocals = local + (bypass ? 1 : 0);
                 node.methods.add(ctor);
                 constructorFixes++;
                 Files.write(p, writeClass(node, hierarchy, frameFailures));

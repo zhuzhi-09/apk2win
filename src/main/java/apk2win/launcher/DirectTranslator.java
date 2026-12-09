@@ -31,9 +31,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
@@ -76,10 +78,18 @@ final class DirectTranslator {
     /** What the translator needs to know about the app's own classes. */
     static final class Classes {
         final Map<String, String> superOf = new HashMap<>();
+        /** Constructor descriptors each class declares, keyed like superOf. */
+        final Map<String, Set<String>> constructors = new HashMap<>();
 
         Classes(DexFileNode file) {
             for (DexClassNode clz : file.clzs) {
                 if (clz.superClass != null) superOf.put(clz.className, clz.superClass);
+                if (clz.methods == null) continue;
+                for (DexMethodNode method : clz.methods) {
+                    if (method.method.getName().equals("<init>")) {
+                        constructors.computeIfAbsent(clz.className, k -> new HashSet<>()).add(method.method.getDesc());
+                    }
+                }
             }
         }
     }
@@ -1123,6 +1133,17 @@ final class DirectTranslator {
         }
     }
 
+    /**
+     * Extra trailing parameter of a constructor that only forwards to the superclass. The
+     * converter synthesises those (see {@code DexConverter}); a null is passed for it.
+     */
+    static final String BYPASS_MARKER = "Ljava/lang/Void;";
+
+    static String withBypassMarker(String desc) {
+        int close = desc.lastIndexOf(')');
+        return desc.substring(0, close) + BYPASS_MARKER + desc.substring(close);
+    }
+
     private int loadArgs(State s, int[] args, int from, String[] params) {
         int cursor = from;
         int depth = 0;
@@ -1145,6 +1166,7 @@ final class DirectTranslator {
         String callOwner = m.getOwner();
         String initialised = null;
         String uninit = null;
+        String bypassDesc = null;
         int depth = 0;
         if (!isStaticCall) {
             if (n.args.length == 0) throw new Unsupported("call without receiver");
@@ -1165,6 +1187,14 @@ final class DirectTranslator {
                     // `new X` followed by Ancestor.<init>: same folding, seen from the caller. The
                     // JVM wants X.<init>; the converter synthesises it if X lacks one.
                     String allocated = t.substring(t.indexOf(':', UNINIT.length()) + 1);
+                    // R8 may also have inlined X's own constructor here, leaving only the
+                    // ancestor's. If X declares a constructor of the same shape it has a body of
+                    // its own (androidx.compose.ui.node.o3() fills fields that Breezy Weather's
+                    // NavDestination needs null), so call a forwarding one that skips it.
+                    if (!callOwner.equals(allocated)
+                            && classes.constructors.getOrDefault(allocated, Set.of()).contains(m.getDesc())) {
+                        bypassDesc = withBypassMarker(m.getDesc());
+                    }
                     callOwner = allocated;
                     uninit = t;
                     initialised = allocated;
@@ -1192,9 +1222,11 @@ final class DirectTranslator {
             }
             // Interface-ness of static/special targets is settled by the converter afterwards,
             // with the whole class hierarchy at hand (fixInterfaceCallSites).
-            mv.visitMethodInsn(opcode, internal(callOwner), m.getName(), m.getDesc(), itf);
+            if (bypassDesc != null) mv.visitInsn(Opcodes.ACONST_NULL);
+            mv.visitMethodInsn(opcode, internal(callOwner), m.getName(),
+                    bypassDesc != null ? bypassDesc : m.getDesc(), itf);
         }
-        stack(depth + 2);
+        stack(depth + 3);
         if (uninit != null) {
             for (int r = 0; r < regs; r++) {
                 if ((s.mask[r] & L) != 0 && uninit.equals(s.type[r])) s.type[r] = initialised;
