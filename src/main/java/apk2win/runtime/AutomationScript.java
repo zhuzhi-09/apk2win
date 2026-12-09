@@ -21,7 +21,9 @@ import javax.imageio.ImageIO;
  * Coordinates are frame pixels (as in screenshots).
  * Commands: wait:MS, tap:X,Y, swipe:X1,Y1,X2,Y2, scroll:X,Y,NOTCHES, text:STRING (\\uXXXX ok),
  * key:[ctrl+|shift+|alt+]NAME (AWT VK name, e.g. ENTER, ESCAPE, A), back,
+ * nav:back|home|recents|restore (navigation bar keys; restore undoes home),
  * resize:WxH (dp), shot:FILE.png (Android frame), winshot:FILE.png (what the window shows),
+ * uishot:FILE.png (the whole window content, navigation bar included),
  * dump (view tree), windows (window list), quit.
  */
 final class AutomationScript {
@@ -99,6 +101,22 @@ final class AutomationScript {
                     window.inject(new ScreenWindow.Key(KeyEvent.KEY_PRESSED, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED, 0));
                     window.inject(new ScreenWindow.Key(KeyEvent.KEY_RELEASED, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED, 0));
                     waitUntil = now + 150;
+                }
+                case "nav" -> {
+                    switch (arg) {
+                        case "back" -> window.navBack();
+                        case "home" -> window.navHome();
+                        case "recents" -> window.navRecents();
+                        case "restore" -> window.restore();
+                        default -> System.err.println("[apk2win] unknown nav key: " + arg);
+                    }
+                    waitUntil = now + 500;
+                }
+                case "uishot" -> {
+                    File f = new File(arg);
+                    if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                    window.saveWindowContent(f);
+                    System.out.println("[apk2win] window content " + f.getAbsolutePath());
                 }
                 case "resize" -> {
                     String[] wh = arg.toLowerCase().split("x");

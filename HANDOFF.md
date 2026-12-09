@@ -657,3 +657,13 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 - 管理器从启动器输出的 `[apk2win] app process <pid>` 拿到应用进程句柄，用它判断运行状态。
 - 从终端 `apk2win.ps1 run` 启动时行为不变（回归、计时脚本依赖输出和退出码）。
 
+## M3.21 导航栏（返回 / 主页 / 最近任务）
+
+窗口底部加了一条 40 dp 的黑色导航栏（`ScreenWindow.navigationBar`），不计入 Android 屏幕尺寸。
+
+- ◁ 返回：与 Esc 相同，走 `KEYCODE_BACK`。
+- ○ 主页：最小化窗口。`AppHost` 发现窗口最小化就 `ActivityStack.moveToBackground()`（顶层 Activity pause + stop），还原时 `moveToForeground()`（restart + resume，配置过期则补发）；后台期间 looper 照跑、不渲染。用户点标题栏最小化也是同一条路。
+- □ 最近任务：打开 apk2win 管理器。必须经 PowerShell `Start-Process`（ShellExecute）启动：Java 在 Windows 上创建子进程总是继承句柄，管理器会拿着控制台启动器在等的输出管道，`apk2win.ps1 run` 一直不返回。顺带让控制台启动器在应用进程退出后最多再等 1 秒抄输出，不再等管道关闭。
+- 自动化脚本新增 `nav:back|home|recents|restore` 和 `uishot:FILE`（整个窗口内容，含导航栏）。
+- `-Dapk2win.navBar=false` 隐藏导航栏。
+

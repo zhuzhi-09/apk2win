@@ -202,6 +202,26 @@ final class ActivityStack {
         }
     }
 
+    /** The app went to the background (home key, window minimized): the top activity stops. */
+    void moveToBackground() {
+        Entry top = stack.peekFirst();
+        if (top == null || top.activity().isFinishing()) return;
+        System.out.println("[apk2win] to background: " + top.activity().getClass().getName());
+        top.controller.pause().stop();
+    }
+
+    /** Back from the background: the top activity restarts. */
+    void moveToForeground() {
+        Entry top = stack.peekFirst();
+        if (top == null || top.activity().isFinishing()) return;
+        System.out.println("[apk2win] to foreground: " + top.activity().getClass().getName());
+        top.controller.restart().resume();
+        if (top.configStale) {
+            top.configStale = false;
+            applyConfiguration(top);
+        }
+    }
+
     /** Propagates a new app configuration: the top activity now, the others when they return. */
     void configurationChanged() {
         for (Entry e : stack) e.configStale = true;

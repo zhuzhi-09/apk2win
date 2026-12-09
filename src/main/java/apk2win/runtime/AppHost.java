@@ -124,6 +124,7 @@ public class AppHost {
         long lastTick = System.nanoTime();
         AutomationScript script = AutomationScript.fromSystemProperty(window, stack::top);
         boolean firstFrame = true;
+        boolean background = false;
 
         // Safety net for scripted/test runs: stop after this many seconds (0 = no limit).
         long maxMillis = Long.getLong("apk2win.maxSeconds", 0) * 1000;
@@ -149,6 +150,12 @@ public class AppHost {
             }
             if (script != null && script.step(renderer.lastFrame())) break;
 
+            // Minimized (also by the home key) is Android's background: stop, then restart.
+            if (window.isMinimized() != background) {
+                background = !background;
+                if (background) stack.moveToBackground(); else stack.moveToForeground();
+            }
+
             List<Windows.Win> layers = Windows.visibleLayers(top.getWindow().getDecorView());
             for (ScreenWindow.Event e; (e = window.poll()) != null; ) {
                 input.dispatch(layers, e);
@@ -169,7 +176,7 @@ public class AppHost {
             if (stack.isEmpty()) break;
             long looperDone = System.nanoTime();
 
-            if (renderer.render(stack.top().getWindow().getDecorView(), window) && firstFrame) {
+            if (!background && renderer.render(stack.top().getWindow().getDecorView(), window) && firstFrame) {
                 firstFrame = false;
                 Timing.mark("first frame");
                 Timing.report();

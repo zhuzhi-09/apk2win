@@ -1,6 +1,12 @@
 package apk2win.runtime;
 
 import java.awt.AWTKeyStroke;
+import java.awt.BasicStroke;
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Cursor;
+import java.awt.GridLayout;
+import java.awt.geom.Path2D;
 import java.awt.Dimension;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
@@ -20,6 +26,7 @@ import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 import java.util.Collections;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import javax.swing.JComponent;
 import javax.swing.JFrame;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
@@ -56,6 +63,8 @@ final class ScreenWindow {
     private BufferedImage frame;
     private BufferedImage back;
     private volatile boolean closed;
+    /** Minimized: the app is in the background (the home key does this too). */
+    private volatile boolean minimized;
     private volatile Dimension pendingSizeDp;
     private volatile long resizedAt;
     private Dimension appliedSizeDp;
@@ -154,18 +163,185 @@ final class ScreenWindow {
             }
         });
 
-        jframe.setContentPane(panel);
+        JPanel content = new JPanel(new BorderLayout());
+        content.add(panel, BorderLayout.CENTER);
+        if (!"false".equals(System.getProperty("apk2win.navBar"))) {
+            content.add(navigationBar(), BorderLayout.SOUTH);
+        }
+        jframe.setContentPane(content);
         jframe.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
         jframe.addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosed(WindowEvent e) {
                 closed = true;
             }
+
+            @Override
+            public void windowIconified(WindowEvent e) {
+                minimized = true;
+            }
+
+            @Override
+            public void windowDeiconified(WindowEvent e) {
+                minimized = false;
+                panel.requestFocusInWindow();
+            }
         });
         jframe.pack();
         jframe.setLocationRelativeTo(null);
         jframe.setVisible(true);
         panel.requestFocusInWindow();
+    }
+
+    /** Height of the navigation bar, in dp (Android's is 48). */
+    static final int NAV_BAR_DP = 40;
+
+    /**
+     * Android's three navigation keys under the screen: back (the back key), home (the app
+     * goes to the background: the window minimizes and the activity stops) and recents (the
+     * apk2win manager, which lists the apps).
+     */
+    private JComponent navigationBar() {
+        JPanel bar = new JPanel(new GridLayout(1, 3));
+        bar.setBackground(Color.BLACK);
+        bar.setPreferredSize(new Dimension(1, NAV_BAR_DP));
+        bar.add(navKey("返回", NavIcon.BACK, this::navBack));
+        bar.add(navKey("主页", NavIcon.HOME, this::navHome));
+        bar.add(navKey("最近任务（应用管理器）", NavIcon.RECENTS, ScreenWindow::openManager));
+        return bar;
+    }
+
+    /** The back key. */
+    void navBack() {
+        events.add(new Key(KeyEvent.KEY_PRESSED, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED, 0));
+        events.add(new Key(KeyEvent.KEY_RELEASED, KeyEvent.VK_ESCAPE, KeyEvent.CHAR_UNDEFINED, 0));
+    }
+
+    /** The home key: to the background, i.e. minimized. */
+    void navHome() {
+        SwingUtilities.invokeLater(() -> jframe.setExtendedState(jframe.getExtendedState() | JFrame.ICONIFIED));
+    }
+
+    /** The recents key. */
+    void navRecents() {
+        openManager();
+    }
+
+    /** Back to the foreground (what clicking the taskbar button does). */
+    void restore() {
+        SwingUtilities.invokeLater(() -> {
+            jframe.setExtendedState(jframe.getExtendedState() & ~JFrame.ICONIFIED);
+            jframe.toFront();
+        });
+    }
+
+    /** Saves the whole window content, navigation bar included (for tests). */
+    void saveWindowContent(java.io.File file) throws Exception {
+        java.awt.image.BufferedImage[] out = new java.awt.image.BufferedImage[1];
+        SwingUtilities.invokeAndWait(() -> {
+            java.awt.Container c = jframe.getContentPane();
+            java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(
+                    Math.max(1, c.getWidth()), Math.max(1, c.getHeight()), java.awt.image.BufferedImage.TYPE_INT_RGB);
+            Graphics2D g = img.createGraphics();
+            c.paint(g);
+            g.dispose();
+            out[0] = img;
+        });
+        javax.imageio.ImageIO.write(out[0], "png", file);
+    }
+
+    private enum NavIcon { BACK, HOME, RECENTS }
+
+    private JComponent navKey(String tooltip, NavIcon icon, Runnable action) {
+        JComponent key = new JComponent() {
+            boolean hover;
+
+            {
+                setToolTipText(tooltip);
+                setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                addMouseListener(new MouseAdapter() {
+                    @Override
+                    public void mouseEntered(MouseEvent e) {
+                        hover = true;
+                        repaint();
+                    }
+
+                    @Override
+                    public void mouseExited(MouseEvent e) {
+                        hover = false;
+                        repaint();
+                    }
+
+                    @Override
+                    public void mouseClicked(MouseEvent e) {
+                        if (e.getButton() == MouseEvent.BUTTON1) action.run();
+                        panel.requestFocusInWindow();
+                    }
+                });
+            }
+
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                int cx = getWidth() / 2;
+                int cy = getHeight() / 2;
+                if (hover) {
+                    g2.setColor(new Color(255, 255, 255, 40));
+                    g2.fillOval(cx - 17, cy - 17, 34, 34);
+                }
+                g2.setColor(new Color(235, 235, 235));
+                g2.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                int r = 7;
+                switch (icon) {
+                    case BACK -> {
+                        Path2D tri = new Path2D.Double();
+                        tri.moveTo(cx + r * 0.75, cy - r);
+                        tri.lineTo(cx - r * 0.85, cy);
+                        tri.lineTo(cx + r * 0.75, cy + r);
+                        tri.closePath();
+                        g2.draw(tri);
+                    }
+                    case HOME -> g2.drawOval(cx - r, cy - r, 2 * r, 2 * r);
+                    case RECENTS -> g2.drawRoundRect(cx - r + 1, cy - r + 1, 2 * r - 2, 2 * r - 2, 3, 3);
+                }
+                g2.dispose();
+            }
+        };
+        return key;
+    }
+
+    /**
+     * The recents key: opens the apk2win manager (a JVM of its own, like a shortcut does).
+     * Started through PowerShell's Start-Process (ShellExecute), because a process Java starts
+     * inherits our handles, among them the output pipe a console launcher waits on; the manager
+     * would keep that launcher (and its terminal) waiting until the manager closes.
+     */
+    private static void openManager() {
+        String home = System.getProperty("apk2win.home");
+        try {
+            String javaw = java.nio.file.Paths.get(System.getProperty("java.home"), "bin", "javaw.exe").toString();
+            String args = "-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -cp \"" + System.getProperty("java.class.path")
+                    + "\" apk2win.launcher.Main";
+            String ps = "Start-Process -FilePath " + psQuote(javaw) + " -ArgumentList " + psQuote(args)
+                    + (home != null ? " -WorkingDirectory " + psQuote(home) : "");
+            String encoded = java.util.Base64.getEncoder().encodeToString(
+                    ps.getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
+            ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive",
+                    "-WindowStyle", "Hidden", "-EncodedCommand", encoded);
+            if (home != null) pb.environment().put("APK2WIN_HOME", home);
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectErrorStream(true).start();
+        } catch (java.io.IOException e) {
+            System.err.println("[apk2win] could not open the manager: " + e);
+        }
+    }
+
+    private static String psQuote(String s) {
+        return "'" + s.replace("'", "''") + "'";
+    }
+
+    boolean isMinimized() {
+        return minimized;
     }
 
     private float px(int logical) {

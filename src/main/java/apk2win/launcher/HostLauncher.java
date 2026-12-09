@@ -86,6 +86,8 @@ final class HostLauncher {
                 "--add-opens", "java.base/java.io=ALL-UNNAMED",
                 // Robolectric finds android-all here: the rewritten one (Home.frameworkDeps).
                 "-Drobolectric.dependency.dir=" + home.frameworkDeps(),
+                // The recents key opens the manager of this installation.
+                "-Dapk2win.home=" + home.dir,
                 "-Dapk2win.activity=" + app.activity(),
                 "-Dapk2win.package=" + app.pkg(),
                 // The runner reads this to instrument every package inside the converted jar, and
@@ -133,8 +135,19 @@ final class HostLauncher {
                     .redirectErrorStream(true)
                     .start();
             proc.getOutputStream().close();
-            tee(proc.getInputStream(), console, logOut);
+            // Copy until the host exits, not until its output pipe closes: a process the app
+            // started (the manager, from the recents key) inherits the pipe and keeps it open.
+            Thread copier = new Thread(() -> {
+                try {
+                    tee(proc.getInputStream(), console, logOut);
+                } catch (IOException e) {
+                    // the host is gone or the log is closed; nothing more to copy
+                }
+            }, "apk2win-host-output");
+            copier.setDaemon(true);
+            copier.start();
             int code = proc.waitFor();
+            copier.join(1000);
             if (Boolean.getBoolean("apk2win.debugHost")) {
                 String line = "[apk2win] host exit " + code + "  cmd=" + String.join(" ", cmd) + "\n";
                 console.print(line);

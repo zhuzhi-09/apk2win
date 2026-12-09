@@ -88,7 +88,9 @@ gradle -q --no-daemon installDist
 |---|---|
 | 左键点击、拖动 | 触摸 |
 | 滚轮 | 滚动 |
-| 右键、Esc、鼠标侧键 | 返回键 |
+| 右键、Esc、鼠标侧键、导航栏 ◁ | 返回键 |
+| 导航栏 ○、最小化窗口 | 主页：应用转入后台（当前 Activity 走 onPause/onStop），还原窗口时 onRestart/onResume |
+| 导航栏 □ | 最近任务：打开 apk2win 应用管理器 |
 | 键盘 | 按键；在文本框里通过 InputConnection 提交文字，支持中文输入法 |
 | 拖动窗口边缘 | 改变屏幕尺寸，触发配置变更 |
 
@@ -109,6 +111,7 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 | `apk2win.hostJvmArgs="..."` | 给应用进程追加 JVM 参数，用于实验 |
 | `apk2win.managerShot=文件.png` | 管理器测试用：截取窗口后退出（可配合 `apk2win.managerSelect=包名`） |
 | `apk2win.directTranslate=false` | 转换时退回 dex2jar 翻译方法体（新转换器出问题时临时用；改了要删掉旧 `oat/` 或升版本才会重转） |
+| `apk2win.navBar=false` | 不显示窗口底部的导航栏（返回 / 主页 / 最近任务） |
 | `apk2win.leanFramework=false` | 用 Robolectric 原版的预插桩 android-all，不用精简过的（对比或排查问题时用） |
 | `apk2win.cds=true` | 实验：应用 JVM 用 AppCDS 动态归档（`.cache/cds/host.jsa`），启动快约 25%，但 JDK 21 下可能崩溃，见「性能」 |
 | `apk2win.directDebug=true` | 转换时打印每个退回 dex2jar 的方法及原因 |
