@@ -60,10 +60,19 @@ import org.objectweb.asm.tree.VarInsnNode;
 final class DexConverter {
     private DexConverter() {}
 
+    /**
+     * Translate method bodies with {@link DirectTranslator}, keeping dex2jar for class structure
+     * and for the methods the translator turns down. -Dapk2win.directTranslate=false: dex2jar only.
+     */
+    private static final boolean DIRECT =
+            Boolean.parseBoolean(System.getProperty("apk2win.directTranslate", "true"));
+
     static void convert(Path apk, Path outJar, Path androidStubs) throws IOException {
         Path tmp = outJar.resolveSibling(outJar.getFileName() + ".tmp");
         Files.deleteIfExists(tmp);
         List<String> failures = new ArrayList<>();
+        // Methods written by DirectTranslator; the dex2jar-specific repairs leave them alone.
+        Set<String> directMethods = new HashSet<>();
         // Reading the field an allocation is stored into is still too sharp for the general case:
         // it fixed Device Info and broke Breezy (androidx.compose.animation.core.u.<init>(View)
         // stores into an Impl field whose declared type is unrelated to the allocated class). Keep
@@ -108,8 +117,11 @@ final class DexConverter {
                         .skipDebug(true)
                         .optimizeSynchronized()
                         .skipExceptions(false)
-                        // Modern JVMs require StackMapTable frames for branching code.
-                        .computeFrames(true)
+                        // Modern JVMs require StackMapTable frames for branching code. The post
+                        // pass (rewritePathCalls) recomputes them anyway with the app's class
+                        // hierarchy; with DirectTranslator nothing needs dex2jar's first attempt,
+                        // which is slow and gives up on large methods (ASM's work limit).
+                        .computeFrames(!DIRECT)
                         .withExceptionHandler(new com.googlecode.d2j.dex.DexExceptionHandler() {
                             @Override
                             public void handleFileException(Exception e) {
@@ -129,7 +141,7 @@ final class DexConverter {
                                 writeFailureStub(mv, method, e.toString());
                             }
                         });
-                translateGuarded(d2j, reader, fs.getPath("/"), failures);
+                translateGuarded(d2j, reader, fs.getPath("/"), failures, directMethods);
             }
             // ServiceLoader providers live in META-INF/services inside the APK; dex2jar only writes
             // classes, so without them kotlinx-coroutines cannot find its Main dispatcher and
@@ -151,7 +163,7 @@ final class DexConverter {
             System.err.println("[apk2win] dex2jar: " + failures.size() + " method(s) failed to convert:");
             failures.stream().limit(20).forEach(f -> System.err.println("  " + f));
         }
-        rewritePathCalls(uri, dexAllocations, looseAllocations, aggressiveAllocations, androidStubs);
+        rewritePathCalls(uri, dexAllocations, looseAllocations, aggressiveAllocations, androidStubs, directMethods);
         Files.move(tmp, outJar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
@@ -171,7 +183,7 @@ final class DexConverter {
      * factory (Dex2jar$1); only the code conversion of each method is wrapped.
      */
     private static void translateGuarded(Dex2jar d2j, BaseDexFileReader reader, Path dist,
-            List<String> failures) throws IOException {
+            List<String> failures, Set<String> directMethods) throws IOException {
         com.googlecode.d2j.dex.DexExceptionHandler handler = d2j.getExceptionHandler();
         com.googlecode.d2j.node.DexFileNode fileNode = new com.googlecode.d2j.node.DexFileNode();
         try {
@@ -206,10 +218,42 @@ final class DexConverter {
                     com.googlecode.d2j.dex.DexExceptionHandler.class);
             converterCtor.setAccessible(true);
             var converter = (com.googlecode.d2j.dex.ExDex2Asm) converterCtor.newInstance(d2j, handler);
+            DirectTranslator.Classes classes = DIRECT ? new DirectTranslator.Classes(fileNode) : null;
+            Map<String, Integer> fallbackReasons = new HashMap<>();
+            int[] directCount = new int[1];
             new com.googlecode.d2j.dex.ExDex2Asm(handler) {
                 @Override
                 public void convertCode(com.googlecode.d2j.node.DexMethodNode node, MethodVisitor mv,
                         com.googlecode.d2j.dex.Dex2Asm.ClzCtx ctx) {
+                    if (classes != null) {
+                        // Translate into a scratch node first: on failure nothing has reached mv
+                        // and dex2jar converts the method from scratch.
+                        MethodNode body = new MethodNode(Opcodes.ASM9, node.access, node.method.getName(),
+                                node.method.getDesc(), null, null);
+                        try {
+                            DirectTranslator.translate(node, body, classes);
+                            // dex2jar's class writer computes frames as the body arrives; if that
+                            // gives up (64 KB of code, ASM's work limit) mv is left half-written
+                            // and the dex2jar fallback below would write into a broken method.
+                            // Try a big body on a scratch writer first.
+                            if (body.instructions.size() > 4000) checkWritable(body);
+                            body.accept(mv);
+                            directMethods.add(methodKey(node.method));
+                            directCount[0]++;
+                            return;
+                        } catch (DirectTranslator.Unsupported e) {
+                            fallbackReasons.merge(e.getMessage().replaceAll("v\\d+", "vN"), 1, Integer::sum);
+                            if (Boolean.getBoolean("apk2win.directDebug")) {
+                                System.err.println("[apk2win] dex2jar fallback for " + node.method + ": " + e.getMessage());
+                            }
+                        } catch (RuntimeException e) {
+                            fallbackReasons.merge("bug: " + e, 1, Integer::sum);
+                            if (Boolean.getBoolean("apk2win.directDebug")) {
+                                System.err.println("[apk2win] direct translation crashed on " + node.method);
+                                e.printStackTrace();
+                            }
+                        }
+                    }
                     try {
                         converter.convertCode(node, mv, ctx);
                     } catch (OutOfMemoryError e) {
@@ -220,8 +264,33 @@ final class DexConverter {
                     }
                 }
             }.convertDex(fileNode, factory);
+            if (classes != null) {
+                int fallbacks = fallbackReasons.values().stream().mapToInt(Integer::intValue).sum();
+                System.out.println("[apk2win] direct translation: " + directCount[0] + " method(s), "
+                        + fallbacks + " left to dex2jar");
+                fallbackReasons.entrySet().stream()
+                        .sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
+                        .limit(12)
+                        .forEach(e -> System.out.println("  " + e.getValue() + "  " + e.getKey()));
+            }
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("dex2jar internals changed; update DexConverter.translateGuarded", e);
+        }
+    }
+
+    /**
+     * Throws {@link DirectTranslator.Unsupported} if ASM cannot write {@code body} the way
+     * dex2jar's class writer will (maxs only; frames come later): code over 64 KB, mostly.
+     */
+    private static void checkWritable(MethodNode body) {
+        ClassWriter scratch = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        scratch.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "apk2win/Scratch", null, "java/lang/Object", null);
+        try {
+            body.accept(scratch);
+            scratch.visitEnd();
+            scratch.toByteArray();
+        } catch (RuntimeException e) {
+            throw new DirectTranslator.Unsupported("not writable: " + e);
         }
     }
 
@@ -243,7 +312,7 @@ final class DexConverter {
     /** Applies {@link PathCallRewriter} and {@link NativeRewriter} to every class in the converted jar. */
     private static void rewritePathCalls(URI jar, Map<String, List<String>> dexAllocations,
             Map<String, List<List<String>>> looseAllocations, boolean aggressiveAllocations,
-            Path androidStubs) throws IOException {
+            Path androidStubs, Set<String> directMethods) throws IOException {
         int rewritten = 0;
         int constructorFixes = 0;
         int accessFixes = 0;
@@ -316,9 +385,19 @@ final class DexConverter {
                         accessFixes++;
                     }
                 }
+                // The allocation and wide-slot repairs undo dex2jar's mistakes by pattern; run on
+                // DirectTranslator output they could only misfire, so hide those methods meanwhile.
+                List<MethodNode> allMethods = node.methods;
+                node.methods = new ArrayList<>();
+                for (MethodNode m : allMethods) {
+                    if (!directMethods.contains(node.name + "->" + m.name + m.desc)) node.methods.add(m);
+                }
                 boolean fixed = fixDirectSuperclassInstantiations(node, superClasses, dexAllocations,
                         looseAllocations, aggressiveAllocations, syntheticConstructors);
                 if (retargetSuperclassInits(node, superClasses, syntheticConstructors)) fixed = true;
+                int slotFixes = repairWideLocalClobber(node);
+                if (slotFixes > 0) localFixes += slotFixes;
+                node.methods = allMethods;
                 collectMissingConstructors(node, superClasses, interfaces, syntheticConstructors);
                 guardInvokespecial(node, superClasses);
                 int itfFixes = fixInterfaceCallSites(node, interfaces, superClasses, members, interfaceSupers);
@@ -326,8 +405,6 @@ final class DexConverter {
                     fixed = true;
                     interfaceFixes += itfFixes;
                 }
-                int slotFixes = repairWideLocalClobber(node);
-                if (slotFixes > 0) localFixes += slotFixes;
                 // Always rewrite: dex2jar's StackMapTable is wrong wherever a register is live across
                 // a branch (it has no class hierarchy), and that happens in classes we otherwise
                 // leave untouched. Writing unconditionally also re-derives max stack/locals.
@@ -1777,6 +1854,10 @@ final class DexConverter {
         HierarchyWriter(int flags, TypeHierarchy hierarchy) {
             super(flags);
             this.hierarchy = hierarchy;
+            // ASM 9.11 stops frame computation after 1e8 steps per class as a guard against
+            // hostile input. Our input is the app's own code, and a class with a few huge methods
+            // (one local per DEX register and kind) legitimately needs more.
+            setComputeLimits(64 << 20, 2_000_000_000L);
         }
 
         @Override

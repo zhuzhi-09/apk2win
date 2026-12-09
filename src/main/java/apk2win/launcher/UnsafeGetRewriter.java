@@ -1,12 +1,11 @@
 package apk2win.launcher;
 
-import java.util.Set;
+import java.util.Map;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
 
 /**
  * Bytecode pass over converted app classes: every route to `sun.misc.Unsafe` is pointed at
@@ -22,26 +21,37 @@ import org.objectweb.asm.Type;
  *
  * <li>{@code INVOKESTATIC sun/misc/Unsafe.getUnsafe()} -- the plain call.</li>
  * <li>{@code GETSTATIC sun/misc/Unsafe.theUnsafe} -- skipping the check by reading the field.</li>
- * <li>{@code LDC sun/misc/Unsafe.class} followed by {@code LDC "getUnsafe"} or {@code "theUnsafe"}
- *     -- reflection. This shape cannot be fixed by touching the call, because the call is
- *     `Class.getDeclaredMethod(...)`. Instead the class literal is swapped, so the library's own
- *     lookup runs against UnsafeAccess and finds an identical method and field name there.</li>
+ * <li>Reflection: {@code Unsafe.class.getDeclaredMethod("getUnsafe")} or
+ *     {@code getDeclaredField("theUnsafe")}. In a class that mentions Unsafe at all (as a class
+ *     literal or as the string "sun.misc.Unsafe"), the reflective lookups on java.lang.Class are
+ *     sent through UnsafeAccess's static lookups, which answer those two names with their own
+ *     member and pass everything else to the JDK. Matching the call rather than the instruction
+ *     sequence before it matters: DirectTranslator keeps the class literal and the name in locals
+ *     until the call, so nothing about the neighbouring instructions can be relied on.</li>
  *
- * The class literal is only swapped when the next constant is one of those two names, since
- * `Unsafe.class` reaches for other things too. All three rewrites keep the stack unchanged.
+ * All rewrites keep the stack unchanged.
  */
 final class UnsafeGetRewriter {
     private static final String UNSAFE = "sun/misc/Unsafe";
     private static final String HELPER = "apk2win/runtime/UnsafeAccess";
     private static final String FIELD_DESC = "L" + UNSAFE + ";";
-    /** Constant names that mean "give me the instance", in reflection form. */
-    private static final Set<String> INSTANCE_NAMES = Set.of("getUnsafe", "theUnsafe");
+    /** Class's reflective lookups, by name + desc, and the static replacement's desc. */
+    private static final Map<String, String> LOOKUPS = Map.of(
+            "getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+            "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+            "getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+            "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+            "getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            "getField(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/reflect/Field;");
 
     private UnsafeGetRewriter() {}
 
     /** Returns the rewritten class, or the input unchanged if it has no such reference. */
     static byte[] rewrite(byte[] classBytes) {
         ClassReader reader = new ClassReader(classBytes);
+        boolean mentionsUnsafe = mentionsUnsafe(reader);
         ClassWriter writer = new ClassWriter(reader, 0);
         boolean[] changed = {false};
         reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
@@ -49,77 +59,8 @@ final class UnsafeGetRewriter {
             public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] exceptions) {
                 MethodVisitor mv = super.visitMethod(access, name, desc, sig, exceptions);
                 return new MethodVisitor(Opcodes.ASM9, mv) {
-                    /**
-                     * A held `ldc Unsafe.class`: emitted only once the following instruction shows
-                     * whether it is part of a reflection sequence.
-                     */
-                    private Object held;
-
-                    private void flush() {
-                        if (held != null) {
-                            Object h = held;
-                            held = null;
-                            super.visitLdcInsn(h);
-                        }
-                    }
-
-                    @Override
-                    public void visitLdcInsn(Object cst) {
-                        if (held != null && INSTANCE_NAMES.contains(cst)) {
-                            changed[0] = true;
-                            super.visitLdcInsn(Type.getObjectType(HELPER));
-                            held = null;
-                            super.visitLdcInsn(cst);
-                            return;
-                        }
-                        flush();
-                        if (cst instanceof Type t && t.getSort() == Type.OBJECT
-                                && t.getInternalName().equals(UNSAFE)) {
-                            held = cst;
-                            return;
-                        }
-                        super.visitLdcInsn(cst);
-                    }
-
-                    @Override
-                    public void visitInsn(int opcode) {
-                        flush();
-                        super.visitInsn(opcode);
-                    }
-
-                    @Override
-                    public void visitIntInsn(int opcode, int operand) {
-                        flush();
-                        super.visitIntInsn(opcode, operand);
-                    }
-
-                    @Override
-                    public void visitVarInsn(int opcode, int var) {
-                        flush();
-                        super.visitVarInsn(opcode, var);
-                    }
-
-                    @Override
-                    public void visitTypeInsn(int opcode, String type) {
-                        flush();
-                        super.visitTypeInsn(opcode, type);
-                    }
-
-                    @Override
-                    public void visitJumpInsn(int opcode, org.objectweb.asm.Label label) {
-                        flush();
-                        super.visitJumpInsn(opcode, label);
-                    }
-
-                    @Override
-                    public void visitLabel(org.objectweb.asm.Label label) {
-                        flush();
-                        super.visitLabel(label);
-                    }
-
                     @Override
                     public void visitFieldInsn(int opcode, String owner, String fName, String fDesc) {
-                        flush();
                         if (opcode == Opcodes.GETSTATIC && owner.equals(UNSAFE) && fName.equals("theUnsafe")
                                 && fDesc.equals(FIELD_DESC)) {
                             changed[0] = true;
@@ -131,24 +72,40 @@ final class UnsafeGetRewriter {
 
                     @Override
                     public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
-                        flush();
                         if (opcode == Opcodes.INVOKESTATIC && owner.equals(UNSAFE) && mName.equals("getUnsafe")
                                 && mDesc.equals("()L" + UNSAFE + ";")) {
                             changed[0] = true;
                             super.visitMethodInsn(opcode, HELPER, mName, mDesc, false);
                             return;
                         }
+                        if (mentionsUnsafe && opcode == Opcodes.INVOKEVIRTUAL && owner.equals("java/lang/Class")) {
+                            String helperDesc = LOOKUPS.get(mName + mDesc);
+                            if (helperDesc != null) {
+                                changed[0] = true;
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, HELPER, mName, helperDesc, false);
+                                return;
+                            }
+                        }
                         super.visitMethodInsn(opcode, owner, mName, mDesc, itf);
-                    }
-
-                    @Override
-                    public void visitEnd() {
-                        flush();
-                        super.visitEnd();
                     }
                 };
             }
         }, 0);
         return changed[0] ? writer.toByteArray() : classBytes;
+    }
+
+    /** True if the constant pool names sun.misc.Unsafe as a class literal or by its dotted name. */
+    private static boolean mentionsUnsafe(ClassReader reader) {
+        char[] buf = new char[reader.getMaxStringLength()];
+        for (int i = 1; i < reader.getItemCount(); i++) {
+            int offset = reader.getItem(i);
+            if (offset == 0) continue;
+            int tag = reader.b[offset - 1];
+            if (tag == 7 || tag == 8) { // CONSTANT_Class, CONSTANT_String
+                String value = reader.readUTF8(offset, buf);
+                if (UNSAFE.equals(value) || "sun.misc.Unsafe".equals(value)) return true;
+            }
+        }
+        return false;
     }
 }
