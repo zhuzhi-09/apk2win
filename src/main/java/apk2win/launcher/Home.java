@@ -59,6 +59,37 @@ final class Home {
     }
 
     /**
+     * Robolectric's dependency dir for the app host. By default it holds the framework rewritten
+     * by {@link LeanFramework} (built here on first use, and again when the source jar, the
+     * shadow jars or the rewrite change); -Dapk2win.leanFramework=false uses the stock jar.
+     */
+    Path frameworkDeps() throws IOException {
+        if ("false".equals(System.getProperty("apk2win.leanFramework"))) return deps();
+        Path src = androidAll();
+        Path dir = Files.createDirectories(cache().resolve("lean"));
+        Path jar = dir.resolve(ANDROID_ALL_JAR);
+        java.util.List<Path> shadowJars = new java.util.ArrayList<>();
+        for (String entry : System.getProperty("java.class.path").split(java.io.File.pathSeparator)) {
+            if (entry.endsWith(".jar")) shadowJars.add(Paths.get(entry));
+        }
+        StringBuilder stamp = new StringBuilder(LeanFramework.VERSION).append('\n')
+                .append(Files.size(src)).append(' ').append(Files.getLastModifiedTime(src).toMillis()).append('\n');
+        shadowJars.stream().map(p -> p.getFileName().toString()).sorted().forEach(n -> stamp.append(n).append('\n'));
+        Path stampFile = dir.resolve("stamp.txt");
+        if (Files.isRegularFile(jar) && Files.isRegularFile(stampFile)
+                && Files.readString(stampFile).equals(stamp.toString())) {
+            return dir;
+        }
+        System.out.println("[apk2win] preparing the framework for faster startup (once, about 30 s)...");
+        long t = System.currentTimeMillis();
+        LeanFramework.Stats s = LeanFramework.build(src, jar, shadowJars);
+        Files.writeString(stampFile, stamp.toString());
+        System.out.printf("[apk2win] framework ready: %d call sites made direct in %.1f s%n",
+                s.direct, (System.currentTimeMillis() - t) / 1000.0);
+        return dir;
+    }
+
+    /**
      * Robolectric resolves a few android.* classes (e.g. Application for @Config defaults) outside
      * its sandbox, so the plain classpath needs a non-instrumented android.jar, as in a normal
      * Gradle Robolectric setup. The SDK's stub jar is copied into .deps on first use.

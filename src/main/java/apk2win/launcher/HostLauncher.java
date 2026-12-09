@@ -72,7 +72,8 @@ final class HostLauncher {
                 // Termux hands the pty descriptor to a FileInputStream by writing
                 // FileDescriptor#fd reflectively (TerminalSession.wrapFileDescriptor).
                 "--add-opens", "java.base/java.io=ALL-UNNAMED",
-                "-Drobolectric.dependency.dir=" + home.deps(),
+                // Robolectric finds android-all here: the rewritten one (Home.frameworkDeps).
+                "-Drobolectric.dependency.dir=" + home.frameworkDeps(),
                 "-Dapk2win.activity=" + app.activity(),
                 "-Dapk2win.package=" + app.pkg(),
                 // The runner reads this to instrument every package inside the converted jar, and

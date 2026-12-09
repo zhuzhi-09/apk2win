@@ -616,3 +616,18 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 - `looseSignatures`、`callThroughByDefault=false`、`inheritImplementationMethods`：SDK 35 下都是 0。
 - 1894 个拦截器调用点（`System.nanoTime` 等换成虚拟时钟之类）要保留，但同样可以离线改成直接调用。
 - `reflector` 的 `@Direct` 调用按 `$$robo$$` 名字找原体，所以被 shadow 的方法要保持现在的改名方式。
+
+### 精简框架（`LeanFramework`）：只让有 shadow 的方法走 Robolectric 分派
+
+依据上面的统计做的第一步。`InvokeDynamicSupport.bootstrap/bootstrapStatic` 的引导参数就是 `(MethodHandle original, int isNative)`；`ShadowWrangler.findShadowMethodHandle` 只查**定义类的精确 shadow**（再沿 shadow 自己的父类链找），找不到且非 native 就绑定 `original`。所以把这类调用点直接改成 `invokespecial/invokestatic original` 与运行时行为等价。
+
+保守规则：native（flags = 1）一律保留；方法名与该类**任一** shadow（所有 picker 候选、所有 SDK 范围、沿 shadow 父类链）的 `@Implementation`/`@Filter` 方法名相同的保留（只比名字，不比签名）。另外 `$$robo$init` 里的 `bootstrapInit`：类及其框架父类链上都没有 shadow 时，Robolectric 存的是 `ShadowWrangler.NO_SHADOW` 这个没人比较的哨兵，改成存 `null`。静态初始化走的是普通调用 `RobolectricInternals.classInitializing`，拦截器（`bootstrapIntrinsic`）不动。
+
+结果：272767 个调用点改直接调用，保留 8780 个（4143 有 shadow、4637 native）；28496 个类去掉 shadow 创建、3953 个保留。生成约 30 秒，放在 `.cache/lean/`（`stamp.txt` 记录版本、源 jar 大小与时间、shadow jar 名单，变了就重建）。
+
+| | 首帧（第二次起） | 加载类数 | LambdaForm |
+|---|---|---|---|
+| hello 原版 → 精简 | 4.7 → 3.9 s | | |
+| Breezy 原版 → 精简 | 6.5 → 5.4 s | 19.7k → 15.5k | 7265 → 3075 |
+
+去掉 shadow 创建对 LambdaForm 数几乎没影响（3094 → 3075），剩下的主要来自保留的 shadow/native 调用点和应用自己的 lambda。下一步可以把保留的 shadow 调用点也离线直接绑定到 shadow 方法（要处理 picker、`__constructor__`、`@RealObject` 注入），或把 native 调用点绑定到 Robolectric 的 native 实现。

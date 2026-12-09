@@ -109,6 +109,7 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 | `apk2win.hostJvmArgs="..."` | 给应用进程追加 JVM 参数，用于实验 |
 | `apk2win.managerShot=文件.png` | 管理器测试用：截取窗口后退出（可配合 `apk2win.managerSelect=包名`） |
 | `apk2win.directTranslate=false` | 转换时退回 dex2jar 翻译方法体（新转换器出问题时临时用；改了要删掉旧 `oat/` 或升版本才会重转） |
+| `apk2win.leanFramework=false` | 用 Robolectric 原版的预插桩 android-all，不用精简过的（对比或排查问题时用） |
 | `apk2win.cds=true` | 实验：应用 JVM 用 AppCDS 动态归档（`.cache/cds/host.jsa`），启动快约 25%，但 JDK 21 下可能崩溃，见「性能」 |
 | `apk2win.directDebug=true` | 转换时打印每个退回 dex2jar 的方法及原因 |
 | `apk2win.directTrace=类->方法` | 转换时打印匹配方法每条指令的寄存器推断状态 |
@@ -119,7 +120,8 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
 
 启动时间线：每次启动打印一行 `[apk2win] startup: ...`。
 
-- **首帧约 4.5 到 6.5 秒**（hello、Editor 约 4.7 秒，Breezy Weather 约 6.5 秒，Meshtastic 约 6 秒）。应用 JVM 只用 C1 编译器：启动阶段几千个框架类都只执行一次，C2 优化根本来不及回本。
+- **首帧约 4 到 5.5 秒**（hello 约 3.9 秒，Breezy Weather 约 5.4 秒）。应用 JVM 只用 C1 编译器：启动阶段几千个框架类都只执行一次，C2 优化根本来不及回本。
+- **精简框架**：Robolectric 的预插桩 android-all 把约 32 万个框架方法都改成"先查 shadow 再调原方法"的 invokedynamic 桩，而真有 shadow 的方法不到 4000 个。`LeanFramework` 把没有 shadow 的 27 万个调用点改成直接调用原方法，首次运行时生成到 `.cache/lean/`（约 30 秒，只做一次）。Breezy 首帧 6.5 → 5.4 秒，加载的类从 1.97 万降到 1.55 万。`-Dapk2win.leanFramework=false` 退回原版 jar。
 - **内存**：应用进程峰值约 340 MB（hello、Editor）到 450 MB（Breezy、Meshtastic），启动器进程约 45 MB。
 - 启动剖析（Breezy）：JVM 启动 0.3 秒；Robolectric 沙箱就绪约 3 秒，几乎全花在沙箱类加载器读取、定义框架类上（共加载约 1.97 万个类，其中约 7100 个是 invokedynamic 生成的 LambdaForm）；应用 `onCreate` 约 2.3 秒；首帧绘制约 0.9 秒。启动后空闲 CPU 接近 0。
 - `-Dapk2win.cds=true`（实验）：用 JDK 的 AppCDS 动态归档，Breezy 首帧 6.5 → 4.6 秒；但 JDK 21 下，归档里的沙箱类解析一个未归档的类时会让 JVM 崩溃（Termux 复现），默认关闭。
