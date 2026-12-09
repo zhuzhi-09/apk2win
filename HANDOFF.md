@@ -641,3 +641,9 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 - 修法 `ShadowActivityRecreate`（继承 `ShadowActivity`）：`recreate()` 只记一个请求（同一实例多次调用合并，与真机一致）；`ActivityStack.update()` 每帧在顶层执行重建；重建期间 shadow `Activity.makeVisible()`，窗口一加上就直接调 `ViewRootImpl.doTraversal()`。原方法用自定义 `@ForType(Activity.class)` + `@Direct` 调（Robolectric 的 `ActivityReflector.makeVisible` 不是 `@Direct`，会递归）。
 - 运行时权限请求（`android.content.pm.action.REQUEST_PERMISSIONS`）以前被当成外部 intent 丢掉，应用一直等结果（用户看到“黑屏”）。现在按 `checkSelfPermission` 的结果立即回复，相当于用户拒绝；安装时已授予的照常授予。
 - `Home.frameworkDeps()` 的戳改为记录每个 shadow jar 的大小和时间：新加的 `makeVisible` shadow 要求精简框架保留这个调用点。代价是每次重新构建 apk2win 后首次启动要多约 30 秒重建 `.cache/lean`。
+
+### 回归改在干净数据上跑
+
+用户自己用过 Breezy、DevInfo 之后，回归把它们报成 FAIL（截图 99.8%、46% 不同），其实只是数据变了。`tools\regress.ps1` 现在在每个样本运行前把它在 rootfs 里的数据（`data/user/0/<pkg>`、`data/user_de/0/<pkg>`、`storage/emulated/0/Android/data/<pkg>`）改名挪到 `.cache\regress\stash`，跑完挪回（同盘改名，瞬间完成）；运行留下的数据也改名挪走，结束时尽力删除。脚本中途被杀时数据留在 stash，下次运行开头先还原。
+
+两个样本的首次运行不是我们要测的：Termux 首次要装 bootstrap（从零装还不支持，基线靠的是手工放进去的 `usr`），F-Droid 首次要联网拉软件库（截图取决于网速）。`apps.csv` 新增 `Data` 列，这两个标 `seed`：从 `.cache\regress\seed\<pkg>` 的固定副本起步，副本在第一次运行时从当时的数据复制（F-Droid 约 181 MB），要重取就删掉那个目录。InstallerX 的基线换成首次启动的用户协议弹窗。
