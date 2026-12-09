@@ -180,6 +180,7 @@ public class AppHost {
                 firstFrame = false;
                 Timing.mark("first frame");
                 Timing.report();
+                AppIcon.saveIfMissing(RuntimeEnvironment.getApplication());
             }
 
             loops++;

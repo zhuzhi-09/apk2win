@@ -62,12 +62,16 @@ final class Home {
      * Robolectric's dependency dir for the app host. By default it holds the framework rewritten
      * by {@link LeanFramework} (built here on first use, and again when the source jar, the
      * shadow jars or the rewrite change); -Dapk2win.leanFramework=false uses the stock jar.
+     *
+     * <p>Each build goes to a directory of its own, named after what it was built from
+     * (.cache/lean/&lt;hash&gt;): a running app keeps its jar open, and Windows refuses to replace an
+     * open file, so rebuilding in place made every further app fail to start while one ran.
+     * Builds no app uses any more are deleted (deleting one in use just fails).
      */
     Path frameworkDeps() throws IOException {
         if ("false".equals(System.getProperty("apk2win.leanFramework"))) return deps();
         Path src = androidAll();
-        Path dir = Files.createDirectories(cache().resolve("lean"));
-        Path jar = dir.resolve(ANDROID_ALL_JAR);
+        Path lean = Files.createDirectories(cache().resolve("lean"));
         java.util.List<Path> shadowJars = new java.util.ArrayList<>();
         for (String entry : System.getProperty("java.class.path").split(java.io.File.pathSeparator)) {
             if (entry.endsWith(".jar")) shadowJars.add(Paths.get(entry));
@@ -82,18 +86,50 @@ final class Home {
             jarStamps.add(p.getFileName() + " " + Files.size(p) + " " + Files.getLastModifiedTime(p).toMillis());
         }
         jarStamps.stream().sorted().forEach(n -> stamp.append(n).append('\n'));
-        Path stampFile = dir.resolve("stamp.txt");
-        if (Files.isRegularFile(jar) && Files.isRegularFile(stampFile)
-                && Files.readString(stampFile).equals(stamp.toString())) {
-            return dir;
-        }
+        Path dir = lean.resolve(shortHash(stamp.toString()));
+        Path jar = dir.resolve(ANDROID_ALL_JAR);
+        if (Files.isRegularFile(jar)) return dir;
+
         System.out.println("[apk2win] preparing the framework for faster startup (once, about 30 s)...");
         long t = System.currentTimeMillis();
+        Files.createDirectories(dir);
         LeanFramework.Stats s = LeanFramework.build(src, jar, shadowJars);
-        Files.writeString(stampFile, stamp.toString());
+        Files.writeString(dir.resolve("stamp.txt"), stamp.toString());
         System.out.printf("[apk2win] framework ready: %d call sites made direct in %.1f s%n",
                 s.direct, (System.currentTimeMillis() - t) / 1000.0);
+        deleteOtherBuilds(lean, dir);
         return dir;
+    }
+
+    private static String shortHash(String text) {
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(d, 0, 6);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Older builds (and the pre-hash layout's files); those still open in a running app stay. */
+    private static void deleteOtherBuilds(Path lean, Path keep) {
+        try (java.util.stream.Stream<Path> entries = Files.list(lean)) {
+            for (Path p : entries.toList()) {
+                if (p.equals(keep)) continue;
+                try {
+                    if (Files.isDirectory(p)) {
+                        try (java.util.stream.Stream<Path> files = Files.list(p)) {
+                            for (Path f : files.toList()) Files.deleteIfExists(f);
+                        }
+                    }
+                    Files.deleteIfExists(p);
+                } catch (IOException inUse) {
+                    // a running app still has it open; a later build cleans it up
+                }
+            }
+        } catch (IOException ignored) {
+            // cleanup is best effort
+        }
     }
 
     /**

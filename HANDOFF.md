@@ -667,3 +667,9 @@ Meshtastic 从"没画面"到**首帧 6.3 s**。全量回归无退化：10 个 ok
 - 自动化脚本新增 `nav:back|home|recents|restore` 和 `uishot:FILE`（整个窗口内容，含导航栏）。
 - `-Dapk2win.navBar=false` 隐藏导航栏。
 
+## M3.22 多开失败、管理器图标
+
+- 用户反馈"只能同时开一个应用"。原因：精简框架 jar 原地重建，正在运行的应用开着旧 jar，Windows 不让替换，后续每个启动都在 `Home.frameworkDeps` 报"文件被另一进程使用"，启动器退出码 1（管理器显示"异常退出（代码 1）"，应用日志里什么都没有）。只在 apk2win 重新构建后、有应用开着时出现。现在每个版本放在 `.cache/lean/<戳的 SHA-256 前 12 位>/`，建完后尽力删除其它版本（被占用的留到下次）。实测 DevInfo 开着旧 jar 时其它应用照常启动，Editor、Breezy、DevInfo 三开正常。
+- 管理器图标：安装时只能解出 PNG/JPEG 位图和位图组成的自适应图标，WebP、矢量图标显示字母占位。现在应用首帧后由应用自己用框架画一遍图标（`runtime.AppIcon`，`PackageManager.getApplicationIcon` → 192 px PNG），仅在 `icon.png` 不存在时；Breezy、Apotris、Meshtastic 已补上。没设图标的（两个 Hello 示例）仍是字母。
+- 管理器：交接后状态栏显示"已启动"，去掉过时的"首次启动约 15 秒"；窗口 800×660、格子 136 高，两行名字和第三行都能显示；应用退出时丢掉图标缓存，新画的图标立刻可见。
+

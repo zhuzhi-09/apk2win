@@ -140,7 +140,7 @@ final class ManagerWindow {
         list.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         list.setCellRenderer(new TileRenderer());
         list.setFixedCellWidth(120);
-        list.setFixedCellHeight(118);
+        list.setFixedCellHeight(136); // two lines of label
         list.addListSelectionListener(e -> updateDetails());
         list.addMouseListener(new MouseAdapter() {
             @Override
@@ -182,7 +182,7 @@ final class ManagerWindow {
         content.setTransferHandler(new ApkDropHandler());
         list.setTransferHandler(new ApkDropHandler());
         frame.setContentPane(content);
-        frame.setSize(780, 560);
+        frame.setSize(800, 660);
         frame.setLocationRelativeTo(null);
         updateDetails();
         frame.setVisible(true);
@@ -249,7 +249,7 @@ final class ManagerWindow {
                 running.put(app.pkg(), launcherHandle);
                 lastExit.remove(app.pkg());
             }
-            setStatus("正在启动 " + app.label() + "（首次启动约 15 秒）…");
+            setStatus("正在启动 " + app.label() + "…");
             Thread reader = new Thread(() -> {
                 ProcessHandle host = null;
                 try (BufferedReader in = new BufferedReader(new InputStreamReader(
@@ -275,6 +275,7 @@ final class ManagerWindow {
                     synchronized (running) {
                         running.put(app.pkg(), host);
                     }
+                    setStatus(app.label() + " 已启动");
                     host.onExit().thenAccept(done -> appExited(app, exitCodeFromLog(app.pkg())));
                 }
             }, "apk2win-launch-" + app.pkg());
@@ -411,6 +412,8 @@ final class ManagerWindow {
             running.remove(app.pkg());
             lastExit.put(app.pkg(), code);
         }
+        // The app may have rendered its icon on this run (runtime.AppIcon).
+        SwingUtilities.invokeLater(() -> iconCache.remove(app.pkg()));
         setStatus(code == 0
                 ? app.label() + " 已退出"
                 : app.label() + " 异常退出" + (code > 0 ? "（代码 " + code + "）" : "") + "，可点“查看日志”");
