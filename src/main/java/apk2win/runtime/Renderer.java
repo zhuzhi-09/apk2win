@@ -72,6 +72,7 @@ final class Renderer {
                 int alpha = Math.round(255 * Math.max(0f, Math.min(1f, layer.params().dimAmount)));
                 canvas.drawColor(alpha << 24);
             }
+            setDrawingTime(layer.root());
             canvas.save();
             canvas.translate(layer.x(), layer.y());
             layer.root().draw(canvas);
@@ -85,6 +86,20 @@ final class Renderer {
         drawNanos += t1 - t0;
         transferNanos += t2 - t1;
         return true;
+    }
+
+    /**
+     * Legacy view animations (android.view.animation.Animation, used by fragment transactions)
+     * advance by {@code View.getDrawingTime()}, i.e. {@code AttachInfo.mDrawingTime}, which
+     * ViewRootImpl sets before each of its own draws. We draw the decor directly, so without this
+     * the time stays 0 and an animation sits on its first frame forever: Breezy's main fragment
+     * stayed translated off screen after coming back from the locations list (black screen).
+     */
+    private static void setDrawingTime(View root) {
+        Object attachInfo = org.robolectric.util.ReflectionHelpers.getField(root, "mAttachInfo");
+        if (attachInfo != null) {
+            org.robolectric.util.ReflectionHelpers.setField(attachInfo, "mDrawingTime", android.os.SystemClock.uptimeMillis());
+        }
     }
 
     /** Whether raw bitmap memory, read as native ints, has R and B swapped vs 0xRRGGBB. */

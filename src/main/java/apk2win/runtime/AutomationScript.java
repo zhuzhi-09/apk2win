@@ -152,6 +152,11 @@ final class AutomationScript {
                     window.saveShownFrame(f);
                     System.out.println("[apk2win] window screenshot " + f.getAbsolutePath());
                 }
+                case "hide" -> {
+                    // Debug: make every view of this class (simple or full name) transparent.
+                    Activity a = topActivity.get();
+                    if (a != null) System.out.println("[apk2win] hid " + hideViews(a.getWindow().getDecorView(), arg) + " view(s) of " + arg);
+                }
                 case "windows" -> {
                     System.out.println("[apk2win] windows (bottom first):");
                     for (Windows.Win w : Windows.all()) System.out.println("  " + Windows.describe(w));
@@ -187,6 +192,19 @@ final class AutomationScript {
         return out;
     }
 
+    private static int hideViews(View v, String cls) {
+        int n = 0;
+        String name = v.getClass().getName();
+        if (name.equals(cls) || v.getClass().getSimpleName().equals(cls)) {
+            v.setAlpha(0f);
+            n++;
+        }
+        if (v instanceof ViewGroup g) {
+            for (int i = 0; i < g.getChildCount(); i++) n += hideViews(g.getChildAt(i), cls);
+        }
+        return n;
+    }
+
     private static void dumpViews(View v, int depth) {
         int[] loc = new int[2];
         v.getLocationInWindow(loc);
@@ -195,6 +213,21 @@ final class AutomationScript {
                 .append(String.format(" [%d,%d %dx%d]", loc[0], loc[1], v.getWidth(), v.getHeight()));
         if (v.getVisibility() != View.VISIBLE) line.append(" vis=").append(v.getVisibility());
         if (v.isFocused()) line.append(" FOCUSED");
+        if (v.getAlpha() != 1f) line.append(" alpha=").append(v.getAlpha());
+        if (v.getTranslationX() != 0 || v.getTranslationY() != 0) {
+            line.append(" tr=").append(v.getTranslationX()).append(',').append(v.getTranslationY());
+        }
+        if (v.getScaleX() != 1f || v.getScaleY() != 1f) line.append(" scale=").append(v.getScaleX()).append(',').append(v.getScaleY());
+        if (v.getBackground() != null) line.append(" bg=").append(v.getBackground().getClass().getSimpleName());
+        if (v.getAnimation() != null) {
+            android.view.animation.Animation an = v.getAnimation();
+            line.append(" anim=").append(an.getClass().getName()).append(an.hasStarted() ? " started" : "")
+                    .append(an.hasEnded() ? " ended" : "").append(" fillAfter=").append(an.getFillAfter())
+                    .append(" start=").append(an.getStartTime()).append(" offset=").append(an.getStartOffset())
+                    .append(" dur=").append(an.computeDurationHint())
+                    .append(" now=").append(android.view.animation.AnimationUtils.currentAnimationTimeMillis());
+        }
+        if (v.getClipBounds() != null) line.append(" clip=").append(v.getClipBounds().toShortString());
         if (v instanceof TextView tv && tv.getText() != null && tv.getText().length() > 0) {
             String t = tv.getText().toString();
             line.append(" text=\"").append(t.length() > 60 ? t.substring(0, 60) + "..." : t).append('"');

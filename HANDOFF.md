@@ -682,3 +682,11 @@ Breezy 设置页一开就崩：`ClassCastException: androidx.collection.x0 canno
 - 翻译器按"d8 合并空构造链"处理，把调用改成 `o3.<init>()V`。可 o3 本来就有一个同签名的构造器（Compose 那一份），它把 `e` 填成空的 `x0`，于是 route 变成了 map。
 - 修法（`DirectTranslator.invoke`）：`new X` 后调用的是祖先的 `<init>(D)`，且 X 自己在 DEX 里已声明 `<init>(D)` 时，改调 `X.<init>(D, Void)` 并传 null。`DexConverter` 的构造器补全环节识别结尾的 `Ljava/lang/Void;` 标记，生成只转发到直接父类 `<init>(D)` 的合成构造器（父类缺的话照旧沿链补）。X 没有同签名构造器时行为不变。
 - 只改了直译路径；dex2jar 回退路径（`retargetSuperclassInits`）还是旧逻辑。
+
+## M3.24 旧式 View 动画卡在第一帧（Breezy 黑屏）
+
+Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。视图树正常，但首页 fragment 的根 `CoordinatorLayout` 挂着一个 `TranslateAnimation`，开始时间是 0，永远不结束，内容一直在屏幕外，只剩 DecorView 的黑底。
+
+- `android.view.animation.Animation`（fragment 事务的进出场动画）按 `View.getDrawingTime()` 推进，也就是 `AttachInfo.mDrawingTime`。这个值由 ViewRootImpl 在它自己绘制前设置，`Renderer` 直接调 `decor.draw(canvas)`，它就一直是 0。
+- 现在 `Renderer` 每次画图层前都把它设成 `SystemClock.uptimeMillis()`。
+- 调试辅助：自动化脚本的 `dump` 会额外列出 alpha、位移、缩放、背景、裁剪和挂着的 Animation；新增 `hide:类名`，把这个类的视图全部设成透明，用来排查是谁画的。
