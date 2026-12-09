@@ -125,13 +125,13 @@ foreach ($app in $apps) {
         Stop-Java
         if (-not $NoInstall) {
             $installLog = Join-Path $logDir ($name + '-install.txt')
-            $env:APK2WIN_OPTS = '"-Xmx900m"'
+            $env:APK2WIN_OPTS = '"-Xmx1024m"'
             & (Join-Path $root 'apk2win.ps1') install $apk *> $installLog
         }
 
         $waitMs = [int]$app.WaitMs
         $maxSeconds = [int]($waitMs / 1000) + 25
-        $env:APK2WIN_OPTS = '"-Xmx900m" "-Dapk2win.maxSeconds=' + $maxSeconds +
+        $env:APK2WIN_OPTS = '"-Xmx1024m" "-Dapk2win.maxSeconds=' + $maxSeconds +
             '" "-Dapk2win.dumpUncaught" "-Dapk2win.script=wait:' + $waitMs +
             ';shot:' + $shot + ';quit"'
         $runLog = Join-Path $logDir ($name + '.txt')

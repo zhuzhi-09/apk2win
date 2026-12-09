@@ -95,7 +95,7 @@ final class DexConverter {
             for (byte[] bytes : dexes) readers.add(new DexFileReader(bytes));
             BaseDexFileReader reader = readers.size() == 1 ? readers.get(0) : new MultiDexFileReader(readers);
             {
-                Dex2jar.from(reader)
+                Dex2jar d2j = Dex2jar.from(reader)
                         // Map one JVM local per DEX register. dex2jar's own allocator hands out
                         // single slots and does not reserve the second word of a long/double, so a
                         // later temp overwrites the high half of a wide value that is still live
@@ -123,9 +123,13 @@ final class DexConverter {
                                     org.objectweb.asm.MethodVisitor mv,
                                     Exception e) {
                                 failures.add(method + ": " + e);
+                                // dex2jar hands over the method with its instructions cleared and
+                                // writes it as is: a concrete method without a Code attribute,
+                                // which makes the whole class fail to load. Throw on call instead.
+                                writeFailureStub(mv, method, e.toString());
                             }
-                        })
-                        .to(fs.getPath("/"));
+                        });
+                translateGuarded(d2j, reader, fs.getPath("/"), failures);
             }
             // ServiceLoader providers live in META-INF/services inside the APK; dex2jar only writes
             // classes, so without them kotlinx-coroutines cannot find its Main dispatcher and
@@ -149,6 +153,91 @@ final class DexConverter {
         }
         rewritePathCalls(uri, dexAllocations, looseAllocations, aggressiveAllocations, androidStubs);
         Files.move(tmp, outJar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /**
+     * {@code Dex2jar.to(dir)}, except that a method whose conversion runs out of memory is replaced
+     * by a stub that throws, instead of the error killing the whole conversion.
+     *
+     * <p>dex2jar's register assignment (Ir2JRegAssignTransformer) keeps a frame of every local
+     * per statement, so a few large methods need far more heap than the rest of an app together:
+     * meshtastic's CotXmlParser.parse (202 registers, 2858 instructions, 5 try blocks) goes past
+     * 1 GB while everything else converts in about 100 MB. dex2jar only catches
+     * {@link Exception} per method, so the OutOfMemoryError used to abort the install. Once it
+     * propagates out of the method the IR is garbage and the heap falls back, so carrying on is safe.
+     *
+     * <p>This repeats Dex2jar.doTranslate(Path) and reuses dex2jar's own per-method converter
+     * (Dex2jar$2, which carries the reUseReg/topoLogicalSort/... settings) and class writer
+     * factory (Dex2jar$1); only the code conversion of each method is wrapped.
+     */
+    private static void translateGuarded(Dex2jar d2j, BaseDexFileReader reader, Path dist,
+            List<String> failures) throws IOException {
+        com.googlecode.d2j.dex.DexExceptionHandler handler = d2j.getExceptionHandler();
+        com.googlecode.d2j.node.DexFileNode fileNode = new com.googlecode.d2j.node.DexFileNode();
+        try {
+            java.lang.reflect.Field configField = Dex2jar.class.getDeclaredField("readerConfig");
+            configField.setAccessible(true);
+            int readerConfig = configField.getInt(d2j);
+            try {
+                // Dex2jar ORs in KEEP_CLINIT (32) the same way.
+                reader.accept(fileNode, readerConfig | 32);
+            } catch (Exception e) {
+                handler.handleFileException(e);
+            }
+            java.lang.reflect.Method internal = Dex2jar.class.getDeclaredMethod("toInternalClassName", String.class);
+            internal.setAccessible(true);
+            Map<String, String> parentsByName = new HashMap<>();
+            for (com.googlecode.d2j.node.DexClassNode clz : fileNode.clzs) {
+                if (clz.superClass == null) continue;
+                String name = (String) internal.invoke(null, clz.className);
+                String parent = (String) internal.invoke(null, clz.superClass);
+                if (parentsByName.putIfAbsent(name, parent) != null) {
+                    throw new IllegalStateException("Duplicate key " + name);
+                }
+            }
+            Class<?> factoryClass = Class.forName("com.googlecode.d2j.dex.Dex2jar$1");
+            var factoryCtor = factoryClass.getDeclaredConstructor(Dex2jar.class, Map.class,
+                    java.io.ByteArrayOutputStream.class, Path.class);
+            factoryCtor.setAccessible(true);
+            var factory = (com.googlecode.d2j.dex.ClassVisitorFactory)
+                    factoryCtor.newInstance(d2j, parentsByName, null, dist);
+            Class<?> converterClass = Class.forName("com.googlecode.d2j.dex.Dex2jar$2");
+            var converterCtor = converterClass.getDeclaredConstructor(Dex2jar.class,
+                    com.googlecode.d2j.dex.DexExceptionHandler.class);
+            converterCtor.setAccessible(true);
+            var converter = (com.googlecode.d2j.dex.ExDex2Asm) converterCtor.newInstance(d2j, handler);
+            new com.googlecode.d2j.dex.ExDex2Asm(handler) {
+                @Override
+                public void convertCode(com.googlecode.d2j.node.DexMethodNode node, MethodVisitor mv,
+                        com.googlecode.d2j.dex.Dex2Asm.ClzCtx ctx) {
+                    try {
+                        converter.convertCode(node, mv, ctx);
+                    } catch (OutOfMemoryError e) {
+                        // ExDex2Asm converts into a MethodNode and only copies it to mv on
+                        // success, so mv is still empty here.
+                        failures.add(node.method + ": " + e);
+                        writeFailureStub(mv, node.method, "too large to convert (" + e + ")");
+                    }
+                }
+            }.convertDex(fileNode, factory);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("dex2jar internals changed; update DexConverter.translateGuarded", e);
+        }
+    }
+
+    /**
+     * Writes a body that throws, for a method dex2jar could not convert. Dex2Asm.convertMethod
+     * calls visitCode/visitEnd around convertCode itself, so only the instructions go here.
+     */
+    private static void writeFailureStub(MethodVisitor mv, Method method, String why) {
+        mv.visitTypeInsn(Opcodes.NEW, "java/lang/RuntimeException");
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitLdcInsn("apk2win: " + method + " was not converted: " + why);
+        mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/RuntimeException", "<init>",
+                "(Ljava/lang/String;)V", false);
+        mv.visitInsn(Opcodes.ATHROW);
+        // Arguments (plus a receiver slot, harmless for static methods) as locals.
+        mv.visitMaxs(3, Type.getArgumentsAndReturnSizes(method.getDesc()) >> 2);
     }
 
     /** Applies {@link PathCallRewriter} and {@link NativeRewriter} to every class in the converted jar. */

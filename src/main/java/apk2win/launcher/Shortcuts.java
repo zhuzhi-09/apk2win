@@ -34,7 +34,9 @@ final class Shortcuts {
         Path javaw = Paths.get(System.getProperty("java.home"), "bin", "javaw.exe");
         // The lib folder of the installed distribution: every jar there is on the classpath.
         Path lib = libDir();
-        String arguments = "-Xmx192m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -cp \"" + lib + File.separator
+        // Same ceiling as `install` (build.gradle): `run` re-converts the DEX after a converter
+        // upgrade. SerialGC only grows the heap as far as it is actually needed.
+        String arguments = "-Xmx1024m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -cp \"" + lib + File.separator
                 + "*\" apk2win.launcher.Main " + args;
         String safeName = name.replaceAll("[\\\\/:*?\"<>|]", "_");
         String ps = String.join("\n",

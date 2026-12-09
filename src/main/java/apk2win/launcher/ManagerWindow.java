@@ -229,7 +229,9 @@ final class ManagerWindow {
         }
         try {
             Path java = Paths.get(System.getProperty("java.home"), "bin", "java");
-            ProcessBuilder pb = new ProcessBuilder(java.toString(), "-Xmx192m", "-XX:+UseSerialGC",
+            // `run` re-converts the DEX after a converter upgrade, which needs the same heap as
+            // `install` (build.gradle). It is only a ceiling: SerialGC grows the heap on demand.
+            ProcessBuilder pb = new ProcessBuilder(java.toString(), "-Xmx1024m", "-XX:+UseSerialGC",
                     "-XX:TieredStopAtLevel=1", "-cp", System.getProperty("java.class.path"),
                     "apk2win.launcher.Main", "run", app.pkg());
             pb.environment().put("APK2WIN_HOME", home.dir.toString());
