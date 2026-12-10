@@ -230,6 +230,21 @@ final class ManagerWindow {
                     "原生代码", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
             if (r != JOptionPane.OK_OPTION) return;
         }
+        String shell = app.bypassedShell();
+        if (shell != null && !java.nio.file.Files.exists(app.shellWarningAck())) {
+            javax.swing.JCheckBox quiet = new javax.swing.JCheckBox("以后启动 " + app.label() + " 不再提醒");
+            Object[] message = {String.format(ShellBypass.RISK_WARNING, ShellBypass.vendor(shell)) + "\n\n仍然启动吗？", quiet};
+            int r = JOptionPane.showConfirmDialog(frame, message, "加固壳",
+                    JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (r != JOptionPane.OK_OPTION) return;
+            if (quiet.isSelected()) {
+                try {
+                    java.nio.file.Files.writeString(app.shellWarningAck(), shell);
+                } catch (java.io.IOException e) {
+                    setStatus("无法保存提醒设置：" + e.getMessage());
+                }
+            }
+        }
         try {
             Path java = Paths.get(System.getProperty("java.home"), "bin", "java");
             // `run` re-converts the DEX after a converter upgrade, which needs the same heap as

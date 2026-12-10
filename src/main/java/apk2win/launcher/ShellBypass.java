@@ -32,7 +32,38 @@ final class ShellBypass {
     private static final Set<String> PATCH_LOADERS = Set.of("com/tencent/tinker/loader/app/TinkerApplication");
     private static final Pattern APP_NAME = Pattern.compile("(<application\\b[^>]*?\\sandroid:name=\")([^\"]+)(\")");
 
+    /** Shown before such an app starts: the shell's own checks are skipped. */
+    static final String RISK_WARNING =
+            "这个应用带有加固壳（%s），apk2win 跳过了壳，直接启动应用本身。\n"
+            + "壳里的安全检测不会运行，应用的服务端可能把这当成异常环境：\n"
+            + "账号可能被风控，比如要求额外验证、限制登录或功能，甚至封号。\n"
+            + "建议不要用重要账号登录。";
+
     private ShellBypass() {}
+
+    /**
+     * The shell an installed app was started past, or null. The manifest then names the app's own
+     * Application, while the shell's class is still in the converted code.
+     */
+    static String bypassedShell(Path manifest, Path appJar) {
+        try {
+            Matcher m = APP_NAME.matcher(Files.readString(manifest));
+            if (!m.find() || SHELLS.contains(m.group(2)) || !Files.isRegularFile(appJar)) return null;
+            try (ZipFile zip = new ZipFile(appJar.toFile())) {
+                for (String shell : SHELLS) {
+                    if (zip.getEntry(shell.replace('.', '/') + ".class") != null) return shell;
+                }
+            }
+        } catch (IOException e) {
+            // Unreadable install: nothing to warn about that the launch itself won't report.
+        }
+        return null;
+    }
+
+    /** The shell's vendor for messages: "网易易盾" for com.netease.nis.*. */
+    static String vendor(String shell) {
+        return shell.startsWith("com.netease.nis.") ? "网易易盾" : shell;
+    }
 
     static void apply(Path manifest, Path appJar, String pkg, Consumer<String> progress) throws IOException {
         String xml = Files.readString(manifest);

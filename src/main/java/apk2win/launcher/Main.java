@@ -45,6 +45,10 @@ public final class Main {
                     need(args, 2);
                     AppRegistry.App app = resolve(registry, args[1]);
                     registry.ensurePrepared(app, Main::log);
+                    String shell = app.bypassedShell();
+                    if (shell != null) {
+                        log("注意：" + String.format(ShellBypass.RISK_WARNING, ShellBypass.vendor(shell)).replace("\n", ""));
+                    }
                     System.exit(HostLauncher.run(home, app));
                 }
                 case "uninstall" -> {

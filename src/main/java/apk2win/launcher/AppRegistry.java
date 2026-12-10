@@ -56,6 +56,16 @@ final class AppRegistry {
             return oat().resolve("config");
         }
 
+        /** The hardening shell this app is started past (ShellBypass), or null. */
+        String bypassedShell() {
+            return ShellBypass.bypassedShell(manifest(), appJar());
+        }
+
+        /** Set once the user ticked "don't remind me" on the shell warning. */
+        Path shellWarningAck() {
+            return dir.resolve("shell-warning-ack");
+        }
+
         boolean hasNativeCode() {
             return !abis.isEmpty();
         }
