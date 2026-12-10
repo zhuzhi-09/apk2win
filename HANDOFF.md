@@ -727,7 +727,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 ## M3.28 EGL/GLES 走 ANGLE（M4 第一步，PiliPlus 画出首页骨架）
 
-- 选择：直接做 EGL/GLES，失败才回退软件渲染。客体的 GLES 调用转给 ANGLE（`libEGL.dll`/`libGLESv2.dll`，D3D11 后端），不写自己的 GL 实现。`nativeetch-angle.ps1` 从 Electron 官方 Release（v43.9.2，ANGLE 2.1.28087）下载 Windows x64 包，按 Electron 发布的 SHA-256 校验，只取这两个 DLL 放进 `.depsngle`（gitignore）。Electron 44 起把 ANGLE 静态链进 electron.exe，所以钉在 43。查找顺序：`APK2WIN_ANGLE_DIR`，再沿模块所在目录往上找 `.depsngle` 或 `angle`。
+- 选择：直接做 EGL/GLES，失败才回退软件渲染。客体的 GLES 调用转给 ANGLE（`libEGL.dll`/`libGLESv2.dll`，D3D11 后端），不写自己的 GL 实现。`native\fetch-angle.ps1` 从 Electron 官方 Release（v43.9.2，ANGLE 2.1.28087）下载 Windows x64 包，按 Electron 发布的 SHA-256 校验，只取这两个 DLL 放进 `.deps\angle`（gitignore）。Electron 44 起把 ANGLE 静态链进 electron.exe，所以钉在 43。查找顺序：`APK2WIN_ANGLE_DIR`，再沿模块所在目录往上找 `.deps\angle` 或 `angle`。
 - `native/src/gl.rs`：所有 GL/EGL 函数共用一个 HLE 转发器，签名表 `gl_sigs.rs`（约 1000 项）由 `tools/gen_gl_sigs.py` 从 NDK 头文件生成，Skia 用到的 CHROMIUM/ANGLE 扩展在脚本的 `EXTRA` 里手补（缺 `glBindUniformLocationCHROMIUM` 时 Skia 报 "Failed to set up Skia Gr context"）。按 Win64 约定调宿主（前 4 个参数按 fmask 区分整数/浮点寄存器）。客体内存是一整块宿主映射（dynarmic），指针直接 `host_base + guest`，所以 GLES 只支持 dynarmic 后端。绑定了缓冲区时作为偏移的指针参数（顶点属性、索引等）先 `glGetIntegerv` 查绑定再决定是否换算，ES3 才有的绑定查询按当前上下文版本开关。
 - EGL 适配：`eglGetDisplay` 用 D3D11 平台（`APK2WIN_GL=warp` 走 WARP 软光栅，`APK2WIN_GL=off` 关掉 GL 让应用自己回退）；扩展串过滤掉 partial_update/buffer_age/swap_buffers_with_damage/Android fence 等；选配置时去掉 RECORDABLE/FRAMEBUFFER_TARGET，WINDOW_BIT 换成 PBUFFER_BIT；上下文属性只留版本。`glGetString` 拷进客体内存；`glMapBufferRange`/`glMapBufferOES` 给客体一份拷贝，unmap/flush 时写回。
 - 窗口表面是宿主 pbuffer：`eglSwapBuffers` 用 `glReadPixels` 读回、上下翻转后把 ARGB 交给 Java；窗口尺寸变了就重建 pbuffer。`native/src/window.rs` 是 ANativeWindow（`fromSurface`、尺寸/格式、`setBuffersGeometry`、软件路径 `lock`/`unlockAndPost`，RGB565/RGBA 都支持），也就是回退用的软件渲染通道。
@@ -739,6 +739,16 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 诊断：`APK2WIN_HANG_DUMP=<秒>` 定期打印每个客体线程在做什么（syscall/HLE/等锁）和帧指针回溯；退出报错带回溯。
 - 验证：hellojni 新增 `gl_dynarmic`（着色器、客户端顶点数组、VBO 偏移、读回像素）通过；应用里的 SurfaceView 画出 GL 方块，hellojni 基线已更新。PiliPlus：Dart main 跑完初始化，Skia GL 正常，首页骨架屏（卡片占位、底栏）由 GL 画出来了。
 - 下一步：`AAssetManager_open`/`fromJava` 未实现，字体和资源加载不了，所以没有文字和图标；`socket`（198）未实现，没有网络内容；`getDisplay()` 在非 Activity Context 上抛异常（flutter_displaymode 插件）。
+
+## M3.29 AAssetManager、系统字体、主线程身份、madvise（PiliPlus 有字有图标）
+
+- `native/src/asset.rs`：AAssetManager（`fromJava`/`open`/`openDir`）和 AAsset（`getBuffer`/`getLength(64)`/`read`/`seek(64)`/`close`，`openFileDescriptor` 返回 -1）。Java 侧 `NativeBridge.readAsset`/`listAssets` 用 Robolectric 的 AssetManager 读 APK 里的 assets，打开时整份拷进客体内存（Flutter 用 AASSET_MODE_BUFFER）。PiliPlus 的 MaterialIcons、FontManifest 等由此加载，图标出来了。
+- 系统字体：Skia 的 Android 字体管理器读 `/system/etc/fonts.xml`，字体目录是 `$ANDROID_ROOT/fonts`。Robolectric nativeruntime 已把整套 Android 字体（含 Noto CJK 和 fonts.xml，约 160 MB）解压到 `tmp/robolectric-nativeruntime-assets/fonts-*/fonts`（属性 `robolectric.nativeruntime.fontdir`）。`NativeBridge.mountFonts` 用新的 `mount(guest, host)` 把它挂到 `/system/fonts` 和 `/system/etc/fonts.xml`（`runtime::MOUNTS`，`guest_path` 先查挂载表）。`-Dapk2win.noSystemFonts=true` 可关。客体环境变量原来是空的，现在有 `ANDROID_ROOT=/system`、`ANDROID_DATA=/data`（没有 ANDROID_ROOT 时 Skia 去 `/fonts/` 找）。
+- madvise：原来全部当建议忽略。`MADV_DONTNEED` 对私有匿名页必须清零，jemalloc 靠它清理回收的页再当 calloc 内存发出去。字体能加载后，Dart 的 class table 拿到了带字体 cmap 残留的“零”内存（`fb58 fb59 …`），在 `nativeRunBundleAndSnapshotFromLibrary` 里读到垃圾指针。现在 DONTNEED 把已映射页清零（共享文件映射除外）。
+- 主线程身份：`Runtime::enter` 原来把客体主线程身份给“进来时它空闲”的任意宿主线程。Flutter 的 worker 线程（加载 libflutter、预取字体）长时间占着它时，Java 主线程只能拿临时身份，在那上面建的 platform MessageLoop（thread-local）之后就找不到了，偶发 `FATAL message_loop.cc(78) loop != nullptr`。现在每个宿主线程第一次进来时用 JNI 问 `NativeBridge.isMainThread()`（按线程缓存）：Java 主线程永远用主身份，被占用时释放锁等（最多 5 秒，超时打印警告后才用临时身份）；其他线程照旧。占用者按宿主线程 ID 记录（`main_holder`）。临时身份不足以跑 Flutter/Dart 初始化（试过让 worker 用临时身份：libc 构造函数读不到参数块；修了之后 Dart 仍出错），所以没走“只有主线程能用主身份”这条路。libc 的构造函数现在总在主身份的 TLS 上跑（它从那里取参数块）。
+- 诊断：guest 出错信息带帧指针回溯；`APK2WIN_NATIVE_TRACE` 下还附 x0–x30。
+- 验证：PiliPlus 连跑三次都出首帧，标签栏（直播/推荐/热门/分区/番剧/影视）、底栏（首页/动态/我的）中文字和图标都正常。hellojni 原生测试通过。
+- 下一步：`socket`（198）未实现，首页没有网络内容；flutter_displaymode 的 `getDisplay()` 在非 Activity Context 上抛异常；`Settings.System screen_brightness` 不存在（插件打印异常，不致命）。
 
 ## 开源准备
 

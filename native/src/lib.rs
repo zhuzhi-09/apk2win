@@ -1,4 +1,5 @@
 pub mod args;
+pub mod asset;
 pub mod bridge;
 pub mod cpu;
 #[cfg(feature = "dynarmic")]

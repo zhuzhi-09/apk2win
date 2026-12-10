@@ -29,6 +29,48 @@ public final class NativeBridge {
     static native long frameSize(long id);
     static native boolean copyFrame(long id, int[] out);
 
+    private static native void mount(String guestPath, String hostPath);
+    /**
+     * Asked by native code the first time a thread calls in: the Java main thread alone runs as the
+     * guest's main thread, so the per-thread state native code keeps there (Flutter's platform
+     * MessageLoop) is always its own.
+     */
+    static boolean isMainThread() {
+        android.os.Looper main = android.os.Looper.getMainLooper();
+        return main != null && main.getThread() == Thread.currentThread();
+    }
+
+    /**
+     * Native text rendering (Skia's Android font manager) reads /system/etc/fonts.xml and
+     * /system/fonts. Robolectric's native runtime unpacks the Android fonts, fonts.xml included,
+     * into the temp folder; show them there.
+     */
+    private static void mountFonts() {
+        if (Boolean.getBoolean("apk2win.noSystemFonts")) return;
+        File dir = null;
+        String prop = System.getProperty("robolectric.nativeruntime.fontdir");
+        if (prop != null && new File(prop, "fonts.xml").isFile()) dir = new File(prop);
+        if (dir == null) {
+            File[] cands = new File(System.getProperty("java.io.tmpdir"), "robolectric-nativeruntime-assets")
+                    .listFiles(f -> f.getName().startsWith("fonts-") && new File(f, ".complete").isFile());
+            if (cands != null) {
+                java.util.Arrays.sort(cands, java.util.Comparator.comparingLong(File::lastModified).reversed());
+                for (File c : cands) {
+                    if (new File(c, "fonts/fonts.xml").isFile()) {
+                        dir = new File(c, "fonts");
+                        break;
+                    }
+                }
+            }
+        }
+        if (dir == null) {
+            System.err.println("[apk2win] no Android fonts found; native text will be missing");
+            return;
+        }
+        mount("/system/fonts", dir.getAbsolutePath());
+        mount("/system/etc/fonts.xml", new File(dir, "fonts.xml").getAbsolutePath());
+    }
+
     static boolean loaded() {
         return dllLoaded;
     }
@@ -36,6 +78,26 @@ public final class NativeBridge {
     /** ANativeWindow_fromSurface: the id GlSurfaces gave this Surface (called from native code). */
     static long surfaceId(android.view.Surface surface) {
         return GlSurfaces.idOf(surface);
+    }
+
+    /** AAssetManager_open: the whole asset, or null if there is none (called from native code). */
+    static byte[] readAsset(android.content.res.AssetManager am, String name) {
+        try (java.io.InputStream in = am.open(name)) {
+            return in.readAllBytes();
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** AAssetManager_openDir: the folder's entries, one per line (called from native code). */
+    static byte[] listAssets(android.content.res.AssetManager am, String dir) {
+        try {
+            String[] names = am.list(dir);
+            return names == null ? new byte[0]
+                    : String.join("\n", names).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable e) {
+            return new byte[0];
+        }
     }
 
     private static volatile boolean watcherStarted;
@@ -87,6 +149,7 @@ public final class NativeBridge {
                 throw new UnsatisfiedLinkError("apk2win: native runtime (a2w_native.dll) not found: " + dll);
             }
             System.load(dll);
+            mountFonts();
             dllLoaded = true;
         }
     }

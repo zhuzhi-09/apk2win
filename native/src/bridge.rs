@@ -268,3 +268,14 @@ pub extern "system" fn Java_apk2win_runtime_NativeBridge_copyFrame(env: JEnv, _c
         out, 0, f.pixels.len() as i32, f.pixels.as_ptr());
     1
 }
+
+/// static native void mount(String guestPath, String hostPath): shows a host folder or file at a
+/// fixed guest path (Robolectric's Android fonts at /system/fonts).
+#[no_mangle]
+pub extern "system" fn Java_apk2win_runtime_NativeBridge_mount(env: JEnv, _cls: JObj, guest: JObj, host: JObj) {
+    let (guest, host) = (java_string(env, guest), java_string(env, host));
+    let mut m = crate::runtime::MOUNTS.lock().unwrap();
+    m.retain(|(g, _)| *g != guest);
+    m.push((guest, std::path::PathBuf::from(host)));
+}
+

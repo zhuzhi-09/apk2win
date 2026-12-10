@@ -96,8 +96,10 @@ pub struct Runtime {
     /// Guest identities of host threads that call into the guest (the first gets the main one).
     host_threads: HashMap<std::thread::ThreadId, GuestThread>,
     main_thread: Option<GuestThread>,
-    /// A host thread is inside the guest as the main thread (possibly blocked, lock released).
-    main_in_use: bool,
+    /// The host thread inside the guest as the main thread (possibly blocked, lock released).
+    main_holder: Option<std::thread::ThreadId>,
+    /// Per host thread: is it the Java main thread (asked once, see `enter`).
+    host_kind: HashMap<std::thread::ThreadId, Option<bool>>,
     futexes: HashMap<u64, Vec<Arc<FutexWaiter>>>,
     next_tid: u32,
     /// Threads started by the guest's `clone` that have not exited yet.
@@ -105,6 +107,7 @@ pub struct Runtime {
     /// timerfd / eventfd / epoll descriptors and ALooper state, shared without the guest lock.
     pub io: Arc<crate::io::Io>,
     pub gl: crate::gl::GlState,
+    pub assets: crate::asset::AssetState,
     /// Host address of guest address 0 when guest memory is one mapping (dynarmic), else 0.
     pub host_base: u64,
     /// Folders of the libraries loaded so far: where dlopen looks for a bare library name.
@@ -183,13 +186,15 @@ impl Runtime {
             cur: GuestThread { tid: std::process::id(), tls: 0, stack_top: STACK_TOP, clear_tid: 0, spawned: false },
             host_threads: HashMap::new(),
             main_thread: None,
-            main_in_use: false,
+            main_holder: None,
+            host_kind: HashMap::new(),
             futexes: HashMap::new(),
             next_tid: std::process::id() + 1,
             live_threads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             thread_exiting: false,
             io: Arc::new(crate::io::Io::default()),
             gl: Default::default(),
+            assets: Default::default(),
             host_base: cpu.host_base().map_or(0, |b| b as u64),
             lib_dirs: Vec::new(),
             dlerror_buf: 0,
@@ -216,8 +221,16 @@ impl Runtime {
         let argv = rt.alloc_data(16, 8);
         cpu.write_u64(argv, program)?;
         cpu.write_u64(argv + 8, 0)?;
-        let envp = rt.alloc_data(8, 8);
-        cpu.write_u64(envp, 0)?;
+        // What zygote leaves in every app's environment. Skia's Android font manager finds the
+        // fonts at $ANDROID_ROOT/fonts; bionic's tzdata lookup wants both.
+        let env_vars: [&[u8]; 2] = [b"ANDROID_ROOT=/system\0", b"ANDROID_DATA=/data\0"];
+        let envp = rt.alloc_data(8 * (env_vars.len() as u64 + 1), 8);
+        for (i, v) in env_vars.iter().enumerate() {
+            let s = rt.alloc_data(v.len() as u64, 8);
+            cpu.write(s, v)?;
+            cpu.write_u64(envp + 8 * i as u64, s)?;
+        }
+        cpu.write_u64(envp + 8 * env_vars.len() as u64, 0)?;
         let random = rt.alloc_data(16, 16);
         cpu.write(random, &[0x91, 0x2d, 0x73, 0xa4, 0x5c, 0xe8, 0x16, 0xbf,
             0x30, 0xc7, 0x4a, 0x02, 0xd9, 0x65, 0x81, 0x3e])?;
@@ -248,6 +261,7 @@ impl Runtime {
         crate::threads::start_hang_dump();
         crate::window::register(&mut rt, cpu)?;
         crate::gl::register(&mut rt, cpu)?;
+        crate::asset::register(&mut rt, cpu)?;
         crate::jni::setup(&mut rt, cpu)?;
         Ok(rt)
     }
@@ -275,17 +289,46 @@ impl Runtime {
     }
 
     /// Prepares the runtime for a call from a host (Java) thread, which holds the lock and is
-    /// about to call into the guest at depth 0. Host threads enter as the guest's main thread,
-    /// the one bionic knows (its thread list backs pthread_kill, so abort() needs it). Only
-    /// while that identity is taken by a thread blocked inside the guest does another host
-    /// thread get one of its own (stack, TLS, tid), kept for its later calls of that kind.
+    /// about to call into the guest at depth 0.
+    /// Host threads enter as the guest's main thread, the one bionic knows (its thread list backs
+    /// pthread_kill, so abort() needs it). Only while that identity is taken by a thread inside
+    /// the guest does another host thread get one of its own (stack, TLS, tid), kept for its
+    /// later calls of that kind. The Java main thread waits instead: Flutter keeps the platform
+    /// thread's MessageLoop in a thread-local, and running it as a stranger while Flutter's worker
+    /// was prefetching fonts made it abort in MessageLoop::GetCurrent.
     pub fn enter(&mut self, cpu: &mut dyn Cpu, env: crate::jni::JEnv) -> Result<()> {
         let main = self.main_thread.clone().expect("main thread");
-        let t = if !self.main_in_use {
-            self.main_in_use = true;
+        let me = std::thread::current().id();
+        // Is this the Java main thread? Asked once per host thread; None without NativeBridge.
+        let java_main = match self.host_kind.get(&me) {
+            Some(&k) => k,
+            None => {
+                let k = crate::window::is_java_main(env);
+                if k.is_some() {
+                    self.host_kind.insert(me, k);
+                }
+                k
+            }
+        };
+        if java_main == Some(true) {
+            // It must never run as a stranger, so it waits (without the lock) for a thread that
+            // holds the identity to come out; bounded, in case that thread waits for this one.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while self.main_holder.is_some_and(|h| h != me) && std::time::Instant::now() < deadline {
+                let gil = self.gil.clone();
+                gil.release();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                gil.acquire();
+            }
+            if self.main_holder.is_some_and(|h| h != me) {
+                eprintln!("[native] the Java main thread runs as a stranger: the main guest thread is still busy");
+            }
+        }
+        let use_main = self.main_holder.map_or(true, |h| h == me);
+        let t = if use_main {
+            self.main_holder = Some(me);
             main
         } else {
-            let me = std::thread::current().id();
             match self.host_threads.get(&me) {
                 Some(t) => t.clone(),
                 None => {
@@ -294,6 +337,10 @@ impl Runtime {
                     let tid = self.new_tid();
                     let tls = self.new_bionic_thread(cpu, base, HOST_STACK, tid)?;
                     let t = GuestThread { tid, tls, stack_top: base + HOST_STACK, clear_tid: 0, spawned: false };
+                    if self.verbose {
+                        eprintln!("[native] host thread {me:?} ({:?}) runs as guest thread {tid} (main held by {:?}, java main: {java_main:?})",
+                            std::thread::current().name(), self.main_holder);
+                    }
                     self.host_threads.insert(me, t.clone());
                     t
                 }
@@ -309,8 +356,8 @@ impl Runtime {
 
     /// The end of a call that `enter` began.
     pub fn leave(&mut self) {
-        if self.main_thread.as_ref().is_some_and(|m| m.tls == self.cur.tls) {
-            self.main_in_use = false;
+        if self.main_holder == Some(std::thread::current().id()) {
+            self.main_holder = None;
         }
         self.jni.locals.clear();
         for (guest, host, len) in std::mem::take(&mut self.jni.direct_copies) {
@@ -779,6 +826,33 @@ impl Runtime {
             self.relocate(cpu, &name, bias, &r)?;
         }
 
+        // libc's constructors take their argument block from the main thread's TLS (see `new`)
+        // and set libc up for that thread, so they run as it whichever host thread loads the
+        // first library (Flutter's worker, which has an identity of its own).
+        let own_tls = self.cur.tls;
+        let main_tls = self.main_thread.as_ref().map_or(own_tls, |m| m.tls);
+        if name == "libc.so" {
+            self.cur.tls = main_tls;
+            cpu.set_tpidr(main_tls);
+        }
+        let r = self.run_initializers(cpu, &name, init, init_array);
+        if self.cur.tls != own_tls {
+            self.cur.tls = own_tls;
+            cpu.set_tpidr(own_tls);
+        }
+        r?;
+        if let Some(f) = jni_onload.filter(|_| !self.skip_jni_onload) {
+            let vm = self.jni.vm_addr;
+            let version = self.call(cpu, f, &[vm, 0])? as i32;
+            if self.verbose {
+                eprintln!("[native] {name}: JNI_OnLoad returned {version:#x}");
+            }
+        }
+        Ok(())
+    }
+
+    /// DT_INIT, then DT_INIT_ARRAY.
+    fn run_initializers(&mut self, cpu: &mut dyn Cpu, name: &str, init: Option<u64>, init_array: (u64, usize)) -> Result<()> {
         if let Some(f) = init {
             if self.verbose { eprintln!("[native] DT_INIT {name} at {}", self.describe(f)); }
             self.call(cpu, f, &[0, 0, 0])?;
@@ -788,13 +862,6 @@ impl Runtime {
             if f != 0 && f != u64::MAX {
                 if self.verbose { eprintln!("[native] DT_INIT_ARRAY {name}[{i}] = {f:#x} ({})", self.describe(f)); }
                 self.call(cpu, f, &[0, 0, 0])?;
-            }
-        }
-        if let Some(f) = jni_onload.filter(|_| !self.skip_jni_onload) {
-            let vm = self.jni.vm_addr;
-            let version = self.call(cpu, f, &[vm, 0])? as i32;
-            if self.verbose {
-                eprintln!("[native] {name}: JNI_OnLoad returned {version:#x}");
             }
         }
         Ok(())
@@ -872,7 +939,12 @@ impl Runtime {
         r.map_err(|e| {
             let pc = cpu.pc();
             let lr = cpu.x(30);
-            crate::cpu::CpuError(format!("{e}\n  in {} (lr {})", self.describe(pc), self.describe(lr)))
+            let regs = if self.verbose {
+                (0..31).map(|i| format!("{}x{i}={:#x}", if i % 4 == 0 { "\n   " } else { " " }, cpu.x(i))).collect::<String>()
+            } else {
+                String::new()
+            };
+            crate::cpu::CpuError(format!("{e}\n  in {} (lr {}){}{regs}", self.describe(pc), self.describe(lr), self.backtrace(cpu)))
         })?;
         Ok(result)
     }
@@ -1235,7 +1307,26 @@ impl Runtime {
                     }
                 }
             }
-            233 => 0, // madvise: advisory only for this runtime.
+            233 => { // madvise(addr, length, advice)
+                // MADV_DONTNEED is not advice for private anonymous memory: the pages read back
+                // as zeros afterwards, and jemalloc counts on that (it purges freed runs this way
+                // and hands them out again as calloc memory). Ignoring it once left font data in
+                // a Dart class table. Everything else stays advisory.
+                const MADV_DONTNEED: u64 = 4;
+                if a[2] == MADV_DONTNEED && a[0] & (GUEST_PAGE - 1) == 0 {
+                    let end = a[0].saturating_add(a[1].saturating_add(GUEST_PAGE - 1) & !(GUEST_PAGE - 1));
+                    let zero = vec![0u8; GUEST_PAGE as usize];
+                    let mut p = a[0];
+                    while p < end {
+                        let shared = self.shared_maps.iter().any(|m| m.addr <= p && p < m.addr + m.size);
+                        if !shared && cpu.is_mapped(p, GUEST_PAGE) {
+                            cpu.write(p, &zero)?;
+                        }
+                        p += GUEST_PAGE;
+                    }
+                }
+                0
+            }
             61 => { // getdents64(fd, dirp, count)
                 let fd = a[0] as i32;
                 if !self.dir_reads.contains_key(&fd) {
@@ -2095,6 +2186,9 @@ impl Runtime {
     }
 
     fn guest_path(&self, guest: &str) -> std::io::Result<PathBuf> {
+        if let Some(p) = mounted_path(guest)? {
+            return Ok(p);
+        }
         if self.fs_root.as_os_str().is_empty() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
@@ -2145,6 +2239,37 @@ impl Runtime {
             self.guest_path(guest)
         }
     }
+}
+
+/// Host folders and files shown at fixed guest paths outside the app's root (read-only by intent),
+/// e.g. Robolectric's copy of the Android fonts at /system/fonts.
+pub static MOUNTS: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+/// The host path of a guest path under a mount, if it is under one.
+fn mounted_path(guest: &str) -> std::io::Result<Option<PathBuf>> {
+    let mounts = MOUNTS.lock().unwrap();
+    if mounts.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    for part in guest.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            s if s.contains(':') => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+            s => parts.push(s),
+        }
+    }
+    let norm = format!("/{}", parts.join("/"));
+    for (prefix, host) in mounts.iter() {
+        if norm == *prefix {
+            return Ok(Some(host.clone()));
+        }
+        if let Some(rest) = norm.strip_prefix(prefix.as_str()).and_then(|r| r.strip_prefix('/')) {
+            return Ok(Some(rest.split('/').fold(host.clone(), |p, s| p.join(s))));
+        }
+    }
+    Ok(None)
 }
 
 fn write_guest_stat(cpu: &mut dyn Cpu, addr: u64, meta: &Metadata) -> Result<()> {
