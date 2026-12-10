@@ -17,8 +17,10 @@ import java.util.stream.Stream;
  * fonts.xml of the AOSP font set Robolectric unpacks into the temp folder, which both the
  * framework's Typeface (Java views) and Skia in native code (Flutter) read. When MiSans is
  * installed (native/fetch-misans.ps1, into .deps/misans) it becomes the system font: its files are
- * linked into a misans/ folder beside the AOSP ones, sans-serif is MiSans Latin, and each script's
- * MiSans family is listed ahead of the AOSP family for the same language. The AOSP fonts.xml is
+ * linked into a misans/ folder beside the AOSP ones, every named family but the monospace ones is
+ * MiSans Latin, and for every language MiSans covers (Chinese, Japanese, the ideographs in Korean,
+ * and the ten other scripts it ships) its family is listed ahead of the AOSP one. What MiSans has
+ * no glyphs for (hangul, Hebrew, emoji, ...) still falls back to Noto. The AOSP fonts.xml is
  * kept as fonts.aosp.xml and comes back when MiSans is gone or APK2WIN_SYSTEM_FONT=aosp.
  */
 public final class SystemFonts {
@@ -38,9 +40,19 @@ public final class SystemFonts {
     /** MiSans family (file name prefix) -> fonts.xml language, in fallback order. */
     private static final String[][] SCRIPTS = {
         {"MiSans", "zh-Hans"}, {"MiSansL3", "zh-Hans"}, {"MiSansTC", "zh-Hant,zh-Bopo"},
+        // MiSans has kana and the ideographs; hangul is not in it and still comes from Noto.
+        {"MiSans", "ja"}, {"MiSansL3", "ja"}, {"MiSans", "ko"}, {"MiSansL3", "ko"},
         {"MiSansArabic", "und-Arab"}, {"MiSansThai", "und-Thai"}, {"MiSansDevanagari", "und-Deva"},
         {"MiSansGujarati", "und-Gujr"}, {"MiSansGurmukhi", "und-Guru"}, {"MiSansKhmer", "und-Khmr"},
         {"MiSansLao", "und-Laoo"}, {"MiSansMyanmar", "und-Mymr"}, {"MiSansTibetan", "und-Tibt"},
+    };
+
+    /**
+     * Named families that become MiSans (Latin) too. Not monospace and serif-monospace: MiSans is
+     * proportional, and terminals and code views need every cell the same width.
+     */
+    private static final String[] NAMED = {
+        "sans-serif", "sans-serif-condensed", "serif", "casual", "cursive", "sans-serif-smallcaps", "source-sans-pro",
     };
 
     private static final Pattern FONT_FILE = Pattern.compile("(MiSans[A-Za-z0-9]*)-([A-Za-z]+)\\.(ttf|otf)");
@@ -116,10 +128,12 @@ public final class SystemFonts {
         String text = aosp;
         Map<Integer, String> latin = families.getOrDefault("MiSansLatin", families.get("MiSans"));
         if (latin != null) {
-            Matcher m = Pattern.compile("(<family name=\"sans-serif\">\\s*\\n)(.*?)(\\s*</family>)", Pattern.DOTALL).matcher(text);
-            if (m.find()) {
-                String body = fonts(latin, "        ");
-                text = text.substring(0, m.start(2)) + body.substring(0, body.length() - 1) + text.substring(m.end(2));
+            String body = fonts(latin, "        ");
+            body = body.substring(0, body.length() - 1);
+            for (String name : NAMED) {
+                Matcher m = Pattern.compile("(<family name=\"" + Pattern.quote(name) + "\">\\s*\\n)(.*?)(\\s*</family>)",
+                        Pattern.DOTALL).matcher(text);
+                if (m.find()) text = text.substring(0, m.start(2)) + body + text.substring(m.end(2));
             }
         }
         // Each language's MiSans families go just ahead of the first AOSP family for it.

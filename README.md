@@ -34,7 +34,7 @@ APK ──► launcher（普通 JVM）
 - **构建：** `.\native\build.ps1`（`apk2win.ps1` 发现 DLL 不存在时会自动调用）。需要 Rust（MSVC 版）、CMake、VS Build Tools，以及 NDK 里的 libclang。路径默认是这台机器上的位置，可以用 `A2W_TOOLS`、`A2W_NDK`、`A2W_MSVC`、`A2W_WINSDK` 环境变量覆盖。dynarmic 从源码编译：需要带子模块的 [azahar-emu/dynarmic](https://github.com/azahar-emu/dynarmic) 和 Boost 头文件，位置用 `A2W_DYNARMIC_SRC`、`A2W_BOOST` 指定。`.\native\build.ps1 test` 运行测试。
 - **bionic 试验库：** 运行 `.\native\fetch-bionic.ps1`，从 unidbg Maven 包提取 Android 6.0 / API 23 的 arm64 系统库到 `rootfs/system/lib64`。运行时会在应用依赖目录找不到依赖时搜索这里的库。该版本用于验证加载路径，兼容性尚未确认；详见 [BIONIC-NOTICE.md](native/BIONIC-NOTICE.md)。
 - **ANGLE（GLES）：** 运行 `.\native\fetch-angle.ps1`，从 Electron 官方 Release（v43.9.2，约 150 MB 压缩包，按官方 SHA-256 校验）取出 `libEGL.dll` 和 `libGLESv2.dll` 放到 `.deps/angle`。原生代码的 OpenGL ES 调用转给 ANGLE，由 Direct3D 11 执行；没有 ANGLE 时 GL 不可用，应用只能走软件渲染。
-- **系统字体（可选）：** 运行 `.\native\fetch-misans.ps1`，从小米官网下载 MiSans 全套（简中、繁中、生僻字 L3 和拉丁、阿拉伯、泰文、天城文等 10 个文种，静态字重，约 150 MB）放到 `.deps/misans`。装了之后它就是客体的 Android 系统字体，Java 视图和原生代码（Flutter/Skia）都用它；没装或设 `APK2WIN_SYSTEM_FONT=aosp` 时用 Robolectric 自带的 AOSP 字体（Roboto、Noto）。MiSans 可免费商用，许可要求注明使用了 MiSans、不得修改字形。
+- **系统字体（可选）：** 运行 `.\native\fetch-misans.ps1`，从小米官网下载 MiSans 全套（简中、繁中、生僻字 L3 和拉丁、阿拉伯、泰文、天城文等 10 个文种，静态字重，约 150 MB）放到 `.deps/misans`。装了之后它就是客体的 Android 系统字体，Java 视图和原生代码（Flutter/Skia）都用它，所有 MiSans 覆盖到的语言都优先用 MiSans（等宽字体除外；谚文、emoji 等 MiSans 没有的字仍用 Noto）；没装或设 `APK2WIN_SYSTEM_FONT=aosp` 时用 Robolectric 自带的 AOSP 字体（Roboto、Noto）。MiSans 可免费商用，许可要求注明使用了 MiSans、不得修改字形。
 - **调试：** 设置环境变量 `APK2WIN_NATIVE_TRACE=1`，会打印库的加载地址、依赖和 RegisterNatives。
 
 ## 虚拟文件系统
