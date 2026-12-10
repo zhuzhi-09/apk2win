@@ -24,6 +24,19 @@ public final class NativeBridge {
     private static native Object callL(long fn, String shorty, Object thiz, long[] raw, Object[] refs);
     private static native boolean waitMainLooper(int ms);
     private static native int pollMainLooper();
+    static native void surfaceSize(long id, int w, int h);
+    static native long frameSeq();
+    static native long frameSize(long id);
+    static native boolean copyFrame(long id, int[] out);
+
+    static boolean loaded() {
+        return dllLoaded;
+    }
+
+    /** ANativeWindow_fromSurface: the id GlSurfaces gave this Surface (called from native code). */
+    static long surfaceId(android.view.Surface surface) {
+        return GlSurfaces.idOf(surface);
+    }
 
     private static volatile boolean watcherStarted;
 

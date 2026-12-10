@@ -21,7 +21,7 @@ import org.robolectric.annotation.LooperMode;
  */
 @RunWith(Apk2winRunner.class)
 @Config(sdk = 35, shadows = {ShadowFileUri.class, ShadowAppContext.class, ShadowAppInstaller.class,
-        ShadowActivityRecreate.class})
+        ShadowActivityRecreate.class, ShadowSurfaceViewHolder.class})
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 public class AppHost {

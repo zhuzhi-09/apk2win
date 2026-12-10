@@ -48,9 +48,10 @@ final class Renderer {
             if (observed.add(layer.root())) layer.root().getViewTreeObserver().addOnDrawListener(onDraw);
         }
 
+        boolean newFrame = GlSurfaces.update(layers);
         List<Long> signature = signature(layers);
         boolean sizeChanged = bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h;
-        boolean dirty = drawRequested || sizeChanged || !signature.equals(lastSignature)
+        boolean dirty = drawRequested || newFrame || sizeChanged || !signature.equals(lastSignature)
                 || System.currentTimeMillis() - lastDrawAt > MAX_IDLE_MS;
         for (int i = 0; i < layers.size() && !dirty; i++) {
             View root = layers.get(i).root();
@@ -76,6 +77,7 @@ final class Renderer {
             canvas.save();
             canvas.translate(layer.x(), layer.y());
             layer.root().draw(canvas);
+            GlSurfaces.drawOver(layer.root(), canvas);
             canvas.restore();
         }
         long t1 = System.nanoTime();

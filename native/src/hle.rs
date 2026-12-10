@@ -335,6 +335,16 @@ pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
         let text = fmt::format(cpu, &fmt_s, &mut ArgSrc::varargs(cpu, 3, 0))?;
         store_formatted(cpu.x(0), Some(cpu.x(1)), &text, cpu)
     })?;
+    // FORTIFY read/write: the buffer-size check is the compiler's; the call is the syscall.
+    // Left unresolved, __write_chk returned 0 and Flutter retried the write forever.
+    rt.export(cpu, "__write_chk", |rt, cpu| {
+        let (a, lr) = ([cpu.x(0), cpu.x(1), cpu.x(2), 0, 0, 0], cpu.x(30));
+        rt.dispatch(64, a, cpu, lr)
+    })?;
+    rt.export(cpu, "__read_chk", |rt, cpu| {
+        let (a, lr) = ([cpu.x(0), cpu.x(1), cpu.x(2), 0, 0, 0], cpu.x(30));
+        rt.dispatch(63, a, cpu, lr)
+    })?;
     rt.export(cpu, "__snprintf_chk", |_, cpu| {
         let fmt_s = cpu.read_cstr(cpu.x(4))?;
         let text = fmt::format(cpu, &fmt_s, &mut ArgSrc::varargs(cpu, 5, 0))?;

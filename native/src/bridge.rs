@@ -74,6 +74,7 @@ fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, C
                 let n = unsafe { &mut *self.0 };
                 n.rt.leave();
                 n.rt.gil.clone().release();
+                crate::threads::note(|| "back in Java".into());
             }
         }
         let _leave = Leave(p);
@@ -84,6 +85,7 @@ fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, C
     match result {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
+            eprintln!("[native] error thrown to Java: {e}");
             throw(env, "java/lang/Error", &format!("apk2win native: {e}"));
             T::default()
         }
@@ -99,7 +101,8 @@ fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, C
 
 /// static native void load0(String hostPath)
 #[no_mangle]
-pub extern "system" fn Java_apk2win_runtime_NativeBridge_load0(env: JEnv, _cls: JObj, path: JObj) {
+pub extern "system" fn Java_apk2win_runtime_NativeBridge_load0(env: JEnv, cls: JObj, path: JObj) {
+    crate::window::remember_bridge(env, cls);
     let path = java_string(env, path);
     with_native(env, |n| n.rt.load_library(n.cpu.as_mut(), std::path::Path::new(&path)))
 }
@@ -231,4 +234,37 @@ pub extern "system" fn Java_apk2win_runtime_NativeBridge_waitMainLooper(_env: JE
 #[no_mangle]
 pub extern "system" fn Java_apk2win_runtime_NativeBridge_pollMainLooper(env: JEnv, _cls: JObj) -> i32 {
     with_native(env, |n| crate::looper::poll_main(&mut n.rt, n.cpu.as_mut()))
+}
+
+/// static native void surfaceSize(long id, int w, int h): a SurfaceView's laid-out size.
+#[no_mangle]
+pub extern "system" fn Java_apk2win_runtime_NativeBridge_surfaceSize(_env: JEnv, _cls: JObj, id: i64, w: i32, h: i32) {
+    crate::window::set_size(id, w, h);
+}
+
+/// static native long frameSeq(): changes whenever a window gets a new frame.
+#[no_mangle]
+pub extern "system" fn Java_apk2win_runtime_NativeBridge_frameSeq(_env: JEnv, _cls: JObj) -> i64 {
+    crate::window::SEQ.load(std::sync::atomic::Ordering::Acquire) as i64
+}
+
+/// static native long frameSize(long id): (width << 32) | height of the window's latest frame, or 0.
+#[no_mangle]
+pub extern "system" fn Java_apk2win_runtime_NativeBridge_frameSize(_env: JEnv, _cls: JObj, id: i64) -> i64 {
+    let frames = crate::window::FRAMES.lock().unwrap();
+    frames.as_ref().and_then(|m| m.get(&id)).map_or(0, |f| ((f.w as i64) << 32) | f.h as i64)
+}
+
+/// static native boolean copyFrame(long id, int[] out): the latest frame's ARGB pixels.
+#[no_mangle]
+pub extern "system" fn Java_apk2win_runtime_NativeBridge_copyFrame(env: JEnv, _cls: JObj, id: i64, out: JObj) -> u8 {
+    let frames = crate::window::FRAMES.lock().unwrap();
+    let Some(f) = frames.as_ref().and_then(|m| m.get(&id)) else { return 0 };
+    let len = jcall!(env, crate::jni::GET_ARRAY_LENGTH, fn(JObj) -> i32, out);
+    if (len as usize) < f.pixels.len() {
+        return 0;
+    }
+    jcall!(env, crate::jni::SET_PRIM_ARRAY_REGION + 4, fn(JObj, i32, i32, *const i32) -> (),
+        out, 0, f.pixels.len() as i32, f.pixels.as_ptr());
+    1
 }

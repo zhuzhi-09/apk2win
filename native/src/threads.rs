@@ -41,6 +41,8 @@ impl Gil {
         assert!(st.owner != Some(me), "apk2win: guest lock taken twice by one thread");
         let ticket = st.next_ticket;
         st.next_ticket += 1;
+        let was = if TRACK.load(std::sync::atomic::Ordering::Relaxed) { current_note() } else { None };
+        note(|| format!("waiting for the guest lock (then: {})", was.as_deref().unwrap_or("-")));
         while !(st.serving == ticket && st.owner.is_none()) {
             let (s, timeout) = self.cv.wait_timeout(st, SLICE).unwrap_or_else(|p| p.into_inner());
             st = s;
@@ -51,9 +53,16 @@ impl Gil {
             }
         }
         st.owner = Some(me);
+        drop(st);
+        if let Some(w) = was { note(|| w.splitn(2, ": ").nth(1).unwrap_or("").trim_start_matches("outside the lock: ").to_string()); } else { note(|| "holding the guest lock".into()); }
     }
 
     pub fn release(&self) {
+        if TRACK.load(std::sync::atomic::Ordering::Relaxed) {
+            let was = current_note().unwrap_or_default();
+            let was = was.splitn(2, ": ").nth(1).unwrap_or("").trim_start_matches("outside the lock: ").to_string();
+            note(|| format!("outside the lock: {was}"));
+        }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         debug_assert_eq!(st.owner, Some(std::thread::current().id()));
         st.owner = None;
@@ -122,4 +131,37 @@ pub struct GuestThread {
     pub clear_tid: u64,
     /// Created by the guest's `clone`, as opposed to a host (Java) thread calling in.
     pub spawned: bool,
+}
+
+/// What each host thread running guest code is doing, kept only with APK2WIN_HANG_DUMP=<seconds>,
+/// which prints it periodically: a hang then shows who waits for whom.
+static ACTIVITY: Mutex<Option<std::collections::HashMap<std::thread::ThreadId, String>>> = Mutex::new(None);
+static TRACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn note(what: impl FnOnce() -> String) {
+    if TRACK.load(std::sync::atomic::Ordering::Relaxed) {
+        let me = std::thread::current();
+        let s = format!("{}: {}", me.name().unwrap_or("?"), what());
+        ACTIVITY.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Default::default).insert(me.id(), s);
+    }
+}
+
+fn current_note() -> Option<String> {
+    let me = std::thread::current().id();
+    ACTIVITY.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(&me).cloned())
+}
+
+pub fn start_hang_dump() {
+    let Some(secs) = std::env::var("APK2WIN_HANG_DUMP").ok().and_then(|v| v.parse::<u64>().ok()) else { return };
+    if TRACK.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(secs));
+        let all = ACTIVITY.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
+        eprintln!("[native] --- guest threads ---");
+        for (id, s) in all {
+            eprintln!("[native]   {id:?} {s}");
+        }
+    });
 }

@@ -75,6 +75,9 @@ impl Default for CpuContext {
 /// `Traps::preempted`.
 pub type Preempter = Box<dyn Fn() + Send + Sync>;
 
+/// The guest address space of the dynarmic backend (guest memory is one host mapping of it).
+pub const GUEST_SPACE: u64 = 1 << 34;
+
 pub trait Cpu {
     /// General purpose register x0..x30 (n = 31 reads as zero).
     fn x(&self, n: usize) -> u64;
@@ -102,6 +105,23 @@ pub trait Cpu {
     /// Whether other host threads may drive this backend (guest threads need that).
     fn supports_threads(&self) -> bool {
         true
+    }
+    /// Whether every page of [addr, addr+len) is mapped (whatever its protection).
+    fn is_mapped(&self, addr: u64, len: u64) -> bool {
+        let mut b = [0u8; 1];
+        let mut p = addr & !0xfff;
+        while p < addr + len {
+            if self.read(p, &mut b).is_err() {
+                return false;
+            }
+            p += 0x1000;
+        }
+        true
+    }
+    /// Where guest address 0 lives in host memory, if guest memory is one host mapping (then
+    /// host code such as the GPU driver can use guest buffers in place).
+    fn host_base(&self) -> Option<*mut u8> {
+        None
     }
     /// A handle other host threads can use to interrupt `run`, if the backend supports it.
     fn preempter(&self) -> Option<Preempter> {

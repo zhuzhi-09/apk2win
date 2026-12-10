@@ -725,6 +725,21 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 验证：hellojni 新增 `apk2win_io`：线程里用 ALooper + timerfd 回调、跨线程的 eventfd + epoll、pipe 读写、`ALooper_wake`，四项全过（`io_dynarmic`）。
 - PiliPlus 现在的进度：Dart VM 起来了，引擎线程和 shell 都建好了，停在 `eglGetDisplay` 未实现（应用关闭了 Impeller，走 Skia GL）→ `Could not create an Android GL environment` → FATAL。下一步二选一：真做 EGL/GLES（M4），或者先让 Flutter 走软件渲染（`--enable-software-rendering`，通过 `ANativeWindow_lock/unlockAndPost` 把像素交给 Java 侧的 Surface）。
 
+## M3.28 EGL/GLES 走 ANGLE（M4 第一步，PiliPlus 画出首页骨架）
+
+- 选择：直接做 EGL/GLES，失败才回退软件渲染。客体的 GLES 调用转给 ANGLE（`libEGL.dll`/`libGLESv2.dll`，D3D11 后端），不写自己的 GL 实现。`nativeetch-angle.ps1` 从 Electron 官方 Release（v43.9.2，ANGLE 2.1.28087）下载 Windows x64 包，按 Electron 发布的 SHA-256 校验，只取这两个 DLL 放进 `.depsngle`（gitignore）。Electron 44 起把 ANGLE 静态链进 electron.exe，所以钉在 43。查找顺序：`APK2WIN_ANGLE_DIR`，再沿模块所在目录往上找 `.depsngle` 或 `angle`。
+- `native/src/gl.rs`：所有 GL/EGL 函数共用一个 HLE 转发器，签名表 `gl_sigs.rs`（约 1000 项）由 `tools/gen_gl_sigs.py` 从 NDK 头文件生成，Skia 用到的 CHROMIUM/ANGLE 扩展在脚本的 `EXTRA` 里手补（缺 `glBindUniformLocationCHROMIUM` 时 Skia 报 "Failed to set up Skia Gr context"）。按 Win64 约定调宿主（前 4 个参数按 fmask 区分整数/浮点寄存器）。客体内存是一整块宿主映射（dynarmic），指针直接 `host_base + guest`，所以 GLES 只支持 dynarmic 后端。绑定了缓冲区时作为偏移的指针参数（顶点属性、索引等）先 `glGetIntegerv` 查绑定再决定是否换算，ES3 才有的绑定查询按当前上下文版本开关。
+- EGL 适配：`eglGetDisplay` 用 D3D11 平台（`APK2WIN_GL=warp` 走 WARP 软光栅，`APK2WIN_GL=off` 关掉 GL 让应用自己回退）；扩展串过滤掉 partial_update/buffer_age/swap_buffers_with_damage/Android fence 等；选配置时去掉 RECORDABLE/FRAMEBUFFER_TARGET，WINDOW_BIT 换成 PBUFFER_BIT；上下文属性只留版本。`glGetString` 拷进客体内存；`glMapBufferRange`/`glMapBufferOES` 给客体一份拷贝，unmap/flush 时写回。
+- 窗口表面是宿主 pbuffer：`eglSwapBuffers` 用 `glReadPixels` 读回、上下翻转后把 ARGB 交给 Java；窗口尺寸变了就重建 pbuffer。`native/src/window.rs` 是 ANativeWindow（`fromSurface`、尺寸/格式、`setBuffersGeometry`、软件路径 `lock`/`unlockAndPost`，RGB565/RGBA 都支持），也就是回退用的软件渲染通道。
+- Java 侧：Robolectric 的 SurfaceView holder 给的 Surface 是 null，回调从不触发。新增 `ShadowSurfaceViewHolder`，返回 `GlSurfaces.Holder`（反射造真 Surface，`new Surface()` 在 SDK 存根里是隐藏的）；`GlSurfaces` 管生命周期、把尺寸推给原生、在 SurfaceView 的位置画帧，并重画排在它后面的 View。
+- Dart 需要 4 GB 对齐的压缩堆预留：dynarmic 客体空间从 4 GiB 扩到 16 GiB（`kSpaceBits = 34`，页表改 `VirtualAlloc` 按需提交）。≥256 MiB 的 PROT_NONE mmap 当作只占地址的预留（从 0x1_0000_0000 起），`MAP_FIXED`/`mprotect` 在预留里提交页，`munmap` 从预留里扣掉。
+- JNI：直接缓冲区（229/230/231，地址在客体外时拷进客体，`leave()` 时写回）；`ClassLoader.loadClass` 接受斜杠类名（ART 接受，libdartjni 这么调；之前插件注册在 JniPlugin 中断，Dart 卡在等 media_kit 的 sleep 循环里）；`GetMethodID` 的类为 null 时报错而不是让 JVM 崩。
+- syscall：`getcwd`（返回 "/"）、`faccessat`、`getdents64`、`dup`/`dup3`；`*at` 系列（openat、newfstatat、mkdirat、unlinkat、renameat、faccessat）接受目录 fd。修了老错：24 号之前当成 `sched_yield`，arm64 上它是 `dup3`，`sched_yield` 是 124。`O_RDONLY|O_CREAT` 合法（Dart 的 `File.create` 这么用，Rust 只肯为可写打开创建文件，原来报 EINVAL → Hive 初始化失败 → PiliPlus `exit(0)`）。HLE 补了 `__write_chk`/`__read_chk`（之前未实现返回 0，Flutter 无限重试 write，卡死）。
+- 转换器：`<init>` 里参数寄存器原地映射到参数局部变量，不再在 `super()` 前拷贝（Robolectric 在 `super()` 处拆构造器，拷贝导致 VerifyError，音频服务那个类）。
+- 诊断：`APK2WIN_HANG_DUMP=<秒>` 定期打印每个客体线程在做什么（syscall/HLE/等锁）和帧指针回溯；退出报错带回溯。
+- 验证：hellojni 新增 `gl_dynarmic`（着色器、客户端顶点数组、VBO 偏移、读回像素）通过；应用里的 SurfaceView 画出 GL 方块，hellojni 基线已更新。PiliPlus：Dart main 跑完初始化，Skia GL 正常，首页骨架屏（卡片占位、底栏）由 GL 画出来了。
+- 下一步：`AAssetManager_open`/`fromJava` 未实现，字体和资源加载不了，所以没有文字和图标；`socket`（198）未实现，没有网络内容；`getDisplay()` 在非 Activity Context 上抛异常（flutter_displaymode 插件）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

@@ -152,3 +152,22 @@ fn io_dynarmic() {
     }
     gil.release();
 }
+
+/// EGL pbuffer + GLES 2 on ANGLE: shaders, a client-side vertex array, a buffer offset, readback.
+#[cfg(feature = "dynarmic")]
+#[test]
+fn gl_dynarmic() {
+    let Some(so) = sample() else { return };
+    let mut cpu = a2w_native::dynarmic_cpu::DynarmicCpu::new().unwrap();
+    let cpu: &mut dyn Cpu = &mut cpu;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rootfs");
+    let mut rt = Runtime::new_with_fs_root(cpu, root).unwrap();
+    rt.skip_jni_onload = true;
+    let gil = rt.gil.clone();
+    gil.acquire();
+    rt.enter(cpu, std::ptr::null_mut()).unwrap();
+    rt.load_library(cpu, &so).unwrap();
+    let f = *rt.lib_by_name("libhellojni.so").unwrap().exports.get("apk2win_gl").unwrap();
+    assert_eq!(rt.call(cpu, f, &[]).unwrap() as i64, 15);
+    gil.release();
+}

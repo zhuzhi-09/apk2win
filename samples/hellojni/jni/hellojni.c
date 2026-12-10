@@ -234,3 +234,123 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     __android_log_print(ANDROID_LOG_INFO, TAG, "JNI_OnLoad: registered %d method(s)", 1);
     return JNI_VERSION_1_6;
 }
+
+/* ---- GLES: EGL pbuffer / window surfaces, shaders, client arrays and buffer offsets ---- */
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+#include <android/native_window_jni.h>
+
+static const char *VS = "attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }";
+static const char *FS = "precision mediump float; uniform vec4 c; void main() { gl_FragColor = c; }";
+
+static GLuint gl_program(void) {
+    GLuint prog = glCreateProgram();
+    const char *src[2] = {VS, FS};
+    GLenum kinds[2] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
+    for (int i = 0; i < 2; i++) {
+        GLuint sh = glCreateShader(kinds[i]);
+        glShaderSource(sh, 1, &src[i], NULL);
+        glCompileShader(sh);
+        GLint ok = 0;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[256];
+            glGetShaderInfoLog(sh, sizeof log, NULL, log);
+            __android_log_print(ANDROID_LOG_ERROR, TAG, "shader: %s", log);
+            return 0;
+        }
+        glAttachShader(prog, sh);
+    }
+    glLinkProgram(prog);
+    return prog;
+}
+
+/* Dark blue background, orange lower-left half (client array), green upper-right (buffer). */
+static void gl_scene(int w, int h) {
+    static const float lower[] = {-1, -1, 1, -1, -1, 1};
+    static const float upper[] = {0, 0, 1, -1, 1, 1, -1, 1}; /* 2 padding floats, then the triangle */
+    glViewport(0, 0, w, h);
+    glClearColor(0.0f, 0.0f, 0.5f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    GLuint prog = gl_program();
+    glUseProgram(prog);
+    GLint c = glGetUniformLocation(prog, "c");
+    GLuint p = (GLuint) glGetAttribLocation(prog, "p");
+    glEnableVertexAttribArray(p);
+    glUniform4f(c, 1.0f, 0.5f, 0.0f, 1.0f);
+    glVertexAttribPointer(p, 2, GL_FLOAT, GL_FALSE, 0, lower);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    GLuint vbo;
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof upper, upper, GL_STATIC_DRAW);
+    glUniform4f(c, 0.0f, 0.75f, 0.25f, 1.0f);
+    glVertexAttribPointer(p, 2, GL_FLOAT, GL_FALSE, 0, (const void *) (2 * sizeof(float)));
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glDeleteBuffers(1, &vbo);
+}
+
+static EGLDisplay gl_setup(EGLint surface_type, EGLConfig *cfg, EGLContext *ctx) {
+    EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL)) return EGL_NO_DISPLAY;
+    EGLint attrs[] = {EGL_SURFACE_TYPE, surface_type, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                      EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
+    EGLint n = 0;
+    if (!eglChooseConfig(d, attrs, cfg, 1, &n) || n < 1) return EGL_NO_DISPLAY;
+    EGLint ca[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    *ctx = eglCreateContext(d, *cfg, EGL_NO_CONTEXT, ca);
+    return *ctx == EGL_NO_CONTEXT ? EGL_NO_DISPLAY : d;
+}
+
+static int near(int v, int want) { return v >= want - 2 && v <= want + 2; }
+
+/* Returns 15 when everything checks out (bits say which checks passed), negative on setup errors. */
+__attribute__((visibility("default"))) long apk2win_gl(void) {
+    EGLConfig cfg;
+    EGLContext ctx;
+    EGLDisplay d = gl_setup(EGL_PBUFFER_BIT, &cfg, &ctx);
+    if (d == EGL_NO_DISPLAY) return -1;
+    EGLint pa[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+    EGLSurface s = eglCreatePbufferSurface(d, cfg, pa);
+    if (s == EGL_NO_SURFACE || !eglMakeCurrent(d, s, s, ctx)) return -2;
+    if (eglGetCurrentSurface(EGL_DRAW) != s) return -3;
+    const char *ver = (const char *) glGetString(GL_VERSION);
+    if (!ver || strncmp(ver, "OpenGL ES", 9) != 0) return -4;
+    gl_scene(16, 16);
+    unsigned char px[2][4];
+    glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[0]);   /* lower-left: orange */
+    glReadPixels(13, 13, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px[1]); /* upper-right: green */
+    long ok = 0;
+    if (glGetError() == GL_NO_ERROR) ok |= 1;
+    if (px[0][0] == 255 && near(px[0][1], 128) && px[0][2] == 0) ok |= 2;
+    if (px[1][0] == 0 && near(px[1][1], 191) && near(px[1][2], 64)) ok |= 4;
+    EGLint w = 0;
+    if (eglQuerySurface(d, s, EGL_WIDTH, &w) && w == 16) ok |= 8;
+    __android_log_print(ANDROID_LOG_INFO, TAG, "gl: %s; %02x%02x%02x %02x%02x%02x; ok=%ld", ver,
+                        px[0][0], px[0][1], px[0][2], px[1][0], px[1][1], px[1][2], ok);
+    eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroySurface(d, s);
+    eglDestroyContext(d, ctx);
+    return ok;
+}
+
+/* Draws the scene into a SurfaceView's window through an EGL window surface. */
+JNIEXPORT jboolean JNICALL
+Java_com_example_hellojni_MainActivity_drawGl(JNIEnv *env, jclass clazz, jobject surface) {
+    ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
+    if (!win) return JNI_FALSE;
+    EGLConfig cfg;
+    EGLContext ctx;
+    EGLDisplay d = gl_setup(EGL_WINDOW_BIT, &cfg, &ctx);
+    if (d == EGL_NO_DISPLAY) return JNI_FALSE;
+    EGLSurface s = eglCreateWindowSurface(d, cfg, win, NULL);
+    if (s == EGL_NO_SURFACE || !eglMakeCurrent(d, s, s, ctx)) return JNI_FALSE;
+    gl_scene(ANativeWindow_getWidth(win), ANativeWindow_getHeight(win));
+    jboolean ok = eglSwapBuffers(d, s) ? JNI_TRUE : JNI_FALSE;
+    eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroySurface(d, s);
+    eglDestroyContext(d, ctx);
+    ANativeWindow_release(win);
+    return ok;
+}

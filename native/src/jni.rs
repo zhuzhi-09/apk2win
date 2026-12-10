@@ -90,6 +90,9 @@ pub const RELEASE_STRING_CRITICAL: usize = 225;
 pub const NEW_WEAK_GLOBAL_REF: usize = 226;
 pub const DELETE_WEAK_GLOBAL_REF: usize = 227;
 pub const EXCEPTION_CHECK: usize = 228;
+pub const NEW_DIRECT_BYTE_BUFFER: usize = 229;
+pub const GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+pub const GET_DIRECT_BUFFER_CAPACITY: usize = 231;
 pub const GET_OBJECT_REF_TYPE: usize = 232;
 const TABLE_SIZE: usize = 233;
 
@@ -111,6 +114,8 @@ pub struct MethodInfo {
     pub real: *mut c_void,
     pub params: Vec<u8>,
     pub ret: u8,
+    /// ClassLoader.loadClass(String): ART also takes "a/b/C", the JVM only "a.b.C".
+    pub load_class: bool,
 }
 
 pub struct FieldInfo {
@@ -137,6 +142,9 @@ pub struct JniState {
     class_get_name: Option<*mut c_void>,
     pub next_tls_key: u32,
     pub tls_values: HashMap<u32, u64>,
+    /// Guest copies of Java direct buffers: (guest, host, length). Copied back and freed when
+    /// the native call that asked for them returns.
+    pub direct_copies: Vec<(u64, u64, u64)>,
 }
 
 const KIND_LOCAL: u64 = 1;
@@ -193,7 +201,7 @@ impl JniState {
             return id;
         }
         let (params, ret) = parse_sig(sig);
-        self.methods.push(MethodInfo { real, params, ret });
+        self.methods.push(MethodInfo { real, params, ret, load_class: false });
         let id = self.methods.len() as u64;
         self.method_ids.insert(real as usize, id);
         id
@@ -517,6 +525,10 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
         FIND_CLASS => {
             let name = cstr_nul(cpu, x(1))?;
             let c = jcall!(env, FIND_CLASS, fn(*const u8) -> JObj, name.as_ptr());
+            if c.is_null() && rt.verbose {
+                eprintln!("[native] FindClass({}) failed", String::from_utf8_lossy(&name[..name.len() - 1]));
+                jcall!(env, EXCEPTION_DESCRIBE, fn() -> ());
+            }
             Ok(rt.jni.new_local(c))
         }
         GET_SUPERCLASS => {
@@ -602,9 +614,18 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
         IS_INSTANCE_OF => Ok(jcall!(env, IS_INSTANCE_OF, fn(JObj, JObj) -> u8, rt.jni.real(x(1))?, rt.jni.real(x(2))?) as u64),
         GET_METHOD_ID | GET_STATIC_METHOD_ID => {
             let (name, sig) = (cstr_nul(cpu, x(2))?, cstr_nul(cpu, x(3))?);
-            let real = jcall!(env, i, fn(JObj, *const u8, *const u8) -> *mut c_void, rt.jni.real(x(1))?, name.as_ptr(), sig.as_ptr());
+            let class = rt.jni.real(x(1))?;
+            if class.is_null() {
+                // HotSpot crashes on a null class; ART aborts with a JNI error.
+                return err(format!("GetMethodID({}) on a null class", String::from_utf8_lossy(&name[..name.len() - 1])));
+            }
+            let real = jcall!(env, i, fn(JObj, *const u8, *const u8) -> *mut c_void, class, name.as_ptr(), sig.as_ptr());
             let sig = String::from_utf8_lossy(&sig[..sig.len() - 1]).into_owned();
-            Ok(rt.jni.method(real, &sig))
+            let id = rt.jni.method(real, &sig);
+            if &name[..] == b"loadClass " && sig == "(Ljava/lang/String;)Ljava/lang/Class;" && id != 0 {
+                rt.jni.methods[id as usize - 1].load_class = true;
+            }
+            Ok(id)
         }
         GET_FIELD_ID | GET_STATIC_FIELD_ID => {
             let (name, sig) = (cstr_nul(cpu, x(2))?, cstr_nul(cpu, x(3))?);
@@ -627,8 +648,15 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
             let a = rt.jni.real(x(1))?;
             let (class, mid_h, first) = if nonvirtual { (rt.jni.real(x(2))?, x(3), 4) } else { (std::ptr::null_mut(), x(2), 3) };
             let m = rt.jni.method_info(mid_h)?;
-            let (real, params) = (m.real, m.params.clone());
-            let args = call_args(rt, cpu, first, v, &params)?;
+            let (real, params, load_class) = (m.real, m.params.clone(), m.load_class);
+            let mut args = call_args(rt, cpu, first, v, &params)?;
+            if load_class && args.first().is_some_and(|&a| a != 0) {
+                let name = java_string(env, args[0] as JObj);
+                if name.contains('/') {
+                    let c: Vec<u8> = name.replace('/', ".").bytes().chain([0]).collect();
+                    args[0] = jcall!(env, NEW_STRING_UTF, fn(*const u8) -> JObj, c.as_ptr()) as u64;
+                }
+            }
             // Always use the jvalue ("A") variant of the real function.
             let idx = base + (n - base) / 3 * 3 + 2;
             // Java code may run for long or wait for other threads: let guest threads run meanwhile.
@@ -795,6 +823,30 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
             cpu.write_u64(x(1), rt.jni.vm_addr)?;
             Ok(0)
         }
+        NEW_DIRECT_BYTE_BUFFER => {
+            // Java reads guest memory in place (dynarmic maps it in one piece).
+            let Some(base) = cpu.host_base() else { return err("NewDirectByteBuffer needs the dynarmic backend") };
+            let b = jcall!(env, NEW_DIRECT_BYTE_BUFFER, fn(*mut c_void, i64) -> JObj, base.wrapping_add(x(1) as usize).cast(), x(2) as i64);
+            Ok(rt.jni.new_local(b))
+        }
+        GET_DIRECT_BUFFER_ADDRESS => {
+            let buf = rt.jni.real(x(1))?;
+            let host = jcall!(env, GET_DIRECT_BUFFER_ADDRESS, fn(JObj) -> *mut u8, buf) as u64;
+            if host == 0 {
+                return Ok(0);
+            }
+            let base = cpu.host_base().map_or(0, |b| b as u64);
+            if base != 0 && host >= base && host - base < crate::cpu::GUEST_SPACE {
+                return Ok(host - base); // made by NewDirectByteBuffer
+            }
+            // Java memory is outside the guest's reach: the guest works on a copy.
+            let len = jcall!(env, GET_DIRECT_BUFFER_CAPACITY, fn(JObj) -> i64, buf).max(0) as u64;
+            let guest = rt.heap.alloc(cpu, len.max(1), 16)?;
+            cpu.write(guest, unsafe { std::slice::from_raw_parts(host as *const u8, len as usize) })?;
+            rt.jni.direct_copies.push((guest, host, len));
+            Ok(guest)
+        }
+        GET_DIRECT_BUFFER_CAPACITY => Ok(jcall!(env, GET_DIRECT_BUFFER_CAPACITY, fn(JObj) -> i64, rt.jni.real(x(1))?) as u64),
         _ => err(format!("JNI function #{i} is not supported yet")),
     }
 }

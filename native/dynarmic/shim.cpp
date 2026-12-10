@@ -1,6 +1,6 @@
 // A C API over dynarmic's A64 JIT for the Rust side (src/dynarmic_cpu.rs).
 //
-// Guest memory is one 4 GiB host reservation: guest address A lives at host base + A. Pages are
+// Guest memory is one 16 GiB host reservation: guest address A lives at host base + A. Pages are
 // committed when the runtime maps them, and dynarmic's page table points at them (absolute
 // offsets), so loads and stores are inlined in the JIT code. Accesses to unmapped pages, or that
 // cross into one, fall back to the callbacks below, which record an error and halt.
@@ -32,7 +32,8 @@ using u64 = std::uint64_t;
 
 namespace {
 
-constexpr u64 kSpaceBits = 32;
+// 16 GiB: room above 4 GiB for big reservations (the Dart VM's 4 GiB-aligned compressed heap).
+constexpr u64 kSpaceBits = 34;
 constexpr u64 kSpace = 1ull << kSpaceBits;
 constexpr u64 kPageBits = 12;
 constexpr u64 kPage = 1ull << kPageBits;
@@ -86,10 +87,11 @@ struct Callbacks final : Dynarmic::A64::UserCallbacks {
 
 struct Cpu {
     u8* base = nullptr;
-    std::vector<u8> mapped;      // per page: 1 = committed
-    std::vector<u8> protection;  // per page: Linux PROT_READ/WRITE/EXEC bits
-    std::vector<u8> code;        // per page: 1 = translated code was read from it
-    std::vector<void*> table;    // dynarmic page table (absolute offsets)
+    // Per-page arrays, committed zero pages from VirtualAlloc: untouched parts cost no memory.
+    u8* mapped = nullptr;        // per page: 1 = committed
+    u8* protection = nullptr;    // per page: Linux PROT_READ/WRITE/EXEC bits
+    u8* code = nullptr;          // per page: 1 = translated code was read from it
+    void** table = nullptr;      // dynarmic page table (absolute offsets)
     u64 tpidr = 0;
     u64 tpidrro = 0;
     u32 svc = 0;
@@ -210,6 +212,8 @@ void Callbacks::ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) {
 
 extern "C" {
 
+void a2w_dyn_free(Cpu* c);
+
 Cpu* a2w_dyn_new() {
     auto* c = new Cpu();
     c->base = static_cast<u8*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_READWRITE));
@@ -217,10 +221,15 @@ Cpu* a2w_dyn_new() {
         delete c;
         return nullptr;
     }
-    c->mapped.assign(kPages, 0);
-    c->protection.assign(kPages, 0);
-    c->code.assign(kPages, 0);
-    c->table.assign(kPages, nullptr);
+    auto zeroed = [](u64 bytes) { return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); };
+    c->mapped = static_cast<u8*>(zeroed(kPages));
+    c->protection = static_cast<u8*>(zeroed(kPages));
+    c->code = static_cast<u8*>(zeroed(kPages));
+    c->table = static_cast<void**>(zeroed(kPages * sizeof(void*)));
+    if (!c->mapped || !c->protection || !c->code || !c->table) {
+        a2w_dyn_free(c);
+        return nullptr;
+    }
 
     Dynarmic::A64::UserConfig conf;
     conf.callbacks = &c->cb;
@@ -228,7 +237,7 @@ Cpu* a2w_dyn_new() {
     conf.processor_id = 0;
     conf.tpidr_el0 = &c->tpidr;
     conf.tpidrro_el0 = &c->tpidrro;
-    conf.page_table = c->table.data();
+    conf.page_table = c->table;
     conf.page_table_address_space_bits = kSpaceBits;
     conf.silently_mirror_page_table = false;
     conf.absolute_offset_page_table = true;
@@ -242,10 +251,17 @@ Cpu* a2w_dyn_new() {
     return c;
 }
 
+u8* a2w_dyn_base(Cpu* c) {
+    return c->base;
+}
+
 void a2w_dyn_free(Cpu* c) {
     if (!c) return;
     c->jit.reset();
-    VirtualFree(c->base, 0, MEM_RELEASE);
+    for (void* p : {static_cast<void*>(c->base), static_cast<void*>(c->mapped), static_cast<void*>(c->protection),
+                    static_cast<void*>(c->code), static_cast<void*>(c->table)}) {
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+    }
     delete c;
 }
 

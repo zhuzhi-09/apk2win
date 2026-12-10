@@ -26,6 +26,10 @@ const STACK_SIZE: u64 = 0x20_0000;
 const SYSCALL_BRK_BASE: u64 = 0x8100_0000;
 const SYSCALL_BRK_LIMIT: u64 = 0x9000_0000;
 const SYSCALL_MMAP_BASE: u64 = 0x9000_0000;
+/// Large PROT_NONE reservations go above 4 GiB (see `reserve`).
+const RESERVE_BASE: u64 = 0x1_0000_0000;
+/// Anonymous PROT_NONE mappings at least this big are reserved, not committed.
+const RESERVE_MIN: u64 = 256 << 20;
 const GUEST_PAGE: u64 = 0x1000;
 /// Guest functions return here (stub 0, a nop the CPU never executes: `until` stops first).
 pub const RET_ADDR: u64 = STUB_BASE;
@@ -66,8 +70,16 @@ pub struct Runtime {
     syscall_brk: u64,
     syscall_brk_mapped: u64,
     syscall_mmap_next: u64,
+    /// Address ranges reserved by big PROT_NONE mmaps, [start, end): pages in them are
+    /// committed only by MAP_FIXED or mprotect, as the Dart VM does for its compressed heap.
+    reserved: Vec<(u64, u64)>,
+    reserve_next: u64,
     fs_root: PathBuf,
     files: HashMap<i32, File>,
+    /// Guest path of each open file, for the *at syscalls given a directory descriptor.
+    fd_paths: HashMap<i32, String>,
+    /// getdents64 on a directory descriptor: its entries (name, is_dir) and how many were read.
+    dir_reads: HashMap<i32, (Vec<(String, bool)>, usize)>,
     /// Guest mappings that share their pages with a host file (`mmap(MAP_SHARED, fd)`).
     shared_maps: Vec<SharedMapping>,
     /// Pids handed to `clone`; each one names a child this runtime does not actually run.
@@ -92,6 +104,9 @@ pub struct Runtime {
     pub live_threads: Arc<std::sync::atomic::AtomicUsize>,
     /// timerfd / eventfd / epoll descriptors and ALooper state, shared without the guest lock.
     pub io: Arc<crate::io::Io>,
+    pub gl: crate::gl::GlState,
+    /// Host address of guest address 0 when guest memory is one mapping (dynarmic), else 0.
+    pub host_base: u64,
     /// Folders of the libraries loaded so far: where dlopen looks for a bare library name.
     lib_dirs: Vec<PathBuf>,
     dlerror_buf: u64,
@@ -152,8 +167,12 @@ impl Runtime {
             syscall_brk: SYSCALL_BRK_BASE,
             syscall_brk_mapped: SYSCALL_BRK_BASE,
             syscall_mmap_next: SYSCALL_MMAP_BASE,
+            reserved: Vec::new(),
+            reserve_next: RESERVE_BASE,
             fs_root: fs_root.into().canonicalize().unwrap_or_default(),
             files: HashMap::new(),
+            fd_paths: HashMap::new(),
+            dir_reads: HashMap::new(),
             shared_maps: Vec::new(),
             forked: 0,
             next_fd: 512,
@@ -170,6 +189,8 @@ impl Runtime {
             live_threads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             thread_exiting: false,
             io: Arc::new(crate::io::Io::default()),
+            gl: Default::default(),
+            host_base: cpu.host_base().map_or(0, |b| b as u64),
             lib_dirs: Vec::new(),
             dlerror_buf: 0,
             dlerror_set: false,
@@ -224,6 +245,9 @@ impl Runtime {
         rt.errno_addr = rt.alloc_data(8, 8);
         crate::hle::register(&mut rt, cpu)?;
         crate::looper::register(&mut rt, cpu)?;
+        crate::threads::start_hang_dump();
+        crate::window::register(&mut rt, cpu)?;
+        crate::gl::register(&mut rt, cpu)?;
         crate::jni::setup(&mut rt, cpu)?;
         Ok(rt)
     }
@@ -289,6 +313,12 @@ impl Runtime {
             self.main_in_use = false;
         }
         self.jni.locals.clear();
+        for (guest, host, len) in std::mem::take(&mut self.jni.direct_copies) {
+            if self.host_base != 0 {
+                unsafe { std::ptr::copy_nonoverlapping((self.host_base + guest) as *const u8, host as *mut u8, len as usize) };
+            }
+            let _ = self.heap.free(guest);
+        }
     }
 
     /// dlopen(name): a library already loaded, one the runtime implements, or a file found by
@@ -342,6 +372,85 @@ impl Runtime {
         cpu.map(base, size)?;
         self.syscall_mmap_next = base + size;
         Ok(base)
+    }
+
+    /// Return addresses up the frame-pointer chain (x29), for diagnostics.
+    pub fn backtrace(&self, cpu: &dyn Cpu) -> String {
+        let mut out = String::new();
+        let mut fp = cpu.x(29);
+        for _ in 0..12 {
+            let (Ok(next), Ok(lr)) = (cpu.read_u64(fp), cpu.read_u64(fp + 8)) else { break };
+            if lr == 0 {
+                break;
+            }
+            out.push_str(" <- ");
+            out.push_str(&self.describe(lr));
+            if next <= fp {
+                break;
+            }
+            fp = next;
+        }
+        out
+    }
+
+    fn in_reservation(&self, start: u64, end: u64) -> bool {
+        self.reserved.iter().any(|&(s, e)| s <= start && end <= e)
+    }
+
+    fn overlaps_reservation(&self, start: u64, end: u64) -> bool {
+        self.reserved.iter().any(|&(s, e)| s < end && start < e)
+    }
+
+    /// Takes [start, end) out of the reservations.
+    fn unreserve(&mut self, start: u64, end: u64) {
+        let mut out = Vec::with_capacity(self.reserved.len() + 1);
+        for &(s, e) in &self.reserved {
+            if e <= start || end <= s {
+                out.push((s, e));
+                continue;
+            }
+            if s < start {
+                out.push((s, start));
+            }
+            if end < e {
+                out.push((end, e));
+            }
+        }
+        self.reserved = out;
+    }
+
+    /// Unmaps whatever pages of [start, end) are mapped.
+    fn unmap_committed(&mut self, cpu: &mut dyn Cpu, start: u64, end: u64) -> Result<()> {
+        let mut p = start;
+        while p < end {
+            if !cpu.is_mapped(p, GUEST_PAGE) {
+                p += GUEST_PAGE;
+                continue;
+            }
+            let run = p;
+            while p < end && cpu.is_mapped(p, GUEST_PAGE) {
+                p += GUEST_PAGE;
+            }
+            cpu.unmap(run, p - run)?;
+        }
+        Ok(())
+    }
+
+    /// Maps whatever pages of [start, end) are not mapped yet.
+    fn commit_missing(&mut self, cpu: &mut dyn Cpu, start: u64, end: u64) -> Result<()> {
+        let mut p = start;
+        while p < end {
+            if cpu.is_mapped(p, GUEST_PAGE) {
+                p += GUEST_PAGE;
+                continue;
+            }
+            let run = p;
+            while p < end && !cpu.is_mapped(p, GUEST_PAGE) {
+                p += GUEST_PAGE;
+            }
+            cpu.map(run, p - run)?;
+        }
+        Ok(())
     }
 
     /// Runs `f` without the lock, so other guest threads (and host threads calling in) can run
@@ -600,6 +709,9 @@ impl Runtime {
         if let Some(&a) = self.data_syms.get(name) {
             return Ok(a);
         }
+        if let Some(a) = crate::gl::resolve(self, cpu, name)? {
+            return Ok(a);
+        }
         if weak {
             return Ok(0);
         }
@@ -780,7 +892,7 @@ impl Runtime {
 
     /// The syscall bodies. The current shim supports anonymous memory, files under the guest
     /// root, and basic process/time queries.
-    fn dispatch(&mut self, nr: u32, a: [u64; 6], cpu: &mut dyn Cpu, pc: u64) -> Result<u64> {
+    pub(crate) fn dispatch(&mut self, nr: u32, a: [u64; 6], cpu: &mut dyn Cpu, pc: u64) -> Result<u64> {
         if let Some(r) = self.special_syscall(nr, a, cpu)? {
             return Ok(r);
         }
@@ -893,7 +1005,7 @@ impl Runtime {
                 return err("thread exit");
             }
             93 | 94 => { // exit / exit_group: the guest wants to terminate the process
-                return err(format!("native code called exit({}) at {} (lr {})", a[0] as i32, self.describe(pc), self.describe(cpu.x(30))));
+                return err(format!("native code called exit({}) at {} (lr {}){}", a[0] as i32, self.describe(pc), self.describe(cpu.x(30)), self.backtrace(cpu)));
             }
             172 => std::process::id() as u64, // getpid
             178 => self.cur.tid as u64,       // gettid
@@ -968,9 +1080,17 @@ impl Runtime {
                                 return Ok(fail(io_errno(&e)));
                             }
                             self.shared_maps.retain(|m| !(m.addr >= a[0] && m.addr + m.size <= end));
-                            match cpu.unmap(a[0], size) {
-                                Ok(()) => 0,
-                                Err(_) => fail(22),
+                            if self.overlaps_reservation(a[0], end) {
+                                self.unreserve(a[0], end);
+                                match self.unmap_committed(cpu, a[0], end) {
+                                    Ok(()) => 0,
+                                    Err(_) => fail(22),
+                                }
+                            } else {
+                                match cpu.unmap(a[0], size) {
+                                    Ok(()) => 0,
+                                    Err(_) => fail(22),
+                                }
                             }
                         }
                     }
@@ -982,8 +1102,40 @@ impl Runtime {
                 let anonymous = flags & 0x20 != 0;
                 let map_type = flags & 3;
                 let prot = a[2] as u32;
-                if len == 0 || !matches!(map_type, 1 | 2) || flags & 0x10 != 0 || a[5] & (GUEST_PAGE - 1) != 0 || a[2] & !7 != 0 {
+                let rounded = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1)).unwrap_or(0);
+                if len == 0 || !matches!(map_type, 1 | 2) || a[5] & (GUEST_PAGE - 1) != 0 || a[2] & !7 != 0 {
                     fail(22)
+                } else if flags & 0x10 != 0 {
+                    // MAP_FIXED: only inside a reservation (commit or decommit pages of it) or over
+                    // pages already mapped, never where the allocator may later put something else.
+                    let (start, end) = (a[0], a[0].saturating_add(rounded));
+                    if start & (GUEST_PAGE - 1) != 0 || !anonymous || end > crate::cpu::GUEST_SPACE {
+                        fail(22)
+                    } else if !self.in_reservation(start, end) && !cpu.is_mapped(start, rounded) {
+                        fail(12)
+                    } else {
+                        let done = self.unmap_committed(cpu, start, end).and_then(|_| {
+                            if prot != 0 {
+                                cpu.map(start, rounded)?;
+                                cpu.protect(start, rounded, prot)?;
+                            }
+                            Ok(())
+                        });
+                        if done.is_ok() { start } else { fail(12) }
+                    }
+                } else if anonymous && prot == 0 && rounded >= RESERVE_MIN {
+                    let start = self.reserve_next;
+                    match start.checked_add(rounded).filter(|&e| e <= crate::cpu::GUEST_SPACE) {
+                        Some(end) => {
+                            self.reserved.push((start, end));
+                            self.reserve_next = end;
+                            if self.verbose {
+                                eprintln!("[native] mmap: reserved {start:#x}..{end:#x}");
+                            }
+                            start
+                        }
+                        None => fail(12),
+                    }
                 } else {
                     let size = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1));
                     if let Some(size) = size.filter(|&n| n <= (256 << 20)) {
@@ -1041,9 +1193,30 @@ impl Runtime {
                     fail(22)
                 } else {
                     let size = len.checked_add(GUEST_PAGE - 1).map(|n| n & !(GUEST_PAGE - 1));
-                    match size.filter(|&n| n != 0).map(|n| cpu.protect(a[0], n, prot)) {
-                        Some(Ok(())) => 0,
-                        _ => fail(22),
+                    match size.filter(|&n| n != 0) {
+                        None => fail(22),
+                        Some(n) => {
+                            // Pages of a reservation come into being when they become accessible.
+                            let end = a[0] + n;
+                            if prot != 0 && self.in_reservation(a[0], end) && self.commit_missing(cpu, a[0], end).is_err() {
+                                fail(12)
+                            } else if self.in_reservation(a[0], end) && prot == 0 {
+                                // Only the committed pages carry a protection.
+                                let mut p = a[0];
+                                while p < end {
+                                    if cpu.is_mapped(p, GUEST_PAGE) {
+                                        let _ = cpu.protect(p, GUEST_PAGE, 0);
+                                    }
+                                    p += GUEST_PAGE;
+                                }
+                                0
+                            } else {
+                                match cpu.protect(a[0], n, prot) {
+                                    Ok(()) => 0,
+                                    Err(_) => fail(22),
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1063,7 +1236,70 @@ impl Runtime {
                 }
             }
             233 => 0, // madvise: advisory only for this runtime.
-            24 => { // sched_yield: let another guest thread have the CPU
+            61 => { // getdents64(fd, dirp, count)
+                let fd = a[0] as i32;
+                if !self.dir_reads.contains_key(&fd) {
+                    let listing = self.fd_paths.get(&fd).cloned()
+                        .and_then(|g| self.guest_path(&g).ok())
+                        .and_then(|p| std::fs::read_dir(p).ok());
+                    match listing {
+                        None => return Ok(fail(20)), // ENOTDIR
+                        Some(rd) => {
+                            let mut v = vec![(".".to_string(), true), ("..".to_string(), true)];
+                            for e in rd.flatten() {
+                                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                                v.push((e.file_name().to_string_lossy().into_owned(), is_dir));
+                            }
+                            self.dir_reads.insert(fd, (v, 0));
+                        }
+                    }
+                }
+                let (entries, pos) = self.dir_reads.get_mut(&fd).unwrap();
+                let mut out = Vec::new();
+                while *pos < entries.len() {
+                    let (name, is_dir) = &entries[*pos];
+                    let reclen = (19 + name.len() + 1 + 7) & !7;
+                    if out.len() + reclen > a[2] as usize {
+                        break;
+                    }
+                    let mut rec = vec![0u8; reclen];
+                    rec[0..8].copy_from_slice(&(*pos as u64 + 1).to_le_bytes()); // d_ino
+                    rec[8..16].copy_from_slice(&(*pos as u64 + 1).to_le_bytes()); // d_off
+                    rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+                    rec[18] = if *is_dir { 4 } else { 8 }; // DT_DIR / DT_REG
+                    rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
+                    out.extend_from_slice(&rec);
+                    *pos += 1;
+                }
+                if out.is_empty() && *pos < entries.len() {
+                    fail(22)
+                } else {
+                    cpu.write(a[1], &out)?;
+                    out.len() as u64
+                }
+            }
+            23 | 24 => { // dup(fd) / dup3(fd, newfd, flags): files only
+                let fd = a[0] as i32;
+                match self.files.get(&fd).map(|f| f.try_clone()) {
+                    None => fail(9),
+                    Some(Err(e)) => fail(io_errno(&e)),
+                    Some(Ok(copy)) => {
+                        let new = if nr == 23 { self.alloc_fd() } else { a[1] as i32 };
+                        if nr == 24 && new == fd {
+                            fail(22)
+                        } else {
+                            let path = self.fd_paths.get(&fd).cloned();
+                            self.files.insert(new, copy);
+                            match path {
+                                Some(p) => { self.fd_paths.insert(new, p); }
+                                None => { self.fd_paths.remove(&new); }
+                            }
+                            new as u64
+                        }
+                    }
+                }
+            }
+            124 => { // sched_yield: let another guest thread have the CPU
                 if self.gil.contended() {
                     self.unlocked(cpu, std::thread::yield_now);
                 }
@@ -1149,11 +1385,12 @@ impl Runtime {
                 // (`mov w0, #-100`), which zero-extends to 0x0000_0000_ffff_ff9c. Comparing the
                 // full 64-bit register rejects every such call as EBADF, which is what made
                 // Termux's open("/dev/ptmx") fail.
-                let dirfd = a[0] as u32 as i32;
-                if dirfd != -100 || access == 3 {
+                let path = cpu.read_string(a[1])?;
+                let at = self.at_path(a[0], &path);
+                if at.is_none() || access == 3 {
                     fail(if access == 3 { 22 } else { 9 }) // EINVAL / EBADF
                 } else {
-                    let guest = cpu.read_string(a[1])?;
+                    let guest = at.unwrap();
                     if self.verbose {
                         eprintln!("[native] openat {guest:?} flags={flags:#x}");
                     }
@@ -1193,11 +1430,8 @@ impl Runtime {
                 0
             }
             34 => { // mkdirat(dirfd, pathname, mode)
-                let dirfd = a[0] as u32 as i32;
-                if dirfd != -100 {
-                    fail(9)
-                } else {
-                    let guest = cpu.read_string(a[1])?;
+                let at = self.at_path(a[0], &cpu.read_string(a[1])?);
+                if let Some(guest) = at {
                     match self.guest_path(&guest) {
                         Ok(path) => match std::fs::create_dir(&path) {
                             Ok(()) => 0,
@@ -1205,17 +1439,19 @@ impl Runtime {
                         },
                         Err(e) => fail(io_errno(&e)),
                     }
+                } else {
+                    fail(9)
                 }
             }
             35 => { // unlinkat(dirfd, pathname, flags)
                 // SQLite removes its journal and its -wal/-shm companions this way; leaving it
                 // unimplemented turned every commit into "disk I/O error".
-                let dirfd = a[0] as u32 as i32;
                 let flags = a[2] as u32;
-                if dirfd != -100 {
+                let at = self.at_path(a[0], &cpu.read_string(a[1])?);
+                if at.is_none() {
                     fail(9)
                 } else {
-                    let guest = cpu.read_string(a[1])?;
+                    let guest = at.unwrap();
                     match self.guest_path(&guest) {
                         Ok(path) => {
                             let removed = if flags & 0x200 != 0 { // AT_REMOVEDIR
@@ -1233,13 +1469,12 @@ impl Runtime {
                 }
             }
             38 => { // renameat(olddirfd, oldname, newdirfd, newname)
-                let olddirfd = a[0] as u32 as i32;
-                let newdirfd = a[2] as u32 as i32;
-                if olddirfd != -100 || newdirfd != -100 {
+                let from = self.at_path(a[0], &cpu.read_string(a[1])?);
+                let to = self.at_path(a[2], &cpu.read_string(a[3])?);
+                if from.is_none() || to.is_none() {
                     fail(9)
                 } else {
-                    let from = cpu.read_string(a[1])?;
-                    let to = cpu.read_string(a[3])?;
+                    let (from, to) = (from.unwrap(), to.unwrap());
                     match (self.guest_path(&from), self.guest_path(&to)) {
                         (Ok(from), Ok(to)) => match std::fs::rename(&from, &to) {
                             Ok(()) => 0,
@@ -1265,6 +1500,8 @@ impl Runtime {
             }
             57 => { // close(fd)
                 let fd = a[0] as i32;
+                self.fd_paths.remove(&fd);
+                self.dir_reads.remove(&fd);
                 if self.files.remove(&fd).is_some() { 0 } else { fail(9) }
             }
             62 => { // lseek(fd, offset, whence)
@@ -1393,16 +1630,31 @@ impl Runtime {
             79 => { // newfstatat(dirfd, pathname, statbuf, flags)
                 let flags = a[3] as u32;
                 // Same 32-bit AT_FDCWD as openat above.
-                if a[0] as u32 as i32 != -100 || flags & !0x100 != 0 {
+                let at = self.at_path(a[0], &cpu.read_string(a[1])?);
+                if flags & !0x100 != 0 {
                     fail(22)
-                } else {
-                    let guest = cpu.read_string(a[1])?;
+                } else if let Some(guest) = at {
                     let result = self.guest_path_for_stat(&guest, flags & 0x100 != 0)
                         .and_then(|p| if flags & 0x100 != 0 { std::fs::symlink_metadata(p) } else { std::fs::metadata(p) });
                     match result {
                         Ok(meta) => { write_guest_stat(cpu, a[2], &meta)?; 0 }
                         Err(e) => fail(io_errno(&e)),
                     }
+                } else {
+                    fail(9)
+                }
+            }
+            17 => { // getcwd(buf, size): the process runs in "/", as Android apps do
+                if a[1] < 2 { fail(34) } else { cpu.write(a[0], b"/\0")?; 2 }
+            }
+            48 => { // faccessat(dirfd, pathname, mode, flags)
+                match self.at_path(a[0], &cpu.read_string(a[1])?) {
+                    None => fail(9),
+                    Some(guest) => match self.guest_path_for_stat(&guest, false).and_then(std::fs::metadata) {
+                        Ok(meta) if a[2] & 2 != 0 && meta.permissions().readonly() => fail(13),
+                        Ok(_) => 0,
+                        Err(e) => fail(io_errno(&e)),
+                    },
                 }
             }
             80 => { // fstat(fd, statbuf)
@@ -1769,7 +2021,16 @@ impl Runtime {
             _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
         }
         if flags & O_CREAT != 0 {
-            if flags & O_EXCL != 0 { opts.create_new(true); } else { opts.create(true); }
+            if flags & 3 == 0 {
+                // O_RDONLY | O_CREAT is valid on Linux (Dart's File.create uses it); Rust only
+                // creates files it may write, so create it first, then open it read-only.
+                let mut c = OpenOptions::new();
+                c.write(true);
+                if flags & O_EXCL != 0 { c.create_new(true); } else { c.create(true); }
+                if !path.is_dir() {
+                    c.open(&path)?;
+                }
+            } else if flags & O_EXCL != 0 { opts.create_new(true); } else { opts.create(true); }
         }
         if flags & O_TRUNC != 0 { opts.truncate(true); }
         if flags & O_APPEND != 0 { opts.append(true); }
@@ -1777,7 +2038,18 @@ impl Runtime {
         let fd = self.next_fd.max(512);
         self.next_fd = fd.checked_add(1).unwrap_or(3);
         self.files.insert(fd, file);
+        self.fd_paths.insert(fd, guest.to_string());
         Ok(fd)
+    }
+
+    /// The guest path `path` names relative to `dirfd` (AT_FDCWD: the root, the guest's cwd).
+    fn at_path(&self, dirfd: u64, path: &str) -> Option<String> {
+        let dirfd = dirfd as u32 as i32;
+        if path.starts_with('/') || dirfd == -100 {
+            return Some(path.to_string());
+        }
+        let dir = self.fd_paths.get(&dirfd)?;
+        Some(format!("{}/{}", dir.trim_end_matches('/'), path))
     }
 
     fn read_mapping_file(&mut self, fd: i32, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
@@ -2002,14 +2274,18 @@ impl Traps for Runtime {
             let idx = ((pc - STUB_BASE) / 8) as usize;
             let Some(h) = self.hle.get(idx) else { return err(format!("bad stub {pc:#x}")) };
             let f = h.f;
+            crate::threads::note(|| format!("t{} in {} from {}", self.cur.tid, self.hle[idx].name, self.describe(cpu.x(30))));
             let prev = std::mem::replace(&mut self.current, idx);
             let r = f(self, cpu);
+            crate::threads::note(|| format!("t{} guest code", self.cur.tid));
             self.current = prev;
             cpu.set_x(0, r?);
             return Ok(());
         }
         if imm == 0 {
+            crate::threads::note(|| format!("t{} syscall {} at {} (lr {}; x0 {:#x} x1 {:#x}){}", self.cur.tid, cpu.x(8), self.describe(pc), self.describe(cpu.x(30)), cpu.x(0), cpu.x(1), self.backtrace(cpu)));
             let result = self.syscall(cpu, pc)?;
+            crate::threads::note(|| format!("t{} guest code", self.cur.tid));
             cpu.set_x(0, result);
             return Ok(());
         }

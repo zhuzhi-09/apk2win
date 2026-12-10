@@ -576,15 +576,28 @@ final class DirectTranslator {
         int r = regs - width;
         nextSlot = (isStatic ? 0 : 1);
         for (String p : params) nextSlot += isWide(p) ? 2 : 1;
+        // In a constructor the parameter registers are the parameter locals themselves, as javac
+        // does it: Robolectric splits a constructor at its super() call and keeps only what
+        // follows, so copies made before that call would be lost (VerifyError, local not set).
+        boolean inPlace = "<init>".equals(node.method.getName());
         if (!isStatic) {
-            mv.visitVarInsn(Opcodes.ALOAD, 0);
-            store(r++, L);
+            if (inPlace) {
+                slots.put(r * 32 + L, 0);
+                r++;
+            } else {
+                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                store(r++, L);
+            }
             jvmSlot = 1;
         }
         for (String p : params) {
             int kind = kindOf(p);
-            mv.visitVarInsn(loadOp(kind), jvmSlot);
-            store(r, kind);
+            if (inPlace) {
+                slots.put(r * 32 + kind, jvmSlot);
+            } else {
+                mv.visitVarInsn(loadOp(kind), jvmSlot);
+                store(r, kind);
+            }
             jvmSlot += isWide(p) ? 2 : 1;
             r += isWide(p) ? 2 : 1;
         }

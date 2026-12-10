@@ -5,6 +5,8 @@ pub mod cpu;
 pub mod dynarmic_cpu;
 pub mod elf;
 pub mod fmt;
+pub mod gl;
+pub mod gl_sigs;
 pub mod heap;
 pub mod hle;
 pub mod io;
@@ -16,3 +18,4 @@ pub mod syscall_log;
 pub mod threads;
 #[cfg(feature = "unicorn")]
 pub mod unicorn_cpu;
+pub mod window;

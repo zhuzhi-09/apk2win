@@ -15,6 +15,7 @@ struct Raw {
 extern "C" {
     fn a2w_dyn_new() -> *mut Raw;
     fn a2w_dyn_free(c: *mut Raw);
+    fn a2w_dyn_base(c: *mut Raw) -> *mut u8;
     fn a2w_dyn_map(c: *mut Raw, addr: u64, size: u64) -> i32;
     fn a2w_dyn_unmap(c: *mut Raw, addr: u64, size: u64) -> i32;
     fn a2w_dyn_protect(c: *mut Raw, addr: u64, size: u64, prot: u32) -> i32;
@@ -59,7 +60,7 @@ impl DynarmicCpu {
     pub fn new() -> Result<Self> {
         let raw = unsafe { a2w_dyn_new() };
         if raw.is_null() {
-            return err("dynarmic: could not reserve 4 GiB of address space for guest memory");
+            return err("dynarmic: could not reserve 16 GiB of address space for guest memory");
         }
         Ok(DynarmicCpu { raw })
     }
@@ -108,14 +109,14 @@ impl Cpu for DynarmicCpu {
     fn map(&mut self, addr: u64, size: u64) -> Result<()> {
         match unsafe { a2w_dyn_map(self.raw, addr, size) } {
             0 => Ok(()),
-            1 => err(format!("map {addr:#x}+{size:#x}: outside the 4 GiB guest space or not page aligned")),
+            1 => err(format!("map {addr:#x}+{size:#x}: outside the 16 GiB guest space or not page aligned")),
             _ => err(format!("map {addr:#x}+{size:#x}: out of memory")),
         }
     }
     fn unmap(&mut self, addr: u64, size: u64) -> Result<()> {
         match unsafe { a2w_dyn_unmap(self.raw, addr, size) } {
             0 => Ok(()),
-            1 => err(format!("unmap {addr:#x}+{size:#x}: outside the 4 GiB guest space or not page aligned")),
+            1 => err(format!("unmap {addr:#x}+{size:#x}: outside the 16 GiB guest space or not page aligned")),
             _ => err(format!("unmap {addr:#x}+{size:#x}: range is not fully mapped")),
         }
     }
@@ -171,6 +172,9 @@ impl Cpu for DynarmicCpu {
     }
     fn load_context(&mut self, ctx: &CpuContext) {
         unsafe { a2w_dyn_load(self.raw, ctx) }
+    }
+    fn host_base(&self) -> Option<*mut u8> {
+        Some(unsafe { a2w_dyn_base(self.raw) })
     }
     fn preempter(&self) -> Option<Preempter> {
         let p = RawPtr(self.raw);
