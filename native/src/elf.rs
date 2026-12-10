@@ -24,6 +24,15 @@ const DT_ANDROID_RELASZ: u64 = 0x6000_0012;
 
 pub struct Lib {
     pub name: String,
+    /// Guest path, as /proc/self/maps shows it (the runtime fills it in after loading).
+    pub path: String,
+    /// Mapped PT_LOAD segments as /proc/self/maps lists them: page-aligned start and end,
+    /// p_flags (PF_X 1, PF_W 2, PF_R 4) and page-aligned file offset.
+    pub segments: Vec<(u64, u64, u32, u64)>,
+    /// Set when the file only parsed after sanitising (see `loadable`): guest address and count
+    /// of .dynsym, guest address and size of .dynstr. Such libraries decrypt their own symbol
+    /// names in their initializers, so the runtime reads the exports again from memory then.
+    pub rescan: Option<(u64, usize, u64, u64)>,
     pub base: u64,
     /// Added to the file's virtual addresses (base minus the lowest PT_LOAD address).
     pub bias: u64,
@@ -50,9 +59,71 @@ pub fn page_up(v: u64) -> u64 {
 
 /// Size of the guest range the library needs (from its lowest to its highest PT_LOAD byte).
 pub fn image_size(bytes: &[u8]) -> Result<u64> {
+    let bytes = &*loadable(bytes);
     let elf = parse(bytes)?;
     let (lo, hi) = span(&elf);
     Ok(page_up(hi - lo))
+}
+
+/// The file as the loader parses it. Android's linker reads only the program headers and the
+/// dynamic segment; hardened libraries (NetEase Yidun's libnesec.so) garble the section headers
+/// and their name table on purpose, which goblin refuses ("invalid utf8"). If the full parse
+/// fails, parse a copy whose section header table is dropped (e_shoff, e_shnum, e_shstrndx = 0).
+fn loadable(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if bytes.len() < 64 || Elf::parse(bytes).is_ok() {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut copy = bytes.to_vec();
+    copy[0x28..0x30].fill(0); // e_shoff
+    copy[0x3c..0x40].fill(0); // e_shnum, e_shstrndx
+    // libnesec.so also keeps encrypted bytes at the front of its dynamic string table; the names
+    // anything refers to (imports, DT_NEEDED, DT_SONAME) are plain ASCII further in, but goblin
+    // checks the whole table as UTF-8. Replace non-ASCII bytes in place: offsets and the NUL
+    // terminators stay where they are, so every real name reads the same.
+    if Elf::parse(&copy).is_err() {
+        if let Some((off, len)) = dynstr_range(&copy) {
+            for b in &mut copy[off..off + len] {
+                if *b >= 0x80 {
+                    *b = b'?';
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Owned(copy)
+}
+
+/// File range of the dynamic string table (DT_STRTAB, DT_STRSZ), read straight from the program
+/// headers without goblin.
+fn dynstr_range(b: &[u8]) -> Option<(usize, usize)> {
+    let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    let u64_at = |o: usize| Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?));
+    let phoff = u64_at(0x20)? as usize;
+    let phnum = u16_at(0x38)? as usize;
+    let phdr = |i: usize| -> Option<(u32, u64, u64, u64)> {
+        let p = phoff + i * 56;
+        Some((u32_at(p)?, u64_at(p + 8)?, u64_at(p + 16)?, u64_at(p + 32)?)) // type, offset, vaddr, filesz
+    };
+    let to_offset = |vaddr: u64| -> Option<usize> {
+        (0..phnum).filter_map(phdr).find_map(|(t, off, va, fs)| {
+            (t == PT_LOAD && vaddr >= va && vaddr < va + fs).then(|| (vaddr - va + off) as usize)
+        })
+    };
+    let (_, dyn_off, _, dyn_size) = (0..phnum).filter_map(phdr).find(|p| p.0 == 2)?; // PT_DYNAMIC
+    let (mut strtab, mut strsz) = (None, None);
+    for i in 0..dyn_size as usize / 16 {
+        let tag = u64_at(dyn_off as usize + i * 16)?;
+        let val = u64_at(dyn_off as usize + i * 16 + 8)?;
+        match tag {
+            0 => break,
+            5 => strtab = Some(val),  // DT_STRTAB
+            10 => strsz = Some(val), // DT_STRSZ
+            _ => {}
+        }
+    }
+    let off = to_offset(strtab?)?;
+    let len = strsz? as usize;
+    (off + len <= b.len()).then_some((off, len))
 }
 
 fn parse(bytes: &[u8]) -> Result<Elf<'_>> {
@@ -73,6 +144,11 @@ fn span(elf: &Elf) -> (u64, u64) {
 /// Maps the library at `base` (already reserved, `image_size` bytes) and returns its
 /// description plus the relocations still to apply.
 pub fn load(cpu: &mut dyn Cpu, bytes: &[u8], name: &str, base: u64) -> Result<(Lib, Vec<Reloc>)> {
+    // Segments are mapped from the file as it is; only the parse may see the sanitised copy.
+    let original = bytes;
+    let sanitised = loadable(bytes);
+    let rescanned = matches!(sanitised, std::borrow::Cow::Owned(_));
+    let bytes = &*sanitised;
     let elf = parse(bytes)?;
     let (lo, hi) = span(&elf);
     let load_bias = base - lo;
@@ -83,7 +159,7 @@ pub fn load(cpu: &mut dyn Cpu, bytes: &[u8], name: &str, base: u64) -> Result<(L
         if off + len > bytes.len() {
             return err(format!("{name}: segment outside the file"));
         }
-        cpu.write(load_bias + ph.p_vaddr, &bytes[off..off + len])?;
+        cpu.write(load_bias + ph.p_vaddr, &original[off..off + len])?;
         // The rest up to p_memsz (.bss) is already zero in freshly mapped memory.
     }
 
@@ -164,6 +240,24 @@ pub fn load(cpu: &mut dyn Cpu, bytes: &[u8], name: &str, base: u64) -> Result<(L
 
     let lib = Lib {
         name: name.to_string(),
+        path: format!("/system/lib64/{name}"),
+        segments: elf
+            .program_headers
+            .iter()
+            .filter(|p| p.p_type == PT_LOAD)
+            .map(|p| {
+                let start = (load_bias + p.p_vaddr) & !0xfff;
+                (start, page_up(load_bias + p.p_vaddr + p.p_memsz), p.p_flags, p.p_offset & !0xfff)
+            })
+            .collect(),
+        rescan: if rescanned {
+            elf.dynamic.as_ref().and_then(|d| {
+                let tag = |t: u64| d.dyns.iter().find(|x| x.d_tag == t).map(|x| x.d_val);
+                Some((load_bias + tag(6)?, elf.dynsyms.len(), load_bias + tag(5)?, tag(10)?)) // DT_SYMTAB, DT_STRTAB, DT_STRSZ
+            })
+        } else {
+            None
+        },
         base,
         bias: load_bias,
         size: page_up(hi - lo),

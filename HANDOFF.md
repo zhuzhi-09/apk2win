@@ -777,6 +777,26 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 遗留：libflutter 打印一次 `Poll failed: Address family not supported by protocol`（某个 socket 族返回了 EAFNOSUPPORT），界面不受影响；向导之后的流程（游戏目录、网络、账号）还没点。
 - 注意：Windows PowerShell 5.1 的 `Get-Content -Raw` 会把无 BOM 的 UTF-8 当 ANSI 读，改 HANDOFF.md 别用它做替换。
 
+## M3.33 网易云音乐：大应用转换、易盾加固壳（进行中）
+
+- 中文路径：本机 ANSI 代码页是 932，Java 用它解码命令行，「乐」变 `?`，install 找不到文件。`apk2win.ps1` 另把参数放进 `APK2WIN_ARGV`（环境变量按 UTF-16 读），`Main.unicodeArgs` 在个数相同、除 `?` 外逐字一致时改用它。
+- 大应用转换（20 个 dex、169 MB、17.8 万类、100 万方法，1 GB 堆）：
+  - 先只读类头（`SKIP_CODE`，方法只留 `<init>`、注解只留 collectClzInfo 要的 4 种），再按类下标 `reader.accept(node, idx, cfg)` 逐类读代码、转换、丢弃。
+  - `directMethods`（百万条字符串）反过来记 `dex2jarMethods`；`collectNewInstances` 挪到转换之后，只为 dex2jar 写的方法收集。
+  - zipfs 加 `useTempFile`；直译器 OOM 时退回 dex2jar；指令数×寄存器数超过 800 万（`-Dapk2win.maxMethodCells`）的方法直接写抛异常的桩；超过 5 万类打 10% 进度。
+  - 结果：转换 137 s、6 次 Full GC（之前 30 分钟以上，GC 占满）。整个 install 仍约 17 分钟，大头是 zipfs 关闭时把 17.8 万个临时文件打包、再加后处理，待优化。
+- `AndroidProps`：转换器把应用自己的 `System.getProperty` 改走它，`java.vm.version` 回 `2.1.0`（各种 MultiDex 都靠它判断 VM 自带多 dex）。
+- 原生层，为易盾 `libnesec.so` 补的通用能力：
+  - ELF：goblin 整体解析失败时，用去掉段头表、并把 .dynstr 里非 ASCII 字节换成 `?` 的副本解析，段内容仍从原文件映射。初始化跑完后从内存重读 .dynsym/.dynstr（`Lib.rescan`），JNI_OnLoad 等名字是运行时解密的。
+  - `/proc/self/maps`、`/proc/<pid>/maps`：按 PT_LOAD 段给真实权限和文件偏移，并列出客体自己 mmap/munmap/mprotect 的内存（`Vmas`）。libnesec 映射一页 RWX 匿名内存，再在 maps 里确认，以此决定解密代码时用 RWX 还是 RW。
+  - `dladdr`；`getppid` 返回 600，`/proc/600/cmdline` 是 `zygote64`。
+  - 文件型 `MAP_FIXED`：libnesec 先预留一段，再把自身 .so 分块映射进去。
+  - 线程给自己 tgkill 且装了处理函数时，同步调用处理函数。这是反调试：SIGTRAP 处理函数不跑就当有调试器，之后不注册 native 方法。
+  - 嵌套调用（native → Java → native）：`unlocked` 把暂停的客体 sp 压进线程局部栈，`enter` 在其下方开新栈帧，嵌套的 `leave` 不放主线程身份、不提前回写数组副本。
+  - `APK2WIN_JNI_TRACE=1`：打印 FindClass / Get(Static)MethodID / Get(Static)FieldID / AllocObject / NewObject。
+- 现状：libnesec 三个初始化函数、JNI_OnLoad（注册 MyJni 的 11 个方法）、`attachBaseContext` 都跑完了。但 `MyJni.load` 读完 `publicSourceDir`、`dataDir` 后查了 `NEDialog.showRiskMessage`，没有把真实应用类名写进 `MyApplication.strAppName`（初值就是 MyApplication 自己），于是 `newApp` 又是 MyApplication，`onCreate` 无限递归。真实应用类是 `com.netease.cloudmusic.CloudMusicApplication`（Tinker 式，委托 `CloudMusicApplicationLike` → `MusicApp`），业务代码完整，没被抽空。
+- 全量回归无退化。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

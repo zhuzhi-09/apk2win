@@ -31,6 +31,19 @@ const RESERVE_BASE: u64 = 0x1_0000_0000;
 /// Anonymous PROT_NONE mappings at least this big are reserved, not committed.
 const RESERVE_MIN: u64 = 256 << 20;
 const GUEST_PAGE: u64 = 0x1000;
+
+thread_local! {
+    /// Guest stack pointers of this host thread's guest calls paused in `unlocked` (calling into
+    /// Java), innermost last. Non-empty means a call from Java now is nested inside one of them.
+    static PAUSED_SP: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many of this host thread's guest calls are paused inside Java (see PAUSED_SP).
+pub fn paused_calls() -> usize {
+    PAUSED_SP.with(|s| s.borrow().len())
+}
+/// The pid getppid reports: the app's zygote64 parent.
+const ZYGOTE_PID: u64 = 600;
 /// Guest functions return here (stub 0, a nop the CPU never executes: `until` stops first).
 pub const RET_ADDR: u64 = STUB_BASE;
 
@@ -76,6 +89,8 @@ pub struct Runtime {
     /// committed only by MAP_FIXED or mprotect, as the Dart VM does for its compressed heap.
     reserved: Vec<(u64, u64)>,
     reserve_next: u64,
+    /// Memory the guest mapped itself (mmap/munmap/mprotect), for /proc/self/maps.
+    vmas: Vmas,
     fs_root: PathBuf,
     files: HashMap<i32, File>,
     /// Guest path of each open file, for the *at syscalls given a directory descriptor.
@@ -175,6 +190,7 @@ impl Runtime {
             syscall_mmap_next: SYSCALL_MMAP_BASE,
             reserved: Vec::new(),
             reserve_next: RESERVE_BASE,
+            vmas: Vmas::default(),
             fs_root: fs_root.into().canonicalize().unwrap_or_default(),
             files: HashMap::new(),
             fd_paths: HashMap::new(),
@@ -350,6 +366,14 @@ impl Runtime {
                 }
             }
         };
+        // A call from Java that a guest call on this thread led to (native -> Java -> native,
+        // as NetEase Yidun's MyJni.ra does through Application.attach). The outer guest frames
+        // are still live on this stack, so the inner call starts below them; `unlocked` puts
+        // `cur` back when the outer call resumes.
+        let mut t = t;
+        if let Some(sp) = PAUSED_SP.with(|s| s.borrow().last().copied()) {
+            t.stack_top = (sp - 0x400) & !15;
+        }
         self.cur = t;
         self.depth = 0;
         self.current = 0;
@@ -360,6 +384,12 @@ impl Runtime {
 
     /// The end of a call that `enter` began.
     pub fn leave(&mut self) {
+        if PAUSED_SP.with(|s| !s.borrow().is_empty()) {
+            // Nested (see `enter`): the outer call still owns the main identity and its pending
+            // array copies; they end with it.
+            self.jni.locals.clear();
+            return;
+        }
         if self.main_holder == Some(std::thread::current().id()) {
             self.main_holder = None;
         }
@@ -522,6 +552,14 @@ impl Runtime {
             return f();
         }
         let ctx = cpu.save_context();
+        PAUSED_SP.with(|s| s.borrow_mut().push(ctx.sp));
+        struct Pop;
+        impl Drop for Pop {
+            fn drop(&mut self) {
+                PAUSED_SP.with(|s| s.borrow_mut().pop());
+            }
+        }
+        let _pop = Pop;
         let saved = (
             (*this).cur.clone(),
             (*this).depth,
@@ -817,7 +855,15 @@ impl Runtime {
         let size = elf::image_size(&bytes)?;
         let base = self.next_lib;
         self.next_lib = elf::page_up(base + size + 0x10000);
-        let (lib, relocs) = elf::load(cpu, &bytes, &name, base)?;
+        let (mut lib, relocs) = elf::load(cpu, &bytes, &name, base)?;
+        let shown = path.to_string_lossy().replace('\\', "/");
+        let root = self.fs_root.canonicalize().ok();
+        let host = path.canonicalize().ok();
+        if let Some(rel) = root.as_ref().zip(host.as_ref()).and_then(|(r, h)| h.strip_prefix(r).ok()) {
+            lib.path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+        } else if shown.starts_with('/') {
+            lib.path = shown; // already a guest path ("\data\app\<pkg>\lib\arm64\libfoo.so")
+        }
         let needed = lib.needed.clone();
         let (init, init_array, jni_onload) = (lib.init, lib.init_array, lib.exports.get("JNI_OnLoad").copied());
         let bias = lib.bias;
@@ -856,6 +902,19 @@ impl Runtime {
             cpu.set_tpidr(own_tls);
         }
         r?;
+        // A library that decrypted its own symbol names during its initializers: read them
+        // again, the way Android's dlsym would find them now.
+        let mut jni_onload = jni_onload;
+        if let Some(i) = self.libs.iter().position(|l| l.name == name) {
+            if let Some((symtab, count, strtab, strsz)) = self.libs[i].rescan {
+                let exports = read_exports(cpu, symtab, count, strtab, strsz, bias)?;
+                if self.verbose {
+                    eprintln!("[native] {name}: {} export(s) after its initializers", exports.len());
+                }
+                jni_onload = exports.get("JNI_OnLoad").copied().or(jni_onload);
+                self.libs[i].exports = exports;
+            }
+        }
         if let Some(f) = jni_onload.filter(|_| !self.skip_jni_onload) {
             let vm = self.jni.vm_addr;
             let version = self.call(cpu, f, &[vm, 0])? as i32;
@@ -970,6 +1029,16 @@ impl Runtime {
         let a = [cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)];
         let nr = cpu.x(8) as u32;
         let result = self.dispatch(nr, a, cpu, pc)?;
+        // Mappings for /proc/self/maps (see write_proc_maps).
+        if result < (-4095i64) as u64 {
+            let rounded = |len: u64| len.saturating_add(GUEST_PAGE - 1) & !(GUEST_PAGE - 1);
+            match nr {
+                222 => self.vmas.set(result, result.saturating_add(rounded(a[1])), Some(a[2] as u32), true),
+                215 => self.vmas.set(a[0], a[0].saturating_add(rounded(a[1])), None, true),
+                226 => self.vmas.set(a[0], a[0].saturating_add(rounded(a[1])), Some(a[2] as u32), false),
+                _ => {}
+            }
+        }
         if self.syscall_log.enabled() {
             let caller = self.describe(cpu.x(30));
             self.syscall_log.record(nr, a, result as i64, &caller);
@@ -1083,10 +1152,22 @@ impl Runtime {
                     // than spinning on in a library that already gave up (Flutter's FATAL).
                     return err(format!("native code raised signal {} at {}", a[2], self.describe(pc)));
                 }
+                // A thread signalling itself with a handler installed: run the handler now, as
+                // the kernel would on the way back from this syscall. Hardened libraries test for
+                // a debugger this way (libnesec.so: SIGTRAP handler, then tgkill(self, SIGTRAP);
+                // under a debugger the handler never runs).
+                if a[0] == ours && a[1] == self.cur.tid as u64 {
+                    if let Some(r) = self.deliver_to_self(cpu, a[2])? {
+                        return Ok(r);
+                    }
+                }
                 let me = self.cur.tid;
                 self.warn_once(&format!("tgkill{}", a[2]), || format!("tgkill({}, {}, {}) from thread {me} ignored", a[0], a[1], a[2]));
                 0
             }
+            // getppid: an app's parent is zygote64. Hardened libraries read /proc/<ppid>/cmdline
+            // to make sure (open_guest_file answers for that pid).
+            173 => ZYGOTE_PID,
             93 if self.cur.spawned => { // exit: ends only this thread
                 self.thread_exiting = true;
                 return err("thread exit");
@@ -1196,18 +1277,40 @@ impl Runtime {
                     // MAP_FIXED: only inside a reservation (commit or decommit pages of it) or over
                     // pages already mapped, never where the allocator may later put something else.
                     let (start, end) = (a[0], a[0].saturating_add(rounded));
-                    if start & (GUEST_PAGE - 1) != 0 || !anonymous || end > crate::cpu::GUEST_SPACE {
+                    // A file may be mapped this way too: libnesec.so reserves a range, then maps
+                    // its own .so file over it piece by piece (MAP_PRIVATE|MAP_FIXED, RWX).
+                    let contents = if anonymous || start & (GUEST_PAGE - 1) != 0 {
+                        Ok(Vec::new())
+                    } else {
+                        self.read_mapping_file(a[4] as i32, a[5], rounded as usize)
+                    };
+                    if start & (GUEST_PAGE - 1) != 0 || end > crate::cpu::GUEST_SPACE {
                         fail(22)
                     } else if !self.in_reservation(start, end) && !cpu.is_mapped(start, rounded) {
                         fail(12)
+                    } else if let Err(e) = &contents {
+                        fail(io_errno(e))
                     } else {
+                        let contents = contents.unwrap_or_default();
                         let done = self.unmap_committed(cpu, start, end).and_then(|_| {
-                            if prot != 0 {
+                            if prot != 0 || !anonymous {
                                 cpu.map(start, rounded)?;
+                                if !contents.is_empty() {
+                                    cpu.write(start, &contents)?;
+                                }
                                 cpu.protect(start, rounded, prot)?;
                             }
                             Ok(())
                         });
+                        if done.is_ok() && !anonymous && map_type == 1 {
+                            self.shared_maps.push(SharedMapping {
+                                addr: start,
+                                size: rounded,
+                                fd: a[4] as i32,
+                                offset: a[5],
+                                writable: prot & 2 != 0,
+                            });
+                        }
                         if done.is_ok() { start } else { fail(12) }
                     }
                 } else if anonymous && prot == 0 && rounded >= RESERVE_MIN {
@@ -1276,6 +1379,9 @@ impl Runtime {
             226 => { // mprotect(addr, length, prot)
                 let len = a[1];
                 let prot = a[2] as u32;
+                if self.verbose {
+                    eprintln!("[native] mprotect({:#x}, {len:#x}, {prot}) from {}", a[0], self.describe(cpu.save_context().x[30]));
+                }
                 if len == 0 || a[0] & (GUEST_PAGE - 1) != 0 || a[2] & !7 != 0 {
                     fail(22)
                 } else {
@@ -1413,6 +1519,11 @@ impl Runtime {
             }
             98 => self.futex(cpu, a)?,
             134 => { // rt_sigaction: retain dispositions; signal delivery is not emulated.
+                if self.verbose && a[1] != 0 {
+                    let handler = cpu.read_u64(a[1]).unwrap_or(0);
+                    eprintln!("[native] rt_sigaction({}) handler {} from {}", a[0], self.describe(handler),
+                        self.describe(cpu.save_context().x[30]));
+                }
                 const SIGKILL: u64 = 9;
                 const SIGSTOP: u64 = 19;
                 if !(1..=64).contains(&a[0]) || a[3] != 8 || matches!(a[0], SIGKILL | SIGSTOP) && a[1] != 0 {
@@ -2148,7 +2259,16 @@ impl Runtime {
         if guest == "/dev/ptmx" {
             return crate::pty::open_pty();
         }
-        let path = self.guest_path(guest)?;
+        let pid_maps = format!("/proc/{}/maps", std::process::id());
+        let path = if guest == "/proc/self/maps" || guest == pid_maps {
+            self.write_proc_maps()?
+        } else if guest == format!("/proc/{ZYGOTE_PID}/cmdline") {
+            let p = std::env::temp_dir().join("a2w-zygote-cmdline");
+            std::fs::write(&p, b"zygote64\0")?;
+            p
+        } else {
+            self.guest_path(guest)?
+        };
         const O_CREAT: u32 = 0x40;
         const O_EXCL: u32 = 0x80;
         const O_TRUNC: u32 = 0x200;
@@ -2188,6 +2308,66 @@ impl Runtime {
         self.files.insert(fd, file);
         self.fd_paths.insert(fd, guest.to_string());
         Ok(fd)
+    }
+
+    /// Runs the guest's handler for `sig` on this thread, if it installed one. Returns None when
+    /// there is none (SIG_DFL or SIG_IGN), so the caller falls back to its default.
+    fn deliver_to_self(&mut self, cpu: &mut dyn Cpu, sig: u64) -> Result<Option<u64>> {
+        let Some(action) = self.signal_actions.get(&sig).copied() else { return Ok(None) };
+        let handler = u64::from_le_bytes(action[0..8].try_into().unwrap());
+        if handler <= 1 {
+            return Ok(None);
+        }
+        // siginfo_t (128 bytes) and a zeroed ucontext_t (arm64: 4560 bytes, rounded up).
+        let info = self.alloc_data(128 + 0x1400, 16);
+        let uc = info + 128;
+        let mut si = [0u8; 16];
+        si[0..4].copy_from_slice(&(sig as u32).to_le_bytes()); // si_signo
+        si[8..12].copy_from_slice(&(-6i32).to_le_bytes()); // si_code = SI_TKILL
+        si[12..16].copy_from_slice(&std::process::id().to_le_bytes()); // si_pid
+        cpu.write(info, &si)?;
+        if self.verbose {
+            eprintln!("[native] delivering signal {sig} to {}", self.describe(handler));
+        }
+        self.call(cpu, handler, &[sig, info, uc])?;
+        Ok(Some(0))
+    }
+
+    /// A snapshot of /proc/self/maps in a host file, for opening. Hardened libraries find their
+    /// own load address this way (NetEase Yidun's libnesec.so reads it in its first initializer
+    /// and takes a failed fopen as a valid FILE*). One line per PT_LOAD segment of each loaded
+    /// library with its ELF permissions, plus the initial thread's stack. The permissions matter:
+    /// libnesec checks that its data segment is not executable before it decides to make its
+    /// code pages RWX (not just RW) while it decrypts them.
+    fn write_proc_maps(&self) -> std::io::Result<PathBuf> {
+        use std::fmt::Write as _;
+        let mut lines: Vec<(u64, String)> = Vec::new();
+        for l in &self.libs {
+            for &(start, end, flags, offset) in &l.segments {
+                let perms = format!("{}{}{}p",
+                    if flags & 4 != 0 { 'r' } else { '-' },
+                    if flags & 2 != 0 { 'w' } else { '-' },
+                    if flags & 1 != 0 { 'x' } else { '-' });
+                lines.push((start, format!("{start:08x}-{end:08x} {perms} {offset:08x} 00:00 0          {}\n", l.path)));
+            }
+        }
+        for &(start, end, prot) in self.vmas.iter() {
+            let perms = format!("{}{}{}p",
+                if prot & 1 != 0 { 'r' } else { '-' },
+                if prot & 2 != 0 { 'w' } else { '-' },
+                if prot & 4 != 0 { 'x' } else { '-' });
+            lines.push((start, format!("{start:08x}-{end:08x} {perms} 00000000 00:00 0\n")));
+        }
+        lines.push((STACK_TOP - STACK_SIZE, format!("{:08x}-{:08x} rw-p 00000000 00:00 0          [stack]\n",
+            STACK_TOP - STACK_SIZE, STACK_TOP)));
+        lines.sort_by_key(|l| l.0);
+        let mut text = String::new();
+        for (_, l) in lines {
+            let _ = text.write_str(&l);
+        }
+        let path = std::env::temp_dir().join(format!("a2w-maps-{}.txt", std::process::id()));
+        std::fs::write(&path, text)?;
+        Ok(path)
     }
 
     /// The guest path `path` names relative to `dirfd` (AT_FDCWD: the root, the guest's cwd).
@@ -2479,5 +2659,89 @@ impl Traps for Runtime {
             self.unlocked(cpu, std::thread::yield_now);
         }
         Ok(())
+    }
+}
+
+
+/// Global and weak defined symbols of a .dynsym in guest memory.
+fn read_exports(cpu: &mut dyn Cpu, symtab: u64, count: usize, strtab: u64, strsz: u64, bias: u64) -> Result<HashMap<String, u64>> {
+    let mut names = vec![0u8; strsz as usize];
+    cpu.read(strtab, &mut names)?;
+    let mut out = HashMap::new();
+    for i in 0..count as u64 {
+        let mut e = [0u8; 24];
+        cpu.read(symtab + i * 24, &mut e)?;
+        let name = u32::from_le_bytes(e[0..4].try_into().unwrap()) as usize;
+        let bind = e[4] >> 4;
+        let shndx = u16::from_le_bytes(e[6..8].try_into().unwrap());
+        let value = u64::from_le_bytes(e[8..16].try_into().unwrap());
+        if shndx == 0 || name == 0 || name >= names.len() || !(bind == 1 || bind == 2) {
+            continue;
+        }
+        let end = names[name..].iter().position(|&b| b == 0).map_or(names.len(), |p| name + p);
+        if let Ok(s) = std::str::from_utf8(&names[name..end]) {
+            out.entry(s.to_string()).or_insert(bias + value);
+        }
+    }
+    Ok(out)
+}
+
+/// The guest's own mappings as non-overlapping [start, end) ranges with their protection.
+#[derive(Default)]
+pub(crate) struct Vmas {
+    ranges: Vec<(u64, u64, u32)>,
+}
+
+impl Vmas {
+    /// Sets [start, end) to `prot` (None: unmapped). With `create` false only the parts already
+    /// tracked change (mprotect of memory this list never saw, such as a library, is left out).
+    pub(crate) fn set(&mut self, start: u64, end: u64, prot: Option<u32>, create: bool) {
+        if start >= end {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.ranges.len() + 2);
+        let mut covered = Vec::new();
+        for &(s, e, p) in &self.ranges {
+            if e <= start || s >= end {
+                out.push((s, e, p));
+                continue;
+            }
+            if s < start {
+                out.push((s, start, p));
+            }
+            if e > end {
+                out.push((end, e, p));
+            }
+            covered.push((s.max(start), e.min(end)));
+        }
+        if let Some(p) = prot {
+            if create {
+                out.push((start, end, p));
+            } else {
+                out.extend(covered.into_iter().map(|(s, e)| (s, e, p)));
+            }
+        }
+        out.sort_by_key(|r| r.0);
+        self.ranges = out;
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &(u64, u64, u32)> {
+        self.ranges.iter()
+    }
+}
+
+#[cfg(test)]
+mod vmas_tests {
+    use super::Vmas;
+
+    #[test]
+    fn map_protect_unmap() {
+        let mut v = Vmas::default();
+        v.set(0x1000, 0x5000, Some(3), true);
+        v.set(0x2000, 0x3000, Some(7), false);
+        v.set(0x9000, 0xa000, Some(1), false); // never mapped: ignored
+        assert_eq!(v.iter().copied().collect::<Vec<_>>(), [(0x1000, 0x2000, 3), (0x2000, 0x3000, 7), (0x3000, 0x5000, 3)]);
+        v.set(0x1000, 0x2800, None, true);
+        assert_eq!(v.iter().copied().collect::<Vec<_>>(), [(0x2800, 0x3000, 7), (0x3000, 0x5000, 3)]);
     }
 }

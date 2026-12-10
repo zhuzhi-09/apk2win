@@ -548,6 +548,37 @@ pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
         Ok(found)
     })?;
 
+    // dladdr(addr, Dl_info*): { dli_fname, dli_fbase, dli_sname, dli_saddr }. Hardened libraries
+    // (libnesec.so) find their own file this way, then open and read it.
+    rt.export(cpu, "dladdr", |rt, cpu| {
+        let (addr, info) = (cpu.x(0), cpu.x(1));
+        let Some(lib) = rt.libs.iter().find(|l| addr >= l.base && addr < l.base + l.size) else {
+            return Ok(0);
+        };
+        let (path, base) = (lib.path.clone(), lib.base);
+        let nearest = lib
+            .exports
+            .iter()
+            .filter(|(_, &a)| a <= addr && a >= base)
+            .max_by_key(|(_, &a)| a)
+            .map(|(n, &a)| (n.clone(), a));
+        let fname = rt.alloc_data(path.len() as u64 + 1, 8);
+        cpu.write(fname, format!("{path}\0").as_bytes())?;
+        let (sname, saddr) = match nearest {
+            Some((n, a)) => {
+                let s = rt.alloc_data(n.len() as u64 + 1, 8);
+                cpu.write(s, format!("{n}\0").as_bytes())?;
+                (s, a)
+            }
+            None => (0, 0),
+        };
+        cpu.write_u64(info, fname)?;
+        cpu.write_u64(info + 8, base)?;
+        cpu.write_u64(info + 16, sname)?;
+        cpu.write_u64(info + 24, saddr)?;
+        Ok(1)
+    })?;
+
     // --- libm ---------------------------------------------------------------------------
     math1!(rt, cpu,
         "sin" => f64::sin, "cos" => f64::cos, "tan" => f64::tan, "asin" => f64::asin, "acos" => f64::acos,

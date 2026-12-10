@@ -20,6 +20,7 @@ import java.util.List;
  */
 public final class Main {
     public static void main(String[] args) throws Exception {
+        args = unicodeArgs(args);
         Home home = Home.locate();
         AppRegistry registry = new AppRegistry(home);
         String cmd = args.length == 0 ? "manager" : args[0];
@@ -86,6 +87,39 @@ public final class Main {
         AppRegistry.App app = registry.get(pkg);
         if (app == null) throw new java.io.IOException("没有安装 " + pkg);
         return app;
+    }
+
+    /**
+     * The arguments as apk2win.ps1 passed them in APK2WIN_ARGV (read as UTF-16, unlike the
+     * command line, which Java decodes with the ANSI code page). Used only when it describes
+     * this very command line: same count, and equal wherever the ANSI decoding kept a character.
+     */
+    static String[] unicodeArgs(String[] args) {
+        String env = System.getenv("APK2WIN_ARGV");
+        if (env == null || args.length == 0) return args;
+        String[] wide = env.split("\n", -1);
+        if (wide.length != args.length) return args;
+        for (int i = 0; i < args.length; i++) {
+            if (!sameModuloLoss(args[i], wide[i])) return args;
+        }
+        return wide;
+    }
+
+    private static boolean sameModuloLoss(String ansi, String wide) {
+        if (ansi.equals(wide)) return true;
+        // A character the code page lacks becomes '?'; a supplementary one may become two.
+        int a = 0, w = 0;
+        while (a < ansi.length() && w < wide.length()) {
+            char c = ansi.charAt(a);
+            int cp = wide.codePointAt(w);
+            if (c == cp || c == '?') {
+                a++;
+                w += Character.charCount(cp);
+            } else {
+                return false;
+            }
+        }
+        return a == ansi.length() && w == wide.length();
     }
 
     private static void need(String[] args, int n) {

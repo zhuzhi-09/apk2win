@@ -67,12 +67,17 @@ final class DexConverter {
     private static final boolean DIRECT =
             Boolean.parseBoolean(System.getProperty("apk2win.directTranslate", "true"));
 
+    /** Instructions x registers past which a method is not converted (see convertCode). */
+    private static final long MAX_CELLS = Long.getLong("apk2win.maxMethodCells", 8_000_000L);
+
     static void convert(Path apk, Path outJar, Path androidStubs) throws IOException {
         Path tmp = outJar.resolveSibling(outJar.getFileName() + ".tmp");
         Files.deleteIfExists(tmp);
         List<String> failures = new ArrayList<>();
-        // Methods written by DirectTranslator; the dex2jar-specific repairs leave them alone.
-        Set<String> directMethods = new HashSet<>();
+        // Methods dex2jar wrote (DirectTranslator turned them down, or they were stubbed): only
+        // these get the dex2jar-specific repairs. Recorded this way round because they are the
+        // few; a set of every directly translated method is a million strings in a big app.
+        Set<String> dex2jarMethods = new HashSet<>();
         // Reading the field an allocation is stored into is still too sharp for the general case:
         // it fixed Device Info and broke Breezy (androidx.compose.animation.core.u.<init>(View)
         // stores into an Impl field whose declared type is unrelated to the allocated class). Keep
@@ -84,17 +89,14 @@ final class DexConverter {
         Map<String, List<List<String>>> looseAllocations = new HashMap<>();
         URI uri = URI.create("jar:" + tmp.toUri());
         try (ZipFile zip = new ZipFile(apk.toFile());
-             FileSystem fs = FileSystems.newFileSystem(uri, Map.of("create", "true"))) {
+             // useTempFile: zipfs otherwise keeps every written entry on the heap until close,
+             // which for a big app is hundreds of MB of converted classes.
+             FileSystem fs = FileSystems.newFileSystem(uri, Map.of("create", "true", "useTempFile", Boolean.TRUE))) {
             List<byte[]> dexes = new ArrayList<>();
             for (int i = 1; ; i++) {
                 ZipEntry dex = zip.getEntry(i == 1 ? "classes.dex" : "classes" + i + ".dex");
                 if (dex == null) break;
-                byte[] bytes = ResourceNames.readAll(zip.getInputStream(dex));
-                collectNewInstances(bytes, dexAllocations, looseAllocations);
-                dexes.add(bytes);
-            }
-            if (Boolean.getBoolean("apk2win.convDebug")) {
-                System.out.println("[apk2win] dex allocations collected for " + dexAllocations.size() + " methods");
+                dexes.add(ResourceNames.readAll(zip.getInputStream(dex)));
             }
             // One reader over all dex files: a call site in classes.dex to an interface declared in
             // classes2.dex would otherwise be translated as invoke-virtual on a class, and the JVM
@@ -141,7 +143,24 @@ final class DexConverter {
                                 writeFailureStub(mv, method, e.toString());
                             }
                         });
-                translateGuarded(d2j, reader, fs.getPath("/"), failures, directMethods);
+                translateGuarded(d2j, reader, fs.getPath("/"), failures, dex2jarMethods);
+            }
+            // The allocation lists only feed the repairs of methods dex2jar wrote, so collect them
+            // for those alone (all of them in dex2jar-only mode). For every method they are
+            // hundreds of thousands of map entries in a big app.
+            Set<String> looseWanted = new HashSet<>();
+            for (String key : dex2jarMethods) {
+                int paren = key.indexOf('(');
+                looseWanted.add(paren < 0 ? key : key.substring(0, paren));
+            }
+            for (byte[] bytes : dexes) {
+                collectNewInstances(bytes, dexAllocations, looseAllocations,
+                        DIRECT ? dex2jarMethods::contains : key -> true,
+                        DIRECT ? looseWanted::contains : key -> true);
+            }
+            dexes.clear();
+            if (Boolean.getBoolean("apk2win.convDebug")) {
+                System.out.println("[apk2win] dex allocations collected for " + dexAllocations.size() + " methods");
             }
             // ServiceLoader providers live in META-INF/services inside the APK; dex2jar only writes
             // classes, so without them kotlinx-coroutines cannot find its Main dispatcher and
@@ -163,7 +182,7 @@ final class DexConverter {
             System.err.println("[apk2win] dex2jar: " + failures.size() + " method(s) failed to convert:");
             failures.stream().limit(20).forEach(f -> System.err.println("  " + f));
         }
-        rewritePathCalls(uri, dexAllocations, looseAllocations, aggressiveAllocations, androidStubs, directMethods);
+        rewritePathCalls(uri, dexAllocations, looseAllocations, aggressiveAllocations, androidStubs, dex2jarMethods);
         Files.move(tmp, outJar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
@@ -183,16 +202,56 @@ final class DexConverter {
      * factory (Dex2jar$1); only the code conversion of each method is wrapped.
      */
     private static void translateGuarded(Dex2jar d2j, BaseDexFileReader reader, Path dist,
-            List<String> failures, Set<String> directMethods) throws IOException {
+            List<String> failures, Set<String> dex2jarMethods) throws IOException {
         com.googlecode.d2j.dex.DexExceptionHandler handler = d2j.getExceptionHandler();
-        com.googlecode.d2j.node.DexFileNode fileNode = new com.googlecode.d2j.node.DexFileNode();
+        // Header pass: keeps each class's name, parents, interfaces and annotations, plus its
+        // constructors' signatures (DirectTranslator.Classes); other members are dropped as read.
+        com.googlecode.d2j.node.DexFileNode fileNode = new com.googlecode.d2j.node.DexFileNode() {
+            @Override
+            public com.googlecode.d2j.visitors.DexClassVisitor visit(int access, String className,
+                    String superClass, String[] interfaceNames) {
+                var clz = new com.googlecode.d2j.node.DexClassNode(access, className, superClass, interfaceNames) {
+                    @Override
+                    public com.googlecode.d2j.visitors.DexMethodVisitor visitMethod(int acc,
+                            com.googlecode.d2j.Method method) {
+                        return method.getName().equals("<init>") ? super.visitMethod(acc, method) : null;
+                    }
+
+                    @Override
+                    public com.googlecode.d2j.visitors.DexFieldVisitor visitField(int acc,
+                            com.googlecode.d2j.Field field, Object value) {
+                        return null;
+                    }
+
+                    // Dex2Asm.collectClzInfo reads only these; Signature and the rest are most of
+                    // an app's annotations and come back with the class's own read anyway.
+                    @Override
+                    public com.googlecode.d2j.visitors.DexAnnotationVisitor visitAnnotation(String name,
+                            com.googlecode.d2j.Visibility visibility) {
+                        return switch (name) {
+                            case "Ldalvik/annotation/EnclosingClass;", "Ldalvik/annotation/EnclosingMethod;",
+                                    "Ldalvik/annotation/InnerClass;", "Ldalvik/annotation/MemberClasses;" ->
+                                    super.visitAnnotation(name, visibility);
+                            default -> null;
+                        };
+                    }
+                };
+                clzs.add(clz);
+                return clz;
+            }
+        };
         try {
             java.lang.reflect.Field configField = Dex2jar.class.getDeclaredField("readerConfig");
             configField.setAccessible(true);
             int readerConfig = configField.getInt(d2j);
+            // Dex2jar ORs in 32 the same way.
+            int config = readerConfig | 32;
             try {
-                // Dex2jar ORs in KEEP_CLINIT (32) the same way.
-                reader.accept(fileNode, readerConfig | 32);
+                // Class headers only: what the conversion needs across classes (parents,
+                // constructors, interface flags, inner-class info). The code is read one class at
+                // a time below; holding every method body of an app at once does not fit in the
+                // launcher's heap for big apps (NetEase Cloud Music: 20 dex files, 169 MB).
+                reader.accept(fileNode, config | DexFileReader.SKIP_CODE);
             } catch (Exception e) {
                 handler.handleFileException(e);
             }
@@ -221,9 +280,35 @@ final class DexConverter {
             DirectTranslator.Classes classes = DIRECT ? new DirectTranslator.Classes(fileNode) : null;
             Map<String, Integer> fallbackReasons = new HashMap<>();
             int[] directCount = new int[1];
-            new com.googlecode.d2j.dex.ExDex2Asm(handler) {
+            var dex2asm = new com.googlecode.d2j.dex.ExDex2Asm(handler) {
                 @Override
                 public void convertCode(com.googlecode.d2j.node.DexMethodNode node, MethodVisitor mv,
+                        com.googlecode.d2j.dex.Dex2Asm.ClzCtx ctx) {
+                    long cells = node.codeNode == null ? 0
+                            : (long) node.codeNode.stmts.size() * node.codeNode.totalRegister;
+                    if (cells > MAX_CELLS) {
+                        // Both converters keep per-instruction register state; past this they run
+                        // the heap into the ground (hundreds of full GCs, then OOM) for one method.
+                        System.out.println("[apk2win]   too large, stubbed: " + node.method + " ("
+                                + node.codeNode.stmts.size() + " insns x " + node.codeNode.totalRegister + " regs)");
+                        failures.add(node.method + ": too large");
+                        dex2jarMethods.add(methodKey(node.method));
+                        writeFailureStub(mv, node.method, "too large to convert");
+                        return;
+                    }
+                    long t0 = System.nanoTime();
+                    try {
+                        convertBody(node, mv, ctx);
+                    } finally {
+                        long ms = (System.nanoTime() - t0) / 1_000_000;
+                        if (ms > 5000) {
+                            System.out.println("[apk2win]   slow: " + node.method + " " + ms + " ms ("
+                                    + node.codeNode.stmts.size() + " insns x " + node.codeNode.totalRegister + " regs)");
+                        }
+                    }
+                }
+
+                private void convertBody(com.googlecode.d2j.node.DexMethodNode node, MethodVisitor mv,
                         com.googlecode.d2j.dex.Dex2Asm.ClzCtx ctx) {
                     if (classes != null) {
                         // Translate into a scratch node first: on failure nothing has reached mv
@@ -238,7 +323,6 @@ final class DexConverter {
                             // Try a big body on a scratch writer first.
                             if (body.instructions.size() > 4000) checkWritable(body);
                             body.accept(mv);
-                            directMethods.add(methodKey(node.method));
                             directCount[0]++;
                             return;
                         } catch (DirectTranslator.Unsupported e) {
@@ -246,6 +330,10 @@ final class DexConverter {
                             if (Boolean.getBoolean("apk2win.directDebug")) {
                                 System.err.println("[apk2win] dex2jar fallback for " + node.method + ": " + e.getMessage());
                             }
+                        } catch (OutOfMemoryError e) {
+                            // Its per-instruction register states for one huge method; the
+                            // garbage is gone once we are out, and dex2jar gets its own guarded try.
+                            fallbackReasons.merge("out of memory", 1, Integer::sum);
                         } catch (RuntimeException e) {
                             fallbackReasons.merge("bug: " + e, 1, Integer::sum);
                             if (Boolean.getBoolean("apk2win.directDebug")) {
@@ -254,6 +342,7 @@ final class DexConverter {
                             }
                         }
                     }
+                    dex2jarMethods.add(methodKey(node.method));
                     try {
                         converter.convertCode(node, mv, ctx);
                     } catch (OutOfMemoryError e) {
@@ -263,7 +352,34 @@ final class DexConverter {
                         writeFailureStub(mv, node.method, "too large to convert (" + e + ")");
                     }
                 }
-            }.convertDex(fileNode, factory);
+            };
+            // Dex2Asm.convertDex, streamed: the class info comes from the headers, and each class
+            // is read with its code, converted and dropped.
+            java.lang.reflect.Method collect = com.googlecode.d2j.dex.Dex2Asm.class
+                    .getDeclaredMethod("collectClzInfo", com.googlecode.d2j.node.DexFileNode.class);
+            collect.setAccessible(true);
+            @SuppressWarnings("rawtypes")
+            Map clzInfo = (Map) collect.invoke(null, fileNode);
+            int classCount = reader.getClassNames().size();
+            long started = System.nanoTime();
+            for (int idx = 0; idx < classCount; idx++) {
+                if (classCount >= 20_000 && idx > 0 && idx % (classCount / 10) == 0) {
+                    System.out.printf("[apk2win]   %d%% (%d/%d classes, %d s)%n", idx * 100 / classCount, idx,
+                            classCount, (System.nanoTime() - started) / 1_000_000_000L);
+                }
+                com.googlecode.d2j.node.DexFileNode one = new com.googlecode.d2j.node.DexFileNode();
+                one.dexVersion = fileNode.dexVersion;
+                try {
+                    reader.accept(one, idx, config);
+                } catch (Exception e) {
+                    handler.handleFileException(e);
+                    continue;
+                }
+                if (one.clzs == null) continue;
+                for (com.googlecode.d2j.node.DexClassNode clz : one.clzs) {
+                    dex2asm.convertClass(one, clz, factory, clzInfo);
+                }
+            }
             if (classes != null) {
                 int fallbacks = fallbackReasons.values().stream().mapToInt(Integer::intValue).sum();
                 System.out.println("[apk2win] direct translation: " + directCount[0] + " method(s), "
@@ -312,7 +428,7 @@ final class DexConverter {
     /** Applies {@link PathCallRewriter} and {@link NativeRewriter} to every class in the converted jar. */
     private static void rewritePathCalls(URI jar, Map<String, List<String>> dexAllocations,
             Map<String, List<List<String>>> looseAllocations, boolean aggressiveAllocations,
-            Path androidStubs, Set<String> directMethods) throws IOException {
+            Path androidStubs, Set<String> dex2jarMethods) throws IOException {
         int rewritten = 0;
         int constructorFixes = 0;
         int accessFixes = 0;
@@ -390,7 +506,7 @@ final class DexConverter {
                 List<MethodNode> allMethods = node.methods;
                 node.methods = new ArrayList<>();
                 for (MethodNode m : allMethods) {
-                    if (!directMethods.contains(node.name + "->" + m.name + m.desc)) node.methods.add(m);
+                    if (!DIRECT || dex2jarMethods.contains(node.name + "->" + m.name + m.desc)) node.methods.add(m);
                 }
                 boolean fixed = fixDirectSuperclassInstantiations(node, superClasses, dexAllocations,
                         looseAllocations, aggressiveAllocations, syntheticConstructors);
@@ -1560,13 +1676,23 @@ final class DexConverter {
     }
 
     private static void collectNewInstances(byte[] dex, Map<String, List<String>> allocations,
-            Map<String, List<List<String>>> loose) {
+            Map<String, List<List<String>>> loose, java.util.function.Predicate<String> wanted,
+            java.util.function.Predicate<String> looseWanted) {
         new DexFileReader(dex).accept(new DexFileVisitor() {
             @Override
             public DexClassVisitor visit(int access, String className, String superClass, String[] interfaces) {
                 return new DexClassVisitor() {
                     @Override
                     public DexMethodVisitor visitMethod(int access, Method method) {
+                        String key = methodKey(method);
+                        String owner0 = method.getOwner();
+                        if (owner0.startsWith("L") && owner0.endsWith(";")) {
+                            owner0 = owner0.substring(1, owner0.length() - 1);
+                        }
+                        String looseKey = d2jName(owner0) + "->" + d2jName(method.getName());
+                        boolean strict = wanted.test(key);
+                        boolean relaxed = looseWanted.test(looseKey);
+                        if (!strict && !relaxed) return null;
                         // d8 leaves allocations nobody initialises behind (a/r8 type tokens,
                         // `instanceof` helpers). dex2jar still turns those into `new T; invokespecial
                         // T.<init>` and invents a constructor, which then throws the verifier off for
@@ -1628,17 +1754,14 @@ final class DexConverter {
                                         // per-register map.
                                         for (int i = 0; i < order.size(); i++) {
                                             if (initialisedAllocations.contains(i) || initialised.contains(order.get(i))) {
-                                                live.add(allocated.get(i));
+                                                // Interned: the same few thousand class names recur in
+                                            // hundreds of thousands of methods.
+                                            live.add(allocated.get(i).intern());
                                             }
                                         }
                                         if (!live.isEmpty()) {
-                                            allocations.put(methodKey(method), live);
-                                            String owner = method.getOwner();
-                                            if (owner.startsWith("L") && owner.endsWith(";")) {
-                                                owner = owner.substring(1, owner.length() - 1);
-                                            }
-                                            loose.computeIfAbsent(d2jName(owner) + "->" + d2jName(method.getName()),
-                                                    ignored -> new ArrayList<>()).add(live);
+                                            if (strict) allocations.put(key, live);
+                                            if (relaxed) loose.computeIfAbsent(looseKey, ignored -> new ArrayList<>()).add(live);
                                         }
                                     }
                                 };

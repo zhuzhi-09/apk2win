@@ -157,6 +157,14 @@ final class PathCallRewriter {
                             changed[0] = true;
                             super.visitMethodInsn(Opcodes.INVOKESTATIC, HELPER, "append",
                                     "(Ljava/lang/StringBuilder;Ljava/lang/Object;)Ljava/lang/StringBuilder;", false);
+                        } else if (opcode == Opcodes.INVOKESTATIC && owner.equals("java/lang/System")
+                                && mName.equals("getProperty")
+                                && (mDesc.equals("(Ljava/lang/String;)Ljava/lang/String;")
+                                        || mDesc.equals("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"))) {
+                            // Android values for the properties apps branch on (AndroidProps).
+                            changed[0] = true;
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "apk2win/runtime/AndroidProps",
+                                    "getProperty", mDesc, false);
                         } else if (opcode == Opcodes.INVOKESTATIC && owner.equals("java/lang/String")
                                 && mName.equals("valueOf") && mDesc.equals("(Ljava/lang/Object;)Ljava/lang/String;")) {
                             changed[0] = true;

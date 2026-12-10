@@ -18,7 +18,8 @@ static NATIVE: AtomicPtr<Native> = AtomicPtr::new(std::ptr::null_mut());
 static CREATE: Mutex<()> = Mutex::new(());
 
 thread_local! {
-    static INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// Calls from Java into the guest this host thread is in (nested ones count once each).
+    static INSIDE: Cell<usize> = const { Cell::new(0) };
 }
 
 const FIND_CLASS: usize = 6;
@@ -56,9 +57,14 @@ fn native() -> Result<*mut Native, CpuError> {
 /// Runs `f` with the runtime (created on first use) holding the guest lock, turning errors and
 /// panics into Java exceptions.
 fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, CpuError>) -> T {
-    if INSIDE.with(|c| c.get()) {
+    // A call from Java made while a guest call on this thread is inside Java (native -> Java ->
+    // native) is fine: that call released the lock and saved its state (Runtime::unlocked), and
+    // Runtime::enter starts this one below its stack frames. Re-entry without that (INSIDE set
+    // but nothing paused) would trample the running call.
+    let paused = crate::runtime::paused_calls();
+    if INSIDE.with(|c| c.get()) > paused {
         throw(env, "java/lang/UnsupportedOperationException",
-            "apk2win: a native method was called from inside native code (nested calls are not supported yet)");
+            "apk2win: a native method was called from inside native code without going through Java");
         return T::default();
     }
     crate::jni::remember_vm(env);
@@ -70,7 +76,7 @@ fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, C
         struct Leave(*mut Native);
         impl Drop for Leave {
             fn drop(&mut self) {
-                INSIDE.with(|c| c.set(false));
+                INSIDE.with(|c| c.set(c.get() - 1));
                 let n = unsafe { &mut *self.0 };
                 n.rt.leave();
                 n.rt.gil.clone().release();
@@ -79,7 +85,7 @@ fn with_native<T: Default>(env: JEnv, f: impl FnOnce(&mut Native) -> Result<T, C
         }
         let _leave = Leave(p);
         let n = unsafe { &mut *p };
-        INSIDE.with(|c| c.set(true));
+        INSIDE.with(|c| c.set(c.get() + 1));
         n.rt.enter(n.cpu.as_mut(), env).and_then(|_| f(n))
     }));
     match result {

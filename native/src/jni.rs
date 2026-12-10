@@ -525,6 +525,9 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
         FIND_CLASS => {
             let name = cstr_nul(cpu, x(1))?;
             let c = jcall!(env, FIND_CLASS, fn(*const u8) -> JObj, name.as_ptr());
+            if jni_trace() && !c.is_null() {
+                eprintln!("[jni] FindClass {}", String::from_utf8_lossy(&name[..name.len() - 1]));
+            }
             if c.is_null() && rt.verbose {
                 eprintln!("[native] FindClass({}) failed", String::from_utf8_lossy(&name[..name.len() - 1]));
                 jcall!(env, EXCEPTION_DESCRIBE, fn() -> ());
@@ -596,11 +599,18 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
             _ => 0,
         }),
         ALLOC_OBJECT => {
+            if jni_trace() {
+                let c = rt.jni.real(x(1))?;
+                eprintln!("[jni] AllocObject {}", rt.jni.class_name(c).unwrap_or_default());
+            }
             let o = jcall!(env, ALLOC_OBJECT, fn(JObj) -> JObj, rt.jni.real(x(1))?);
             Ok(rt.jni.new_local(o))
         }
         n if (NEW_OBJECT..NEW_OBJECT + 3).contains(&n) => {
             let class = rt.jni.real(x(1))?;
+            if jni_trace() {
+                eprintln!("[jni] NewObject {}", rt.jni.class_name(class).unwrap_or_default());
+            }
             let m = rt.jni.method_info(x(2))?;
             let (real, params) = (m.real, m.params.clone());
             let args = call_args(rt, cpu, 3, n - NEW_OBJECT, &params)?;
@@ -622,6 +632,11 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
             let real = jcall!(env, i, fn(JObj, *const u8, *const u8) -> *mut c_void, class, name.as_ptr(), sig.as_ptr());
             let sig = String::from_utf8_lossy(&sig[..sig.len() - 1]).into_owned();
             let id = rt.jni.method(real, &sig);
+            if jni_trace() {
+                let cn = rt.jni.class_name(class).unwrap_or_default();
+                eprintln!("[jni] {} {cn}.{}{sig}{}", if i == GET_METHOD_ID { "GetMethodID" } else { "GetStaticMethodID" },
+                    String::from_utf8_lossy(&name[..name.len() - 1]), if real.is_null() { " (not found)" } else { "" });
+            }
             if &name[..] == b"loadClass " && sig == "(Ljava/lang/String;)Ljava/lang/Class;" && id != 0 {
                 rt.jni.methods[id as usize - 1].load_class = true;
             }
@@ -629,7 +644,14 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
         }
         GET_FIELD_ID | GET_STATIC_FIELD_ID => {
             let (name, sig) = (cstr_nul(cpu, x(2))?, cstr_nul(cpu, x(3))?);
-            let real = jcall!(env, i, fn(JObj, *const u8, *const u8) -> *mut c_void, rt.jni.real(x(1))?, name.as_ptr(), sig.as_ptr());
+            let class = rt.jni.real(x(1))?;
+            let real = jcall!(env, i, fn(JObj, *const u8, *const u8) -> *mut c_void, class, name.as_ptr(), sig.as_ptr());
+            if jni_trace() {
+                let cn = rt.jni.class_name(class).unwrap_or_default();
+                eprintln!("[jni] {} {cn}.{} {}{}", if i == GET_FIELD_ID { "GetFieldID" } else { "GetStaticFieldID" },
+                    String::from_utf8_lossy(&name[..name.len() - 1]), String::from_utf8_lossy(&sig[..sig.len() - 1]),
+                    if real.is_null() { " (not found)" } else { "" });
+            }
             Ok(rt.jni.field(real))
         }
         n if (CALL_METHOD..CALL_METHOD + 30).contains(&n)
@@ -849,4 +871,10 @@ fn env_dispatch(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
         GET_DIRECT_BUFFER_CAPACITY => Ok(jcall!(env, GET_DIRECT_BUFFER_CAPACITY, fn(JObj) -> i64, rt.jni.real(x(1))?) as u64),
         _ => err(format!("JNI function #{i} is not supported yet")),
     }
+}
+
+/// APK2WIN_JNI_TRACE=1: log the methods and fields native code looks up.
+fn jni_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("APK2WIN_JNI_TRACE").is_some_and(|v| v == "1"))
 }

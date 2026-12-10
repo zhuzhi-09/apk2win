@@ -36,6 +36,10 @@ $argv = @($args | ForEach-Object {
     if ($_ -like '*.apk' -and (Test-Path $_)) { (Resolve-Path $_).Path } else { $_ }
 })
 $quoted = ($argv | ForEach-Object { '"' + $_ + '"' }) -join ' '
+# Java decodes its command line with the ANSI code page, which loses characters outside it
+# (a Chinese APK name on a Japanese system). The environment is read as UTF-16, so hand the
+# real arguments over there as well; the launcher prefers them.
+$env:APK2WIN_ARGV = $argv -join "`n"
 
 # Run through cmd so the app's stderr is merged into stdout instead of being turned into
 # PowerShell error records. The launcher prints UTF-8; switch the console for the duration.
@@ -47,5 +51,6 @@ try {
     $code = $LASTEXITCODE
 } finally {
     [Console]::OutputEncoding = $previousEncoding
+    Remove-Item Env:APK2WIN_ARGV -ErrorAction SilentlyContinue
 }
 exit $code
