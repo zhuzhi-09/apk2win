@@ -96,12 +96,23 @@ final class ApkInfo {
         }
     }
 
+    /**
+     * The MAIN/LAUNCHER activity, skipping components declared {@code android:enabled="false"}
+     * (NetEase Cloud Music lists a disabled LeakCanary screen and ~190 disabled icon aliases ahead
+     * of the one enabled alias). If every candidate is disabled, the first one.
+     */
     static String findLauncherActivity(Document doc, String pkg) {
+        String enabled = findLauncherActivity(doc, pkg, true);
+        return enabled != null ? enabled : findLauncherActivity(doc, pkg, false);
+    }
+
+    private static String findLauncherActivity(Document doc, String pkg, boolean enabledOnly) {
         NodeList all = doc.getElementsByTagName("*");
         for (int i = 0; i < all.getLength(); i++) {
             Element e = (Element) all.item(i);
             String tag = e.getTagName();
             if (!tag.equals("activity") && !tag.equals("activity-alias")) continue;
+            if (enabledOnly && "false".equals(e.getAttributeNS(AxmlDecoder.ANDROID_NS, "enabled"))) continue;
             boolean main = false;
             boolean launcher = false;
             NodeList children = e.getElementsByTagName("*");

@@ -26,7 +26,7 @@ import javax.imageio.ImageIO;
  */
 final class AppRegistry {
     /** Bump when the conversion output changes; installed apps are then re-converted on launch. */
-    static final String CONVERTER_VERSION = "c68";
+    static final String CONVERTER_VERSION = "c70";
 
     /** An installed app. */
     record App(String pkg, String label, String versionName, long versionCode, String activity,
@@ -188,6 +188,7 @@ final class AppRegistry {
         Path stamp = app.oat().resolve("version");
         if (Files.isRegularFile(app.appJar()) && Files.isRegularFile(stamp)
                 && Files.readString(stamp).trim().equals(CONVERTER_VERSION)) {
+            ShellBypass.apply(app.manifest(), app.appJar(), app.pkg(), progress); // installed before the bypass existed
             return;
         }
         ApkInfo info = ApkInfo.read(app.apk(), home.androidAll());
@@ -203,6 +204,7 @@ final class AppRegistry {
         progress.accept("转换代码 (DEX → JVM)…");
         DexConverter.convert(app.apk(), app.appJar(), home.androidStubs());
         extractNativeLibs(app);
+        ShellBypass.apply(app.manifest(), app.appJar(), app.pkg(), progress);
 
         // Robolectric reads the app's resources/manifest location from this file on the classpath.
         Path props = app.config().resolve("com/android/tools/test_config.properties");

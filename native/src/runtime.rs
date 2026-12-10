@@ -158,6 +158,15 @@ fn stub_code() -> [u8; 8] {
     b
 }
 
+/// A library mapped and relocated by `link_library`, waiting for its initializers.
+struct Linked {
+    name: String,
+    init: Option<u64>,
+    init_array: (u64, usize),
+    jni_onload: Option<u64>,
+    bias: u64,
+}
+
 impl Runtime {
     pub fn new(cpu: &mut dyn Cpu) -> Result<Self> {
         Self::new_with_fs_root(cpu, std::env::current_dir().unwrap_or_default())
@@ -841,7 +850,21 @@ impl Runtime {
 
     /// Loads a library file (and the non-system libraries it needs from the same folder), runs
     /// its initializers and JNI_OnLoad.
+    ///
+    /// Like Android's linker, the whole group is mapped and relocated before any constructor
+    /// runs: a dependency's constructor can call into a symbol the library itself exports
+    /// (libmmkv's libc++ does), and that code must already be relocated.
     pub fn load_library(&mut self, cpu: &mut dyn Cpu, path: &Path) -> Result<()> {
+        let mut linked = Vec::new();
+        self.link_library(cpu, path, &mut linked)?;
+        for l in linked {
+            self.initialize_library(cpu, l)?;
+        }
+        Ok(())
+    }
+
+    /// Maps and relocates a library and its dependencies; `linked` gets them dependencies first.
+    fn link_library(&mut self, cpu: &mut dyn Cpu, path: &Path, linked: &mut Vec<Linked>) -> Result<()> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if self.lib_by_name(&name).is_some() {
             return Ok(());
@@ -881,11 +904,18 @@ impl Runtime {
             let system = self.fs_root.join("system/lib64").join(dep);
             let p = if local.is_file() { local } else { system };
             if !p.is_file() { return err(format!("{name} needs {dep}, not found beside the library or in /system/lib64")); }
-            self.load_library(cpu, &p)?;
+            self.link_library(cpu, &p, linked)?;
         }
         for r in relocs {
             self.relocate(cpu, &name, bias, &r)?;
         }
+        linked.push(Linked { name, init, init_array, jni_onload, bias });
+        Ok(())
+    }
+
+    /// Runs a linked library's initializers, then its JNI_OnLoad.
+    fn initialize_library(&mut self, cpu: &mut dyn Cpu, l: Linked) -> Result<()> {
+        let Linked { name, init, init_array, jni_onload, bias } = l;
 
         // libc's constructors take their argument block from the main thread's TLS (see `new`)
         // and set libc up for that thread, so they run as it whichever host thread loads the

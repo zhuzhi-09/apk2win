@@ -60,6 +60,66 @@ public class ShadowAppContext extends ShadowContextImpl {
         throw new android.content.pm.PackageManager.NameNotFoundException(packageName);
     }
 
+    /**
+     * The package manager fills the hidden {@code primaryCpuAbi} for apps with native code, and
+     * NetEase Cloud Music reads it in {@code attachBaseContext} (before any later fix-up could run).
+     */
+    @Implementation
+    public android.content.pm.ApplicationInfo getApplicationInfo() {
+        Object loadedApk = org.robolectric.util.ReflectionHelpers.getField(realContext, "mPackageInfo");
+        android.content.pm.ApplicationInfo info =
+                org.robolectric.util.ReflectionHelpers.callInstanceMethod(loadedApk, "getApplicationInfo");
+        if (org.robolectric.util.ReflectionHelpers.getField(info, "primaryCpuAbi") == null && hasNativeLibs()) {
+            org.robolectric.util.ReflectionHelpers.setField(info, "primaryCpuAbi", "arm64-v8a"); // hidden field
+        }
+        return info;
+    }
+
+    /** Puts the app's storage at the device paths before its context exists (AppStorage). */
+    @Implementation
+    protected static android.content.Context createAppContext(
+            @org.robolectric.annotation.ClassName("android.app.ActivityThread") Object mainThread,
+            @org.robolectric.annotation.ClassName("android.app.LoadedApk") Object loadedApk) {
+        AppStorage.beforeAppContext(loadedApk);
+        try {
+            ClassLoader l = ShadowAppContext.class.getClassLoader();
+            return org.robolectric.util.ReflectionHelpers.callStaticMethod(
+                    Class.forName("android.app.ContextImpl", false, l),
+                    "$$robo$$android_app_ContextImpl$createAppContext",
+                    org.robolectric.util.ReflectionHelpers.ClassParameter.from(
+                            Class.forName("android.app.ActivityThread", false, l), mainThread),
+                    org.robolectric.util.ReflectionHelpers.ClassParameter.from(
+                            Class.forName("android.app.LoadedApk", false, l), loadedApk));
+        } catch (ClassNotFoundException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** The package manager, with the app's own signing certificates filled in (see AppSignatures). */
+    @Implementation
+    public android.content.pm.PackageManager getPackageManager() {
+        android.content.pm.PackageManager pm = org.robolectric.util.ReflectionHelpers.callInstanceMethod(
+                realContext, "$$robo$$android_app_ContextImpl$getPackageManager");
+        AppSignatures.install(pm, realContext.getPackageName());
+        return pm;
+    }
+
+    /** The sandbox loader, wrapped so the app finds Android's {@code pathList} on it. */
+    @Implementation
+    public ClassLoader getClassLoader() {
+        Object own = org.robolectric.util.ReflectionHelpers.getField(realContext, "mClassLoader");
+        Object loadedApk = org.robolectric.util.ReflectionHelpers.getField(realContext, "mPackageInfo");
+        ClassLoader base = own != null ? (ClassLoader) own
+                : loadedApk != null ? org.robolectric.util.ReflectionHelpers.callInstanceMethod(loadedApk, "getClassLoader")
+                : ShadowAppContext.class.getClassLoader();
+        return base instanceof AppClassLoader ? base : AppClassLoader.wrap(base);
+    }
+
+    private static boolean hasNativeLibs() {
+        File[] libs = new File(System.getProperty("apk2win.nativeLibDir", "")).listFiles((d, n) -> n.endsWith(".so"));
+        return libs != null && libs.length > 0;
+    }
+
     private static android.content.SharedPreferences openPreferences(File file, int mode) {
         try {
             Class<?> impl = Class.forName("android.app.SharedPreferencesImpl", true,

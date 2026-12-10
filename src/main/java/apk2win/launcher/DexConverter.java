@@ -516,11 +516,16 @@ final class DexConverter {
                 node.methods = allMethods;
                 collectMissingConstructors(node, superClasses, interfaces, syntheticConstructors);
                 guardInvokespecial(node, superClasses);
-                int itfFixes = fixInterfaceCallSites(node, interfaces, superClasses, members, interfaceSupers);
+                // Framework and JDK interfaces count too: an `invoke-super` on a default method of
+                // Application.ActivityLifecycleCallbacks needs an InterfaceMethodref (NetEase).
+                int itfFixes = fixInterfaceCallSites(node,
+                        owner -> interfaces.contains(owner) || hierarchy.isInterface(owner),
+                        superClasses, members, interfaceSupers);
                 if (itfFixes > 0) {
                     fixed = true;
                     interfaceFixes += itfFixes;
                 }
+                raiseVersionForInterfaceCalls(node);
                 // Always rewrite: dex2jar's StackMapTable is wrong wherever a register is live across
                 // a branch (it has no class hierarchy), and that happens in classes we otherwise
                 // leave untouched. Writing unconditionally also re-derives max stack/locals.
@@ -646,13 +651,30 @@ final class DexConverter {
      * it did not resolve, so the JVM then complains "must be InterfaceMethodref constant"
      * (seen with org.acra.plugins.Plugin.enabled).
      */
-    private static int fixInterfaceCallSites(ClassNode node, Set<String> interfaces,
+    /**
+     * An invokespecial or invokestatic naming an interface method is legal only from class file
+     * version 52 on ("Illegal type at constant pool entry"), and dex2jar-era output is version 50.
+     * Frames are always recomputed (writeClass), which version 52 requires.
+     */
+    private static void raiseVersionForInterfaceCalls(ClassNode node) {
+        if ((node.version & 0xFFFF) >= Opcodes.V1_8) return;
+        for (MethodNode method : node.methods) {
+            for (AbstractInsnNode insn : method.instructions) {
+                if (insn instanceof MethodInsnNode call && call.itf && call.getOpcode() != Opcodes.INVOKEINTERFACE) {
+                    node.version = Opcodes.V1_8;
+                    return;
+                }
+            }
+        }
+    }
+
+    private static int fixInterfaceCallSites(ClassNode node, java.util.function.Predicate<String> isInterface,
             Map<String, String> superClasses, Map<String, Set<String>> members,
             Map<String, List<String>> interfaceSupers) {
         int fixes = 0;
         List<Object[]> replacements = new ArrayList<>();
         for (MethodNode method : node.methods) {            for (AbstractInsnNode insn : method.instructions) {
-                if (!(insn instanceof MethodInsnNode call) || !interfaces.contains(call.owner)) continue;
+                if (!(insn instanceof MethodInsnNode call) || !isInterface.test(call.owner)) continue;
                 switch (call.getOpcode()) {
                     case Opcodes.INVOKEVIRTUAL -> {
                         call.setOpcode(Opcodes.INVOKEINTERFACE);
@@ -1933,6 +1955,11 @@ final class DexConverter {
                     }
                 }
             }
+        }
+
+        boolean isInterface(String name) {
+            resolve(name);
+            return interfaceTypes.contains(name);
         }
 
         private void resolve(String name) {

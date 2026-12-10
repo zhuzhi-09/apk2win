@@ -797,6 +797,29 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 现状：libnesec 三个初始化函数、JNI_OnLoad（注册 MyJni 的 11 个方法）、`attachBaseContext` 都跑完了。但 `MyJni.load` 读完 `publicSourceDir`、`dataDir` 后查了 `NEDialog.showRiskMessage`，没有把真实应用类名写进 `MyApplication.strAppName`（初值就是 MyApplication 自己），于是 `newApp` 又是 MyApplication，`onCreate` 无限递归。真实应用类是 `com.netease.cloudmusic.CloudMusicApplication`（Tinker 式，委托 `CloudMusicApplicationLike` → `MusicApp`），业务代码完整，没被抽空。
 - 全量回归无退化。
 
+## M3.34 网易云音乐出界面：绕过易盾壳（转换器 c70）
+
+结果：网易云音乐 9.6.22 的 MainActivity 正常创建，首帧约 67 s，显示它自己的「用户条款和隐私政策提示」对话框。已加入回归（probe，90 s）。
+
+- 易盾壳查到底：`MyJni.load` 读完 APK 路径后又读两遍 `/proc/self/maps`，随后放弃，既没调风险对话框，也没写 `strAppName`。它从没打开 base.apk 或 assets 里加密的 `nedata.db`。把 `publicSourceDir` 设成设备路径、在 maps 里列出 base.apk，都没有改变结果。推测它在找 ART 的库来 hook 类加载，基于 JVM 的运行时走不通。
+- `ShellBypass`（启动器）：manifest 的 application 是已知壳类（目前只有易盾 `com.netease.nis.wrapper.MyApplication`，代码留在 DEX 里的那种）时，扫描转换后的 jar，找真正的 Application 并改写 manifest。规则：Application 的具体子类、没有子类、不在壳的包里、优先在应用自己的包里；有多个时选继承链经过 Tinker `TinkerApplication` 的那个（真机上它先启动）。安装时做一次，已安装的应用在启动时补做一次（扫描约 15 s），改过之后不再扫描。
+- Tinker / 动态 so：
+  - `ApplicationInfo.primaryCpuAbi`（隐藏字段）：有原生库时填 `arm64-v8a`（`ShadowAppContext.getApplicationInfo`）。
+  - `Context.getClassLoader()` 返回 `AppClassLoader`：类和资源全部委托给沙箱加载器，额外带一个 `pathList`，字段按 `DexPathList` 的布局（`nativeLibraryDirectories` 等）。Tinker 的 `installNativeLibraryPath` 往里加目录，`System.loadLibrary` 会在这些目录里找 so。
+- `org.lsposed.hiddenapibypass.HiddenApiBypass` 替身（放在 apk2win 自己的 jar 里，沙箱先于 app.jar 找到它）：原库用 Unsafe 直接读 ART 的 Class/ArtMethod 结构，在 HotSpot 上是野地址，JVM 直接崩。这里本来就没有隐藏 API 限制，所以用普通反射实现同一套接口。
+- 原生层：
+  - 加载顺序：先把整组库映射并重定位完，再按依赖顺序跑构造函数和 JNI_OnLoad（`link_library` / `initialize_library`）。libmmkv 的 libc++ 构造函数会调用 libmmkv 导出的符号，原来那时 libmmkv 还没重定位，会跳到 PLT0 的文件内偏移。
+  - FindClass、Get(Static)MethodID/FieldID、AllocObject、ThrowNew 都走 `unlocked`：它们可能触发类初始化，静态块是 Java 代码，可能回到 native（MMKV 的静态块会 `loadLibrary`）。
+  - **注意**：`apk2win.ps1` 不会编 native，改了 Rust 要先跑 `native\build.ps1 --no-default-features --features dynarmic`（`CARGO_BUILD_JOBS=1`）。
+- `PackageInfo.signatures`：用 base.apk 的 v1 签名证书填（`AppSignatures`，在包信息注册之后第一次 `getPackageManager` 时填）。网易云 native 不判空就取长度，JVM 会崩。只有 v2+ 签名的 APK 仍是 null。
+- 数据目录提前：`ShadowAppContext.createAppContext` 在 Robolectric 创建应用 Context 之前调用 `AppStorage.beforeAppContext`，`attachBaseContext` 里就能看到 `/data/user/0/<pkg>` 和 `/storage/emulated/0`。原来要等应用创建完才迁移，MMKV 拿到 `G:/...` 临时路径后初始化失败。另外 `getExternalFilesDir` 一直返回 Robolectric 临时目录（`EXTERNAL_FILES_DIR` 没跟着改），这次一并修正。
+- 转换器（c70）：
+  - `invoke-super` 调用框架或 JDK 接口的默认方法（`Application.ActivityLifecycleCallbacks.onActivityPreCreated`）时，也生成 `InterfaceMethodref`。原来只认应用自己的接口。
+  - 类里有 invokespecial/invokestatic 引用接口方法时，类版本提到 52（版本 50 不允许，报 "Illegal type at constant pool entry"）。
+  - 网易云这次是对已安装的 jar 做同样的版本修补后验证的，没有完整重转一遍（完整重转约 17 分钟）。
+- 启动入口：跳过 `android:enabled="false"` 的 MAIN/LAUNCHER 组件。网易云在唯一启用的 `IconChangeDefaultAlias` 前面列了一个禁用的 LeakCanary 页和约 190 个禁用的图标别名。已安装的应用 `app.properties` 里存的是旧值，只有重装才会更新（网易云已手动改过）。
+- 还没解决的：nblog/bilog 用 boost::filesystem 时 abort（signal 6），已转成 Java 异常，被应用吞掉，不影响启动；`dl_iterate_phdr` 未实现（libpoison 调用，返回 0）；ReLinker 兜底路径报 `Looked for: [armeabi-v7a]`，说明 `Build.SUPPORTED_ABIS` 不对。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

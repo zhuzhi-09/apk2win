@@ -177,6 +177,10 @@ public final class NativeBridge {
     public static void loadLibrary(String name) {
         String dir = System.getProperty("apk2win.nativeLibDir", "");
         File so = new File(dir, "lib" + name + ".so");
+        for (File added : AppClassLoader.nativeLibraryDirectories()) { // dynamic-so folders the app added
+            File candidate = new File(added, "lib" + name + ".so");
+            if (!so.isFile() && candidate.isFile()) so = candidate;
+        }
         System.err.println("[apk2win] loadLibrary " + name + " -> " + so);
         if (!so.isFile()) {
             throw new UnsatisfiedLinkError("dlopen failed: library \"lib" + name + ".so\" not found in " + dir);

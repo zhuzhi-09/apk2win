@@ -38,14 +38,7 @@ final class AppStorage {
         Application app = RuntimeEnvironment.getApplication();
         String pkg = app.getPackageName();
 
-        // Shared storage. addExternalDir() resolves against this base (normally a temp dir).
-        ReflectionHelpers.setStaticField(ShadowEnvironment.class, "tmpExternalFilesDirBase", Paths.get("/storage"));
-        ShadowEnvironment.addExternalDir("emulated/0");
-        ShadowEnvironment.setStorageDirectory(Paths.get("/storage"));
-        ShadowEnvironment.setExternalStorageDirectory(Paths.get(EXTERNAL));
-        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED);
-        ShadowEnvironment.setIsExternalStorageEmulated(true);
-
+        setUpSharedStorage();
         relocateDataDir(app, "/data/user/0/" + pkg, "/data/user_de/0/" + pkg);
         setUpNetwork(app);
         setUpFrameClock();
@@ -109,23 +102,52 @@ final class AppStorage {
         shadow.setNetworkCapabilities(network, capabilities);
     }
 
+    /** Shared storage. addExternalDir() resolves against this base (normally a temp dir). */
+    private static boolean sharedStorageReady;
+
+    private static void setUpSharedStorage() {
+        if (sharedStorageReady) return; // done before the app context existed
+        sharedStorageReady = true;
+        ReflectionHelpers.setStaticField(ShadowEnvironment.class, "tmpExternalFilesDirBase", Paths.get("/storage"));
+        ShadowEnvironment.addExternalDir("emulated/0");
+        ShadowEnvironment.setStorageDirectory(Paths.get("/storage"));
+        ShadowEnvironment.setExternalStorageDirectory(Paths.get(EXTERNAL));
+        // getExternalFilesDir() builds on this one, which the setter above leaves at a temp dir.
+        ReflectionHelpers.setStaticField(ShadowEnvironment.class, "EXTERNAL_FILES_DIR", Paths.get(EXTERNAL));
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED);
+        ShadowEnvironment.setIsExternalStorageEmulated(true);
+    }
+
+    /**
+     * Called by {@link ShadowAppContext} just before Robolectric creates the app's context, so
+     * code in {@code attachBaseContext} and {@code onCreate} already sees the device paths (NetEase
+     * Cloud Music hands its files dir to native code there, and native code cannot use a
+     * {@code G:/...} temp path).
+     */
+    static void beforeAppContext(Object loadedApk) {
+        ApplicationInfo info = ReflectionHelpers.callInstanceMethod(loadedApk, "getApplicationInfo");
+        setUpSharedStorage();
+        relocate(info, loadedApk, "/data/user/0/" + info.packageName, "/data/user_de/0/" + info.packageName);
+    }
+
+    private static void relocate(ApplicationInfo info, Object loadedApk, String ceDir, String deDir) {
+        info.dataDir = ceDir;
+        setIfPresent(info, "credentialProtectedDataDir", ceDir); // hidden API fields
+        setIfPresent(info, "deviceProtectedDataDir", deDir);
+        setIfPresent(loadedApk, "mDataDir", ceDir);
+        setIfPresent(loadedApk, "mDataDirFile", new File(ceDir));
+        setIfPresent(loadedApk, "mCredentialProtectedDataDirFile", new File(ceDir));
+        setIfPresent(loadedApk, "mDeviceProtectedDataDirFile", new File(deDir));
+    }
+
     /**
      * Robolectric creates the app's data dirs in a temp directory before any app code we control
      * runs. Move them to the device paths: update ApplicationInfo and the LoadedApk, and drop the
      * directories ContextImpl has cached so they are recomputed.
      */
     private static void relocateDataDir(Application app, String ceDir, String deDir) {
-        ApplicationInfo info = app.getApplicationInfo();
-        info.dataDir = ceDir;
-        setIfPresent(info, "credentialProtectedDataDir", ceDir); // hidden API fields
-        setIfPresent(info, "deviceProtectedDataDir", deDir);
-
         Context base = app.getBaseContext();
-        Object loadedApk = ReflectionHelpers.getField(base, "mPackageInfo");
-        setIfPresent(loadedApk, "mDataDir", ceDir);
-        setIfPresent(loadedApk, "mDataDirFile", new File(ceDir));
-        setIfPresent(loadedApk, "mCredentialProtectedDataDirFile", new File(ceDir));
-        setIfPresent(loadedApk, "mDeviceProtectedDataDirFile", new File(deDir));
+        relocate(app.getApplicationInfo(), ReflectionHelpers.getField(base, "mPackageInfo"), ceDir, deDir);
         for (String cached : new String[] {"mFilesDir", "mNoBackupFilesDir", "mCacheDir", "mCodeCacheDir",
                 "mPreferencesDir", "mDatabasesDir", "mSharedPrefsPaths"}) {
             setIfPresent(base, cached, null);
