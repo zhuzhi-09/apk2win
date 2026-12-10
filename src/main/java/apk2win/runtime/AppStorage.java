@@ -63,6 +63,19 @@ final class AppStorage {
         if (Boolean.getBoolean("apk2win.inlineVsync")) return;
         ShadowChoreographer.setFrameDelay(Duration.ofMillis(16));
         ShadowChoreographer.setPaused(true);
+        alignClock();
+    }
+
+    /**
+     * Robolectric's clock starts near zero, but app code (not instrumented) reads the real
+     * System.nanoTime(). Flutter's VsyncWaiter reports a frame as (System.nanoTime() -
+     * frameTimeNanos) ago, which put every frame ~host-uptime in the past: the engine clamped the
+     * frame time to 0, so animations (PiliPlus's image fade-ins) never moved. Starting the framework
+     * clock at the real one, and advancing it by real time (AppHost), keeps the two together.
+     */
+    private static void alignClock() {
+        long behind = System.nanoTime() - org.robolectric.shadows.ShadowSystemClock.nanoTime();
+        if (behind > 0) org.robolectric.shadows.ShadowSystemClock.advanceBy(Duration.ofNanos(behind));
     }
 
 

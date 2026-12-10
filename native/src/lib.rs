@@ -13,6 +13,7 @@ pub mod hle;
 pub mod io;
 pub mod jni;
 pub mod looper;
+pub mod net;
 pub mod pty;
 pub mod runtime;
 pub mod syscall_log;

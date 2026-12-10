@@ -265,6 +265,11 @@ fn forward(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<u64> {
         rt.warn_once(name, || format!("GLES: {name} is not available"));
         return Ok(0);
     }
+    if rt.verbose && std::env::var_os("APK2WIN_GL_TRACE").is_some() {
+        let (tid, x0, x1, x2) = (rt.cur.tid, cpu.x(0), cpu.x(1), cpu.x(2));
+        let key = format!("gl:{name}:{tid}");
+        rt.warn_once(&key, || format!("GL t{tid} {name}({x0:#x}, {x1:#x}, {x2:#x}) [first]"));
+    }
     let (ret, params) = sig.split_once(':').unwrap();
     if params.contains('c') {
         return Ok(0); // takes a guest callback: cannot be called from the host

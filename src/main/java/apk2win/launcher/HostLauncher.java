@@ -36,6 +36,22 @@ final class HostLauncher {
     static final String HANDED_OVER = "[apk2win] app process ";
 
     /**
+     * Android's trusted CA folder for native TLS (SystemCerts), from the roots Windows trusts;
+     * rebuilt once a day so certificate changes on the host come through.
+     */
+    private static void writeSystemCerts(Home home) {
+        try {
+            java.nio.file.Path dir = home.cache().resolve("cacerts");
+            if (java.nio.file.Files.isDirectory(dir)
+                    && System.currentTimeMillis() - java.nio.file.Files.getLastModifiedTime(dir).toMillis() < 86_400_000L) return;
+            int n = apk2win.runtime.SystemCerts.write(dir);
+            System.err.println("[apk2win] CA certificates: " + n + " from Windows");
+        } catch (Exception e) {
+            System.err.println("[apk2win] CA certificates not written: " + e);
+        }
+    }
+
+    /**
      * MiSans as the system font (SystemFonts) in the AOSP font folders Robolectric has unpacked.
      * Done here, before the app's JVM starts, because the framework reads fonts.xml while its
      * native runtime loads. A folder unpacked for the first time gets it from NativeBridge, for
@@ -72,6 +88,7 @@ final class HostLauncher {
     static int run(Home home, AppRegistry.App app) throws IOException, InterruptedException {
         TempCleaner.clean(home.tmp());
         applySystemFont(home);
+        writeSystemCerts(home);
         String javaExe = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
         // The converted app must NOT be on the host class path. Everything on java.class.path is
         // also visible to the parent of Robolectric's sandbox, and a class the parent can load is

@@ -51,6 +51,8 @@ pub struct Hle {
 pub struct Runtime {
     pub hle: Vec<Hle>,
     hle_by_name: HashMap<String, u64>,
+    /// Host functions that win over the loaded libraries' own (bionic's getaddrinfo asks netd).
+    overrides: std::collections::HashSet<String>,
     /// Index of the HLE function being executed (lets one handler serve many stubs).
     pub current: usize,
     pub data_syms: HashMap<String, u64>,
@@ -155,6 +157,7 @@ impl Runtime {
         let mut rt = Runtime {
             hle: vec![Hle { name: "<return>".into(), f: |_, _| err("executed the return stub") }],
             hle_by_name: HashMap::new(),
+            overrides: Default::default(),
             current: 0,
             data_syms: HashMap::new(),
             data_top: DATA_BASE,
@@ -262,6 +265,7 @@ impl Runtime {
         crate::window::register(&mut rt, cpu)?;
         crate::gl::register(&mut rt, cpu)?;
         crate::asset::register(&mut rt, cpu)?;
+        crate::net::register(&mut rt, cpu)?;
         crate::jni::setup(&mut rt, cpu)?;
         Ok(rt)
     }
@@ -734,6 +738,12 @@ impl Runtime {
         Ok(addr)
     }
 
+    /// Like `export`, and it also takes the place of a loaded library's function of that name.
+    pub fn export_override(&mut self, cpu: &mut dyn Cpu, name: &str, f: HleFn) -> Result<u64> {
+        self.overrides.insert(name.to_string());
+        self.export(cpu, name, f)
+    }
+
     pub fn warn_once(&mut self, key: &str, msg: impl FnOnce() -> String) {
         if self.warned.insert(key.to_string()) {
             eprintln!("[native] {}", msg());
@@ -744,6 +754,11 @@ impl Runtime {
     pub fn resolve(&mut self, cpu: &mut dyn Cpu, name: &str, weak: bool) -> Result<u64> {
         if self.verbose && name == "__cxa_pure_virtual" {
             return self.export(cpu, name, pure_virtual_called);
+        }
+        if self.overrides.contains(name) {
+            if let Some(&a) = self.hle_by_name.get(name) {
+                return Ok(a);
+            }
         }
         for lib in &self.libs {
             if let Some(&a) = lib.exports.get(name) {
@@ -1722,6 +1737,9 @@ impl Runtime {
                 let flags = a[3] as u32;
                 // Same 32-bit AT_FDCWD as openat above.
                 let at = self.at_path(a[0], &cpu.read_string(a[1])?);
+                if self.verbose {
+                    eprintln!("[native] newfstatat {at:?}");
+                }
                 if flags & !0x100 != 0 {
                     fail(22)
                 } else if let Some(guest) = at {
@@ -1771,6 +1789,9 @@ impl Runtime {
     fn special_syscall(&mut self, nr: u32, a: [u64; 6], cpu: &mut dyn Cpu) -> Result<Option<u64>> {
         use crate::io::{Special, EPOLLIN, EPOLLOUT};
         use std::time::Instant;
+        if let Some(r) = crate::net::syscall(self, nr, a, cpu)? {
+            return Ok(Some(r));
+        }
         let fail = |errno: u64| Ok(Some((0u64).wrapping_sub(errno)));
         let fd = a[0] as i32;
         let is_special = matches!(nr, 25 | 57 | 63 | 64) && self.io.lock().fds.contains_key(&fd);
@@ -1875,6 +1896,11 @@ impl Runtime {
                     3 => { if interest.insert(target, ev).is_none() { return fail(2) } }
                     _ => return fail(22),
                 }
+                // A new or changed registration reports what already holds, as on Linux.
+                st.edges.remove(&(fd, target));
+                if self.verbose && matches!(st.fds.get(&target), Some(Special::Socket { .. })) {
+                    eprintln!("[native] epoll_ctl(epfd {fd}, op {op}, fd {target}, events {:#x})", ev.0);
+                }
                 drop(st);
                 self.io.notify();
                 Ok(Some(0))
@@ -1882,15 +1908,14 @@ impl Runtime {
             22 => { // epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask)
                 let (out, max, timeout) = (a[1], a[2] as usize, a[3] as i32);
                 let deadline = (timeout >= 0).then(|| Instant::now() + Duration::from_millis(timeout as u64));
-                let collect = |st: &crate::io::IoState, now: Instant| -> (Vec<(u32, u64)>, Option<Instant>) {
+                let collect = |st: &crate::io::IoState, now: Instant| -> (Vec<(i32, u32, u32, u64)>, Option<Instant>) {
                     let Some(Special::Epoll { interest }) = st.fds.get(&fd) else { return (Vec::new(), None) };
                     let mut v = Vec::new();
                     let mut next = None;
                     for (&f, &(want, data)) in interest {
-                        let (r, n) = st.poll(f, now);
-                        let got = r & (want | 0x18); // plus EPOLLERR | EPOLLHUP
+                        let (got, n) = st.epoll_events(fd, f, want, now);
                         if got != 0 && v.len() < max {
-                            v.push((got, data));
+                            v.push((f, want, got, data));
                         }
                         next = crate::io::earliest(next, n);
                     }
@@ -1899,15 +1924,47 @@ impl Runtime {
                 if !matches!(self.io.lock().fds.get(&fd), Some(Special::Epoll { .. })) {
                     return fail(9);
                 }
-                let mut events = collect(&self.io.lock(), Instant::now()).0;
-                if events.is_empty() && timeout != 0 {
+                let mut found = collect(&self.io.lock(), Instant::now()).0;
+                if found.is_empty() && timeout != 0 {
                     let io = self.io.clone();
                     self.unlocked(cpu, || io.wait(deadline, |st, now| {
                         let (v, next) = collect(st, now);
                         (!v.is_empty(), next)
                     }));
-                    events = collect(&self.io.lock(), Instant::now()).0;
+                    found = collect(&self.io.lock(), Instant::now()).0;
                 }
+                // Edge-triggered registrations remember what they reported; one-shot ones are
+                // disarmed until the next EPOLL_CTL_MOD.
+                {
+                    let mut st = self.io.lock();
+                    let now = Instant::now();
+                    let regs: Vec<(i32, u32)> = match st.fds.get(&fd) {
+                        Some(Special::Epoll { interest }) => interest.iter().filter(|(_, &(w, _))| w & crate::io::EPOLLET != 0)
+                            .map(|(&f, &(w, _))| (f, w)).collect(),
+                        _ => Vec::new(),
+                    };
+                    for (f, _) in regs {
+                        let level = st.poll(f, now).0;
+                        let reported = found.iter().find(|e| e.0 == f).map_or(0, |e| e.2);
+                        st.note_edges(fd, f, level, reported);
+                    }
+                    if let Some(Special::Epoll { interest }) = st.fds.get_mut(&fd) {
+                        for e in &found {
+                            if e.1 & crate::io::EPOLLONESHOT != 0 {
+                                if let Some(r) = interest.get_mut(&e.0) { r.0 &= crate::io::EPOLLET | crate::io::EPOLLONESHOT; }
+                            }
+                        }
+                    }
+                }
+                if self.verbose {
+                    let st = self.io.lock();
+                    for e in &found {
+                        if matches!(st.fds.get(&e.0), Some(Special::Socket { .. })) {
+                            eprintln!("[native] epoll_pwait(epfd {fd}): fd {} events {:#x} (registered {:#x})", e.0, e.2, e.1);
+                        }
+                    }
+                }
+                let events: Vec<(u32, u64)> = found.iter().map(|e| (e.2, e.3)).collect();
                 for (i, (ev, data)) in events.iter().enumerate() {
                     cpu.write_u32(out + i as u64 * 16, *ev)?;
                     cpu.write_u64(out + i as u64 * 16 + 8, *data)?;
@@ -2079,7 +2136,7 @@ impl Runtime {
         }
     }
 
-    fn alloc_fd(&mut self) -> i32 {
+    pub(crate) fn alloc_fd(&mut self) -> i32 {
         let fd = self.next_fd;
         self.next_fd += 1;
         fd

@@ -759,6 +759,17 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 许可：可免费商用，要求注明使用了 MiSans，不得修改字形。NOTICE 已注明；字体不进仓库。
 - 回归基线（tools/regress/baseline）已全部按 MiSans 重拍：hello、hellojni、installerx、fdroid 超过阈值，逐张看过只有字形和换行变化。没装 MiSans 的机器跑回归会报这些应用的截图差异。
 
+## M3.31 socket、DNS、TLS 根证书、帧时钟（PiliPlus 加载出首页内容）
+
+- `native/src/net.rs`：客体 socket 映射成宿主 Winsock socket（手写 ws2_32 FFI）。宿主 socket 一律非阻塞（FIONBIO），客体的阻塞标志单独记；阻塞调用在释放客体锁后等就绪（`io.wait`），非阻塞的返回 EAGAIN，`connect` 返回 EINPROGRESS。覆盖 socket/bind/listen/accept(4)/connect/getsockname/getpeername/sendto/recvfrom/setsockopt/getsockopt/shutdown/sendmsg/recvmsg，以及 socket fd 上的 read/write/readv/writev/ioctl(FIONREAD/FIONBIO)/close。Linux 和 Windows 的 sockaddr 只有 AF_INET6 的值不同（10 对 23），其余直接拷；IPv6 socket 关掉 V6ONLY。常用 sockopt 换成 Windows 值（SO_ERROR 的值转成 errno，SO_LINGER 的 int 转 u16），不认识的忽略。Winsock 错误码转 Linux errno。AF_UNIX 和 socketpair 返回 EAFNOSUPPORT。
+- epoll：socket 是 `Special::Socket`，就绪状态用 WSAPoll 查，等待方每 4 ms 重查一次（Winsock 没有能并进我们 condvar 的通知）。补上 EPOLLET：每个 (epfd, fd) 记已报告的事件，没有新变化不再报，socket 读写后重新武装；EPOLLONESHOT 报一次后停用；epoll_ctl 增改删时清掉记录（和 Linux 一样，新注册会报当前已成立的事件）。Dart 的事件处理器用的就是 EPOLLET。
+- DNS：bionic 的 `getaddrinfo` 去问 netd 的 dnsproxyd（unix socket），没法走。新增 `rt.export_override`（压过已加载库里的同名符号），`getaddrinfo`/`freeaddrinfo` 换成调 Windows `getaddrinfo`（释放锁后调），结果按 bionic 的 48 字节 `struct addrinfo` 在客体堆里建链表，错误码换成 EAI_*。
+- TLS 根证书：Dart 的 SecureSocket 把 `/system/etc/security/cacerts`（新版是 `/apex/com.android.conscrypt/cacerts`）当 BoringSSL 的哈希目录用。`apk2win.runtime.SystemCerts` 从 Windows 的受信任根（`KeyStore "Windows-ROOT"`，用户装的代理根证书也会一起带上）生成 PEM，每张证书按 OpenSSL 的新（规范化名字的 SHA-1）、旧（MD5）两种主体哈希各写一份 `<hash>.<n>`。启动器写到 `.cache\cacerts`（一天重建一次），`NativeBridge.mountCerts` 挂到上面两个路径。用 `openssl x509 -subject_hash(_old)` 核对过全部文件名。
+- 帧时钟：Robolectric 的时钟从接近 0 开始，而应用代码（没插桩）读的是真实 `System.nanoTime()`。Flutter 的 VsyncWaiter 按 `System.nanoTime() - frameTimeNanos` 报帧时间，每帧都像是“宿主开机时长”之前的，引擎打印 `Reported frame time is older than the last one; clamping` 并把帧时间夹成 0，动画永远停在第一帧（PiliPlus 的封面图淡入一直是占位图）。`AppStorage.alignClock` 启动时把框架时钟拨到真实时钟，`AppHost` 推进时把不足 1 ms 的余数留到下次，两者不再漂开。
+- 诊断：`APK2WIN_NATIVE_TRACE` 下打印 socket 调用、涉及 socket 的 epoll_ctl/epoll_pwait、getaddrinfo、newfstatat；再加 `APK2WIN_GL_TRACE=1` 打印每个线程第一次调用的每个 GL 函数。
+- 验证：PiliPlus 首页从 api.bilibili.com 拉到推荐列表（标题、播放量、弹幕数、时长、UP 主），封面图从 i0–i2.hdslb.com 下载（webp）、解码、上传纹理后显示出来。全量回归无退化。
+- 遗留：flutter_displaymode 的 `getDisplay()` 在非 Activity Context 上抛异常；一个插件的 MethodChannel 调用 NPE（`p40.onMethodCall`）；AF_UNIX/socketpair 没做。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

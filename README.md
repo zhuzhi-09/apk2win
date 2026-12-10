@@ -155,7 +155,8 @@ $env:APK2WIN_OPTS = '-Dapk2win.stats=true "-Dapk2win.script=wait:2000;shot:.cach
   - [ ] 跑通一个带 `.so` 的 F-Droid 应用（Apotris 已到首帧，游戏画面待 M4）
 - [ ] M4：OpenGL ES（ANGLE）；扩大兼容范围
   - [x] EGL/GLES 转发到 ANGLE（D3D11），SurfaceView 显示 GL 画面；Flutter 应用 PiliPlus 由 Skia GL 画出首页
-  - [x] AAssetManager 和 Android 系统字体（默认 AOSP 那套，可换成 MiSans），PiliPlus 首页有中文字和图标；网络内容待 socket
+  - [x] AAssetManager 和 Android 系统字体（默认 AOSP 那套，可换成 MiSans），PiliPlus 首页有中文字和图标
+  - [x] 原生 socket 走 Winsock、DNS 走 Windows、TLS 根证书取自 Windows 受信任根；PiliPlus 首页加载出推荐视频和封面
 - [ ] 以后：用移植的 ART 和框架替换 Robolectric，获得接近真机的速度
 
 ## 已知问题

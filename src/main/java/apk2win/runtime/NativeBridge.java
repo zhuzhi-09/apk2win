@@ -76,6 +76,19 @@ public final class NativeBridge {
         mount("/system/etc/fonts.xml", new File(dir, "fonts.xml").getAbsolutePath());
     }
 
+    /** The CA folder the launcher writes (SystemCerts) at Android's two locations for it. */
+    private static void mountCerts() {
+        String home = System.getenv("APK2WIN_HOME");
+        if (home == null) return;
+        File dir = new File(home, ".cache/cacerts");
+        if (!dir.isDirectory()) {
+            System.err.println("[apk2win] no CA certificates; native TLS cannot verify servers");
+            return;
+        }
+        mount("/system/etc/security/cacerts", dir.getAbsolutePath());
+        mount("/apex/com.android.conscrypt/cacerts", dir.getAbsolutePath());
+    }
+
     static boolean loaded() {
         return dllLoaded;
     }
@@ -155,6 +168,7 @@ public final class NativeBridge {
             }
             System.load(dll);
             mountFonts();
+            mountCerts();
             dllLoaded = true;
         }
     }

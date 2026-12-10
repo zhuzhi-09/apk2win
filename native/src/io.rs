@@ -12,6 +12,11 @@ use std::time::{Duration, Instant};
 
 pub const EPOLLIN: u32 = 0x1;
 pub const EPOLLOUT: u32 = 0x4;
+pub const EPOLLET: u32 = 1 << 31;
+pub const EPOLLONESHOT: u32 = 1 << 30;
+
+/// How often a thread waiting on sockets polls them again.
+const SOCKET_RECHECK: Duration = Duration::from_millis(4);
 
 pub enum Special {
     Timer { deadline: Option<Instant>, interval: Duration, realtime: bool },
@@ -21,6 +26,8 @@ pub enum Special {
     PipeWrite { id: u64 },
     /// fd -> (events, data)
     Epoll { interest: HashMap<i32, (u32, u64)> },
+    /// A host (Winsock) socket, always in non-blocking mode; see `net`.
+    Socket { s: usize },
 }
 
 pub struct LooperFd {
@@ -51,6 +58,10 @@ pub struct IoState {
     pub next_pipe: u64,
     /// Descriptors in O_NONBLOCK mode.
     pub nonblock: std::collections::HashSet<i32>,
+    /// Edge-triggered epoll registrations (EPOLLET): (epoll fd, fd) -> the events already
+    /// reported and not re-armed since. A bit is re-armed when the condition goes away or the
+    /// guest reads or writes the descriptor (see `rearm`).
+    pub edges: HashMap<(i32, i32), u32>,
 }
 
 #[derive(Default)]
@@ -117,13 +128,16 @@ impl IoState {
                         continue;
                     }
                     let (r, n) = self.poll(f, now);
-                    if r & ev != 0 {
+                    if r & ev & !self.edges.get(&(fd, f)).copied().unwrap_or(0) != 0 {
                         return (EPOLLIN, None);
                     }
                     next = earliest(next, n);
                 }
                 (0, next)
             }
+            // The network changes a socket's state without telling anyone, so a waiter looks
+            // again shortly.
+            Some(Special::Socket { s }) => (crate::net::readiness(*s), Some(now + SOCKET_RECHECK)),
             None => (0, None),
         }
     }
@@ -160,6 +174,36 @@ impl IoState {
             next = earliest(next, n);
         }
         (false, next)
+    }
+}
+
+impl IoState {
+    /// The events of an epoll registration that epoll_wait would report now: all of them when
+    /// level-triggered, only those not reported since the last re-arm when edge-triggered.
+    pub fn epoll_events(&self, epfd: i32, fd: i32, want: u32, now: Instant) -> (u32, Option<Instant>) {
+        let (r, next) = self.poll(fd, now);
+        let mut got = r & (want | 0x18); // plus EPOLLERR | EPOLLHUP
+        if want & EPOLLET != 0 {
+            got &= !self.edges.get(&(epfd, fd)).copied().unwrap_or(0);
+        }
+        (got, next)
+    }
+
+    /// Records what epoll_wait reported for an edge-triggered registration, and drops the bits
+    /// whose condition has gone (`level`), so they fire again when it comes back.
+    pub fn note_edges(&mut self, epfd: i32, fd: i32, level: u32, reported: u32) {
+        let e = self.edges.entry((epfd, fd)).or_insert(0);
+        *e = (*e & level) | reported;
+    }
+
+    /// The guest read (EPOLLIN) or wrote (EPOLLOUT) `fd`: what it consumed may be back, so
+    /// edge-triggered registrations report it again if it still holds.
+    pub fn rearm(&mut self, fd: i32, events: u32) {
+        for ((_, f), e) in self.edges.iter_mut() {
+            if *f == fd {
+                *e &= !events;
+            }
+        }
     }
 }
 

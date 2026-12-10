@@ -169,8 +169,10 @@ public class AppHost {
 
             // Advance the framework clock by real elapsed time and run due messages/frames.
             long nowNanos = System.nanoTime();
+            // Whole milliseconds; the remainder carries over so the framework clock does not
+            // fall behind the real one (see AppStorage.alignClock).
             long elapsedMs = Math.max(1, (nowNanos - lastTick) / 1_000_000);
-            lastTick = nowNanos;
+            lastTick += elapsedMs * 1_000_000;
             shadowOf(mainLooper).idleFor(Duration.ofMillis(elapsedMs));
             stack.update();
             if (stack.isEmpty()) break;
