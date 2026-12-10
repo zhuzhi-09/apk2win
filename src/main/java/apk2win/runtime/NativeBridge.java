@@ -67,6 +67,11 @@ public final class NativeBridge {
             System.err.println("[apk2win] no Android fonts found; native text will be missing");
             return;
         }
+        try {
+            if (SystemFonts.apply(dir.toPath(), SystemFonts.misansDir())) System.err.println("[apk2win] system font: MiSans");
+        } catch (Exception e) {
+            System.err.println("[apk2win] system font not set: " + e);
+        }
         mount("/system/fonts", dir.getAbsolutePath());
         mount("/system/etc/fonts.xml", new File(dir, "fonts.xml").getAbsolutePath());
     }

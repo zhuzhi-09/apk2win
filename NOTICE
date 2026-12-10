@@ -18,3 +18,11 @@ Native side (native/)
   Unicorn Engine ................. GPL-2.0; optional and off by default (--features unicorn).
                                    A DLL built with it must be distributed under the GPL.
   Android bionic libraries ....... fetched by native/fetch-bionic.ps1, see native/BIONIC-NOTICE.md
+  ANGLE (from Electron v43.9.2)  BSD 3-Clause; fetched by native/fetch-angle.ps1
+
+Fonts
+  MiSans (Xiaomi HyperOS) ....... MiSans font license: free for commercial use; software that
+                                   embeds it should state that it uses MiSans; glyphs may not be
+                                   altered. Fetched by native/fetch-misans.ps1 and, when present,
+                                   used as the Android system font. This software uses MiSans.
+                                   https://hyperos.mi.com/font/en/faq/

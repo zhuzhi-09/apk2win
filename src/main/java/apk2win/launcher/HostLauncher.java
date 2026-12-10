@@ -36,11 +36,42 @@ final class HostLauncher {
     static final String HANDED_OVER = "[apk2win] app process ";
 
     /**
+     * MiSans as the system font (SystemFonts) in the AOSP font folders Robolectric has unpacked.
+     * Done here, before the app's JVM starts, because the framework reads fonts.xml while its
+     * native runtime loads. A folder unpacked for the first time gets it from NativeBridge, for
+     * native code only, until the next start.
+     */
+    private static void applySystemFont(Home home) {
+        java.nio.file.Path misans = "aosp".equalsIgnoreCase(System.getenv("APK2WIN_SYSTEM_FONT"))
+                ? null : home.deps().resolve("misans");
+        try {
+            java.nio.file.Path assets = home.tmp().resolve("robolectric-nativeruntime-assets");
+            if (!java.nio.file.Files.isDirectory(assets)) return;
+            applySystemFont(assets, misans);
+        } catch (java.io.IOException e) {
+            System.err.println("[apk2win] system font not set: " + e);
+        }
+    }
+
+    private static void applySystemFont(java.nio.file.Path assets, java.nio.file.Path misans) throws java.io.IOException {
+        try (java.util.stream.Stream<java.nio.file.Path> s = java.nio.file.Files.list(assets)) {
+            for (java.nio.file.Path d : s.toList()) {
+                java.nio.file.Path fonts = d.resolve("fonts");
+                if (d.getFileName().toString().startsWith("fonts-") && java.nio.file.Files.isRegularFile(d.resolve(".complete"))
+                        && java.nio.file.Files.isDirectory(fonts)) {
+                    apk2win.runtime.SystemFonts.apply(fonts, misans);
+                }
+            }
+        }
+    }
+
+    /**
      * Runs the app until its window closes and returns the host's exit code; or, detached,
      * returns 0 as soon as the host is started.
      */
     static int run(Home home, AppRegistry.App app) throws IOException, InterruptedException {
         TempCleaner.clean(home.tmp());
+        applySystemFont(home);
         String javaExe = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
         // The converted app must NOT be on the host class path. Everything on java.class.path is
         // also visible to the parent of Robolectric's sandbox, and a class the parent can load is

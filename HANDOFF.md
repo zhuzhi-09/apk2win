@@ -750,6 +750,15 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 验证：PiliPlus 连跑三次都出首帧，标签栏（直播/推荐/热门/分区/番剧/影视）、底栏（首页/动态/我的）中文字和图标都正常。hellojni 原生测试通过。
 - 下一步：`socket`（198）未实现，首页没有网络内容；flutter_displaymode 的 `getDisplay()` 在非 Activity Context 上抛异常；`Settings.System screen_brightness` 不存在（插件打印异常，不致命）。
 
+## M3.30 MiSans 作为系统字体
+
+- `native/fetch-misans.ps1`：从 hyperos.mi.com 下载 `MiSans.zip`（简中，2025-07 版）和 `MiSans_Global_ALL.zip`（每个文种一个内层 zip），按 SHA-256 校验，在内存里打开内层 zip，只取静态字重，统一改名为 `MiSans<文种>-<字重>.ttf`（藏文只有 OTF），放进 `.deps/misans`（121 个文件，约 150 MB），然后删掉压缩包。Global 包里那份旧的 MiSans.zip 跳过；没有后缀的文件（`MiSansThai.ttf`）算 Regular；可变字体（`*VF.ttf`）不要。官方更新文件后校验会失败，需要改脚本里的哈希。
+- `apk2win.runtime.SystemFonts.apply(字体目录, misans目录)`：把 MiSans 硬链接（不同卷时复制）进 Robolectric 解压的 AOSP 字体目录下的 `misans/`，原版 `fonts.xml` 存成 `fonts.aosp.xml`，再由它生成新 `fonts.xml`：`sans-serif` 换成 MiSans Latin 全部字重；每个文种的 MiSans family 插在同语言第一个 AOSP family 前面（zh-Hans 是 SC 加 L3，zh-Hant,zh-Bopo 是 TC，还有 und-Arab/Thai/Deva/Gujr/Guru/Khmr/Laoo/Mymr/Tibt）。日文、韩文、emoji 等仍用 Noto。字重按名字映射：Thin 100、ExtraLight 200、Light 300、Normal 350、Regular 400、Medium 500、Demibold 600、Semibold 650、Bold 700、Heavy 900（文件 OS/2 里的值不标准，Regular 是 330）。没有 MiSans 或 `APK2WIN_SYSTEM_FONT=aosp` 时还原原版。
+- 两处调用：启动器在起应用 JVM 前处理所有已解压的 `fonts-*`（框架的 Typeface 在 Robolectric 加载原生运行时时就读 fonts.xml，没有中途替换的口子；每次重装 jar 会换哈希、解压一份新目录，新目录第一次运行时 Java 视图仍是 AOSP，下次起生效）；`NativeBridge.mountFonts` 挂载前也调一次，原生侧当次就生效。
+- 验证：PiliPlus 的 Skia 加载的是 `/system/fonts/misans/*`；Activity Manager 的 Java 视图文字换成了 MiSans（和基线比约 1% 像素差）。
+- 许可：可免费商用，要求注明使用了 MiSans，不得修改字形。NOTICE 已注明；字体不进仓库。
+- 回归基线（tools/regress/baseline）已全部按 MiSans 重拍：hello、hellojni、installerx、fdroid 超过阈值，逐张看过只有字形和换行变化。没装 MiSans 的机器跑回归会报这些应用的截图差异。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。
