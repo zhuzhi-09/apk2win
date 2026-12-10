@@ -1840,6 +1840,9 @@ final class DexConverter {
                 String c = queue.poll();
                 if (!seen.add(c)) continue;
                 if (c.equals(to)) return true;
+                // JDK parents in between (NoSuchFieldException -> ReflectiveOperationException
+                // -> Exception) are only known once resolved; otherwise the walk stops there.
+                resolve(c);
                 List<String> itfs = interfaces.get(c);
                 if (itfs != null) queue.addAll(itfs);
                 String s = superName.get(c);
