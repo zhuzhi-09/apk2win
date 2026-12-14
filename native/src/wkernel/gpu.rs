@@ -1,0 +1,1225 @@
+//! ANGLE (Direct3D 11) EGL + OpenGL ES passthrough for `wkernel` guests.
+//!
+//! Guest vendor driver `/vendor/lib64/egl/libGLES_wkernel.so` exposes every symbol in
+//! `crate::gl_sigs::SIGS` as a thin stub (`movz w16, #idx; svc #0x7747; ret`).
+//! `process::GuestThread::run_loop` routes `svc #0x7747` here.
+
+use crate::cpu::Cpu;
+use crate::gl_sigs::SIGS;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use super::fb;
+use super::process::{GuestThread, MMAP_MAX_ADDR, MMAP_MIN_ADDR};
+
+pub const GPU_SVC_IMM: u32 = 0x7747;
+
+const EGL_NONE: i32 = 0x3038;
+const EGL_TRUE: u64 = 1;
+const EGL_WIDTH: i32 = 0x3057;
+const EGL_HEIGHT: i32 = 0x3056;
+const EGL_SURFACE_TYPE: i32 = 0x3033;
+const EGL_NATIVE_VISUAL_ID: i32 = 0x302E;
+const EGL_RED_SIZE: i32 = 0x3024;
+const EGL_EXTENSIONS: u32 = 0x3055;
+const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
+const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30FB;
+const EGL_DRAW: u32 = 0x3059;
+const EGL_WINDOW_BIT: i32 = 4;
+const EGL_PBUFFER_BIT: i32 = 1;
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const CW_USEDEFAULT: i32 = i32::MIN;
+const WM_DESTROY: u32 = 0x0002;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const IDC_ARROW: usize = 32512;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut c_void,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+    fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
+    fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(wc: *const WndClassW) -> u16;
+    fn AdjustWindowRect(rect: *mut Rect, style: u32, menu: i32) -> i32;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: *mut c_void,
+        menu: *mut c_void,
+        instance: *mut c_void,
+        param: *mut c_void,
+    ) -> *mut c_void;
+    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn PostQuitMessage(exit_code: i32);
+    fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn ValidateRect(hwnd: *mut c_void, rect: *const Rect) -> i32;
+    fn LoadCursorW(instance: *mut c_void, name: *const u16) -> *mut c_void;
+}
+
+struct Angle {
+    egl: usize,
+    gles: usize,
+    get_proc: usize,
+}
+
+static ANGLE: OnceLock<Option<Angle>> = OnceLock::new();
+
+fn angle_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(d) = std::env::var("APK2WIN_ANGLE_DIR") {
+        dirs.push(d.into());
+    }
+    let mut module = std::ptr::null_mut();
+    let mut buf = [0u16; 1024];
+    unsafe {
+        if GetModuleHandleExW(6, angle_dirs as *const u16, &mut module) != 0 {
+            let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            let path = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+            for dir in path.ancestors().skip(1) {
+                dirs.push(dir.join(".deps").join("angle"));
+                dirs.push(dir.join("angle"));
+            }
+        }
+    }
+    dirs
+}
+
+fn load_angle() -> Option<Angle> {
+    let wide = |p: &Path| {
+        p.as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    };
+    for dir in angle_dirs() {
+        let (egl_path, gles_path) = (dir.join("libEGL.dll"), dir.join("libGLESv2.dll"));
+        if !egl_path.is_file() || !gles_path.is_file() {
+            continue;
+        }
+        let gles = unsafe { LoadLibraryExW(wide(&gles_path).as_ptr(), std::ptr::null_mut(), 8) };
+        let egl = unsafe { LoadLibraryExW(wide(&egl_path).as_ptr(), std::ptr::null_mut(), 8) };
+        if egl.is_null() || gles.is_null() {
+            eprintln!("[wkgpu] could not load ANGLE from {}", dir.display());
+            continue;
+        }
+        let get_proc = unsafe { GetProcAddress(egl, b"eglGetProcAddress\0".as_ptr()) } as usize;
+        if get_proc == 0 {
+            continue;
+        }
+        eprintln!("[wkgpu] ANGLE loaded from {}", dir.display());
+        return Some(Angle {
+            egl: egl as usize,
+            gles: gles as usize,
+            get_proc,
+        });
+    }
+    eprintln!("[wkgpu] ANGLE (libEGL.dll, libGLESv2.dll) not found");
+    None
+}
+
+fn angle() -> Option<&'static Angle> {
+    ANGLE.get_or_init(load_angle).as_ref()
+}
+
+impl Angle {
+    fn sym(&self, name: &str) -> usize {
+        let c: Vec<u8> = name.bytes().chain([0]).collect();
+        unsafe {
+            let mut p = GetProcAddress(self.gles as *mut c_void, c.as_ptr()) as usize;
+            if p == 0 {
+                p = GetProcAddress(self.egl as *mut c_void, c.as_ptr()) as usize;
+            }
+            if p == 0 {
+                let f: unsafe extern "system" fn(*const u8) -> usize =
+                    std::mem::transmute(self.get_proc);
+                p = f(c.as_ptr());
+            }
+            p
+        }
+    }
+}
+
+macro_rules! host {
+    ($name:literal, fn($($t:ty),*) -> $r:ty) => {{
+        static P: OnceLock<usize> = OnceLock::new();
+        let p = *P.get_or_init(|| angle().map_or(0, |a| a.sym($name)));
+        assert!(p != 0, concat!("ANGLE has no ", $name));
+        #[allow(unused_unsafe)]
+        let f: unsafe extern "system" fn($($t),*) -> $r = unsafe { std::mem::transmute(p) };
+        f
+    }};
+}
+
+trait Slot {
+    fn of(v: u64) -> Self;
+}
+impl Slot for u64 {
+    fn of(v: u64) -> Self {
+        v
+    }
+}
+impl Slot for f32 {
+    fn of(v: u64) -> Self {
+        f32::from_bits(v as u32)
+    }
+}
+
+unsafe fn call_t<A: Slot, B: Slot, C: Slot, D: Slot>(f: usize, a: &[u64; 16]) -> u64 {
+    type F<A, B, C, D> =
+        unsafe extern "system" fn(A, B, C, D, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    let fp: F<A, B, C, D> = std::mem::transmute(f);
+    fp(
+        A::of(a[0]),
+        B::of(a[1]),
+        C::of(a[2]),
+        D::of(a[3]),
+        a[4],
+        a[5],
+        a[6],
+        a[7],
+        a[8],
+        a[9],
+        a[10],
+        a[11],
+        a[12],
+        a[13],
+        a[14],
+        a[15],
+    )
+}
+
+unsafe fn call_host(f: usize, fmask: u8, a: &[u64; 16]) -> u64 {
+    type U = u64;
+    type R = f32;
+    match fmask & 15 {
+        0 => call_t::<U, U, U, U>(f, a),
+        1 => call_t::<R, U, U, U>(f, a),
+        2 => call_t::<U, R, U, U>(f, a),
+        3 => call_t::<R, R, U, U>(f, a),
+        4 => call_t::<U, U, R, U>(f, a),
+        5 => call_t::<R, U, R, U>(f, a),
+        6 => call_t::<U, R, R, U>(f, a),
+        7 => call_t::<R, R, R, U>(f, a),
+        8 => call_t::<U, U, U, R>(f, a),
+        9 => call_t::<R, U, U, R>(f, a),
+        10 => call_t::<U, R, U, R>(f, a),
+        11 => call_t::<R, R, U, R>(f, a),
+        12 => call_t::<U, U, R, R>(f, a),
+        13 => call_t::<R, U, R, R>(f, a),
+        14 => call_t::<U, R, R, R>(f, a),
+        _ => call_t::<R, R, R, R>(f, a),
+    }
+}
+
+const OFFSETS: &[(&str, usize, u32, u32)] = &[
+    ("glVertexAttribPointer", 5, 0x8894, 2),
+    ("glVertexAttribIPointer", 4, 0x8894, 3),
+    ("glDrawElements", 3, 0x8895, 2),
+    ("glDrawElementsInstanced", 3, 0x8895, 2),
+    ("glDrawElementsInstancedANGLE", 3, 0x8895, 2),
+    ("glDrawElementsInstancedEXT", 3, 0x8895, 2),
+    ("glDrawRangeElements", 5, 0x8895, 2),
+    ("glDrawElementsBaseVertex", 3, 0x8895, 2),
+    ("glDrawElementsBaseVertexEXT", 3, 0x8895, 2),
+    ("glDrawElementsBaseVertexOES", 3, 0x8895, 2),
+    ("glDrawRangeElementsBaseVertex", 5, 0x8895, 2),
+    ("glDrawElementsInstancedBaseVertex", 3, 0x8895, 2),
+    ("glTexImage2D", 8, 0x88EF, 3),
+    ("glTexSubImage2D", 8, 0x88EF, 3),
+    ("glTexImage3D", 9, 0x88EF, 3),
+    ("glTexSubImage3D", 10, 0x88EF, 3),
+    ("glCompressedTexImage2D", 7, 0x88EF, 3),
+    ("glCompressedTexSubImage2D", 8, 0x88EF, 3),
+    ("glCompressedTexImage3D", 8, 0x88EF, 3),
+    ("glCompressedTexSubImage3D", 10, 0x88EF, 3),
+    ("glReadPixels", 6, 0x88ED, 3),
+    ("glReadnPixels", 7, 0x88ED, 3),
+    ("glReadnPixelsEXT", 7, 0x88ED, 3),
+    ("glReadnPixelsKHR", 7, 0x88ED, 3),
+    ("glDrawArraysIndirect", 1, 0x8F43, 3),
+    ("glDrawElementsIndirect", 2, 0x8F43, 3),
+];
+
+const HIDDEN_EGL_EXTENSIONS: &[&str] = &[
+    "EGL_KHR_partial_update",
+    "EGL_EXT_buffer_age",
+    "EGL_KHR_swap_buffers_with_damage",
+    "EGL_EXT_swap_buffers_with_damage",
+    "EGL_ANDROID_native_fence_sync",
+    "EGL_ANDROID_get_native_client_buffer",
+    "EGL_ANDROID_image_native_buffer",
+    "EGL_ANDROID_get_frame_timestamps",
+];
+
+const SPECIAL_HANDLED: &[&str] = &[
+    "eglGetDisplay",
+    "eglGetPlatformDisplay",
+    "eglGetPlatformDisplayEXT",
+    "eglQueryString",
+    "eglChooseConfig",
+    "eglGetConfigAttrib",
+    "eglCreateWindowSurface",
+    "eglCreatePlatformWindowSurface",
+    "eglCreatePlatformWindowSurfaceEXT",
+    "eglCreatePbufferSurface",
+    "eglDestroySurface",
+    "eglMakeCurrent",
+    "eglGetCurrentSurface",
+    "eglCreateContext",
+    "eglQuerySurface",
+    "eglSurfaceAttrib",
+    "eglBindTexImage",
+    "eglReleaseTexImage",
+    "eglSwapBuffers",
+    "eglSwapBuffersWithDamageKHR",
+    "eglSwapBuffersWithDamageEXT",
+    "eglSetDamageRegionKHR",
+    "eglPresentationTimeANDROID",
+    "eglSwapInterval",
+    "eglGetProcAddress",
+    "glGetString",
+    "glGetStringi",
+    "glDebugMessageCallback",
+    "glDebugMessageCallbackKHR",
+    "glMapBufferRange",
+    "glMapBufferRangeEXT",
+    "glMapBufferOES",
+    "glMapBuffer",
+    "glUnmapBuffer",
+    "glUnmapBufferOES",
+    "glFlushMappedBufferRange",
+    "glFlushMappedBufferRangeEXT",
+];
+
+thread_local! {
+    static ES_MAJOR: Cell<u32> = const { Cell::new(2) };
+    static CUR: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+#[derive(Clone, Copy)]
+struct GpuSurface {
+    host: u64,
+    w: i32,
+    h: i32,
+    is_hwnd: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BufferMapping {
+    guest: u64,
+    aligned_len: u64,
+    host: u64,
+    len: u64,
+    access: u32,
+}
+
+pub struct GpuState {
+    display: u64,
+    arena_base: u64,
+    arena_off: u64,
+    arena_cap: u64,
+    strings: HashMap<(u64, u32, u32), u64>,
+    trampoline_base: u64,
+    surfaces: HashMap<u64, GpuSurface>,
+    next_surface_id: u64,
+    maps: HashMap<(i32, u32), BufferMapping>,
+    win_hwnd: usize,
+    win_size: (i32, i32),
+}
+
+impl Default for GpuState {
+    fn default() -> Self {
+        Self {
+            display: 0,
+            arena_base: 0,
+            arena_off: 0,
+            arena_cap: 0,
+            strings: HashMap::new(),
+            trampoline_base: 0,
+            surfaces: HashMap::new(),
+            next_surface_id: 0x1000,
+            maps: HashMap::new(),
+            win_hwnd: 0,
+            win_size: (0, 0),
+        }
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe extern "system" fn gpu_wnd_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    match msg {
+        WM_PAINT => {
+            ValidateRect(hwnd, std::ptr::null());
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn create_gpu_window(w: i32, h: i32) -> usize {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let class_name = wide("WkernelGpuWindowClass");
+        let title = wide("wkernel - Android GPU");
+        let h_instance = GetModuleHandleW(std::ptr::null());
+        let wc = WndClassW {
+            style: 0,
+            lpfn_wnd_proc: gpu_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: std::ptr::null_mut(),
+            h_cursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16),
+            hbr_background: std::ptr::null_mut(),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        let mut rc = Rect {
+            left: 0,
+            top: 0,
+            right: w.max(1),
+            bottom: h.max(1),
+        };
+        AdjustWindowRect(&mut rc, style, 0);
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            h_instance,
+            std::ptr::null_mut(),
+        );
+        let _ = tx.send(hwnd as usize);
+        if hwnd.is_null() {
+            return;
+        }
+        let mut msg = Msg::default();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    rx.recv().unwrap_or(0)
+}
+
+fn gpu_window_mode() -> bool {
+    let headless = std::env::var("WKERNEL_GPU_HEADLESS").is_ok_and(|v| v == "1")
+        || std::env::var("WKERNEL_FB_HEADLESS").is_ok_and(|v| v == "1");
+    !headless && std::env::var("WKERNEL_GPU_WINDOW").is_ok_and(|v| v == "1")
+}
+
+fn host_ptr(base: Option<*mut u8>, p: u64) -> Option<u64> {
+    if p == 0 {
+        return Some(0);
+    }
+    if p >= crate::cpu::GUEST_SPACE {
+        return None;
+    }
+    base.map(|b| b as u64 + p)
+}
+
+fn get_integer(pname: u32) -> i32 {
+    let f = host!("glGetIntegerv", fn(u32, *mut i32) -> ());
+    let mut v = 0;
+    unsafe { f(pname, &mut v) };
+    v
+}
+
+unsafe fn c_bytes(p: usize) -> Vec<u8> {
+    if p == 0 {
+        return Vec::new();
+    }
+    CStr::from_ptr(p as *const std::ffi::c_char)
+        .to_bytes()
+        .to_vec()
+}
+
+fn read_attribs(cpu: &dyn Cpu, p: u64) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    if p == 0 {
+        return out;
+    }
+    for i in 0..256u64 {
+        let Ok(k) = cpu.read_u32(p + i * 8) else { break };
+        let ki = k as i32;
+        if ki == EGL_NONE {
+            break;
+        }
+        let Ok(v) = cpu.read_u32(p + i * 8 + 4) else { break };
+        out.push((ki, v as i32));
+    }
+    out
+}
+
+fn flat(pairs: &[(i32, i32)]) -> Vec<i32> {
+    pairs
+        .iter()
+        .flat_map(|&(k, v)| [k, v])
+        .chain([EGL_NONE])
+        .collect()
+}
+
+fn alloc_guest_string(t: &GuestThread, key: (u64, u32, u32), s: &[u8]) -> u64 {
+    if let Some(&p) = t.proc.gpu.lock().unwrap().strings.get(&key) {
+        return p;
+    }
+    let need = (s.len() as u64 + 1 + 15) & !15;
+    let addr = {
+        let mut g = t.proc.gpu.lock().unwrap();
+        if g.arena_base == 0 {
+            let cap = 256 * 1024u64;
+            let vm = unsafe { t.proc.vm() };
+            let Some(base) = vm.vmas.find_free(cap, MMAP_MIN_ADDR, MMAP_MAX_ADDR) else {
+                return 0;
+            };
+            if vm
+                .map_range_allow_overlap(base, cap, 3, "[wkgpu:arena]")
+                .is_err()
+            {
+                return 0;
+            }
+            g.arena_base = base;
+            g.arena_cap = cap;
+            g.arena_off = 0;
+        }
+        if g.arena_off + need > g.arena_cap {
+            return 0;
+        }
+        let p = g.arena_base + g.arena_off;
+        g.arena_off += need;
+        p
+    };
+    let cpu = unsafe { &mut *t.proc.vm().cpu };
+    if cpu.write(addr, s).is_err() || cpu.write(addr + s.len() as u64, &[0]).is_err() {
+        return 0;
+    }
+    t.proc.gpu.lock().unwrap().strings.insert(key, addr);
+    addr
+}
+
+fn ensure_trampolines(t: &GuestThread) -> u64 {
+    let existing = t.proc.gpu.lock().unwrap().trampoline_base;
+    if existing != 0 {
+        return existing;
+    }
+    let size = ((SIGS.len() as u64 * 12) + 0xfff) & !0xfff;
+    let vm = unsafe { t.proc.vm() };
+    let Some(base) = vm.vmas.find_free(size, MMAP_MIN_ADDR, MMAP_MAX_ADDR) else {
+        return 0;
+    };
+    if vm
+        .map_range_allow_overlap(base, size, 7, "[wkgpu:tramp]")
+        .is_err()
+    {
+        return 0;
+    }
+    let mut code = vec![0u8; SIGS.len() * 12];
+    let svc_insn: u32 = 0xD400_0001 | (GPU_SVC_IMM << 5);
+    let ret_insn: u32 = 0xD65F_03C0;
+    for i in 0..SIGS.len() {
+        let movz: u32 = 0x5280_0010 | (((i as u32) & 0xFFFF) << 5);
+        let off = i * 12;
+        code[off..off + 4].copy_from_slice(&movz.to_le_bytes());
+        code[off + 4..off + 8].copy_from_slice(&svc_insn.to_le_bytes());
+        code[off + 8..off + 12].copy_from_slice(&ret_insn.to_le_bytes());
+    }
+    if vm.cpu.write(base, &code).is_err() {
+        return 0;
+    }
+    let _ = vm.protect_range(base, size, 5);
+    t.proc.refresh_proc_snapshots();
+    t.proc.gpu.lock().unwrap().trampoline_base = base;
+    base
+}
+
+fn ensure_display(t: &GuestThread) -> u64 {
+    let cur = t.proc.gpu.lock().unwrap().display;
+    if cur != 0 {
+        return cur;
+    }
+    if std::env::var("WKERNEL_GL").is_ok_and(|v| v == "off") {
+        return 0;
+    }
+    if angle().is_none() {
+        return 0;
+    }
+    let get = host!("eglGetPlatformDisplayEXT", fn(u32, u64, *const i32) -> u64);
+    let mut attrs = vec![0x3203, 0x3208]; // EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE
+    if std::env::var("WKERNEL_GL").is_ok_and(|v| v == "warp") {
+        attrs.extend([0x3209, 0x320B]);
+    }
+    attrs.push(EGL_NONE);
+    let dpy = unsafe { get(0x3202, 0, attrs.as_ptr()) };
+    t.proc.gpu.lock().unwrap().display = dpy;
+    dpy
+}
+
+fn wrap_surface(t: &GuestThread, surf: GpuSurface) -> u64 {
+    let mut g = t.proc.gpu.lock().unwrap();
+    let id = g.next_surface_id;
+    g.next_surface_id += 1;
+    g.surfaces.insert(id, surf);
+    id
+}
+
+fn unwrap_surface(t: &GuestThread, h: u64) -> u64 {
+    t.proc
+        .gpu
+        .lock()
+        .unwrap()
+        .surfaces
+        .get(&h)
+        .map_or(h, |s| s.host)
+}
+
+fn get_or_create_window(t: &GuestThread, w: i32, h: i32) -> usize {
+    let existing = t.proc.gpu.lock().unwrap().win_hwnd;
+    if existing != 0 {
+        return existing;
+    }
+    let hwnd = create_gpu_window(w, h);
+    let mut g = t.proc.gpu.lock().unwrap();
+    g.win_hwnd = hwnd;
+    g.win_size = (w, h);
+    hwnd
+}
+
+fn dump_pbuffer_bmp(path: &PathBuf, w: i32, h: i32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let es3 = ES_MAJOR.get() >= 3;
+    let bind_fb = host!("glBindFramebuffer", fn(u32, u32) -> ());
+    let store = host!("glPixelStorei", fn(u32, i32) -> ());
+    let bind_buf = host!("glBindBuffer", fn(u32, u32) -> ());
+    let read = host!("glReadPixels", fn(i32, i32, i32, i32, u32, u32, *mut u8) -> ());
+    let read_target = if es3 { 0x8CA8 } else { 0x8D40 };
+    let fb = get_integer(if es3 { 0x8CAA } else { 0x8CA6 }) as u32;
+    let align = get_integer(0x0D05);
+    let pack = if es3 {
+        [
+            get_integer(0x88ED),
+            get_integer(0x0D02),
+            get_integer(0x0D03),
+            get_integer(0x0D04),
+        ]
+    } else {
+        [0; 4]
+    };
+    let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
+    unsafe {
+        bind_fb(read_target, 0);
+        store(0x0D05, 4);
+        if es3 {
+            bind_buf(0x88EB, 0);
+            store(0x0D02, 0);
+            store(0x0D03, 0);
+            store(0x0D04, 0);
+        }
+        read(0, 0, w, h, 0x1908, 0x1401, raw.as_mut_ptr());
+        bind_fb(read_target, fb);
+        store(0x0D05, align);
+        if es3 {
+            bind_buf(0x88EB, pack[0] as u32);
+            store(0x0D02, pack[1]);
+            store(0x0D03, pack[2]);
+            store(0x0D04, pack[3]);
+        }
+    }
+    // Flip OpenGL bottom-up RGBA into top-down BGRA for 32-bpp BMP.
+    let stride = (w as usize) * 4;
+    let mut bgra = vec![0u8; stride * (h as usize)];
+    for y in 0..(h as usize) {
+        let src_row = &raw[(h as usize - 1 - y) * stride..(h as usize - y) * stride];
+        let dst_row = &mut bgra[y * stride..(y + 1) * stride];
+        for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+    }
+    fb::write_bmp(path, w as u32, h as u32, &bgra);
+}
+
+fn handle_swap(t: &GuestThread, dpy: u64, h: u64) -> u64 {
+    let surf = t.proc.gpu.lock().unwrap().surfaces.get(&h).copied();
+    if let Some(s) = surf {
+        if let Some(dump) = std::env::var_os("WKERNEL_GPU_DUMP").filter(|v| !v.is_empty()) {
+            dump_pbuffer_bmp(&PathBuf::from(dump), s.w, s.h);
+        }
+        if s.is_hwnd {
+            return unsafe { host!("eglSwapBuffers", fn(u64, u64) -> u32)(dpy, s.host) } as u64;
+        }
+        let finish = host!("glFinish", fn() -> ());
+        unsafe { finish() };
+        return EGL_TRUE;
+    }
+    unsafe { host!("eglSwapBuffers", fn(u64, u64) -> u32)(dpy, unwrap_surface(t, h)) as u64 }
+}
+
+fn get_string(t: &GuestThread, name: u32, index: Option<u32>) -> u64 {
+    if angle().is_none() {
+        return 0;
+    }
+    let s = unsafe {
+        match index {
+            None => c_bytes(host!("glGetString", fn(u32) -> usize)(name)),
+            Some(i) => c_bytes(host!("glGetStringi", fn(u32, u32) -> usize)(name, i)),
+        }
+    };
+    if s.is_empty() {
+        return 0;
+    }
+    let key = (ES_MAJOR.get() as u64, name, index.unwrap_or(u32::MAX));
+    alloc_guest_string(t, key, &s)
+}
+
+fn map_buffer(t: &GuestThread, target: u32, host: u64, len: u64, access: u32) -> u64 {
+    if host == 0 || len == 0 {
+        return 0;
+    }
+    let aligned = (len + 0xfff) & !0xfff;
+    let guest = {
+        let vm = unsafe { t.proc.vm() };
+        let Some(addr) = vm.vmas.find_free(aligned, MMAP_MIN_ADDR, MMAP_MAX_ADDR) else {
+            return 0;
+        };
+        if vm
+            .map_range_allow_overlap(addr, aligned, 3, "[wkgpu:map]")
+            .is_err()
+        {
+            return 0;
+        }
+        if access & (0x4 | 0x8) == 0 {
+            let data = unsafe { std::slice::from_raw_parts(host as *const u8, len as usize) };
+            let _ = vm.cpu.write(addr, data);
+        }
+        addr
+    };
+    t.proc.refresh_proc_snapshots();
+    t.proc.gpu.lock().unwrap().maps.insert(
+        (t.tid, target),
+        BufferMapping {
+            guest,
+            aligned_len: aligned,
+            host,
+            len,
+            access,
+        },
+    );
+    guest
+}
+
+fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
+    let cpu = unsafe { &*t.proc.vm().cpu };
+    let base = cpu.host_base();
+    match name {
+        "eglGetDisplay" | "eglGetPlatformDisplay" | "eglGetPlatformDisplayEXT" => {
+            Some(ensure_display(t))
+        }
+        "eglQueryString" => {
+            if angle().is_none() {
+                return Some(0);
+            }
+            let (dpy, qname) = (x[0], x[1] as u32);
+            let s = unsafe { c_bytes(host!("eglQueryString", fn(u64, u32) -> usize)(dpy, qname)) };
+            let s = if qname == EGL_EXTENSIONS {
+                let kept: Vec<&str> = std::str::from_utf8(&s)
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .filter(|e| !HIDDEN_EGL_EXTENSIONS.contains(e))
+                    .collect();
+                kept.join(" ").into_bytes()
+            } else {
+                s
+            };
+            if s.is_empty() {
+                return Some(0);
+            }
+            Some(alloc_guest_string(t, (dpy, qname, 0x10000), &s))
+        }
+        "eglChooseConfig" => {
+            let mut attrs = read_attribs(cpu, x[1]);
+            attrs.retain(|&(k, _)| k != 0x3142 && k != 0x3147);
+            let want_win = gpu_window_mode();
+            for a in attrs.iter_mut() {
+                if a.0 == EGL_SURFACE_TYPE {
+                    if want_win {
+                        a.1 = (a.1 & !EGL_PBUFFER_BIT) | EGL_WINDOW_BIT;
+                    } else {
+                        a.1 = (a.1 & !EGL_WINDOW_BIT) | EGL_PBUFFER_BIT;
+                    }
+                }
+            }
+            if !attrs.iter().any(|a| a.0 == EGL_SURFACE_TYPE) {
+                attrs.push((
+                    EGL_SURFACE_TYPE,
+                    if want_win { EGL_WINDOW_BIT } else { EGL_PBUFFER_BIT },
+                ));
+            }
+            let flat = flat(&attrs);
+            let f = host!("eglChooseConfig", fn(u64, *const i32, u64, i32, u64) -> u32);
+            let Some(configs) = host_ptr(base, x[2]) else { return Some(0) };
+            let Some(num) = host_ptr(base, x[4]) else { return Some(0) };
+            Some(unsafe { f(x[0], flat.as_ptr(), configs, x[3] as i32, num) } as u64)
+        }
+        "eglGetConfigAttrib" => {
+            let (dpy, config, attr, out) = (x[0], x[1], x[2] as i32, x[3]);
+            let f = host!("eglGetConfigAttrib", fn(u64, u64, i32, *mut i32) -> u32);
+            let mut v = 0;
+            let ok = unsafe { f(dpy, config, attr, &mut v) };
+            if attr == EGL_NATIVE_VISUAL_ID && ok != 0 {
+                let mut red = 8;
+                unsafe { f(dpy, config, EGL_RED_SIZE, &mut red) };
+                v = if red == 5 { 4 } else { 1 };
+            }
+            if attr == EGL_SURFACE_TYPE && ok != 0 && (v & (EGL_PBUFFER_BIT | EGL_WINDOW_BIT)) != 0 {
+                v |= EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
+            }
+            let cpu_mut = unsafe { &mut *t.proc.vm().cpu };
+            let _ = cpu_mut.write_u32(out, v as u32);
+            Some(ok as u64)
+        }
+        "eglCreateWindowSurface"
+        | "eglCreatePlatformWindowSurface"
+        | "eglCreatePlatformWindowSurfaceEXT" => {
+            let (dpy, config) = (x[0], x[1]);
+            let w = 540;
+            let h = 960;
+            if gpu_window_mode() {
+                let hwnd = get_or_create_window(t, w, h);
+                if hwnd != 0 {
+                    let f = host!("eglCreateWindowSurface", fn(u64, u64, usize, *const i32) -> u64);
+                    let attrs = [EGL_NONE];
+                    let host = unsafe { f(dpy, config, hwnd, attrs.as_ptr()) };
+                    if host != 0 {
+                        return Some(wrap_surface(
+                            t,
+                            GpuSurface {
+                                host,
+                                w,
+                                h,
+                                is_hwnd: true,
+                            },
+                        ));
+                    }
+                }
+            }
+            let f = host!("eglCreatePbufferSurface", fn(u64, u64, *const i32) -> u64);
+            let attrs = flat(&[(EGL_WIDTH, w), (EGL_HEIGHT, h)]);
+            let host = unsafe { f(dpy, config, attrs.as_ptr()) };
+            if host == 0 {
+                return Some(0);
+            }
+            Some(wrap_surface(
+                t,
+                GpuSurface {
+                    host,
+                    w,
+                    h,
+                    is_hwnd: false,
+                },
+            ))
+        }
+        "eglCreatePbufferSurface" => {
+            let (dpy, config) = (x[0], x[1]);
+            let attrs = read_attribs(cpu, x[2]);
+            let mut w = 1;
+            let mut h = 1;
+            for &(k, v) in &attrs {
+                if k == EGL_WIDTH {
+                    w = v.max(1);
+                } else if k == EGL_HEIGHT {
+                    h = v.max(1);
+                }
+            }
+            if gpu_window_mode() && w >= 64 && h >= 64 && t.proc.gpu.lock().unwrap().win_hwnd == 0 {
+                let hwnd = get_or_create_window(t, w, h);
+                if hwnd != 0 {
+                    let f = host!("eglCreateWindowSurface", fn(u64, u64, usize, *const i32) -> u64);
+                    let win_attrs = [EGL_NONE];
+                    let host = unsafe { f(dpy, config, hwnd, win_attrs.as_ptr()) };
+                    if host != 0 {
+                        return Some(wrap_surface(
+                            t,
+                            GpuSurface {
+                                host,
+                                w,
+                                h,
+                                is_hwnd: true,
+                            },
+                        ));
+                    }
+                }
+            }
+            let f = host!("eglCreatePbufferSurface", fn(u64, u64, *const i32) -> u64);
+            let flat_a = flat(&attrs);
+            let host = unsafe { f(dpy, config, flat_a.as_ptr()) };
+            if host == 0 {
+                return Some(0);
+            }
+            Some(wrap_surface(
+                t,
+                GpuSurface {
+                    host,
+                    w,
+                    h,
+                    is_hwnd: false,
+                },
+            ))
+        }
+        "eglDestroySurface" => {
+            let (dpy, h) = (x[0], x[1]);
+            let host = unwrap_surface(t, h);
+            t.proc.gpu.lock().unwrap().surfaces.remove(&h);
+            Some(unsafe { host!("eglDestroySurface", fn(u64, u64) -> u32)(dpy, host) } as u64)
+        }
+        "eglMakeCurrent" => {
+            let (dpy, draw, read, ctx) = (x[0], x[1], x[2], x[3]);
+            CUR.set((draw, read));
+            let f = host!("eglMakeCurrent", fn(u64, u64, u64, u64) -> u32);
+            let hd = unwrap_surface(t, draw);
+            let hr = unwrap_surface(t, read);
+            let ok = unsafe { f(dpy, hd, hr, ctx) };
+            if ok == 0 {
+                CUR.set((0, 0));
+            }
+            if ctx != 0 {
+                let mut v = 2;
+                unsafe {
+                    host!("eglQueryContext", fn(u64, u64, i32, *mut i32) -> u32)(
+                        dpy,
+                        ctx,
+                        EGL_CONTEXT_CLIENT_VERSION,
+                        &mut v,
+                    )
+                };
+                ES_MAJOR.set(v as u32);
+            }
+            Some(ok as u64)
+        }
+        "eglGetCurrentSurface" => {
+            let (d, r) = CUR.get();
+            Some(if x[0] as u32 == EGL_DRAW { d } else { r })
+        }
+        "eglCreateContext" => {
+            let mut attrs = read_attribs(cpu, x[3]);
+            attrs.retain(|&(k, _)| {
+                k == EGL_CONTEXT_CLIENT_VERSION || k == EGL_CONTEXT_MINOR_VERSION
+            });
+            let flat_a = flat(&attrs);
+            let f = host!("eglCreateContext", fn(u64, u64, u64, *const i32) -> u64);
+            Some(unsafe { f(x[0], x[1], x[2], flat_a.as_ptr()) })
+        }
+        "eglQuerySurface" => {
+            let f = host!("eglQuerySurface", fn(u64, u64, i32, u64) -> u32);
+            let Some(out) = host_ptr(base, x[3]) else { return Some(0) };
+            Some(unsafe { f(x[0], unwrap_surface(t, x[1]), x[2] as i32, out) } as u64)
+        }
+        "eglSurfaceAttrib" => {
+            let f = host!("eglSurfaceAttrib", fn(u64, u64, i32, i32) -> u32);
+            unsafe { f(x[0], unwrap_surface(t, x[1]), x[2] as i32, x[3] as i32) };
+            Some(EGL_TRUE)
+        }
+        "eglBindTexImage" | "eglReleaseTexImage" => {
+            let sym = angle().map_or(0, |a| a.sym(name));
+            if sym == 0 {
+                return Some(0);
+            }
+            let f: unsafe extern "system" fn(u64, u64, i32) -> u32 =
+                unsafe { std::mem::transmute(sym) };
+            Some(unsafe { f(x[0], unwrap_surface(t, x[1]), x[2] as i32) } as u64)
+        }
+        "eglSwapBuffers"
+        | "eglSwapBuffersWithDamageKHR"
+        | "eglSwapBuffersWithDamageEXT" => Some(handle_swap(t, x[0], x[1])),
+        "eglSetDamageRegionKHR" | "eglPresentationTimeANDROID" => Some(EGL_TRUE),
+        "eglSwapInterval" => {
+            if let Some(sym) = angle().map(|a| a.sym("eglSwapInterval")).filter(|&p| p != 0) {
+                let f: unsafe extern "system" fn(u64, i32) -> u32 =
+                    unsafe { std::mem::transmute(sym) };
+                unsafe { f(x[0], x[1] as i32) };
+            }
+            Some(EGL_TRUE)
+        }
+        "eglGetProcAddress" => {
+            let Ok(req) = cpu.read_string(x[0]) else { return Some(0) };
+            let Ok(idx) = SIGS.binary_search_by(|(n, _)| (*n).cmp(req.as_str())) else {
+                return Some(0);
+            };
+            let supported = SPECIAL_HANDLED.contains(&SIGS[idx].0)
+                || angle().is_some_and(|a| a.sym(SIGS[idx].0) != 0);
+            if !supported {
+                return Some(0);
+            }
+            let tramp = ensure_trampolines(t);
+            if tramp == 0 {
+                return Some(0);
+            }
+            Some(tramp + (idx as u64) * 12)
+        }
+        "glGetString" => Some(get_string(t, x[0] as u32, None)),
+        "glGetStringi" => Some(get_string(t, x[0] as u32, Some(x[1] as u32))),
+        "glDebugMessageCallback" | "glDebugMessageCallbackKHR" => Some(0),
+        "glMapBufferRange" | "glMapBufferRangeEXT" => {
+            let (target, offset, len, access) = (x[0] as u32, x[1], x[2], x[3] as u32);
+            let f = host!("glMapBufferRange", fn(u32, u64, u64, u32) -> u64);
+            let host = unsafe { f(target, offset, len, access) };
+            Some(map_buffer(t, target, host, len, access))
+        }
+        "glMapBufferOES" | "glMapBuffer" => {
+            let target = x[0] as u32;
+            let mut size = 0;
+            unsafe {
+                host!("glGetBufferParameteriv", fn(u32, u32, *mut i32) -> ())(
+                    target, 0x8764, &mut size,
+                )
+            };
+            let host = unsafe { host!("glMapBufferOES", fn(u32, u32) -> u64)(target, 0x88B9) };
+            Some(map_buffer(t, target, host, size as u64, 2))
+        }
+        "glUnmapBuffer" | "glUnmapBufferOES" => {
+            let target = x[0] as u32;
+            let mapping = t.proc.gpu.lock().unwrap().maps.remove(&(t.tid, target));
+            if let Some(m) = mapping {
+                let vm = unsafe { t.proc.vm() };
+                if (m.access & 2) != 0 && (m.access & 0x10) == 0 {
+                    if let Ok(data) = vm.cpu.read_vec(m.guest, m.len as usize) {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                data.as_ptr(),
+                                m.host as *mut u8,
+                                data.len(),
+                            );
+                        }
+                    }
+                }
+                let _ = vm.unmap_range(m.guest, m.aligned_len);
+                t.proc.refresh_proc_snapshots();
+            }
+            Some(unsafe { host!("glUnmapBuffer", fn(u32) -> u8)(target) } as u64)
+        }
+        "glFlushMappedBufferRange" | "glFlushMappedBufferRangeEXT" => {
+            let (target, offset, len) = (x[0] as u32, x[1], x[2]);
+            let mapping = t.proc.gpu.lock().unwrap().maps.get(&(t.tid, target)).copied();
+            if let Some(m) = mapping {
+                let n = len.min(m.len.saturating_sub(offset));
+                if let Ok(data) = cpu.read_vec(m.guest + offset, n as usize) {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            (m.host + offset) as *mut u8,
+                            data.len(),
+                        );
+                    }
+                }
+            }
+            unsafe { host!("glFlushMappedBufferRange", fn(u32, u64, u64) -> ())(target, offset, len) };
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
+    let (idx, x, d, sp, base) = {
+        let cpu = unsafe { &*t.proc.vm().cpu };
+        let mut xs = [0u64; 8];
+        let mut ds = [0u64; 8];
+        for i in 0..8 {
+            xs[i] = cpu.x(i);
+            ds[i] = cpu.d(i);
+        }
+        (cpu.x(16) as usize, xs, ds, cpu.sp(), cpu.host_base())
+    };
+
+    let Some(&(name, sig)) = SIGS.get(idx) else {
+        eprintln!("[wkgpu] invalid svc index {idx}");
+        return 0;
+    };
+
+    if t.proc.kernel.trace && std::env::var_os("APK2WIN_GL_TRACE").is_some() {
+        eprintln!("[wkgpu tid={}] {name}({:#x}, {:#x}, {:#x})", t.tid, x[0], x[1], x[2]);
+    }
+
+    if let Some(ret) = handle_special(t, name, &x) {
+        return ret;
+    }
+
+    let Some(a) = angle() else {
+        return 0;
+    };
+    let host_fn = a.sym(name);
+    if host_fn == 0 {
+        return 0;
+    }
+
+    let (ret_kind, params) = sig.split_once(':').unwrap();
+    if params.contains('c') {
+        return 0;
+    }
+
+    let mut slots = [0u64; 16];
+    let mut fmask = 0u8;
+    let (mut ni, mut nf, mut stack) = (0usize, 0usize, sp);
+    let mut keep: Vec<Vec<u64>> = Vec::new();
+    let offset = OFFSETS.iter().find(|o| o.0 == name);
+    let cpu = unsafe { &*t.proc.vm().cpu };
+
+    for (k, kind) in params.bytes().enumerate() {
+        if k >= 16 {
+            break;
+        }
+        let raw = if kind == b'f' {
+            nf += 1;
+            if nf <= 8 {
+                d[nf - 1] & 0xFFFF_FFFF
+            } else {
+                let v = cpu.read_u64(stack).unwrap_or(0);
+                stack += 8;
+                v
+            }
+        } else {
+            ni += 1;
+            if ni <= 8 {
+                x[ni - 1]
+            } else {
+                let v = cpu.read_u64(stack).unwrap_or(0);
+                stack += 8;
+                v
+            }
+        };
+        slots[k] = match kind {
+            b'f' => {
+                if k < 4 {
+                    fmask |= 1 << k;
+                }
+                raw
+            }
+            b'p' => match offset {
+                Some(&(_, at, binding, es))
+                    if at == k && ES_MAJOR.get() >= es && get_integer(binding) != 0 =>
+                {
+                    raw
+                }
+                _ => match host_ptr(base, raw) {
+                    Some(hp) => hp,
+                    None => return 0,
+                },
+            },
+            b's' => {
+                if raw == 0 || k == 0 {
+                    0
+                } else {
+                    let count = slots[k - 1] as u32 as usize;
+                    let mut v = Vec::with_capacity(count.min(4096));
+                    for i in 0..count.min(4096) {
+                        let gp = cpu.read_u64(raw + (i as u64) * 8).unwrap_or(0);
+                        v.push(host_ptr(base, gp).unwrap_or(0));
+                    }
+                    let ptr = v.as_ptr() as u64;
+                    keep.push(v);
+                    ptr
+                }
+            }
+            _ => raw,
+        };
+    }
+
+    let r = unsafe { call_host(host_fn, fmask, &slots) };
+    drop(keep);
+    match ret_kind {
+        "v" => 0,
+        "b" => r & 0xFF,
+        "i" => r & 0xFFFF_FFFF,
+        _ => r,
+    }
+}

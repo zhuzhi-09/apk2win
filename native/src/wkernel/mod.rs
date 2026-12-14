@@ -7,6 +7,7 @@
 pub mod elf;
 pub mod fb;
 pub mod fd;
+pub mod gpu;
 pub mod process;
 pub mod props;
 pub mod syscall;

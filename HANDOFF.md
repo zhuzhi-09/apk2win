@@ -1001,6 +1001,24 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    - `Activity Manager` Win32 真窗口验证（55 s）：`EnumWindows` 于 `35.66 s` 检出可见窗口（`cls='WkernelFbWindowClass'`、`title='wkernel - Android'`），渲染 `frame #1`..`#9` 且 stderr 无异常。
    - 全部 5 项回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）、`com.wkernel.demo` AutoTap（`[demo] Taps: 1`、`frame #1`..`#10`）。
 
+## M3.42a wkernel：GPU 透传管道（`libGLES_wkernel.so` → `svc #0x7747` → ANGLE Direct3D 11 + Win32 HWND）
+
+结果：通过 Android 11 真实 `/system/lib64/libEGL.so` + `/system/lib64/libGLESv2.so` 完整走通硬件 GPU 透传渲染，实现无头 1250.0 FPS 与真实 Win32 D3D11 窗口 61.7 FPS 硬件呈像。
+
+1. **客体端 ARM64 厂商 EGL/GLES 驱动生成**（`tools/gen_wkgpu_so.py`）：
+   - 从 `native/src/gl_sigs.rs` 读取全部 1014 个 EGL/GLES 符号，生成标准 ARM64 ELF64 共享库 `android-rootfs/vendor/lib64/egl/libGLES_wkernel.so`（70256 字节，含 bionic `linker64` 校验所需的完整 `PT_LOAD`/`PT_DYNAMIC`/`PT_PHDR` 与 7 项节头表 `.hash`/`.dynsym`/`.dynstr`/`.text`/`.dynamic`/`.shstrtab`，`e_shentsize=64`）。
+   - 每个导出符号为 12 字节极薄桩函数（`movz w16, #idx; svc #0x7747; ret`）。`android-rootfs/` 已 gitignore，换机后需执行 `python tools/gen_wkgpu_so.py` 重新生成。
+2. **内核属性与 ANGLE D3D11 透传引擎**（`native/src/wkernel/gpu.rs`、`props.rs`、`mod.rs`、`process.rs`、`fb.rs`）：
+   - `props.rs`：`build_default_prop_area()` 设置 `ro.hardware.egl=wkernel`、`ro.opengles.version=196608`、`hwservicemanager.ready=true`（使 `libEGL.so` 自动加载 `libGLES_wkernel.so` 且不阻塞等待 `hwservicemanager`）；`ro.config.avoid_gfx_accel` 暂保留 `true` 待 M3.42b 切换。
+   - `process.rs`：`SharedProc` 增加 `gpu: Mutex<GpuState>`，`run_loop` 截获 `svc #0x7747` 分发给 `gpu::handle_hypercall`。
+   - `gpu.rs`：加载 `.deps/angle/{libEGL.dll, libGLESv2.dll}`（D3D11 后端），实现 `eglGetDisplay`/`eglGetPlatformDisplay*`、`eglInitialize`/`eglQueryString`、`eglChooseConfig`/`eglGetConfigAttrib`、`eglCreateContext`、`eglCreateWindowSurface`/`eglCreatePbufferSurface`（支持 `WKERNEL_GPU_WINDOW=1` 绑定 `WkernelGpuWindowClass` 真 Win32 HWND，及 `WKERNEL_GPU_HEADLESS=1` + `WKERNEL_GPU_DUMP` 离屏回读 32bpp BMP）、`eglGetProcAddress`（可执行客体跳板页）、`glGetString*`/`glMapBuffer*` 与通用 AAPCS64 参数转发器；`fb.rs` 将 `write_bmp` 设为 `pub(crate)` 复用。
+3. **测试程序与验证（PowerShell，`G:\apk2win`）**：
+   - `tools/wkgpu-demo/WkgpuDemo.java` + `build.ps1` 编译至 `android-rootfs/data/local/tmp/wkgpu-demo.jar`（3649 字节），调用真实 `android.opengl.EGL14` + `GLES20` 编译 GLSL 着色器绘制旋转 RGB 渐变三角形。
+   - GPU 识别：`vendor=Google Inc. (VMware)`、`renderer=ANGLE (VMware, VMware SVGA 3D (0x00000405) Direct3D11 vs_5_0 ps_5_0, D3D11-9.17.7.2)`、`version=OpenGL ES 3.0 (ANGLE 2.1.28087 ...)`。
+   - 无头模式（`WKERNEL_GPU_HEADLESS=1`）：带每帧 `WKERNEL_GPU_DUMP` 落盘 BMP 跑满 120 帧耗时 `1169 ms`（`102.7 FPS`），截图视觉验证确认深色背景与 RGB 渐变三角形清晰准确；关闭落盘纯跑 120 帧耗时 **`96 ms`（`1250.0 FPS`）**，退出码 `0`。
+   - 真 Win32 窗口模式（`WKERNEL_GPU_WINDOW=1`）：`EnumWindows` 检出可见窗口 `cls='WkernelGpuWindowClass'`、`title='wkernel - Android GPU'`，120 帧耗时 `1946 ms`（**`61.7 FPS`**，D3D11 DXGI VSync），退出码 `0`。
+   - 全部 5 项回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）、`com.wkernel.demo` AutoTap（`[demo] Taps: 1`、`frame #1`..`#9`）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

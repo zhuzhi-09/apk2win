@@ -478,6 +478,7 @@ pub struct SharedProc {
     pub maps_snapshot: Arc<Mutex<String>>,
     pub fd_snapshot: Arc<Mutex<Vec<(i32, String)>>>,
     pub vfork_done: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
+    pub gpu: Mutex<super::gpu::GpuState>,
 }
 
 unsafe impl Send for SharedProc {}
@@ -667,6 +668,7 @@ impl GuestThread {
             maps_snapshot: maps_snapshot.clone(),
             fd_snapshot: fd_snapshot.clone(),
             vfork_done: Mutex::new(None),
+            gpu: Mutex::new(super::gpu::GpuState::default()),
         });
         proc.gil.set_preempter(Some(Box::new(move || {
             if let Some(p) = slot_clone.lock().unwrap().as_ref() {
@@ -959,6 +961,7 @@ impl GuestThread {
             maps_snapshot: maps_snapshot.clone(),
             fd_snapshot: fd_snapshot.clone(),
             vfork_done: Mutex::new(vfork_done.clone()),
+            gpu: Mutex::new(super::gpu::GpuState::default()),
         });
         child_proc.gil.set_preempter(Some(Box::new(move || {
             if let Some(p) = child_slot_clone.lock().unwrap().as_ref() {
@@ -1198,6 +1201,13 @@ impl GuestThread {
                     svc_pc,
                     resume_pc,
                 }) => {
+                    if imm == super::gpu::GPU_SVC_IMM {
+                        let ret = super::gpu::handle_hypercall(self);
+                        let cpu = unsafe { &mut *self.proc.vm().cpu };
+                        cpu.set_x(0, ret);
+                        cpu.set_pc(resume_pc);
+                        continue;
+                    }
                     if imm != 0 {
                         eprintln!(
                             "[wkernel pid={} tid={}] unexpected svc #{imm} at {svc_pc:#x}",

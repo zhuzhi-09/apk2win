@@ -229,7 +229,7 @@ fn parse_autotap(raw: &str) -> Vec<(i32, i32, u64)> {
     out
 }
 
-fn write_bmp(path: &PathBuf, w: u32, h: u32, bgra: &[u8]) {
+pub(crate) fn write_bmp(path: &PathBuf, w: u32, h: u32, bgra: &[u8]) {
     let img_bytes = (w as usize) * (h as usize) * 4;
     if bgra.len() < img_bytes {
         return;
