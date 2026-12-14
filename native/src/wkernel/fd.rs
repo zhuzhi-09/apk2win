@@ -32,6 +32,19 @@ pub const ASHMEM_GET_SIZE: u64 = 0x0000_7704;
 pub const ASHMEM_PIN: u64 = 0x4008_7707;
 pub const ASHMEM_UNPIN: u64 = 0x4008_7708;
 
+pub const BINDER_WRITE_READ: u64 = 0xc030_6201;
+pub const BINDER_SET_MAX_THREADS: u64 = 0x4004_6205;
+pub const BINDER_SET_CONTEXT_MGR: u64 = 0x4004_6207;
+pub const BINDER_THREAD_EXIT: u64 = 0x4004_6208;
+pub const BINDER_VERSION: u64 = 0xc004_6209;
+pub const BINDER_SET_CONTEXT_MGR_EXT: u64 = 0x4018_620d;
+pub const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u64 = 0x4004_6210;
+
+pub const BC_TRANSACTION: u32 = 0x4040_6300;
+pub const BC_TRANSACTION_SG: u32 = 0x4048_6311;
+pub const BR_TRANSACTION_COMPLETE: u32 = 0x7206;
+pub const BR_FAILED_REPLY: u32 = 0x7211;
+
 // Termios flags (Linux ARM64)
 pub const ICRNL: u32 = 0x0100;
 pub const ICANON: u32 = 0x0002;
@@ -233,6 +246,35 @@ impl PipeState {
         });
         (PipeReadEnd(state.clone()), PipeWriteEnd(state))
     }
+
+    pub fn read_pipe(&self, nonblock: bool, buf: &mut [u8]) -> Result<usize, i64> {
+        let mut g = self.inner.lock().unwrap();
+        while g.buf.is_empty() {
+            if g.writers == 0 {
+                return Ok(0);
+            }
+            if nonblock {
+                return Err(-11);
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+        let n = buf.len().min(g.buf.len());
+        for slot in buf[..n].iter_mut() {
+            *slot = g.buf.pop_front().unwrap();
+        }
+        self.cv.notify_all();
+        Ok(n)
+    }
+
+    pub fn write_pipe(&self, data: &[u8]) -> Result<usize, i64> {
+        let mut g = self.inner.lock().unwrap();
+        if g.readers == 0 {
+            return Err(-32);
+        }
+        g.buf.extend(data);
+        self.cv.notify_all();
+        Ok(data.len())
+    }
 }
 
 pub struct PipeReadEnd(pub Arc<PipeState>);
@@ -398,6 +440,173 @@ impl MemfdState {
     }
 }
 
+pub struct EventFdInner {
+    pub count: u64,
+    pub semaphore: bool,
+    pub nonblock: bool,
+}
+
+pub struct EventFdState {
+    pub inner: Mutex<EventFdInner>,
+    pub cv: Condvar,
+}
+
+impl EventFdState {
+    pub fn new(initval: u64, semaphore: bool, nonblock: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(EventFdInner {
+                count: initval,
+                semaphore,
+                nonblock,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize, i64> {
+        if buf.len() < 8 {
+            return Err(-22);
+        }
+        let mut g = self.inner.lock().unwrap();
+        while g.count == 0 {
+            if g.nonblock {
+                return Err(-11);
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+        let val = if g.semaphore {
+            g.count -= 1;
+            1
+        } else {
+            let v = g.count;
+            g.count = 0;
+            v
+        };
+        buf[..8].copy_from_slice(&val.to_le_bytes());
+        self.cv.notify_all();
+        Ok(8)
+    }
+
+    pub fn write(&self, data: &[u8]) -> Result<usize, i64> {
+        if data.len() < 8 {
+            return Err(-22);
+        }
+        let add = u64::from_le_bytes(data[..8].try_into().unwrap());
+        if add == u64::MAX {
+            return Err(-22);
+        }
+        let mut g = self.inner.lock().unwrap();
+        while g.count.checked_add(add).map_or(true, |s| s == u64::MAX) {
+            if g.nonblock {
+                return Err(-11);
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+        g.count += add;
+        self.cv.notify_all();
+        Ok(8)
+    }
+}
+
+pub struct TimerFdInner {
+    pub clockid: i32,
+    pub next_fire: Option<Instant>,
+    pub interval: Duration,
+    pub nonblock: bool,
+}
+
+pub struct TimerFdState {
+    pub inner: Mutex<TimerFdInner>,
+    pub cv: Condvar,
+}
+
+impl TimerFdState {
+    pub fn new(clockid: i32, nonblock: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(TimerFdInner {
+                clockid,
+                next_fire: None,
+                interval: Duration::ZERO,
+                nonblock,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn check_expirations(g: &mut TimerFdInner) -> u64 {
+        let Some(next) = g.next_fire else {
+            return 0;
+        };
+        let now = Instant::now();
+        if now < next {
+            return 0;
+        }
+        if g.interval.is_zero() {
+            g.next_fire = None;
+            1
+        } else {
+            let elapsed = now.duration_since(next);
+            let extra = (elapsed.as_nanos() / g.interval.as_nanos().max(1)) as u64;
+            let ticks = 1 + extra;
+            let advance = g.interval.saturating_mul(ticks.min(u32::MAX as u64) as u32);
+            g.next_fire = Some(next + advance);
+            ticks
+        }
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize, i64> {
+        if buf.len() < 8 {
+            return Err(-22);
+        }
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            let ticks = Self::check_expirations(&mut g);
+            if ticks > 0 {
+                buf[..8].copy_from_slice(&ticks.to_le_bytes());
+                return Ok(8);
+            }
+            if g.nonblock || g.next_fire.is_none() {
+                return Err(-11);
+            }
+            let target = g.next_fire.unwrap();
+            let now = Instant::now();
+            if now < target {
+                let dur = (target - now).min(Duration::from_millis(50));
+                let (ng, _) = self.cv.wait_timeout(g, dur).unwrap();
+                g = ng;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct EpollEntry {
+    pub events: u32,
+    pub data: u64,
+    pub fd: Arc<Mutex<OpenFd>>,
+}
+
+#[derive(Default)]
+pub struct EpollState {
+    pub entries: BTreeMap<i32, EpollEntry>,
+}
+
+pub struct BinderState {
+    pub path: String,
+    pub max_threads: Mutex<u32>,
+    pub pending_replies: Mutex<VecDeque<u32>>,
+}
+
+impl BinderState {
+    pub fn new(path: String) -> Self {
+        Self {
+            path,
+            max_threads: Mutex::new(15),
+            pending_replies: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
 pub enum OpenFd {
     ConsoleIn(TtyState),
     ConsoleOut { is_err: bool },
@@ -413,6 +622,10 @@ pub enum OpenFd {
         connected_logd: bool,
         trace: bool,
     },
+    EventFd(Arc<EventFdState>),
+    TimerFd(Arc<TimerFdState>),
+    Epoll(Arc<Mutex<EpollState>>),
+    Binder(Arc<BinderState>),
 }
 
 impl OpenFd {
@@ -520,6 +733,10 @@ impl OpenFd {
             OpenFd::PipeRead(_, _) | OpenFd::PipeWrite(_, _) => "pipe:[0]",
             OpenFd::UnixSocket { connected_logd: true, .. } => "/dev/socket/logdw",
             OpenFd::UnixSocket { connected_logd: false, .. } => "socket:[unix]",
+            OpenFd::EventFd(_) => "anon_inode:[eventfd]",
+            OpenFd::TimerFd(_) => "anon_inode:[timerfd]",
+            OpenFd::Epoll(_) => "anon_inode:[eventpoll]",
+            OpenFd::Binder(b) => &b.path,
         }
     }
 
@@ -598,27 +815,101 @@ impl OpenFd {
                 }
                 Ok(buf.len())
             }
-            OpenFd::PipeRead(end, nonblock) => {
-                let state = end.0.clone();
-                let mut g = state.inner.lock().unwrap();
-                while g.buf.is_empty() {
-                    if g.writers == 0 {
-                        return Ok(0); // EOF
-                    }
-                    if *nonblock {
-                        return Err(-11); // EAGAIN
-                    }
-                    g = state.cv.wait(g).unwrap();
-                }
-                let n = buf.len().min(g.buf.len());
-                for slot in buf[..n].iter_mut() {
-                    *slot = g.buf.pop_front().unwrap();
-                }
-                state.cv.notify_all();
-                Ok(n)
-            }
+            OpenFd::PipeRead(end, nonblock) => end.0.read_pipe(*nonblock, buf),
             OpenFd::PipeWrite(_, _) => Err(-9), // EBADF
             OpenFd::UnixSocket { .. } => Err(-11), // EAGAIN
+            OpenFd::EventFd(ev) => ev.read(buf),
+            OpenFd::TimerFd(tm) => tm.read(buf),
+            OpenFd::Epoll(_) | OpenFd::Binder(_) => Err(-22),
+        }
+    }
+
+    pub fn read_arc(fd_arc: &Arc<Mutex<OpenFd>>, buf: &mut [u8]) -> Result<usize, i64> {
+        enum DetachedRead {
+            Pipe(Arc<PipeState>, bool),
+            EventFd(Arc<EventFdState>),
+            TimerFd(Arc<TimerFdState>),
+            Console(bool, bool), // (is_console, icrnl)
+        }
+        let detached = {
+            let g = fd_arc.lock().unwrap();
+            match &*g {
+                OpenFd::PipeRead(end, nb) => Some(DetachedRead::Pipe(end.0.clone(), *nb)),
+                OpenFd::EventFd(ev) => Some(DetachedRead::EventFd(ev.clone())),
+                OpenFd::TimerFd(tm) => Some(DetachedRead::TimerFd(tm.clone())),
+                OpenFd::ConsoleIn(tty) => {
+                    Some(DetachedRead::Console(tty.is_console, (tty.c_iflag() & ICRNL) != 0))
+                }
+                _ => None,
+            }
+        };
+        match detached {
+            Some(DetachedRead::Pipe(state, nb)) => state.read_pipe(nb, buf),
+            Some(DetachedRead::EventFd(ev)) => ev.read(buf),
+            Some(DetachedRead::TimerFd(tm)) => tm.read(buf),
+            Some(DetachedRead::Console(is_console, icrnl)) => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+                let mut got = 0u32;
+                let ok = unsafe {
+                    ReadFile(
+                        h,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut got,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Ok(0);
+                }
+                let n = got as usize;
+                if is_console && icrnl {
+                    let mut g = fd_arc.lock().unwrap();
+                    if let OpenFd::ConsoleIn(tty) = &mut *g {
+                        let mut out = 0usize;
+                        for i in 0..n {
+                            let b = buf[i];
+                            if b == b'\r' {
+                                buf[out] = b'\n';
+                                out += 1;
+                                tty.last_was_cr = true;
+                            } else if b == b'\n' && tty.last_was_cr {
+                                tty.last_was_cr = false;
+                            } else {
+                                tty.last_was_cr = false;
+                                buf[out] = b;
+                                out += 1;
+                            }
+                        }
+                        return Ok(out);
+                    }
+                }
+                Ok(n)
+            }
+            None => fd_arc.lock().unwrap().read(buf),
+        }
+    }
+
+    pub fn write_arc(fd_arc: &Arc<Mutex<OpenFd>>, data: &[u8]) -> Result<usize, i64> {
+        enum DetachedWrite {
+            Pipe(Arc<PipeState>),
+            EventFd(Arc<EventFdState>),
+        }
+        let detached = {
+            let g = fd_arc.lock().unwrap();
+            match &*g {
+                OpenFd::PipeWrite(end, _) => Some(DetachedWrite::Pipe(end.0.clone())),
+                OpenFd::EventFd(ev) => Some(DetachedWrite::EventFd(ev.clone())),
+                _ => None,
+            }
+        };
+        match detached {
+            Some(DetachedWrite::Pipe(state)) => state.write_pipe(data),
+            Some(DetachedWrite::EventFd(ev)) => ev.write(data),
+            None => fd_arc.lock().unwrap().write(data),
         }
     }
 
@@ -663,16 +954,7 @@ impl OpenFd {
             }
             OpenFd::DevNull | OpenFd::DevZero | OpenFd::DevUrandom => Ok(data.len()),
             OpenFd::PipeRead(_, _) => Err(-9),
-            OpenFd::PipeWrite(end, _nonblock) => {
-                let state = end.0.clone();
-                let mut g = state.inner.lock().unwrap();
-                if g.readers == 0 {
-                    return Err(-32); // EPIPE
-                }
-                g.buf.extend(data);
-                state.cv.notify_all();
-                Ok(data.len())
-            }
+            OpenFd::PipeWrite(end, _nonblock) => end.0.write_pipe(data),
             OpenFd::UnixSocket {
                 connected_logd,
                 trace,
@@ -705,12 +987,17 @@ impl OpenFd {
                         7 => 'F',
                         _ => '?',
                     };
-                    if prio >= 6 || *trace {
+                    if prio >= 6
+                        || *trace
+                        || (prio >= 4 && matches!(tag.as_str(), "System.out" | "System.err" | "AndroidRuntime"))
+                    {
                         eprintln!("[android {pchar}/{tag}] {msg}");
                     }
                 }
                 Ok(data.len())
             }
+            OpenFd::EventFd(ev) => ev.write(data),
+            OpenFd::TimerFd(_) | OpenFd::Epoll(_) | OpenFd::Binder(_) => Err(-22),
         }
     }
 
@@ -778,6 +1065,28 @@ impl OpenFd {
             OpenFd::UnixSocket { .. } => {
                 if (events & POLLOUT) != 0 {
                     rev |= POLLOUT;
+                }
+            }
+            OpenFd::EventFd(ev) => {
+                let g = ev.inner.lock().unwrap();
+                if g.count > 0 && (events & POLLIN) != 0 {
+                    rev |= POLLIN;
+                }
+                if g.count < u64::MAX - 1 && (events & POLLOUT) != 0 {
+                    rev |= POLLOUT;
+                }
+            }
+            OpenFd::TimerFd(tm) => {
+                let g = tm.inner.lock().unwrap();
+                let ready = g.next_fire.map(|t| Instant::now() >= t).unwrap_or(false);
+                if ready && (events & POLLIN) != 0 {
+                    rev |= POLLIN;
+                }
+            }
+            OpenFd::Epoll(_) => {}
+            OpenFd::Binder(b) => {
+                if (events & POLLIN) != 0 && !b.pending_replies.lock().unwrap().is_empty() {
+                    rev |= POLLIN;
                 }
             }
         }
@@ -849,7 +1158,15 @@ impl FdTable {
     }
 
     pub fn remove(&mut self, num: i32) -> Option<FdEntry> {
-        self.map.remove(&num)
+        let removed = self.map.remove(&num);
+        if removed.is_some() {
+            for e in self.map.values() {
+                if let OpenFd::Epoll(ep) = &*e.fd.lock().unwrap() {
+                    ep.lock().unwrap().entries.remove(&num);
+                }
+            }
+        }
+        removed
     }
 
     pub fn close_cloexec(&mut self) {

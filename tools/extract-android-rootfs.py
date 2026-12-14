@@ -283,6 +283,7 @@ def main():
         "/system/bin",
         "/system/lib64",
         "/system/etc",
+        "/system/fonts",
         "/system/framework",
         "/system/apex",
         "/system/usr",

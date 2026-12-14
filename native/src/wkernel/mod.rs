@@ -7,6 +7,7 @@
 pub mod elf;
 pub mod fd;
 pub mod process;
+pub mod props;
 pub mod syscall;
 pub mod vfs;
 
@@ -155,6 +156,7 @@ pub struct ProcRecord {
 
 pub struct Kernel {
     pub vfs: Vfs,
+    pub prop_area: Vec<u8>,
     pub boot_time: Instant,
     pub trace: bool,
     pub next_pid: AtomicI32,
@@ -167,6 +169,7 @@ impl Kernel {
         let vfs = Vfs::new(rootfs)?;
         Ok(Arc::new(Kernel {
             vfs,
+            prop_area: props::build_default_prop_area(),
             boot_time: Instant::now(),
             trace,
             next_pid: AtomicI32::new(100),
