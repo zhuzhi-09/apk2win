@@ -820,6 +820,29 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 启动入口：跳过 `android:enabled="false"` 的 MAIN/LAUNCHER 组件。网易云在唯一启用的 `IconChangeDefaultAlias` 前面列了一个禁用的 LeakCanary 页和约 190 个禁用的图标别名。已安装的应用 `app.properties` 里存的是旧值，只有重装才会更新（网易云已手动改过）。
 - 还没解决的：nblog/bilog 用 boost::filesystem 时 abort（signal 6），已转成 Java 异常，被应用吞掉，不影响启动；`dl_iterate_phdr` 未实现（libpoison 调用，返回 0）；ReLinker 兜底路径报 `Looked for: [armeabi-v7a]`，说明 `Build.SUPPORTED_ABIS` 不对。
 
+## M3.35 网易云音乐：设备 ABI、dl_iterate_phdr、nblog 的 abort
+
+结果：三项都在运行日志里生效——应用代码跑起来时设备 ABI 已经是 arm64-v8a，`dl_iterate_phdr` 有了实现（不再报 unimplemented），nblog/bilog 不再 abort。首帧 45.5 s（冷启动）、11.9 s（转换已缓存），网易云的「用户条款和隐私政策提示」对话框正常显示。native 单测 12 个通过。
+
+- ABI 的来源与改法：Robolectric 的 `Build` 静态字段在类初始化时由 `ro.product.cpu.*` 系统属性算出（instrumented android-all 把它设成 `armeabi-v7a`），而 `Build` 在 Robolectric 于 `@Test` 之前 `installAndCreateApplication` 时就已经初始化，应用 `attachBaseContext` 里的 ReLinker 读到的就是旧值，于是兜底路径报 `Looked for: [armeabi-v7a]`。
+  - 新增 `apk2win.runtime.DeviceAbi`，在 `ShadowAppContext.createAppContext` 最前面（早于 `AppStorage.beforeAppContext`）调用：先 `Class.forName("android.os.Build", true, loader)` 强制初始化，再设 5 个 `ro.product.cpu.*` 属性（abilist/abilist64=`arm64-v8a`，abilist32 空，abi=`arm64-v8a`，abi2 空），再用反射改写 `SUPPORTED_ABIS`、`SUPPORTED_64_BIT_ABIS`（`{arm64-v8a}`）、`SUPPORTED_32_BIT_ABIS`（空数组）、`CPU_ABI=arm64-v8a`、`CPU_ABI2=""`，最后回读打印。instrumented android-all 去掉了这些字段的 final，可以反射赋值。
+  - 日志：`framework ABI: SUPPORTED_ABIS=[armeabi-v7a] SUPPORTED_64_BIT_ABIS=[armeabi-v7a, armeabi] …` → `device ABI: SUPPORTED_ABIS=[arm64-v8a] SUPPORTED_64_BIT_ABIS=[arm64-v8a] SUPPORTED_32_BIT_ABIS=[] CPU_ABI=arm64-v8a CPU_ABI2=`。
+- `dl_iterate_phdr`（`elf.rs` + `hle.rs`）：`Lib` 记下 `phdr` 地址（有 PT_PHDR 用 `p_vaddr`+bias，没有就把 `e_phoff` 落到包含它的 PT_LOAD 里换算）、`phnum`，首次调用时为 `dlpi_name` 在客体堆上分配 C 字符串缓存。HLE 按 bionic 语义填 `struct dl_phdr_info`（0 `dlpi_addr` / 8 `dlpi_name` / 16 `dlpi_phdr` / 24 `dlpi_phnum`(u16) / 32 `dlpi_adds` / 40 `dlpi_subs` / 48 `dlpi_tls_modid` / 56 `dlpi_tls_data`，26..32 补零），先快照库列表（回调里可能 dlopen 新库），再逐个用 `rt.call` 回调，返回非 0 立即返回该值。`adds` 取当前库数。
+  - 结构性验证：`hle::dl_iterate_phdr_tests` 两个单测（64 字节布局、phnum 截断到 16 位）。
+  - 活体验证：临时关掉 urandom 修复做 A/B（开关已删）时，日志里 `[native] dl_iterate_phdr: 11 libraries to 0x40079108` 出现 9 次、换库后 `12 libraries` 出现 8 次，全程没有 `unimplemented function dl_iterate_phdr`，回调里也没有崩。最终构建里这个调用点（MMKV 的 terminate 路径）不再被走到，所以不再打印，属于预期。
+- nblog/bilog 的 abort：根因不是 boost::filesystem，而是 `/dev/urandom` 不存在。rootfs 里没有 `dev/`，`openat "/dev/urandom"` 返回 ENOENT（紧跟 `D/NBLOG: has log locker true` 之后），libc++ 的 `random_device` 抛 `std::system_error`，boost::filesystem 包成 `filesystem_error`，没人接就 `std::terminate`；易盾 `libGXAnalyzeCore` 注册的 terminate 回调走进 MMKV 的 flush，MMKV 内部 abort（`tgkill(tgid, tid, 6)`，`x0/x1/x2 = tgid/tid/6`），apk2win 转成 Java 异常被应用吞掉。A/B 关掉修复即复现 abort、打开即消失，归因成立。
+  - 修法：`open_guest_file` 开头把 `/dev/urandom`、`/dev/random` 接到合成的 1 MiB 随机文件（`%TEMP%\a2w-urandom-<pid>`，按长度复用，每次 open 从 0 开始并重新登记 fd）。它不是真设备，读超过 1 MiB 会 EOF，目前没有调用者读那么多。
+  - 顺手补了 `flock`(32)：MMKV 的 `InterProcessLock` 原来 40 次全部 `-38(ENOSYS)`；单进程语义下 `LOCK_UN` 恒成功、fd 有效就返回 0、否则 `EBADF`。现在 74 次全 ok。
+  - MMKV 自报正常：`version v1.2.13.1, page size 4096, arch arm64-v8a`、`current API level = 35`。
+- 还没做的：
+  - `inotify_init1`(26) 仍未实现，bilog 打 `E/BILOG: notify init failed` 后继续，不致命。
+  - `/dev/ashmem` 仍 ENOENT，MMKV 回退到 fcntl 加锁，初始化能过。
+  - `dl_iterate_phdr` 只列已加载的库，不含可执行本体和 vDSO；`dlpi_tls_modid`、`dlpi_tls_data` 恒 0。
+  - 日志里的 `java.lang.NullPointerException: scenes must not be null`（`CoreInitTask.init`）在早先的运行记录里也有，属应用侧既有问题，与这三项无关。
+- 验证：`.\native\build.ps1 test --no-default-features --features dynarmic` → 7 个单测 + 5 个 hellojni 集成测试全过；`gradle -q --no-daemon installDist` 通过。运行日志 `.cache\ncm-final2.log` / `.cache\ncm-final.log`：`[apk2win] startup: launcher done 1.0s | host jvm up 1.1s | sandbox ready 9.7s | activity created 11.5s | first frame 11.9s`、`[apk2win] screenshot G:\apk2win\.cache\shots\ncm-final2.png (420x780)`，`raised signal 6`、`unimplemented function`、`terminate called` 的计数都是 0；截图见 `.cache\shots\ncm-final.png`、`ncm-final2.png`。syscall 表 `.cache\ncm-syscalls-final.tsv`：`flock 74/74 ok`、`openat 134 次 16 失败`（改前 `flock 40 次 0 ok`、`openat 54 次 11 失败`）。
+
+（doubao-dsf4.1）
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

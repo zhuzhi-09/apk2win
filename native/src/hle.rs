@@ -579,6 +579,43 @@ pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
         Ok(1)
     })?;
 
+    // dl_iterate_phdr(callback, data): call the guest's callback once per loaded library, as
+    // bionic's linker does, and stop at the first non-zero return value, which becomes ours.
+    // libmmkv uses it to walk the program headers of the process it runs in.
+    rt.export(cpu, "dl_iterate_phdr", |rt, cpu| {
+        let (cb, data) = (cpu.x(0), cpu.x(1));
+        if cb == 0 {
+            return err("dl_iterate_phdr called with a null callback");
+        }
+        // Snapshot first: the callback is guest code and may load another library (dlopen), which
+        // would push onto rt.libs while it runs.
+        let mut entries = Vec::new();
+        for i in 0..rt.libs.len() {
+            let (bias, phdr, phnum, path) =
+                (rt.libs[i].bias, rt.libs[i].phdr, rt.libs[i].phnum, rt.libs[i].path.clone());
+            if rt.libs[i].name_addr == 0 {
+                rt.libs[i].name_addr = write_cstring(rt, cpu, path.as_bytes())?;
+            }
+            entries.push((bias, rt.libs[i].name_addr, phdr, phnum));
+        }
+        // Nothing is ever unloaded, so the number of additions and no subtractions is the count.
+        let adds = rt.libs.len() as u64;
+        if rt.verbose {
+            eprintln!("[native] dl_iterate_phdr: {} libraries to {:#x}", entries.len(), cb);
+        }
+        let info = rt.heap.alloc(cpu, DL_PHDR_INFO_SIZE, 8)?;
+        for (bias, name, phdr, phnum) in entries {
+            cpu.write(info, &dl_phdr_info(bias, name, phdr, phnum, adds))?;
+            let r = rt.call(cpu, cb, &[info, DL_PHDR_INFO_SIZE, data])?;
+            if r != 0 {
+                rt.heap.free(info)?;
+                return Ok(r);
+            }
+        }
+        rt.heap.free(info)?;
+        Ok(0)
+    })?;
+
     // --- libm ---------------------------------------------------------------------------
     math1!(rt, cpu,
         "sin" => f64::sin, "cos" => f64::cos, "tan" => f64::tan, "asin" => f64::asin, "acos" => f64::acos,
@@ -636,4 +673,60 @@ pub fn register(rt: &mut Runtime, cpu: &mut dyn Cpu) -> Result<()> {
 fn mono() -> std::time::Duration {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+/// sizeof(struct dl_phdr_info) on arm64, which is also the `size` bionic passes to the callback:
+/// eight bytes per pointer/word, with `dlpi_phnum` (a 16-bit ElfW(Half)) padded to 32.
+pub const DL_PHDR_INFO_SIZE: u64 = 64;
+
+/// One `struct dl_phdr_info` as bionic lays it out: `dlpi_addr` (the load bias), `dlpi_name`,
+/// `dlpi_phdr`, `dlpi_phnum`, then `dlpi_adds`, `dlpi_subs`, `dlpi_tls_modid` and `dlpi_tls_data`.
+/// Callbacks that only know the older, shorter struct read `size` and stop at `dlpi_phnum`.
+fn dl_phdr_info(bias: u64, name: u64, phdr: u64, phnum: u32, adds: u64) -> [u8; DL_PHDR_INFO_SIZE as usize] {
+    fn put64(out: &mut [u8], at: usize, v: u64) {
+        out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let mut out = [0u8; DL_PHDR_INFO_SIZE as usize];
+    put64(&mut out, 0, bias);
+    put64(&mut out, 8, name);
+    put64(&mut out, 16, phdr);
+    out[24..26].copy_from_slice(&(phnum as u16).to_le_bytes());
+    put64(&mut out, 32, adds);
+    put64(&mut out, 40, 0); // dlpi_subs: no library is ever unloaded
+    put64(&mut out, 48, 0); // dlpi_tls_modid
+    put64(&mut out, 56, 0); // dlpi_tls_data
+    out
+}
+
+#[cfg(test)]
+mod dl_iterate_phdr_tests {
+    use super::{dl_phdr_info, DL_PHDR_INFO_SIZE};
+
+    fn u64_at(b: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn phdr_info_layout_matches_bionic() {
+        let info = dl_phdr_info(0x1000_0000, 0x2000_0000, 0x1000_0040, 9, 7);
+        assert_eq!(info.len(), 64, "sizeof(struct dl_phdr_info)");
+        assert_eq!(u64_at(&info, 0), 0x1000_0000, "dlpi_addr");
+        assert_eq!(u64_at(&info, 8), 0x2000_0000, "dlpi_name");
+        assert_eq!(u64_at(&info, 16), 0x1000_0040, "dlpi_phdr");
+        assert_eq!(u16::from_le_bytes(info[24..26].try_into().unwrap()), 9, "dlpi_phnum");
+        // The tail of the 16-bit field up to the next 8-byte word is padding the guest may read.
+        assert_eq!(&info[26..32], &[0u8; 6], "padding after dlpi_phnum");
+        assert_eq!(u64_at(&info, 32), 7, "dlpi_adds");
+        assert_eq!(u64_at(&info, 40), 0, "dlpi_subs");
+        assert_eq!(u64_at(&info, 48), 0, "dlpi_tls_modid");
+        assert_eq!(u64_at(&info, 56), 0, "dlpi_tls_data");
+        assert_eq!(DL_PHDR_INFO_SIZE, 64);
+    }
+
+    #[test]
+    fn phdr_count_is_truncated_to_16_bits() {
+        // ElfW(Half) holds it: a library with 0x10000 headers would report 0, as bionic does.
+        let info = dl_phdr_info(0, 0, 0, 0x1_0001, 0);
+        assert_eq!(u16::from_le_bytes(info[24..26].try_into().unwrap()), 1);
+    }
 }

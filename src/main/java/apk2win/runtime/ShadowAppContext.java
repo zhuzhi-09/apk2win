@@ -80,6 +80,9 @@ public class ShadowAppContext extends ShadowContextImpl {
     protected static android.content.Context createAppContext(
             @org.robolectric.annotation.ClassName("android.app.ActivityThread") Object mainThread,
             @org.robolectric.annotation.ClassName("android.app.LoadedApk") Object loadedApk) {
+        // First thing in the app's life: the ABI, which ReLinker reads in attachBaseContext to
+        // pick a library directory (Robolectric's android-all would otherwise say armeabi-v7a).
+        DeviceAbi.apply();
         AppStorage.beforeAppContext(loadedApk);
         try {
             ClassLoader l = ShadowAppContext.class.getClassLoader();

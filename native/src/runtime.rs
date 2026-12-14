@@ -1137,6 +1137,21 @@ impl Runtime {
                     }
                 }
             }
+            32 => { // flock(fd, operation)
+                // Every guest descriptor is one host handle in one process, so a lock can only
+                // ever conflict with its own owner: report success, like a single-process device.
+                // MMKV's InterProcessLock takes ENOSYS as "no locking available" and logs an
+                // error on every open (40 times per start of NetEase Cloud Music).
+                let fd = a[0] as i32;
+                if a[1] as u32 & 8 != 0 { // LOCK_UN
+                    0
+                } else if self.files.contains_key(&fd) || self.io.lock().fds.contains_key(&fd) {
+                    0
+                } else {
+                    fail(9) // EBADF
+                }
+            }
+
             29 => { // ioctl(fd, request, arg)
                 // A database probing for sector size or a terminal asking for its geometry has
                 // to see ENOTTY when there is no answer, which is what a real device does. The
@@ -2284,6 +2299,18 @@ impl Runtime {
     }
 
     fn open_guest_file(&mut self, guest: &str, flags: u32) -> std::io::Result<i32> {
+        // `/dev/urandom` is a device, not a file under the guest root, and opening it has to
+        // succeed: libc++'s random_device (and boost's) throw std::system_error when the open
+        // fails, which is the exception that killed NetEase Cloud Music's logger (nblog) right
+        // after it created its log locker.
+        if guest == "/dev/urandom" || guest == "/dev/random" {
+            let file = File::open(random_device_file()?)?;
+            let fd = self.next_fd.max(512);
+            self.next_fd = fd.checked_add(1).unwrap_or(3);
+            self.files.insert(fd, file);
+            self.fd_paths.insert(fd, guest.to_string());
+            return Ok(fd);
+        }
         // `/dev/ptmx` is a device the runtime owns, not a file under the guest root. The
         // descriptor it returns is a real C runtime one: Termux hands it to a FileInputStream.
         if guest == "/dev/ptmx" {
@@ -2586,6 +2613,30 @@ fn open_directory(path: &Path) -> std::io::Result<File> {
         opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     }
     opts.open(path)
+}
+
+/// Standing in for `/dev/urandom`: a file of pseudo-random bytes, written once per host process
+/// and shared by every open (each open gets its own offset, as the device would). The bytes come
+/// from std's randomly seeded hasher — not a CSPRNG, but this only has to seed a logger's
+/// file names, and the guest cannot tell it from the device for that purpose. A reader that
+/// wants more than this many bytes sees end-of-file, which nothing here does.
+fn random_device_file() -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    const SIZE: usize = 1 << 20;
+    let path = std::env::temp_dir().join(format!("a2w-urandom-{}", std::process::id()));
+    if path.metadata().is_ok_and(|m| m.len() as usize == SIZE) {
+        return Ok(path);
+    }
+    let mut bytes = vec![0u8; SIZE];
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+        h.write_usize(i);
+        let v = h.finish();
+        h.write_u64(v);
+        chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
+    }
+    std::fs::write(&path, &bytes)?;
+    Ok(path)
 }
 
 fn io_errno(e: &std::io::Error) -> u64 {

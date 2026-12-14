@@ -3,7 +3,7 @@
 //! runtime once it can resolve imports.
 
 use crate::cpu::{err, Cpu, Result};
-use goblin::elf::{program_header::PT_LOAD, sym, Elf};
+use goblin::elf::{program_header::{PT_LOAD, PT_PHDR}, sym, Elf};
 use std::collections::HashMap;
 
 pub const R_AARCH64_ABS64: u32 = 257;
@@ -42,6 +42,14 @@ pub struct Lib {
     pub init: Option<u64>,
     /// Address and entry count of DT_INIT_ARRAY (read after relocation).
     pub init_array: (u64, usize),
+    /// Guest address of the library's program header table and its entry count, as
+    /// `dl_iterate_phdr` reports them (`dlpi_phdr`, `dlpi_phnum`). The table is inside the first
+    /// PT_LOAD, so it is already mapped and readable by the guest.
+    pub phdr: u64,
+    pub phnum: u32,
+    /// Guest address of the library's path as a C string, allocated the first time
+    /// `dl_iterate_phdr` runs (`dlpi_name`); 0 until then.
+    pub name_addr: u64,
 }
 
 pub struct Reloc {
@@ -238,6 +246,24 @@ pub fn load(cpu: &mut dyn Cpu, bytes: &[u8], name: &str, base: u64) -> Result<(L
         }
     }
 
+    // Where the program header table ended up in guest memory. PT_PHDR names it when present;
+    // otherwise the table sits at its own file offset inside whichever PT_LOAD maps it. Both are
+    // what the linker itself does before handing the address to dl_iterate_phdr callbacks.
+    let phdr = elf
+        .program_headers
+        .iter()
+        .find(|p| p.p_type == PT_PHDR)
+        .map(|p| load_bias + p.p_vaddr)
+        .or_else(|| {
+            let e_phoff = elf.header.e_phoff;
+            elf.program_headers
+                .iter()
+                .filter(|p| p.p_type == PT_LOAD)
+                .find(|p| e_phoff >= p.p_offset && e_phoff < p.p_offset + p.p_filesz)
+                .map(|p| load_bias + p.p_vaddr + (e_phoff - p.p_offset))
+        })
+        .unwrap_or(0);
+
     let lib = Lib {
         name: name.to_string(),
         path: format!("/system/lib64/{name}"),
@@ -265,6 +291,9 @@ pub fn load(cpu: &mut dyn Cpu, bytes: &[u8], name: &str, base: u64) -> Result<(L
         needed: elf.libraries.iter().map(|s| s.to_string()).collect(),
         init,
         init_array,
+        phdr,
+        phnum: elf.header.e_phnum as u32,
+        name_addr: 0,
     };
     Ok((lib, relocs))
 }
