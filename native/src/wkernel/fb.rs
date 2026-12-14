@@ -168,6 +168,20 @@ extern "system" {
 #[link(name = "gdi32")]
 extern "system" {
     fn SetStretchBltMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn SetDIBitsToDevice(
+        hdc: *mut c_void,
+        x_dest: i32,
+        y_dest: i32,
+        w: u32,
+        h: u32,
+        x_src: i32,
+        y_src: i32,
+        start_scan: u32,
+        c_lines: u32,
+        bits: *const c_void,
+        bmi: *const BitmapInfoHeader,
+        color_use: u32,
+    ) -> i32;
     fn StretchDIBits(
         hdc: *mut c_void,
         x_dest: i32,
@@ -258,7 +272,7 @@ struct FbInner {
     pending: Vec<u8>,
     w: u32,
     h: u32,
-    bgra: Vec<u8>,
+    bgra: Arc<Vec<u8>>,
     hwnd: usize,
     window_started: bool,
     autotap_started: bool,
@@ -293,7 +307,7 @@ impl FbState {
                 pending: Vec::new(),
                 w: 0,
                 h: 0,
-                bgra: Vec::new(),
+                bgra: Arc::new(Vec::new()),
                 hwnd: 0,
                 window_started: false,
                 autotap_started: false,
@@ -365,7 +379,7 @@ impl FbState {
     }
 
     pub fn write(self: &Arc<Self>, data: &[u8]) -> Result<usize, i64> {
-        let mut completed: Option<(u32, u32, Vec<u8>)> = None;
+        let mut completed: Option<(u32, u32, Arc<Vec<u8>>)> = None;
         let mut spawn_win: Option<(u32, u32)> = None;
         let mut hwnd_to_invalidate: usize = 0;
         let mut start_autotap = false;
@@ -393,18 +407,22 @@ impl FbState {
                 if g.pending.len() < total {
                     break;
                 }
-                let mut bgra = Vec::with_capacity(pix_bytes);
-                for px in g.pending[16..total].chunks_exact(4) {
-                    bgra.push(px[2]); // B
-                    bgra.push(px[1]); // G
-                    bgra.push(px[0]); // R
-                    bgra.push(px[3]); // A
+                let mut bgra = vec![0u8; pix_bytes];
+                for (src, dst) in g.pending[16..total]
+                    .chunks_exact(4)
+                    .zip(bgra.chunks_exact_mut(4))
+                {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = src[3];
                 }
+                let bgra = Arc::new(bgra);
                 g.pending.drain(..total);
                 g.w = w;
                 g.h = h;
                 if self.dump_path.is_some() {
-                    completed = Some((w, h, bgra.clone()));
+                    completed = Some((w, h, Arc::clone(&bgra)));
                 }
                 g.bgra = bgra;
                 if !self.headless {
@@ -557,7 +575,7 @@ unsafe extern "system" fn wnd_proc(
             let dst_h = (rc.bottom - rc.top).max(1);
             let (fw, fh, bgra) = {
                 let g = fb.inner.lock().unwrap();
-                (g.w, g.h, g.bgra.clone())
+                (g.w, g.h, Arc::clone(&g.bgra))
             };
             if fw > 0 && fh > 0 && bgra.len() >= (fw as usize) * (fh as usize) * 4 {
                 let bmi = BitmapInfoHeader {
@@ -573,22 +591,39 @@ unsafe extern "system" fn wnd_proc(
                     bi_clr_used: 0,
                     bi_clr_important: 0,
                 };
-                SetStretchBltMode(hdc, HALFTONE);
-                StretchDIBits(
-                    hdc,
-                    0,
-                    0,
-                    dst_w,
-                    dst_h,
-                    0,
-                    0,
-                    fw as i32,
-                    fh as i32,
-                    bgra.as_ptr() as *const c_void,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
+                if dst_w == fw as i32 && dst_h == fh as i32 {
+                    SetDIBitsToDevice(
+                        hdc,
+                        0,
+                        0,
+                        fw,
+                        fh,
+                        0,
+                        0,
+                        0,
+                        fh,
+                        bgra.as_ptr() as *const c_void,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                    );
+                } else {
+                    SetStretchBltMode(hdc, HALFTONE);
+                    StretchDIBits(
+                        hdc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        0,
+                        0,
+                        fw as i32,
+                        fh as i32,
+                        bgra.as_ptr() as *const c_void,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
             }
             EndPaint(hwnd, &ps);
             0

@@ -322,13 +322,19 @@ public final class WkHost {
                         ensureMeasuredAndLaidOut(decor, width, height);
                         bmp.eraseColor(Color.WHITE);
                         decor.draw(canvas);
+                        long t1 = SystemClock.uptimeMillis();
                         pixBuf.rewind();
                         bmp.copyPixelsToBuffer(pixBuf);
+                        long t2 = SystemClock.uptimeMillis();
                         fbOut.write(wireBuf);
+                        long t3 = SystemClock.uptimeMillis();
                         sFrameNum++;
                         if (sFrameNum <= 10) {
-                            long dt = SystemClock.uptimeMillis() - t0;
-                            System.out.println("[wkhost] frame #" + sFrameNum + " in " + dt + " ms");
+                            System.out.println(
+                                    "[wkhost] frame #" + sFrameNum + " in " + (t3 - t0)
+                                            + " ms (draw=" + (t1 - t0)
+                                            + " copy=" + (t2 - t1)
+                                            + " write=" + (t3 - t2) + ")");
                         }
                     } catch (Throwable t) {
                         System.err.println("[wkhost] render error: " + t);
@@ -364,6 +370,12 @@ public final class WkHost {
     }
 
     private static void startInputThread(final Handler mainHandler, final Activity activity) {
+        final Runnable scheduleRedraw = new Runnable() {
+            @Override
+            public void run() {
+                sNeedsFrame = true;
+            }
+        };
         Thread th = new Thread(new Runnable() {
             private long downTime = 0;
 
@@ -409,21 +421,8 @@ public final class WkHost {
                                 }
                                 activity.dispatchTouchEvent(ev);
                                 ev.recycle();
-                                sNeedsFrame = true;
-                                mainHandler.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        sNeedsFrame = true;
-                                    }
-                                });
-                                if (action == MotionEvent.ACTION_UP) {
-                                    mainHandler.postDelayed(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            sNeedsFrame = true;
-                                        }
-                                    }, 120);
-                                }
+                                mainHandler.removeCallbacks(scheduleRedraw);
+                                mainHandler.post(scheduleRedraw);
                             }
                         });
                     }

@@ -131,7 +131,15 @@ struct Cpu {
             u64 page = vaddr >> kPageBits;
             size_t off = static_cast<size_t>(vaddr & (kPage - 1));
             size_t chunk = std::min(len, static_cast<size_t>(kPage - off));
+            DWORD old_prot = 0;
+            bool temporarily_unprotected = false;
+            if (mapped[page] == 1 && (protection[page] & 1) == 0) {
+                temporarily_unprotected = VirtualProtect(page_host[page], kPage, PAGE_READONLY, &old_prot) != 0;
+            }
             std::memcpy(out, page_host[page] + off, chunk);
+            if (temporarily_unprotected) {
+                VirtualProtect(page_host[page], kPage, old_prot, &old_prot);
+            }
             vaddr += chunk;
             out += chunk;
             len -= chunk;
@@ -144,7 +152,15 @@ struct Cpu {
             u64 page = vaddr >> kPageBits;
             size_t off = static_cast<size_t>(vaddr & (kPage - 1));
             size_t chunk = std::min(len, static_cast<size_t>(kPage - off));
+            DWORD old_prot = 0;
+            bool temporarily_unprotected = false;
+            if (mapped[page] == 1 && (protection[page] & 2) == 0) {
+                temporarily_unprotected = VirtualProtect(page_host[page], kPage, PAGE_READWRITE, &old_prot) != 0;
+            }
             std::memcpy(page_host[page] + off, inp, chunk);
+            if (temporarily_unprotected) {
+                VirtualProtect(page_host[page], kPage, old_prot, &old_prot);
+            }
             vaddr += chunk;
             inp += chunk;
             len -= chunk;
@@ -326,6 +342,11 @@ Cpu* a2w_dyn_new_with_cache(u64 code_cache_bytes, int precise_faults) {
     // Accesses that straddle a page go through the callbacks, which check both pages.
     conf.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
+    conf.fastmem_pointer = reinterpret_cast<uintptr_t>(c->base);
+    conf.fastmem_address_space_bits = kSpaceBits;
+    conf.silently_mirror_fastmem = false;
+    conf.recompile_on_fastmem_failure = true;
+    conf.fastmem_exclusive_access = false;
     conf.check_halt_on_memory_access = c->precise_faults;
     conf.enable_cycle_counting = false;
     conf.wall_clock_cntpct = true;
@@ -372,19 +393,26 @@ int a2w_dyn_map_external(Cpu* c, u64 addr, u64 size, u8* host_ptr, u32 prot) {
     }
     u64 start_p = addr >> kPageBits;
     u64 end_p = (addr + size) >> kPageBits;
+    bool had_code = false;
     for (u64 p = start_p; p < end_p; p++) {
         if (c->mapped[p] == 1) {
             VirtualFree(c->base + (p << kPageBits), kPage, MEM_DECOMMIT);
+        }
+        if (c->code[p]) {
+            had_code = true;
+            c->code[p] = 0;
         }
         u8* hp = host_ptr + ((p - start_p) << kPageBits);
         c->mapped[p] = 2;
         c->protection[p] = static_cast<u8>(prot);
         c->page_host[p] = hp;
-        c->table[p] = (prot == 7)
+        c->table[p] = ((prot & 3) == 3)
             ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hp) - static_cast<uintptr_t>(p << kPageBits))
             : nullptr;
     }
-    c->jit->InvalidateCacheRange(addr, size);
+    if (had_code) {
+        c->jit->InvalidateCacheRange(addr, size);
+    }
     return 0;
 }
 
@@ -410,15 +438,40 @@ int a2w_dyn_unmap(Cpu* c, u64 addr, u64 size) {
 int a2w_dyn_protect(Cpu* c, u64 addr, u64 size, u32 prot) {
     if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr || (prot & ~7u)) return 1;
     if (!c->IsMapped(addr, size)) return 2;
-    for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
+    const DWORD win_prot = (prot & 2) ? PAGE_READWRITE : ((prot & 1) ? PAGE_READONLY : PAGE_NOACCESS);
+    bool had_code = false;
+    const u64 end_p = (addr + size) >> kPageBits;
+    u64 run_start = 0;
+    bool in_run = false;
+    for (u64 p = addr >> kPageBits; p < end_p; p++) {
         c->protection[p] = static_cast<u8>(prot);
-        // Fully accessible pages retain the fast direct page-table path. Restricted pages use
-        // callbacks so every access can check its read/write/execute permission.
-        c->table[p] = (prot == 7)
+        // Directly readable and writable pages retain the fast direct page-table path.
+        // Restricted pages use callbacks / fastmem faults so access checks stay exact.
+        c->table[p] = ((prot & 3) == 3)
             ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(c->page_host[p]) - static_cast<uintptr_t>(p << kPageBits))
             : nullptr;
+        if (c->code[p]) {
+            had_code = true;
+            c->code[p] = 0;
+        }
+        if (c->mapped[p] == 1) {
+            if (!in_run) {
+                run_start = p;
+                in_run = true;
+            }
+        } else if (in_run) {
+            DWORD old_prot = 0;
+            VirtualProtect(c->base + (run_start << kPageBits), (p - run_start) << kPageBits, win_prot, &old_prot);
+            in_run = false;
+        }
     }
-    c->jit->InvalidateCacheRange(addr, size);
+    if (in_run) {
+        DWORD old_prot = 0;
+        VirtualProtect(c->base + (run_start << kPageBits), (end_p - run_start) << kPageBits, win_prot, &old_prot);
+    }
+    if (had_code) {
+        c->jit->InvalidateCacheRange(addr, size);
+    }
     return 0;
 }
 

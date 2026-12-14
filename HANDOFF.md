@@ -959,10 +959,30 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    - 无头 AutoTap（`.\run-apk.ps1 -Apk /data/app/com.wkernel.demo/base.apk -Headless -Dump <scratch>\wkfb-post.bmp -AutoTap "270,510,1500" -TimeoutSec 40`）：输出 `[wkhost] SurfaceSession ok`、`[wkhost] frame #1 in 468 ms`..`frame #7`、`[wkhost] touch action=0/1 x=270 y=510`、`[demo] Taps: 1`，转成 PNG 后视觉确认界面完整渲染 `"Wkernel Demo"`、`"Hello from an APK on wkernel"`、`"TAP ME"` 与 `"Taps: 1"`。
    - 非无头真窗口冒烟（`.\run-apk.ps1 -Apk /data/app/com.wkernel.demo/base.apk -TimeoutSec 35`）：`EnumWindows` 于 ~24 s 检出可见窗口（`cls='WkernelFbWindowClass'`、`title='wkernel - Android'`），真实鼠标点击触发 `[demo] Taps: 1`..`4` 与 `[wkhost] frame #1`..`#8`（~192–441 ms/帧），stderr 无异常堆栈。
    - 回归全绿：`.\native\build.ps1 test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`，无 `dex2oat64` 中止）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）。
-4. **已知局限与观测到的延迟瓶颈**：
+- **已知局限与观测到的延迟瓶颈**：
    - 实测首帧冷启动 ~22–24 s（dynarmic 下 ART JIT 与框架初始化），单帧软件重绘 ~190–470 ms（~2–5 FPS），且当前触摸一次会触发 2–3 次整屏重绘，叠加全局 GIL 与 `fb.rs` 宿主逐帧拷贝 + `StretchDIBits(HALFTONE)`，交互有明显卡顿。
    - 当前仍走 `DecorView.draw` 整帧拷贝到 `/dev/wkfb`，尚未接通 SurfaceFlinger / EGL / VSync 及窗口缩放重排。
    - `.gitignore` 中的 JAR/APK（`wkhost.jar`、`wkhost-bootstubs.jar`、`android-rootfs/data/app/com.wkernel.demo/base.apk`）需通过 `.\tools\build-wkhost.ps1` 重新生成。
+
+## M3.40 wkernel：dynarmic fastmem / RW 页表直通、零拷贝 blit 与点击重绘合并
+
+结果：定位并打通内存直通、宿主帧拷贝与冗余重绘三处主要瓶颈，冷启动缩减约 6.5 s、无头点击帧耗时从 ~262–369 ms 降至 148–151 ms。
+
+1. **`dynarmic/shim.cpp` 内存与缓存热路径修复**：
+   - 修复 `a2w_dyn_map_external` / `a2w_dyn_protect` 原先只在 `prot == 7` 时写入页表的问题，改为 `(prot & 3) == 3`（所有 `PROT_READ | PROT_WRITE` 堆/栈/Bitmap/ashmem 页全部进入 JIT 直通页表，不再回落 C++ 虚函数回调）。
+   - 开启 `conf.fastmem_pointer = reinterpret_cast<uintptr_t>(c->base)`（`fastmem_address_space_bits = 34`、`recompile_on_fastmem_failure = true`），并在 `a2w_dyn_protect` 对私有页按连续区间同步 `VirtualProtect`（`CopyFromGuest` / `CopyToGuest` 在宿主访问受限私有页时临时解保护并还原）。
+   - `a2w_dyn_map_external` 与 `a2w_dyn_protect` 仅在区间确实包含已翻译代码页（`code[p] != 0`）时才调 `InvalidateCacheRange`，避免对纯数据/堆页 `mprotect` 时反复刷新 JIT 缓存。
+2. **`fb.rs` 零拷贝 blit**：
+   - `FbInner.bgra` 改为 `Arc<Vec<u8>>`，`FbState::write` 预分配精确大小缓冲完成 RGBA→BGRA 转换，`WM_PAINT` 锁内仅 `Arc::clone` 避免每帧 2 MB 拷贝；当客户区与帧尺寸一致（1:1）时直接走 `SetDIBitsToDevice`，仅窗口被缩放时回退 `SetStretchBltMode(HALFTONE)` + `StretchDIBits`。
+3. **`WkHost.java` 重绘合并与耗时拆分**：
+   - 单次触摸将原先最多 2–3 次整屏重绘合并为 `dispatchTouchEvent` 后的一次队列末尾调度（`removeCallbacks(scheduleRedraw)` + `post(scheduleRedraw)`），落在异步 `mPerformClick` 之后。
+   - 前 10 帧输出 `draw` / `copy` / `write` 分段耗时。
+4. **验证对比（PowerShell，`G:\apk2win`）**：
+   - `SurfaceSession ok` 耗时：`6554 ms`（M3.39） → `4695 ms`（M3.40）。
+   - Win32 窗口弹窗耗时（`EnumWindows` 检出可见 `WkernelFbWindowClass`）：`~24 s` → `17.57 s`（`17572 ms`）。
+   - 无头 AutoTap（`com.wkernel.demo`）：`frame #1` `490 ms (draw=440 copy=25 write=25)`，`frame #4` `148 ms (draw=126 copy=7 write=15)`，`frame #5` `151 ms (draw=131 copy=6 write=14)`，输出 `[demo] Taps: 1` 且截图确认界面渲染正常；真窗口交互实测达 `[demo] Taps: 1..8`，`frame #8` 低至 `20 ms`。
+   - 全部回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）。
+5. **性能诊断备注**：对比 `-Xusejit:false`（首帧仍在 25 s 档）与分段日志可见，当前单帧 85%+ 时间（`draw=126~183 ms`）花在 `DecorView.draw` 软光栅路径的 dynarmic CPU 翻译执行与 `precise_faults`（`check_halt_on_memory_access=true` 会关闭 JIT `GetSetElimination` 优化）+ 全局 GIL，而非像素拷贝/写 `/dev/wkfb`。
 
 ## 开源准备
 
