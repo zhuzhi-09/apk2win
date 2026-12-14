@@ -409,6 +409,10 @@ pub enum OpenFd {
     DevUrandom,
     PipeRead(PipeReadEnd, bool),  // nonblock
     PipeWrite(PipeWriteEnd, bool), // nonblock
+    UnixSocket {
+        connected_logd: bool,
+        trace: bool,
+    },
 }
 
 impl OpenFd {
@@ -514,6 +518,8 @@ impl OpenFd {
             OpenFd::DevZero => "/dev/zero",
             OpenFd::DevUrandom => "/dev/urandom",
             OpenFd::PipeRead(_, _) | OpenFd::PipeWrite(_, _) => "pipe:[0]",
+            OpenFd::UnixSocket { connected_logd: true, .. } => "/dev/socket/logdw",
+            OpenFd::UnixSocket { connected_logd: false, .. } => "socket:[unix]",
         }
     }
 
@@ -612,6 +618,7 @@ impl OpenFd {
                 Ok(n)
             }
             OpenFd::PipeWrite(_, _) => Err(-9), // EBADF
+            OpenFd::UnixSocket { .. } => Err(-11), // EAGAIN
         }
     }
 
@@ -664,6 +671,44 @@ impl OpenFd {
                 }
                 g.buf.extend(data);
                 state.cv.notify_all();
+                Ok(data.len())
+            }
+            OpenFd::UnixSocket {
+                connected_logd,
+                trace,
+            } => {
+                if !*connected_logd {
+                    return Err(-107); // ENOTCONN
+                }
+                if data.len() > 12 {
+                    let prio = data[11];
+                    let body = &data[12..];
+                    let mut parts = body.splitn(2, |&b| b == 0);
+                    let tag = parts
+                        .next()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    let msg = parts
+                        .next()
+                        .map(|b| {
+                            String::from_utf8_lossy(b)
+                                .trim_end_matches(&['\0', '\r', '\n'][..])
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    let pchar = match prio {
+                        2 => 'V',
+                        3 => 'D',
+                        4 => 'I',
+                        5 => 'W',
+                        6 => 'E',
+                        7 => 'F',
+                        _ => '?',
+                    };
+                    if prio >= 6 || *trace {
+                        eprintln!("[android {pchar}/{tag}] {msg}");
+                    }
+                }
                 Ok(data.len())
             }
         }
@@ -727,6 +772,11 @@ impl OpenFd {
                 if g.readers == 0 {
                     rev |= POLLERR | POLLHUP;
                 } else if (events & POLLOUT) != 0 {
+                    rev |= POLLOUT;
+                }
+            }
+            OpenFd::UnixSocket { .. } => {
+                if (events & POLLOUT) != 0 {
                     rev |= POLLOUT;
                 }
             }

@@ -164,48 +164,55 @@ struct Cpu {
     }
 };
 
+inline u64 Untag(const Cpu* c, u64 va) {
+    return c->precise_faults ? (va & 0x00ff'ffff'ffff'ffffull) : va;
+}
+
 template<typename T> T Callbacks::Read(u64 vaddr) {
+    u64 va = Untag(cpu, vaddr);
     T v{};
-    if (cpu->Allows(vaddr, sizeof(T), 1)) {
-        cpu->CopyFromGuest(vaddr, &v, sizeof(T));
+    if (cpu->Allows(va, sizeof(T), 1)) {
+        cpu->CopyFromGuest(va, &v, sizeof(T));
     } else if (cpu->precise_faults) {
-        cpu->RecordFault(vaddr, sizeof(T), 0);
+        cpu->RecordFault(va, sizeof(T), 0);
     } else {
         char msg[96];
-        std::snprintf(msg, sizeof msg, "read from inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
+        std::snprintf(msg, sizeof msg, "read from inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)va, sizeof(T));
         cpu->Fail(msg);
     }
     return v;
 }
 
 template<typename T> void Callbacks::Write(u64 vaddr, T value) {
-    if (cpu->Allows(vaddr, sizeof(T), 2)) {
-        cpu->CopyToGuest(vaddr, &value, sizeof(T));
+    u64 va = Untag(cpu, vaddr);
+    if (cpu->Allows(va, sizeof(T), 2)) {
+        cpu->CopyToGuest(va, &value, sizeof(T));
     } else if (cpu->precise_faults) {
-        cpu->RecordFault(vaddr, sizeof(T), 1);
+        cpu->RecordFault(va, sizeof(T), 1);
     } else {
         char msg[96];
-        std::snprintf(msg, sizeof msg, "write to inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
+        std::snprintf(msg, sizeof msg, "write to inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)va, sizeof(T));
         cpu->Fail(msg);
     }
 }
 
 template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expected) {
-    if (!cpu->Allows(vaddr, sizeof(T), 2)) {
-        Write(vaddr, value);  // reports fault or error
+    u64 va = Untag(cpu, vaddr);
+    if (!cpu->Allows(va, sizeof(T), 2)) {
+        Write(va, value);  // reports fault or error
         return false;
     }
-    u64 p0 = vaddr >> kPageBits;
-    u64 p1 = (vaddr + sizeof(T) - 1) >> kPageBits;
+    u64 p0 = va >> kPageBits;
+    u64 p1 = (va + sizeof(T) - 1) >> kPageBits;
     if (p0 != p1) {
         // Cross-page exclusive fallback: check and write bytewise.
         T cur{};
-        cpu->CopyFromGuest(vaddr, &cur, sizeof(T));
+        cpu->CopyFromGuest(va, &cur, sizeof(T));
         if (std::memcmp(&cur, &expected, sizeof(T)) != 0) return false;
-        cpu->CopyToGuest(vaddr, &value, sizeof(T));
+        cpu->CopyToGuest(va, &value, sizeof(T));
         return true;
     }
-    void* p = cpu->page_host[p0] + (vaddr & (kPage - 1));
+    void* p = cpu->page_host[p0] + (va & (kPage - 1));
     if constexpr (sizeof(T) == 1) {
         return (u8)_InterlockedCompareExchange8((volatile char*)p, (char)value, (char)expected) == expected;
     } else if constexpr (sizeof(T) == 2) {
@@ -416,12 +423,14 @@ int a2w_dyn_protect(Cpu* c, u64 addr, u64 size, u32 prot) {
 }
 
 int a2w_dyn_read(Cpu* c, u64 addr, void* buf, size_t len) {
+    addr = Untag(c, addr);
     if (!c->IsMapped(addr, len)) return 1;
     c->CopyFromGuest(addr, buf, len);
     return 0;
 }
 
 int a2w_dyn_write(Cpu* c, u64 addr, const void* buf, size_t len) {
+    addr = Untag(c, addr);
     if (!c->IsMapped(addr, len)) return 1;
     c->CopyToGuest(addr, buf, len);
     if (len == 0) return 0;

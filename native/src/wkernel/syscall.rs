@@ -283,6 +283,7 @@ fn stat_open_fd(fd_entry: &FdEntry) -> (u32, u64, u64, u32, i64, i64) {
         | OpenFd::DevZero
         | OpenFd::DevUrandom => (0o020666, 0, fnv1a_64(g.guest_path()), 1, 1700000000, 0),
         OpenFd::PipeRead(_, _) | OpenFd::PipeWrite(_, _) => (0o010600, 0, 9999, 1, 1700000000, 0),
+        OpenFd::UnixSocket { .. } => (0o140777, 0, 8888, 1, 1700000000, 0),
         OpenFd::Memfd(m) => {
             let len = m.lock().unwrap().len as u64;
             (0o100666, len, 7777, 1, 1700000000, 0)
@@ -385,10 +386,32 @@ fn open_resolved(t: &GuestThread, resolved: ResolvedKind, flags: u32) -> Result<
 }
 
 pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
-    let cpu = unsafe { &mut *t.proc.vm().cpu };
-    let nr = cpu.x(8);
-    let a = [cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)];
+    let (nr, a) = {
+        let cpu = unsafe { &*t.proc.vm().cpu };
+        (
+            cpu.x(8),
+            [cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)],
+        )
+    };
 
+    let out = handle_inner(t, resume_pc, nr, a);
+    if t.proc.kernel.trace {
+        if let SyscallOutcome::Continue(ret) = out {
+            if (ret < 0 && !matches!(nr, 56 | 57 | 98))
+                || matches!(nr, 25 | 29 | 48 | 78 | 79 | 134 | 167 | 216 | 222 | 226 | 279 | 291)
+            {
+                trace_log(
+                    t,
+                    format!("nr={nr}({:#x},{:#x},{:#x},{:#x}) = {ret}", a[0], a[1], a[2], a[3]),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> SyscallOutcome {
+    let cpu = unsafe { &mut *t.proc.vm().cpu };
     match nr {
         // getcwd(buf, size)
         17 => {
@@ -623,6 +646,9 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
                 _ => SyscallOutcome::Continue(-25),
             }
         }
+
+        // flock(fd, operation)
+        32 => SyscallOutcome::Continue(0),
 
         // mkdirat(dirfd, pathname, mode)
         34 => {
@@ -1597,8 +1623,15 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
 
         // futex(uaddr, op, val, timeout/val2, uaddr2, val3)
         98 => {
-            let (uaddr, raw_op, val, tmo_addr, uaddr2, val3) =
-                (a[0], a[1] as u32, a[2] as u32, a[3], a[4], a[5] as u32);
+            const TBI_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+            let (uaddr, raw_op, val, tmo_addr, uaddr2, val3) = (
+                a[0] & TBI_MASK,
+                a[1] as u32,
+                a[2] as u32,
+                a[3] & TBI_MASK,
+                a[4] & TBI_MASK,
+                a[5] as u32,
+            );
             let op = raw_op & 0x7f;
             match op {
                 0 | 9 => {
@@ -1781,11 +1814,40 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
             SyscallOutcome::Continue(0)
         }
 
+        // sched_setparam(118), sched_setscheduler(119), sched_getscheduler(120), sched_getparam(121)
+        118 | 119 | 120 => SyscallOutcome::Continue(0),
+        121 => {
+            if a[1] != 0 && cpu.write_u32(a[1], 0).is_err() {
+                return SyscallOutcome::Continue(-14);
+            }
+            SyscallOutcome::Continue(0)
+        }
+
+        // sched_setaffinity(122) / sched_getaffinity(123)
+        122 => SyscallOutcome::Continue(0),
+        123 => {
+            let (cpusetsize, mask_ptr) = (a[1] as usize, a[2]);
+            if cpusetsize == 0 || mask_ptr == 0 {
+                return SyscallOutcome::Continue(-22);
+            }
+            let write_len = cpusetsize.min(8);
+            let mut buf = vec![0u8; write_len];
+            buf[0] = 0x0f; // 4 CPUs online
+            if cpu.write(mask_ptr, &buf).is_err() {
+                return SyscallOutcome::Continue(-14);
+            }
+            SyscallOutcome::Continue(write_len as i64)
+        }
+
         // sched_yield
         124 => {
             t.unlocked(|| std::thread::yield_now());
             SyscallOutcome::Continue(0)
         }
+
+        // sched_get_priority_max(125) / sched_get_priority_min(126)
+        125 => SyscallOutcome::Continue(if a[0] == 0 { 0 } else { 99 }),
+        126 => SyscallOutcome::Continue(if a[0] == 0 { 0 } else { 1 }),
 
         // kill(pid, sig)
         129 => {
@@ -1827,6 +1889,48 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
                 let _ = cpu.read(a[0], &mut t.sigaltstack);
             }
             SyscallOutcome::Continue(0)
+        }
+
+        // rt_sigsuspend(mask, sigsetsize)
+        133 => {
+            let mask_ptr = a[0];
+            let temp_mask = if mask_ptr != 0 {
+                cpu.read_u64(mask_ptr).unwrap_or(t.sigmask)
+            } else {
+                t.sigmask
+            };
+            let saved_mask = t.sigmask;
+            t.sigmask = temp_mask;
+
+            loop {
+                if let Some(sig) = t.take_pending_signal() {
+                    t.sigmask = saved_mask;
+                    let cpu = unsafe { &mut *t.proc.vm().cpu };
+                    cpu.set_x(0, (-4i64) as u64);
+                    cpu.set_pc(resume_pc);
+                    if t.deliver_signal(sig, -6, 0) {
+                        return SyscallOutcome::SignalReturned;
+                    }
+                    if matches!(sig, 2 | 3 | 4 | 6 | 7 | 8 | 9 | 11 | 15) {
+                        return SyscallOutcome::ExitGroup(128 + sig);
+                    }
+                    return SyscallOutcome::Continue(-4);
+                }
+                if t.proc.exited.load(Ordering::Acquire) {
+                    t.sigmask = saved_mask;
+                    return SyscallOutcome::Continue(-4);
+                }
+                let waiter = Arc::new(FutexWaiter::new(u32::MAX));
+                if let Some(tc) = t.proc.threads.lock().unwrap().get(&t.tid).cloned() {
+                    tc.lock().unwrap().active_waiter = Some(waiter.clone());
+                }
+                t.unlocked(|| {
+                    waiter.wait(Some(Instant::now() + Duration::from_millis(20)));
+                });
+                if let Some(tc) = t.proc.threads.lock().unwrap().get(&t.tid).cloned() {
+                    tc.lock().unwrap().active_waiter = None;
+                }
+            }
         }
 
         // rt_sigaction(signum, act, oldact, sigsetsize)
@@ -1888,11 +1992,85 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
             SyscallOutcome::Continue(0)
         }
 
+        // rt_sigtimedwait(uthese, uinfo, uts, sigsetsize)
+        137 => {
+            let (set_ptr, info_ptr, ts_ptr) = (a[0], a[1], a[2]);
+            let wait_mask = if set_ptr != 0 {
+                cpu.read_u64(set_ptr).unwrap_or(0)
+            } else {
+                0
+            };
+            let deadline = if ts_ptr != 0 {
+                let sec = cpu.read_u64(ts_ptr).unwrap_or(0);
+                let nsec = cpu.read_u64(ts_ptr + 8).unwrap_or(0);
+                Some(Instant::now() + Duration::new(sec, (nsec as u32).min(999_999_999)))
+            } else {
+                None
+            };
+
+            loop {
+                if let Some(tc) = t.proc.threads.lock().unwrap().get(&t.tid).cloned() {
+                    let mut g = tc.lock().unwrap();
+                    let mut found = None;
+                    let mut kept = std::collections::VecDeque::new();
+                    while let Some(sig) = g.pending_signals.pop_front() {
+                        if found.is_none()
+                            && (1..=64).contains(&sig)
+                            && (wait_mask & (1u64 << (sig - 1))) != 0
+                        {
+                            found = Some(sig);
+                        } else {
+                            kept.push_back(sig);
+                        }
+                    }
+                    g.pending_signals = kept;
+                    if let Some(sig) = found {
+                        drop(g);
+                        if info_ptr != 0 {
+                            let mut info = [0u8; 128];
+                            info[0..4].copy_from_slice(&sig.to_le_bytes());
+                            let c = unsafe { &mut *t.proc.vm().cpu };
+                            let _ = c.write(info_ptr, &info);
+                        }
+                        return SyscallOutcome::Continue(sig as i64);
+                    }
+                }
+
+                if t.proc.exited.load(Ordering::Acquire) {
+                    return SyscallOutcome::Continue(-4);
+                }
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        return SyscallOutcome::Continue(-11); // EAGAIN
+                    }
+                }
+
+                let waiter = Arc::new(FutexWaiter::new(u32::MAX));
+                if let Some(tc) = t.proc.threads.lock().unwrap().get(&t.tid).cloned() {
+                    tc.lock().unwrap().active_waiter = Some(waiter.clone());
+                }
+                let step_dl = match deadline {
+                    Some(dl) => dl.min(Instant::now() + Duration::from_millis(50)),
+                    None => Instant::now() + Duration::from_millis(50),
+                };
+                t.unlocked(|| {
+                    waiter.wait(Some(step_dl));
+                });
+                if let Some(tc) = t.proc.threads.lock().unwrap().get(&t.tid).cloned() {
+                    tc.lock().unwrap().active_waiter = None;
+                }
+            }
+        }
+
         // rt_sigreturn
         139 => match t.sigreturn() {
             Ok(()) => SyscallOutcome::SignalReturned,
             Err(e) => SyscallOutcome::Continue(e),
         },
+
+        // setpriority(140) / getpriority(141)
+        140 => SyscallOutcome::Continue(0),
+        141 => SyscallOutcome::Continue(20),
 
         // setpgid(154) / getpgid(155) / getsid(156) / setsid(157)
         154 => {
@@ -1946,6 +2124,20 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
             }
         }
 
+        // getrlimit(resource, rlim) / setrlimit(resource, rlim)
+        163 => {
+            let (resource, rlim) = (a[0] as u32, a[1]);
+            if rlim == 0 {
+                return SyscallOutcome::Continue(-14);
+            }
+            let (cur, max) = rlimit_pair(resource);
+            if cpu.write_u64(rlim, cur).is_err() || cpu.write_u64(rlim + 8, max).is_err() {
+                return SyscallOutcome::Continue(-14);
+            }
+            SyscallOutcome::Continue(0)
+        }
+        164 => SyscallOutcome::Continue(0),
+
         // getrusage
         165 => {
             let _ = cpu.write(a[1], &[0u8; 144]);
@@ -1961,6 +2153,10 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
         // prctl
         167 => {
             let opt = a[0];
+            if opt == 55 || opt == 56 {
+                // PR_SET_TAGGED_ADDR_CTRL / PR_GET_TAGGED_ADDR_CTRL -> EINVAL
+                return SyscallOutcome::Continue(-22);
+            }
             if opt == 15 {
                 if let Ok(name) = cpu.read_string(a[1]) {
                     *t.proc.comm.lock().unwrap() = name.chars().take(15).collect();
@@ -1972,6 +2168,33 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
                 let n = b.len().min(15);
                 buf[..n].copy_from_slice(&b[..n]);
                 let _ = cpu.write(a[1], &buf);
+            }
+            SyscallOutcome::Continue(0)
+        }
+
+        // getcpu(cpu, node, unused)
+        168 => {
+            if a[0] != 0 {
+                let _ = cpu.write_u32(a[0], 0);
+            }
+            if a[1] != 0 {
+                let _ = cpu.write_u32(a[1], 0);
+            }
+            SyscallOutcome::Continue(0)
+        }
+
+        // gettimeofday(tv, tz)
+        169 => {
+            if a[0] != 0 {
+                let d = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                let _ = cpu.write_u64(a[0], d.as_secs());
+                let _ = cpu.write_u64(a[0] + 8, d.subsec_micros() as u64);
+            }
+            if a[1] != 0 {
+                let _ = cpu.write_u32(a[1], 0);
+                let _ = cpu.write_u32(a[1] + 4, 0);
             }
             SyscallOutcome::Continue(0)
         }
@@ -1998,8 +2221,56 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
             SyscallOutcome::Continue(0)
         }
 
-        // socket -> EAFNOSUPPORT
-        198 => SyscallOutcome::Continue(-97),
+        // socket(domain, type, protocol)
+        198 => {
+            let (domain, sock_type) = (a[0] as i32, a[1] as u32);
+            if domain == 1 {
+                let cloexec = (sock_type & 0o2000000) != 0;
+                let fd = t.proc.fds.lock().unwrap().alloc(
+                    0,
+                    FdEntry::new(
+                        OpenFd::UnixSocket {
+                            connected_logd: false,
+                            trace: t.proc.kernel.trace,
+                        },
+                        cloexec,
+                    ),
+                );
+                t.proc.refresh_proc_snapshots();
+                SyscallOutcome::Continue(fd as i64)
+            } else {
+                SyscallOutcome::Continue(-97) // EAFNOSUPPORT
+            }
+        }
+        // socketpair -> EAFNOSUPPORT
+        199 => SyscallOutcome::Continue(-97),
+        // connect(fd, sockaddr, addrlen)
+        203 => {
+            let (fd, addr_ptr, addrlen) = (a[0] as i32, a[1], (a[2] as usize).min(256));
+            let Some(e) = t.proc.fds.lock().unwrap().get(fd).cloned() else {
+                return SyscallOutcome::Continue(-9);
+            };
+            if addrlen < 2 {
+                return SyscallOutcome::Continue(-22);
+            }
+            let Ok(raw) = cpu.read_vec(addr_ptr, addrlen) else {
+                return SyscallOutcome::Continue(-14);
+            };
+            let family = u16::from_le_bytes([raw[0], raw[1]]);
+            if family == 1 && raw.len() > 2 {
+                let sun = &raw[2..];
+                let end = sun.iter().position(|&b| b == 0).unwrap_or(sun.len());
+                let path = String::from_utf8_lossy(&sun[..end]).into_owned();
+                trace_log(t, format!("connect({fd}, {path:?})"));
+                if path == "/dev/socket/logdw" || path.ends_with("/logdw") {
+                    if let OpenFd::UnixSocket { connected_logd, .. } = &mut *e.fd.lock().unwrap() {
+                        *connected_logd = true;
+                        return SyscallOutcome::Continue(0);
+                    }
+                }
+            }
+            SyscallOutcome::Continue(-2) // ENOENT
+        }
 
         // brk(addr)
         214 => {
@@ -2042,13 +2313,77 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
             }
         }
 
-        // mremap
+        // mremap(old_addr, old_size, new_size, flags, new_addr)
         216 => {
-            let (old_addr, old_size, new_size) = (a[0], page_up(a[1]), page_up(a[2]));
+            const MREMAP_MAYMOVE: u64 = 1;
+            const MREMAP_FIXED: u64 = 2;
+            const MREMAP_DONTUNMAP: u64 = 4;
+
+            let (old_addr, old_size, new_size, flags, req_new_addr) =
+                (a[0], page_up(a[1]), page_up(a[2]), a[3], a[4]);
             if (old_addr & 0xfff) != 0 || new_size == 0 {
                 return SyscallOutcome::Continue(-22);
             }
             let vm = unsafe { t.proc.vm() };
+            let orig_prot = vm
+                .vmas
+                .list
+                .iter()
+                .find(|v| v.start <= old_addr && v.end > old_addr)
+                .map(|v| v.prot)
+                .unwrap_or(3);
+
+            if (flags & MREMAP_FIXED) != 0 {
+                if (flags & MREMAP_MAYMOVE) == 0 || (req_new_addr & 0xfff) != 0 {
+                    return SyscallOutcome::Continue(-22);
+                }
+                let copy_len = old_size.min(new_size);
+                let saved = if copy_len > 0 {
+                    match vm.cpu.read_vec(old_addr, copy_len as usize) {
+                        Ok(b) => Some(b),
+                        Err(_) => return SyscallOutcome::Continue(-14),
+                    }
+                } else {
+                    None
+                };
+                if vm
+                    .map_range_allow_overlap(req_new_addr, new_size, 7, "[mremap]")
+                    .is_err()
+                {
+                    return SyscallOutcome::Continue(-12);
+                }
+                if let Some(bytes) = saved {
+                    let _ = vm.cpu.write(req_new_addr, &bytes);
+                }
+                if new_size > copy_len {
+                    let tail_len = new_size - copy_len;
+                    let zeros = vec![0u8; (tail_len as usize).min(64 * 1024)];
+                    let mut p = 0u64;
+                    while p < tail_len {
+                        let c = (tail_len - p).min(zeros.len() as u64) as usize;
+                        let _ = vm.cpu.write(req_new_addr + copy_len + p, &zeros[..c]);
+                        p += c as u64;
+                    }
+                }
+                let _ = vm.protect_range(req_new_addr, new_size, orig_prot);
+                if (flags & MREMAP_DONTUNMAP) == 0 && old_size > 0 {
+                    let old_end = old_addr.saturating_add(old_size);
+                    let new_end = req_new_addr.saturating_add(new_size);
+                    if old_end <= req_new_addr || old_addr >= new_end {
+                        let _ = vm.unmap_range(old_addr, old_size);
+                    } else {
+                        if old_addr < req_new_addr {
+                            let _ = vm.unmap_range(old_addr, req_new_addr - old_addr);
+                        }
+                        if old_end > new_end {
+                            let _ = vm.unmap_range(new_end, old_end - new_end);
+                        }
+                    }
+                }
+                t.proc.refresh_proc_snapshots();
+                return SyscallOutcome::Continue(req_new_addr as i64);
+            }
+
             if new_size <= old_size {
                 if new_size < old_size {
                     let _ = vm.unmap_range(old_addr + new_size, old_size - new_size);
@@ -2056,16 +2391,48 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
                 t.proc.refresh_proc_snapshots();
                 return SyscallOutcome::Continue(old_addr as i64);
             }
+
+            let can_grow_in_place =
+                !vm.vmas
+                    .is_any_mapped(old_addr + old_size, old_addr + new_size);
+            if can_grow_in_place {
+                if vm
+                    .map_range_allow_overlap(old_addr + old_size, new_size - old_size, 7, "[mremap]")
+                    .is_err()
+                {
+                    return SyscallOutcome::Continue(-12);
+                }
+                let zeros = vec![0u8; ((new_size - old_size) as usize).min(64 * 1024)];
+                let mut p = 0u64;
+                while p < new_size - old_size {
+                    let c = (new_size - old_size - p).min(zeros.len() as u64) as usize;
+                    let _ = vm.cpu.write(old_addr + old_size + p, &zeros[..c]);
+                    p += c as u64;
+                }
+                let _ = vm.protect_range(old_addr + old_size, new_size - old_size, orig_prot);
+                t.proc.refresh_proc_snapshots();
+                return SyscallOutcome::Continue(old_addr as i64);
+            }
+
+            if (flags & MREMAP_MAYMOVE) == 0 {
+                return SyscallOutcome::Continue(-12);
+            }
             let Some(new_addr) = vm.vmas.find_free(new_size, MMAP_MIN_ADDR, MMAP_MAX_ADDR) else {
                 return SyscallOutcome::Continue(-12);
             };
-            if vm.map_range_allow_overlap(new_addr, new_size, 3, "[mremap]").is_err() {
+            if vm
+                .map_range_allow_overlap(new_addr, new_size, 7, "[mremap]")
+                .is_err()
+            {
                 return SyscallOutcome::Continue(-12);
             }
             if let Ok(bytes) = vm.cpu.read_vec(old_addr, old_size as usize) {
                 let _ = vm.cpu.write(new_addr, &bytes);
             }
-            let _ = vm.unmap_range(old_addr, old_size);
+            let _ = vm.protect_range(new_addr, new_size, orig_prot);
+            if (flags & MREMAP_DONTUNMAP) == 0 {
+                let _ = vm.unmap_range(old_addr, old_size);
+            }
             t.proc.refresh_proc_snapshots();
             SyscallOutcome::Continue(new_addr as i64)
         }
@@ -2189,6 +2556,14 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
                 return SyscallOutcome::Continue(-9);
             };
 
+            if is_anon && (prot & 7) == 0 {
+                if vm.reserve_range(addr, len, &label).is_err() {
+                    return SyscallOutcome::Continue(-12);
+                }
+                t.proc.refresh_proc_snapshots();
+                return SyscallOutcome::Continue(addr as i64);
+            }
+
             if vm.map_range_allow_overlap(addr, len, 7, &label).is_err() {
                 return SyscallOutcome::Continue(-12);
             }
@@ -2254,23 +2629,46 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
             }
         }
 
+        // mlock / munlock / mlockall / munlockall
+        228..=231 => SyscallOutcome::Continue(0),
+
         // madvise
         233 => {
             let (addr, len, advice) = (page_down(a[0]), page_up(a[1]), a[2]);
             if advice == MADV_DONTNEED && len > 0 {
+                let end = addr.saturating_add(len);
                 let vm = unsafe { t.proc.vm() };
-                let zeros = vec![0u8; (len as usize).min(64 * 1024)];
-                let mut p = 0u64;
-                while p < len {
-                    let c = (len - p).min(zeros.len() as u64) as usize;
-                    if vm.cpu.is_mapped(addr + p, c as u64) {
-                        let _ = vm.cpu.protect(addr + p, c as u64, 7);
-                        let _ = vm.cpu.write(addr + p, &zeros[..c]);
+                let slices: Vec<(u64, u64, u32)> = vm
+                    .vmas
+                    .list
+                    .iter()
+                    .filter(|v| v.committed && v.prot != 0 && v.end > addr && v.start < end)
+                    .map(|v| (v.start.max(addr), v.end.min(end), v.prot))
+                    .collect();
+                let zeros = vec![0u8; 64 * 1024];
+                for (s, e, orig_prot) in slices {
+                    let mut p = s;
+                    while p < e {
+                        let c = (e - p).min(zeros.len() as u64) as usize;
+                        if vm.cpu.is_mapped(p, c as u64) {
+                            let _ = vm.cpu.protect(p, c as u64, 7);
+                            let _ = vm.cpu.write(p, &zeros[..c]);
+                            let _ = vm.cpu.protect(p, c as u64, orig_prot);
+                        }
+                        p += c as u64;
                     }
-                    p += c as u64;
                 }
             }
             SyscallOutcome::Continue(0)
+        }
+
+        // rt_tgsigqueueinfo(tgid, tid, sig, uinfo)
+        240 => {
+            let (tgid, tid, sig) = (a[0] as i32, a[1] as i32, a[2] as i32);
+            if tgid != t.proc.pid {
+                return SyscallOutcome::Continue(-3);
+            }
+            dispatch_thread_signal(t, tid, sig, resume_pc)
         }
 
         // wait4(pid, wstatus, options, rusage)
@@ -2340,11 +2738,7 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
         261 => {
             let (resource, old_lim) = (a[1] as u32, a[3]);
             if old_lim != 0 {
-                let (cur, max) = match resource {
-                    3 => (8 * 1024 * 1024u64, u64::MAX),
-                    7 => (1024u64, 4096u64),
-                    _ => (u64::MAX, u64::MAX),
-                };
+                let (cur, max) = rlimit_pair(resource);
                 let _ = cpu.write_u64(old_lim, cur);
                 let _ = cpu.write_u64(old_lim + 8, max);
             }
@@ -2452,6 +2846,37 @@ fn dispatch_thread_signal(
     if !(1..=64).contains(&sig) {
         return SyscallOutcome::Continue(-22);
     }
+    if sig == 6 && t.proc.kernel.trace {
+        let cpu = unsafe { &*t.proc.vm().cpu };
+        eprintln!(
+            "[wkernel pid={} tid={}] SIGABRT at pc={:#x} x30={:#x} sp={:#x} x29={:#x}",
+            t.proc.pid,
+            t.tid,
+            resume_pc,
+            cpu.x(30),
+            cpu.sp(),
+            cpu.x(29)
+        );
+        let mut fp = cpu.x(29);
+        for depth in 0..10 {
+            if fp == 0 || (fp & 7) != 0 {
+                break;
+            }
+            let Ok(next_fp) = cpu.read_u64(fp) else { break };
+            let Ok(lr) = cpu.read_u64(fp + 8) else { break };
+            eprintln!("  bt[{depth}] lr={lr:#x} fp={next_fp:#x}");
+            if next_fp <= fp {
+                break;
+            }
+            fp = next_fp;
+        }
+        let maps = t.proc.maps_snapshot.lock().unwrap().clone();
+        for line in maps.lines() {
+            if line.contains(".so") || line.contains("dalvikvm") {
+                eprintln!("  map: {line}");
+            }
+        }
+    }
     if target_tid == t.tid {
         let cpu = unsafe { &mut *t.proc.vm().cpu };
         cpu.set_x(0, 0);
@@ -2475,6 +2900,14 @@ fn dispatch_thread_signal(
         p();
     }
     SyscallOutcome::Continue(0)
+}
+
+fn rlimit_pair(resource: u32) -> (u64, u64) {
+    match resource {
+        3 => (8 * 1024 * 1024u64, u64::MAX), // RLIMIT_STACK
+        7 => (1024u64, 4096u64),             // RLIMIT_NOFILE
+        _ => (u64::MAX, u64::MAX),
+    }
 }
 
 #[allow(dead_code)]

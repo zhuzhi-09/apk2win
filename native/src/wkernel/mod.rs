@@ -150,6 +150,7 @@ pub struct ProcRecord {
     pub exited: Option<i32>, // waitpid status word: (code & 0xff) << 8
     pub maps_snapshot: Arc<Mutex<String>>,
     pub fd_snapshot: Arc<Mutex<Vec<(i32, String)>>>,
+    pub live_proc: Option<std::sync::Weak<process::SharedProc>>,
 }
 
 pub struct Kernel {
@@ -188,6 +189,7 @@ impl Kernel {
         exe: String,
         maps_snapshot: Arc<Mutex<String>>,
         fd_snapshot: Arc<Mutex<Vec<(i32, String)>>>,
+        live_proc: Option<std::sync::Weak<process::SharedProc>>,
     ) {
         let mut procs = self.procs.lock().unwrap();
         procs.insert(
@@ -202,6 +204,7 @@ impl Kernel {
                 exited: None,
                 maps_snapshot,
                 fd_snapshot,
+                live_proc,
             },
         );
     }
@@ -216,17 +219,34 @@ impl Kernel {
     }
 
     pub fn mark_exited(&self, pid: i32, code: i32) {
-        let mut procs = self.procs.lock().unwrap();
-        if let Some(rec) = procs.get_mut(&pid) {
-            rec.exited = Some((code & 0xff) << 8);
+        let parent = {
+            let mut procs = self.procs.lock().unwrap();
+            let ppid = if let Some(rec) = procs.get_mut(&pid) {
+                rec.exited = Some((code & 0xff) << 8);
+                rec.live_proc = None;
+                rec.ppid
+            } else {
+                0
+            };
+            self.proc_cv.notify_all();
+            if ppid > 0 {
+                procs
+                    .get(&ppid)
+                    .and_then(|p| p.live_proc.as_ref().and_then(|w| w.upgrade()))
+            } else {
+                None
+            }
+        };
+        if let Some(p) = parent {
+            p.queue_signal_any(17); // SIGCHLD
         }
-        self.proc_cv.notify_all();
     }
 }
 
 pub struct CliConfig {
     pub rootfs: PathBuf,
     pub cwd: String,
+    pub env: Vec<String>,
     pub cmd: Vec<String>,
     pub trace: bool,
 }
@@ -247,7 +267,7 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
     fds.insert_at(1, FdEntry::new(OpenFd::console_out(false), false));
     fds.insert_at(2, FdEntry::new(OpenFd::console_out(true), false));
 
-    let env = vec![
+    let mut env = vec![
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
         "HOME=/root".to_string(),
         "USER=root".to_string(),
@@ -256,6 +276,12 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
         "LANG=C.UTF-8".to_string(),
         "PS1=\\u@\\h:\\w# ".to_string(),
     ];
+    for kv in cfg.env {
+        if let Some((k, _)) = kv.split_once('=') {
+            env.retain(|e| e.split_once('=').map(|(ek, _)| ek != k).unwrap_or(true));
+        }
+        env.push(kv);
+    }
 
     let argv = if cfg.cmd.is_empty() {
         vec!["/bin/sh".to_string()]

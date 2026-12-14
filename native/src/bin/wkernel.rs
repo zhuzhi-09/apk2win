@@ -27,6 +27,7 @@ fn main() {
     let mut rootfs: Option<PathBuf> = None;
     let mut cwd = "/root".to_string();
     let mut trace = std::env::var("WKERNEL_TRACE").is_ok_and(|v| v == "1");
+    let mut env: Vec<String> = Vec::new();
     let mut cmd: Vec<String> = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -41,9 +42,14 @@ fn main() {
                     cwd = c;
                 }
             }
+            "--env" => {
+                if let Some(kv) = args.next() {
+                    env.push(kv);
+                }
+            }
             "--trace" => trace = true,
             "--help" | "-h" => {
-                println!("Usage: wkernel [--rootfs <dir>] [--cwd <dir>] [--trace] [command [args...]]");
+                println!("Usage: wkernel [--rootfs <dir>] [--cwd <dir>] [--env KEY=VAL]... [--trace] [command [args...]]");
                 return;
             }
             "--" => {
@@ -62,6 +68,7 @@ fn main() {
     let code = run_cli(CliConfig {
         rootfs,
         cwd,
+        env,
         cmd,
         trace,
     });

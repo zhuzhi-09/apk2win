@@ -16,7 +16,7 @@ use super::syscall::{self, SyscallOutcome};
 use super::Kernel;
 
 pub const MMAP_MIN_ADDR: u64 = 0x1_0000_0000;
-pub const MMAP_MAX_ADDR: u64 = 0x3_8000_0000;
+pub const MMAP_MAX_ADDR: u64 = 0x3_e000_0000;
 pub const BRK_MAX_ADDR: u64 = 0x0_4000_0000;
 pub const SIGRETURN_TRAMPOLINE: u64 = 0x3_f001_0000;
 pub const CODE_CACHE_BYTES: u64 = 8 * 1024 * 1024;
@@ -41,6 +41,7 @@ pub struct Vma {
     pub label: String,
     pub shm: Option<Arc<ShmMapping>>,
     pub shm_off: u64,
+    pub committed: bool,
 }
 
 #[derive(Clone, Default)]
@@ -82,6 +83,7 @@ impl VmaTable {
         label: String,
         shm: Option<Arc<ShmMapping>>,
         shm_off: u64,
+        committed: bool,
     ) {
         self.remove_range(start, end);
         self.list.push(Vma {
@@ -91,6 +93,7 @@ impl VmaTable {
             label,
             shm,
             shm_off,
+            committed,
         });
         self.list.sort_by_key(|v| v.start);
         self.coalesce();
@@ -106,6 +109,7 @@ impl VmaTable {
                 if last.end == v.start
                     && last.prot == v.prot
                     && last.label == v.label
+                    && last.committed == v.committed
                     && last.shm.is_none()
                     && v.shm.is_none()
                 {
@@ -133,6 +137,7 @@ impl VmaTable {
                     label: v.label.clone(),
                     shm: v.shm.clone(),
                     shm_off: v.shm_off,
+                    committed: v.committed,
                 });
             }
             if v.end > end {
@@ -144,6 +149,7 @@ impl VmaTable {
                     label: v.label,
                     shm: v.shm,
                     shm_off: v.shm_off + delta,
+                    committed: v.committed,
                 });
             }
         }
@@ -165,6 +171,7 @@ impl VmaTable {
                     label: v.label.clone(),
                     shm: v.shm.clone(),
                     shm_off: v.shm_off,
+                    committed: v.committed,
                 });
             }
             let mid_start = v.start.max(start);
@@ -176,6 +183,7 @@ impl VmaTable {
                 label: v.label.clone(),
                 shm: v.shm.clone(),
                 shm_off: v.shm_off + (mid_start - v.start),
+                committed: v.committed || prot != 0,
             });
             if v.end > end {
                 next.push(Vma {
@@ -185,6 +193,7 @@ impl VmaTable {
                     label: v.label,
                     shm: v.shm,
                     shm_off: v.shm_off + (end - v.start),
+                    committed: v.committed,
                 });
             }
         }
@@ -243,7 +252,42 @@ impl VmState {
         }
         self.cpu.protect(addr, size, prot).map_err(|e| e.0)?;
         self.vmas
-            .insert_replace(addr, end, prot, label.to_string(), None, 0);
+            .insert_replace(addr, end, prot, label.to_string(), None, 0, true);
+        Ok(())
+    }
+
+    pub fn reserve_range(&mut self, addr: u64, size: u64, label: &str) -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(size).ok_or_else(|| "overflow".to_string())?;
+        let slices: Vec<(u64, u64)> = self
+            .vmas
+            .list
+            .iter()
+            .filter(|v| v.committed && v.end > addr && v.start < end)
+            .map(|v| (v.start.max(addr), v.end.min(end)))
+            .collect();
+        for (s, e) in slices {
+            let mut p = s;
+            while p < e {
+                while p < e && !self.cpu.is_mapped(p, 0x1000) {
+                    p += 0x1000;
+                }
+                if p >= e {
+                    break;
+                }
+                let run_start = p;
+                while p < e && self.cpu.is_mapped(p, 0x1000) {
+                    p += 0x1000;
+                }
+                self.cpu
+                    .unmap(run_start, p - run_start)
+                    .map_err(|e| e.0)?;
+            }
+        }
+        self.vmas
+            .insert_replace(addr, end, 0, label.to_string(), None, 0, false);
         Ok(())
     }
 
@@ -265,7 +309,7 @@ impl VmState {
             .map_external(addr, size, ptr, prot)
             .map_err(|e| e.0)?;
         self.vmas
-            .insert_replace(addr, end, prot, label.to_string(), Some(shm), shm_off);
+            .insert_replace(addr, end, prot, label.to_string(), Some(shm), shm_off, true);
         Ok(())
     }
 
@@ -274,19 +318,30 @@ impl VmState {
             return Ok(());
         }
         let end = addr.checked_add(size).ok_or_else(|| "overflow".to_string())?;
-        let mut p = addr;
-        while p < end {
-            while p < end && !self.cpu.is_mapped(p, 0x1000) {
-                p += 0x1000;
+        let slices: Vec<(u64, u64)> = self
+            .vmas
+            .list
+            .iter()
+            .filter(|v| v.committed && v.end > addr && v.start < end)
+            .map(|v| (v.start.max(addr), v.end.min(end)))
+            .collect();
+        for (s, e) in slices {
+            let mut p = s;
+            while p < e {
+                while p < e && !self.cpu.is_mapped(p, 0x1000) {
+                    p += 0x1000;
+                }
+                if p >= e {
+                    break;
+                }
+                let run_start = p;
+                while p < e && self.cpu.is_mapped(p, 0x1000) {
+                    p += 0x1000;
+                }
+                self.cpu
+                    .unmap(run_start, p - run_start)
+                    .map_err(|e| e.0)?;
             }
-            if p >= end {
-                break;
-            }
-            let run_start = p;
-            while p < end && self.cpu.is_mapped(p, 0x1000) {
-                p += 0x1000;
-            }
-            self.cpu.unmap(run_start, p - run_start).map_err(|e| e.0)?;
         }
         self.vmas.remove_range(addr, end);
         Ok(())
@@ -297,21 +352,53 @@ impl VmState {
             return Ok(());
         }
         let end = addr.checked_add(size).ok_or_else(|| "overflow".to_string())?;
-        let mut p = addr;
-        while p < end {
-            while p < end && !self.cpu.is_mapped(p, 0x1000) {
-                p += 0x1000;
+        let slices: Vec<(u64, u64, bool)> = self
+            .vmas
+            .list
+            .iter()
+            .filter(|v| v.end > addr && v.start < end)
+            .map(|v| (v.start.max(addr), v.end.min(end), v.committed))
+            .collect();
+        for (s, e, committed) in slices {
+            if prot == 0 && !committed {
+                continue;
             }
-            if p >= end {
-                break;
+            if !committed {
+                let mut p = s;
+                while p < e {
+                    while p < e && self.cpu.is_mapped(p, 0x1000) {
+                        p += 0x1000;
+                    }
+                    if p >= e {
+                        break;
+                    }
+                    let run_start = p;
+                    while p < e && !self.cpu.is_mapped(p, 0x1000) {
+                        p += 0x1000;
+                    }
+                    self.cpu
+                        .map(run_start, p - run_start)
+                        .map_err(|e| e.0)?;
+                }
+                self.cpu.protect(s, e - s, prot).map_err(|e| e.0)?;
+            } else {
+                let mut p = s;
+                while p < e {
+                    while p < e && !self.cpu.is_mapped(p, 0x1000) {
+                        p += 0x1000;
+                    }
+                    if p >= e {
+                        break;
+                    }
+                    let run_start = p;
+                    while p < e && self.cpu.is_mapped(p, 0x1000) {
+                        p += 0x1000;
+                    }
+                    self.cpu
+                        .protect(run_start, p - run_start, prot)
+                        .map_err(|e| e.0)?;
+                }
             }
-            let run_start = p;
-            while p < end && self.cpu.is_mapped(p, 0x1000) {
-                p += 0x1000;
-            }
-            self.cpu
-                .protect(run_start, p - run_start, prot)
-                .map_err(|e| e.0)?;
         }
         self.vmas.protect_range(addr, end, prot);
         Ok(())
@@ -417,6 +504,33 @@ impl SharedProc {
                 w.wake();
             }
         }
+        let threads = self.threads.lock().unwrap();
+        for tc in threads.values() {
+            if let Some(w) = tc.lock().unwrap().active_waiter.as_ref() {
+                w.wake();
+            }
+        }
+    }
+
+    pub fn queue_signal_any(&self, sig: i32) {
+        let tctrls: Vec<Arc<Mutex<ThreadControl>>> = {
+            let map = self.threads.lock().unwrap();
+            if let Some(main_t) = map.get(&self.pid) {
+                vec![main_t.clone()]
+            } else {
+                map.values().cloned().collect()
+            }
+        };
+        for tc in tctrls {
+            let mut g = tc.lock().unwrap();
+            g.pending_signals.push_back(sig);
+            if let Some(w) = g.active_waiter.as_ref() {
+                w.wake();
+            }
+        }
+        if let Some(p) = self.preempter_slot.lock().unwrap().as_ref() {
+            p();
+        }
     }
 }
 
@@ -508,6 +622,7 @@ impl GuestThread {
             img.resolved_exe,
             maps_snapshot,
             fd_snapshot,
+            Some(Arc::downgrade(&proc)),
         );
 
         Ok(GuestThread {
@@ -685,6 +800,9 @@ impl GuestThread {
         let vm = unsafe { self.proc.vm() };
         let mut buf = vec![0u8; 64 * 1024];
         for vma in &vm.vmas.list {
+            if !vma.committed {
+                continue;
+            }
             let size = vma.end - vma.start;
             if let Some(ref shm) = vma.shm {
                 let ptr = unsafe { shm.ptr.add(vma.shm_off as usize) };
@@ -796,6 +914,7 @@ impl GuestThread {
             exe,
             maps_snapshot,
             fd_snapshot,
+            Some(Arc::downgrade(&child_proc)),
         );
 
         let child_thread = GuestThread {
@@ -960,7 +1079,7 @@ impl GuestThread {
         Ok(())
     }
 
-    fn take_pending_signal(&self) -> Option<i32> {
+    pub fn take_pending_signal(&self) -> Option<i32> {
         let tctrl = {
             let map = self.proc.threads.lock().unwrap();
             map.get(&self.tid).cloned()
@@ -1052,7 +1171,9 @@ impl GuestThread {
                     is_write: _,
                     is_mapped,
                 }) => {
-                    let si_code = if is_mapped { 2 } else { 1 }; // SEGV_ACCERR : SEGV_MAPERR
+                    let in_vma = is_mapped
+                        || unsafe { self.proc.vm().vmas.is_any_mapped(addr, addr + 1) };
+                    let si_code = if in_vma { 2 } else { 1 }; // SEGV_ACCERR : SEGV_MAPERR
                     if !self.deliver_signal(11, si_code, addr) {
                         let pc = unsafe { self.proc.vm().cpu.pc() };
                         let sp = unsafe { self.proc.vm().cpu.sp() };
