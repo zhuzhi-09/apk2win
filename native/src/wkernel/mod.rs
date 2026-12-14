@@ -1,0 +1,286 @@
+//! Zero-virtualization user-space Linux kernel (`wkernel`) on Windows.
+//!
+//! Runs unmodified `aarch64` Linux ELF binaries (starting with Alpine Linux + musl + BusyBox)
+//! directly on Windows user space via `DynarmicCpu`: real dynamic linking (`ld-musl`), virtual
+//! symlinks, `/proc` & `/dev`, pipes, `fork`/`vfork`/`execve`/`wait4`, and Windows console TTY.
+
+pub mod elf;
+pub mod fd;
+pub mod process;
+pub mod syscall;
+pub mod vfs;
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use fd::{FdEntry, FdTable, OpenFd};
+use process::{Process, ProcInit};
+use vfs::Vfs;
+
+const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+const ENABLE_LINE_INPUT: u32 = 0x0002;
+const ENABLE_ECHO_INPUT: u32 = 0x0004;
+const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+const CP_UTF8: u32 = 65001;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetStdHandle(which: u32) -> *mut c_void;
+    fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
+    fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
+    fn GetConsoleCP() -> u32;
+    fn SetConsoleCP(cp: u32) -> i32;
+    fn GetConsoleOutputCP() -> u32;
+    fn SetConsoleOutputCP(cp: u32) -> i32;
+}
+
+/// Restores Windows console modes and codepages when `wkernel` exits.
+struct ConsoleGuard {
+    in_h: *mut c_void,
+    in_mode: Option<u32>,
+    out_h: *mut c_void,
+    out_mode: Option<u32>,
+    err_h: *mut c_void,
+    err_mode: Option<u32>,
+    old_in_cp: u32,
+    old_out_cp: u32,
+}
+
+impl ConsoleGuard {
+    fn setup() -> Self {
+        unsafe {
+            let old_in_cp = GetConsoleCP();
+            let old_out_cp = GetConsoleOutputCP();
+            let _ = SetConsoleCP(CP_UTF8);
+            let _ = SetConsoleOutputCP(CP_UTF8);
+
+            let in_h = GetStdHandle(STD_INPUT_HANDLE);
+            let out_h = GetStdHandle(STD_OUTPUT_HANDLE);
+            let err_h = GetStdHandle(STD_ERROR_HANDLE);
+
+            let in_mode = get_console_mode(in_h);
+            if let Some(m) = in_mode {
+                let _ = SetConsoleMode(
+                    in_h,
+                    m | ENABLE_PROCESSED_INPUT
+                        | ENABLE_LINE_INPUT
+                        | ENABLE_ECHO_INPUT
+                        | ENABLE_VIRTUAL_TERMINAL_INPUT,
+                );
+            }
+            let out_mode = get_console_mode(out_h);
+            if let Some(m) = out_mode {
+                let _ = SetConsoleMode(
+                    out_h,
+                    m | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                );
+            }
+            let err_mode = get_console_mode(err_h);
+            if let Some(m) = err_mode {
+                let _ = SetConsoleMode(
+                    err_h,
+                    m | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+                );
+            }
+
+            ConsoleGuard {
+                in_h,
+                in_mode,
+                out_h,
+                out_mode,
+                err_h,
+                err_mode,
+                old_in_cp,
+                old_out_cp,
+            }
+        }
+    }
+}
+
+impl Drop for ConsoleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(m) = self.in_mode {
+                let _ = SetConsoleMode(self.in_h, m);
+            }
+            if let Some(m) = self.out_mode {
+                let _ = SetConsoleMode(self.out_h, m);
+            }
+            if let Some(m) = self.err_mode {
+                let _ = SetConsoleMode(self.err_h, m);
+            }
+            if self.old_in_cp != 0 {
+                let _ = SetConsoleCP(self.old_in_cp);
+            }
+            if self.old_out_cp != 0 {
+                let _ = SetConsoleOutputCP(self.old_out_cp);
+            }
+        }
+    }
+}
+
+pub(crate) fn get_console_mode(handle: *mut c_void) -> Option<u32> {
+    if handle.is_null() || handle as isize == -1 {
+        return None;
+    }
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+        Some(mode)
+    } else {
+        None
+    }
+}
+
+pub struct ProcRecord {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub comm: String,
+    pub cmdline: Vec<String>,
+    pub exe: String,
+    pub exited: Option<i32>, // waitpid status word: (code & 0xff) << 8
+    pub maps_snapshot: Arc<Mutex<String>>,
+    pub fd_snapshot: Arc<Mutex<Vec<(i32, String)>>>,
+}
+
+pub struct Kernel {
+    pub vfs: Vfs,
+    pub boot_time: Instant,
+    pub trace: bool,
+    pub next_pid: AtomicI32,
+    pub procs: Mutex<HashMap<i32, ProcRecord>>,
+    pub proc_cv: Condvar,
+}
+
+impl Kernel {
+    pub fn new(rootfs: PathBuf, trace: bool) -> Result<Arc<Self>, String> {
+        let vfs = Vfs::new(rootfs)?;
+        Ok(Arc::new(Kernel {
+            vfs,
+            boot_time: Instant::now(),
+            trace,
+            next_pid: AtomicI32::new(100),
+            procs: Mutex::new(HashMap::new()),
+            proc_cv: Condvar::new(),
+        }))
+    }
+
+    pub fn alloc_pid(&self) -> i32 {
+        self.next_pid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn register_proc(
+        &self,
+        pid: i32,
+        ppid: i32,
+        pgid: i32,
+        comm: String,
+        cmdline: Vec<String>,
+        exe: String,
+        maps_snapshot: Arc<Mutex<String>>,
+        fd_snapshot: Arc<Mutex<Vec<(i32, String)>>>,
+    ) {
+        let mut procs = self.procs.lock().unwrap();
+        procs.insert(
+            pid,
+            ProcRecord {
+                pid,
+                ppid,
+                pgid,
+                comm,
+                cmdline,
+                exe,
+                exited: None,
+                maps_snapshot,
+                fd_snapshot,
+            },
+        );
+    }
+
+    pub fn update_proc_exec(&self, pid: i32, comm: String, cmdline: Vec<String>, exe: String) {
+        let mut procs = self.procs.lock().unwrap();
+        if let Some(rec) = procs.get_mut(&pid) {
+            rec.comm = comm;
+            rec.cmdline = cmdline;
+            rec.exe = exe;
+        }
+    }
+
+    pub fn mark_exited(&self, pid: i32, code: i32) {
+        let mut procs = self.procs.lock().unwrap();
+        if let Some(rec) = procs.get_mut(&pid) {
+            rec.exited = Some((code & 0xff) << 8);
+        }
+        self.proc_cv.notify_all();
+    }
+}
+
+pub struct CliConfig {
+    pub rootfs: PathBuf,
+    pub cwd: String,
+    pub cmd: Vec<String>,
+    pub trace: bool,
+}
+
+pub fn run_cli(cfg: CliConfig) -> i32 {
+    let _console = ConsoleGuard::setup();
+    let kernel = match Kernel::new(cfg.rootfs, cfg.trace) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("wkernel: {e}");
+            return 1;
+        }
+    };
+
+    let pid = kernel.alloc_pid();
+    let mut fds = FdTable::new();
+    fds.insert_at(0, FdEntry::new(OpenFd::console_in(), false));
+    fds.insert_at(1, FdEntry::new(OpenFd::console_out(false), false));
+    fds.insert_at(2, FdEntry::new(OpenFd::console_out(true), false));
+
+    let env = vec![
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+        "HOME=/root".to_string(),
+        "USER=root".to_string(),
+        "LOGNAME=root".to_string(),
+        "TERM=xterm-256color".to_string(),
+        "LANG=C.UTF-8".to_string(),
+        "PS1=\\u@\\h:\\w# ".to_string(),
+    ];
+
+    let argv = if cfg.cmd.is_empty() {
+        vec!["/bin/sh".to_string()]
+    } else {
+        cfg.cmd
+    };
+
+    let mut proc = match Process::spawn_initial(ProcInit {
+        kernel: kernel.clone(),
+        pid,
+        ppid: 1,
+        pgid: pid,
+        cwd: cfg.cwd,
+        argv,
+        env,
+        fds,
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("wkernel: failed to start: {e}");
+            return 1;
+        }
+    };
+
+    let exit_code = proc.run_loop();
+    kernel.mark_exited(pid, exit_code);
+    exit_code
+}

@@ -8,6 +8,11 @@ description = "apk2win native layer: runs arm64-v8a Android .so files inside the
 name = "a2w_native"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "wkernel"
+path = "src/bin/wkernel.rs"
+required-features = ["dynarmic"]
+
 [dependencies]
 unicorn-engine = { version = "2", default-features = false, features = ["arch_aarch64"], optional = true }
 goblin = { version = "0.10", default-features = false, features = ["std", "elf64", "elf32", "endian_fd"] }

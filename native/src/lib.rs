@@ -20,4 +20,6 @@ pub mod syscall_log;
 pub mod threads;
 #[cfg(feature = "unicorn")]
 pub mod unicorn_cpu;
+#[cfg(feature = "dynarmic")]
+pub mod wkernel;
 pub mod window;

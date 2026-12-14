@@ -27,7 +27,9 @@ $env:BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-pc-windows-msvc -resource-dir "
 $env:INCLUDE = "$msvc\include;$kits\Include\$kitsVer\ucrt;$kits\Include\$kitsVer\shared;$kits\Include\$kitsVer\um"
 $env:LIB = "$msvc\lib\x64;$kits\Lib\$kitsVer\ucrt\x64;$kits\Lib\$kitsVer\um\x64"
 $ninja = "$msvc\..\..\..\..\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"  # ships with VS Build Tools
-$env:PATH = "$tools\cargo\bin;$tools\cmake\bin;$msvc\bin\HostX64\x64;$kits\bin\$kitsVer\x64;$ninja;$env:PATH"
+$toolchainBin = "$tools\rustup\toolchains\stable-x86_64-pc-windows-msvc\bin"
+$cargoBin = if (Test-Path $toolchainBin) { "$toolchainBin;$tools\cargo\bin" } else { "$tools\cargo\bin" }
+$env:PATH = "$cargoBin;$tools\cmake\bin;$msvc\bin\HostX64\x64;$kits\bin\$kitsVer\x64;$ninja;$env:PATH"
 if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '3' }
 
 Push-Location $PSScriptRoot

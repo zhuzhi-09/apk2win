@@ -14,6 +14,7 @@ struct Raw {
 
 extern "C" {
     fn a2w_dyn_new() -> *mut Raw;
+    fn a2w_dyn_new_with_cache(code_cache_bytes: u64) -> *mut Raw;
     fn a2w_dyn_free(c: *mut Raw);
     fn a2w_dyn_base(c: *mut Raw) -> *mut u8;
     fn a2w_dyn_map(c: *mut Raw, addr: u64, size: u64) -> i32;
@@ -63,6 +64,39 @@ impl DynarmicCpu {
             return err("dynarmic: could not reserve 16 GiB of address space for guest memory");
         }
         Ok(DynarmicCpu { raw })
+    }
+
+    pub fn new_with_cache(code_cache_bytes: u64) -> Result<Self> {
+        let raw = unsafe { a2w_dyn_new_with_cache(code_cache_bytes) };
+        if raw.is_null() {
+            return err("dynarmic: could not reserve 16 GiB of address space for guest memory");
+        }
+        Ok(DynarmicCpu { raw })
+    }
+
+    pub fn set_pc(&mut self, v: u64) {
+        unsafe { a2w_dyn_set_pc(self.raw, v) };
+    }
+
+    /// Runs from the current PC until an `svc` instruction executes. Returns
+    /// `(imm, svc_pc, resume_pc)`.
+    pub fn run_until_svc(&mut self) -> Result<(u32, u64, u64)> {
+        loop {
+            let mut imm = 0u32;
+            let code = unsafe { a2w_dyn_run(self.raw, &mut imm) };
+            if code == 2 {
+                continue;
+            }
+            if code != 0 {
+                let msg = unsafe { CStr::from_ptr(a2w_dyn_take_error(self.raw)) }
+                    .to_string_lossy()
+                    .into_owned();
+                return Err(CpuError(msg));
+            }
+            let resume_pc = self.pc();
+            let svc_pc = resume_pc.wrapping_sub(4);
+            return Ok((imm, svc_pc, resume_pc));
+        }
     }
 }
 

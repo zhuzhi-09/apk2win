@@ -4,6 +4,7 @@ build/
 .cache/
 .data/
 rootfs/
+linux-rootfs/
 samples/*/build/
 *.apk
 !samples/*/hello.apk

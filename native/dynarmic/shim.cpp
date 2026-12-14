@@ -214,7 +214,7 @@ extern "C" {
 
 void a2w_dyn_free(Cpu* c);
 
-Cpu* a2w_dyn_new() {
+Cpu* a2w_dyn_new_with_cache(u64 code_cache_bytes) {
     auto* c = new Cpu();
     c->base = static_cast<u8*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_READWRITE));
     if (!c->base) {
@@ -231,6 +231,8 @@ Cpu* a2w_dyn_new() {
         return nullptr;
     }
 
+    if (code_cache_bytes < 4 * 1024 * 1024) code_cache_bytes = 4 * 1024 * 1024;
+
     Dynarmic::A64::UserConfig conf;
     conf.callbacks = &c->cb;
     conf.global_monitor = &c->monitor;
@@ -246,9 +248,13 @@ Cpu* a2w_dyn_new() {
     conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
     conf.enable_cycle_counting = false;
     conf.wall_clock_cntpct = true;
-    conf.code_cache_size = 64 * 1024 * 1024;
+    conf.code_cache_size = static_cast<size_t>(code_cache_bytes);
     c->jit = std::make_unique<Dynarmic::A64::Jit>(conf);
     return c;
+}
+
+Cpu* a2w_dyn_new() {
+    return a2w_dyn_new_with_cache(64 * 1024 * 1024);
 }
 
 u8* a2w_dyn_base(Cpu* c) {
