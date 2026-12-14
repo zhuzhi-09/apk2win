@@ -5,6 +5,7 @@
 //! symlinks, `/proc` & `/dev`, pipes, `fork`/`vfork`/`execve`/`wait4`, and Windows console TTY.
 
 pub mod elf;
+pub mod fb;
 pub mod fd;
 pub mod process;
 pub mod props;
@@ -156,6 +157,9 @@ pub struct ProcRecord {
 
 pub struct Kernel {
     pub vfs: Vfs,
+    /// The one `/dev/wkfb` device of this kernel: every process opening it shares
+    /// the same window, the same pending input events and the same dump path.
+    pub fb: Arc<fb::FbState>,
     pub prop_area: Vec<u8>,
     pub boot_time: Instant,
     pub trace: bool,
@@ -169,6 +173,7 @@ impl Kernel {
         let vfs = Vfs::new(rootfs)?;
         Ok(Arc::new(Kernel {
             vfs,
+            fb: fb::FbState::new(),
             prop_area: props::build_default_prop_area(),
             boot_time: Instant::now(),
             trace,
@@ -425,6 +430,59 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
             }
         });
     }
+    if process::pc_dump_on() {
+        // Debug aid: once a second, take the process GIL and print the PC of whichever
+        // guest thread is running, resolved against its latest `/proc/self/maps`. A guest
+        // that spins in user space makes no syscalls, so `[stuck]` never fires for it;
+        // this sampler is what locates that kind of hang.
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let Some(k) = PROC_KERNEL.get() else { continue };
+            let targets: Vec<(i32, Arc<process::SharedProc>, Arc<Mutex<String>>)> = {
+                let procs = k.procs.lock().unwrap();
+                procs
+                    .iter()
+                    .filter_map(|(&pid, rec)| {
+                        let p = rec.live_proc.as_ref()?.upgrade()?;
+                        Some((pid, p, rec.maps_snapshot.clone()))
+                    })
+                    .collect()
+            };
+            for (pid, p, maps_snapshot) in targets {
+                p.gil.acquire();
+                let pc = {
+                    use crate::cpu::Cpu as _;
+                    unsafe { p.vm() }.cpu.pc()
+                };
+                p.gil.release();
+                let maps = maps_snapshot.lock().unwrap().clone();
+                let mut where_ = String::from("?");
+                for line in maps.lines() {
+                    let mut it = line.split_whitespace();
+                    let Some(range) = it.next() else { continue };
+                    let Some((s, e)) = range.split_once('-') else {
+                        continue;
+                    };
+                    let (Ok(s), Ok(e)) = (
+                        u64::from_str_radix(s, 16),
+                        u64::from_str_radix(e, 16),
+                    ) else {
+                        continue;
+                    };
+                    if s <= pc && pc < e {
+                        let perms = it.next().unwrap_or("");
+                        let _off = it.next();
+                        let _dev = it.next();
+                        let _ino = it.next();
+                        let path = it.next().unwrap_or("");
+                        where_ = format!("{path} {perms} +{:#x}", pc - s);
+                        break;
+                    }
+                }
+                eprintln!("[pc] pid={pid} pc={pc:#x} {where_}");
+            }
+        });
+    }
     let android_env = android_init_env(&cfg.rootfs);
     let kernel = match Kernel::new(cfg.rootfs, cfg.trace) {
         Ok(k) => k,
@@ -434,10 +492,9 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
         }
     };
 
-    if process::sample_pc_on() {
+    if process::sample_pc_on() || process::pc_dump_on() {
         let _ = PROC_KERNEL.set(kernel.clone());
     }
-
     let pid = kernel.alloc_pid();
     let mut fds = FdTable::new();
     fds.insert_at(0, FdEntry::new(OpenFd::console_in(), false));

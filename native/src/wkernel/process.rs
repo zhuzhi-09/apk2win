@@ -429,6 +429,14 @@ pub fn sample_pc_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("WKERNEL_SAMPLE_PC").is_some())
 }
 
+/// `WKERNEL_PC_DUMP=1`: sample the running guest PC once a second (see `run_cli`). Unlike
+/// `WKERNEL_SAMPLE_PC` this fires even when no syscall is in flight, which is the only way
+/// to catch a guest that spins in user space.
+pub fn pc_dump_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WKERNEL_PC_DUMP").is_some())
+}
+
 pub(crate) fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

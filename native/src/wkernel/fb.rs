@@ -1,0 +1,624 @@
+//! `/dev/wkfb`: zero-virtualization framebuffer & input device backed by a native Win32 window.
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const CW_USEDEFAULT: i32 = i32::MIN;
+const WM_DESTROY: u32 = 0x0002;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_NCCREATE: u32 = 0x0081;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const IDC_ARROW: usize = 32512;
+const GWLP_USERDATA: i32 = -21;
+const BI_RGB: u32 = 0;
+const DIB_RGB_COLORS: u32 = 0;
+const SRCCOPY: u32 = 0x00CC_0020;
+const HALFTONE: i32 = 4;
+
+pub const EVT_DOWN: u32 = 0;
+pub const EVT_MOVE: u32 = 1;
+pub const EVT_UP: u32 = 2;
+pub const EVT_KEY_DOWN: u32 = 3;
+pub const EVT_CLOSE: u32 = 4;
+pub const EVT_KEY_UP: u32 = 5;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: *mut c_void,
+    erase: i32,
+    rc_paint: Rect,
+    restore: i32,
+    inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+impl Default for PaintStruct {
+    fn default() -> Self {
+        Self {
+            hdc: std::ptr::null_mut(),
+            erase: 0,
+            rc_paint: Rect::default(),
+            restore: 0,
+            inc_update: 0,
+            rgb_reserved: [0u8; 32],
+        }
+    }
+}
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut c_void,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+#[repr(C)]
+struct CreateStructW {
+    lp_create_params: *mut c_void,
+    h_instance: *mut c_void,
+    h_menu: *mut c_void,
+    hwnd_parent: *mut c_void,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: i32,
+    lpsz_name: *const u16,
+    lpsz_class: *const u16,
+    dw_ex_style: u32,
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_xpels_per_meter: i32,
+    bi_ypels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(wc: *const WndClassW) -> u16;
+    fn AdjustWindowRect(rect: *mut Rect, style: u32, menu: i32) -> i32;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: *mut c_void,
+        menu: *mut c_void,
+        instance: *mut c_void,
+        param: *mut c_void,
+    ) -> *mut c_void;
+    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn PostQuitMessage(exit_code: i32);
+    fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn InvalidateRect(hwnd: *mut c_void, rect: *const Rect, erase: i32) -> i32;
+    fn BeginPaint(hwnd: *mut c_void, ps: *mut PaintStruct) -> *mut c_void;
+    fn EndPaint(hwnd: *mut c_void, ps: *const PaintStruct) -> i32;
+    fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+    fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
+    fn ReleaseCapture() -> i32;
+    fn LoadCursorW(instance: *mut c_void, name: *const u16) -> *mut c_void;
+    fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn SetStretchBltMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn StretchDIBits(
+        hdc: *mut c_void,
+        x_dest: i32,
+        y_dest: i32,
+        dest_w: i32,
+        dest_h: i32,
+        x_src: i32,
+        y_src: i32,
+        src_w: i32,
+        src_h: i32,
+        bits: *const c_void,
+        bmi: *const BitmapInfoHeader,
+        usage: u32,
+        rop: u32,
+    ) -> i32;
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn encode_event(kind: u32, x: i32, y: i32, code: u32) -> [u8; 16] {
+    let mut rec = [0u8; 16];
+    rec[0..4].copy_from_slice(&kind.to_le_bytes());
+    rec[4..8].copy_from_slice(&x.to_le_bytes());
+    rec[8..12].copy_from_slice(&y.to_le_bytes());
+    rec[12..16].copy_from_slice(&code.to_le_bytes());
+    rec
+}
+
+fn parse_autotap(raw: &str) -> Vec<(i32, i32, u64)> {
+    let mut out = Vec::new();
+    for entry in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            if let (Ok(x), Ok(y), Ok(ms)) = (
+                parts[0].parse::<i32>(),
+                parts[1].parse::<i32>(),
+                parts[2].parse::<u64>(),
+            ) {
+                out.push((x, y, ms));
+            }
+        }
+    }
+    out
+}
+
+fn write_bmp(path: &PathBuf, w: u32, h: u32, bgra: &[u8]) {
+    let img_bytes = (w as usize) * (h as usize) * 4;
+    if bgra.len() < img_bytes {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+    }
+    let file_size = 54 + img_bytes;
+    let mut out = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes), negative height = top-down BGRA
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&BI_RGB.to_le_bytes());
+    out.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&bgra[..img_bytes]);
+    let tmp = path.with_extension("bmp.tmp");
+    if std::fs::write(&tmp, &out).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::write(path, &out);
+    }
+}
+
+struct FbInner {
+    pending: Vec<u8>,
+    w: u32,
+    h: u32,
+    bgra: Vec<u8>,
+    hwnd: usize,
+    window_started: bool,
+    autotap_started: bool,
+    lbutton_down: bool,
+}
+
+pub struct FbState {
+    inner: Mutex<FbInner>,
+    events: Mutex<VecDeque<[u8; 16]>>,
+    events_cv: Condvar,
+    headless: bool,
+    dump_path: Option<PathBuf>,
+    autotap: Vec<(i32, i32, u64)>,
+    /// `WKERNEL_FB_TRACE=1`: log every frame and every queued input record.
+    trace: bool,
+}
+
+impl FbState {
+    pub fn new() -> Arc<Self> {
+        let headless = std::env::var("WKERNEL_FB_HEADLESS").is_ok_and(|v| v == "1");
+        let dump_path = std::env::var("WKERNEL_FB_DUMP")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let autotap = std::env::var("WKERNEL_FB_AUTOTAP")
+            .ok()
+            .map(|s| parse_autotap(&s))
+            .unwrap_or_default();
+        let trace = std::env::var("WKERNEL_FB_TRACE").is_ok_and(|v| v == "1");
+        Arc::new(Self {
+            inner: Mutex::new(FbInner {
+                pending: Vec::new(),
+                w: 0,
+                h: 0,
+                bgra: Vec::new(),
+                hwnd: 0,
+                window_started: false,
+                autotap_started: false,
+                lbutton_down: false,
+            }),
+            events: Mutex::new(VecDeque::new()),
+            events_cv: Condvar::new(),
+            headless,
+            dump_path,
+            autotap,
+            trace,
+        })
+    }
+
+    pub fn push_event(&self, kind: u32, x: i32, y: i32, code: u32) {
+        if self.trace {
+            eprintln!("[wkfb] event kind={kind} x={x} y={y} code={code}");
+        }
+        let mut q = self.events.lock().unwrap();
+        q.push_back(encode_event(kind, x, y, code));
+        self.events_cv.notify_all();
+    }
+
+    pub fn has_events(&self) -> bool {
+        !self.events.lock().unwrap().is_empty()
+    }
+
+    pub fn read(&self, nonblock: bool, buf: &mut [u8]) -> Result<usize, i64> {
+        if buf.len() < 16 {
+            return Err(-22);
+        }
+        let mut q = self.events.lock().unwrap();
+        while q.is_empty() {
+            if nonblock {
+                return Err(-11);
+            }
+            q = self.events_cv.wait(q).unwrap();
+        }
+        let max_recs = buf.len() / 16;
+        let mut written = 0usize;
+        for _ in 0..max_recs {
+            let Some(rec) = q.pop_front() else {
+                break;
+            };
+            buf[written..written + 16].copy_from_slice(&rec);
+            written += 16;
+        }
+        Ok(written)
+    }
+
+    pub fn write(self: &Arc<Self>, data: &[u8]) -> Result<usize, i64> {
+        let mut completed: Option<(u32, u32, Vec<u8>)> = None;
+        let mut spawn_win: Option<(u32, u32)> = None;
+        let mut hwnd_to_invalidate: usize = 0;
+        let mut start_autotap = false;
+
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.pending.extend_from_slice(data);
+            loop {
+                if g.pending.len() >= 4 && &g.pending[0..4] != b"WKFB" {
+                    g.pending.clear();
+                    return Err(-22);
+                }
+                if g.pending.len() < 16 {
+                    break;
+                }
+                let w = u32::from_le_bytes(g.pending[4..8].try_into().unwrap());
+                let h = u32::from_le_bytes(g.pending[8..12].try_into().unwrap());
+                let fmt = u32::from_le_bytes(g.pending[12..16].try_into().unwrap());
+                if fmt != 1 || w == 0 || h == 0 || w > 8192 || h > 8192 {
+                    g.pending.clear();
+                    return Err(-22);
+                }
+                let pix_bytes = (w as usize) * (h as usize) * 4;
+                let total = 16 + pix_bytes;
+                if g.pending.len() < total {
+                    break;
+                }
+                let mut bgra = Vec::with_capacity(pix_bytes);
+                for px in g.pending[16..total].chunks_exact(4) {
+                    bgra.push(px[2]); // B
+                    bgra.push(px[1]); // G
+                    bgra.push(px[0]); // R
+                    bgra.push(px[3]); // A
+                }
+                g.pending.drain(..total);
+                g.w = w;
+                g.h = h;
+                if self.dump_path.is_some() {
+                    completed = Some((w, h, bgra.clone()));
+                }
+                g.bgra = bgra;
+                if !self.headless {
+                    if !g.window_started {
+                        g.window_started = true;
+                        spawn_win = Some((w, h));
+                    } else if g.hwnd != 0 {
+                        hwnd_to_invalidate = g.hwnd;
+                    }
+                }
+                if !self.autotap.is_empty() && !g.autotap_started {
+                    g.autotap_started = true;
+                    start_autotap = true;
+                }
+            }
+        }
+
+        if self.trace {
+            let g = self.inner.lock().unwrap();
+            eprintln!(
+                "[wkfb] write {} bytes -> frame {}x{} (pending {})",
+                data.len(),
+                g.w,
+                g.h,
+                g.pending.len()
+            );
+        }
+        if let (Some(path), Some((w, h, bgra))) = (&self.dump_path, completed) {
+            write_bmp(path, w, h, &bgra);
+        }
+        if let Some((w, h)) = spawn_win {
+            self.spawn_window_thread(w, h);
+        } else if hwnd_to_invalidate != 0 {
+            unsafe {
+                InvalidateRect(hwnd_to_invalidate as *mut c_void, std::ptr::null(), 0);
+            }
+        }
+        if start_autotap {
+            let fb = self.clone();
+            let taps = self.autotap.clone();
+            std::thread::spawn(move || {
+                for (x, y, delay_ms) in taps {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    fb.push_event(EVT_DOWN, x, y, 0);
+                    std::thread::sleep(Duration::from_millis(30));
+                    fb.push_event(EVT_UP, x, y, 0);
+                }
+            });
+        }
+        Ok(data.len())
+    }
+
+    fn scale_client_coords(&self, hwnd: *mut c_void, lparam: isize) -> (i32, i32) {
+        let cx = (lparam & 0xffff) as i16 as i32;
+        let cy = ((lparam >> 16) & 0xffff) as i16 as i32;
+        let mut rc = Rect::default();
+        unsafe { GetClientRect(hwnd, &mut rc) };
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let g = self.inner.lock().unwrap();
+        let fw = g.w.max(1) as i32;
+        let fh = g.h.max(1) as i32;
+        let gx = (cx * fw) / cw;
+        let gy = (cy * fh) / ch;
+        (gx.clamp(0, fw - 1), gy.clamp(0, fh - 1))
+    }
+
+    fn spawn_window_thread(self: &Arc<Self>, w: u32, h: u32) {
+        let fb = self.clone();
+        std::thread::spawn(move || unsafe {
+            let class_name = wide("WkernelFbWindowClass");
+            let title = wide("wkernel - Android");
+            let h_instance = GetModuleHandleW(std::ptr::null());
+            let wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance,
+                h_icon: std::ptr::null_mut(),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16),
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+
+            let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+            let mut rc = Rect {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            AdjustWindowRect(&mut rc, style, 0);
+            let raw_fb = Arc::into_raw(fb.clone()) as *mut c_void;
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                h_instance,
+                raw_fb,
+            );
+            if hwnd.is_null() {
+                drop(Arc::from_raw(raw_fb as *const FbState));
+                return;
+            }
+            fb.inner.lock().unwrap().hwnd = hwnd as usize;
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+
+            let mut msg = Msg::default();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam as *const CreateStructW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lp_create_params as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const FbState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let fb = &*ptr;
+    match msg {
+        WM_PAINT => {
+            let mut ps = PaintStruct::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = Rect::default();
+            GetClientRect(hwnd, &mut rc);
+            let dst_w = (rc.right - rc.left).max(1);
+            let dst_h = (rc.bottom - rc.top).max(1);
+            let (fw, fh, bgra) = {
+                let g = fb.inner.lock().unwrap();
+                (g.w, g.h, g.bgra.clone())
+            };
+            if fw > 0 && fh > 0 && bgra.len() >= (fw as usize) * (fh as usize) * 4 {
+                let bmi = BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: fw as i32,
+                    bi_height: -(fh as i32),
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: (fw * fh * 4),
+                    bi_xpels_per_meter: 0,
+                    bi_ypels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                };
+                SetStretchBltMode(hdc, HALFTONE);
+                StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    dst_w,
+                    dst_h,
+                    0,
+                    0,
+                    fw as i32,
+                    fh as i32,
+                    bgra.as_ptr() as *const c_void,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            fb.inner.lock().unwrap().lbutton_down = true;
+            let (x, y) = fb.scale_client_coords(hwnd, lparam);
+            fb.push_event(EVT_DOWN, x, y, 0);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let down = fb.inner.lock().unwrap().lbutton_down;
+            if down {
+                let (x, y) = fb.scale_client_coords(hwnd, lparam);
+                fb.push_event(EVT_MOVE, x, y, 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let was_down = {
+                let mut g = fb.inner.lock().unwrap();
+                let d = g.lbutton_down;
+                g.lbutton_down = false;
+                d
+            };
+            if was_down {
+                ReleaseCapture();
+                let (x, y) = fb.scale_client_coords(hwnd, lparam);
+                fb.push_event(EVT_UP, x, y, 0);
+            }
+            0
+        }
+        WM_CLOSE => {
+            fb.push_event(EVT_CLOSE, 0, 0, 0);
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            {
+                // Allow a later frame to open a fresh window after this one closed.
+                let mut g = fb.inner.lock().unwrap();
+                g.hwnd = 0;
+                g.window_started = false;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Arc::from_raw(ptr));
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

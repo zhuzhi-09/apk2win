@@ -887,6 +887,49 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 （doubao-dsf4.1）
 
+## M3.37 wkernel：/dev/wkfb 窗口，Skia 画到 Windows 窗口
+
+结果：`/dev/wkfb` 接进 wkernel 了。客体 write 一帧（16 字节头 + RGBA）就在宿主弹出一个 Win32 窗口显示；客体 read 拿到 16 字节一条的输入事件。冒烟帧（320x240 渐变，`cat /tmp/frame.rgba > /dev/wkfb`）落盘后与输入字节级一致（0 个像素差异）。主要目标达成：`app_process64` 下跑 `WkfbDemo`，用 Android 自己的 `android.graphics.Bitmap` + `Canvas` + `Paint`（libhwui 里的 Skia）画出 480x320 的一帧——背景、圆角矩形、带描边的圆、直线、描边矩形、三角形、一行 `wkernel + Skia` 文字——`Bitmap.copyPixelsToBuffer` 取 RGBA 写进 `/dev/wkfb`，然后循环 read 输入：autotap 注入按下后画布上多出一个红色圆点、帧号从 `0f` 变 `1f`。不开 headless 跑，桌面上确实出现标题 `wkernel - Android` 的窗口（`EnumWindows` 查到 `hwnd=723436`、类名 `WkernelFbWindowClass`、rect `208,208 496x359`），窗口里显示的就是这一帧。
+
+接入方式（照 `/dev/binder`、eventfd、管道的样子）：
+
+- `mod.rs`：加 `pub mod fb;`；`Kernel` 多一个 `fb: Arc<fb::FbState>`，在 `Kernel::new` 里建——一个内核一份，于是 `fork`/`execve` 出来的进程打开 `/dev/wkfb` 都指向同一个窗口、同一个事件队列、同一个 dump 路径。
+- `fd.rs`：`OpenFd::Wkfb { state, nonblock }`，实现 `guest_path`/`read`/`write`/`poll_revents`，并在 `read_arc`/`write_arc` 里像 `PipeRead`/`EventFd` 那样先把 `Arc<FbState>` 摘出来再调用——阻塞的 read 因此不握着 fd 的互斥量，`syscall.rs` 里那句 `t.unlocked(...)` 也照旧把 GIL 放掉，别的客体线程能继续跑。`poll_revents` 里"有事件才 POLLIN、永远 POLLOUT"，和 eventfd 同一套写法，`poll`/`ppoll`/`epoll_wait` 都走它。
+- `syscall.rs`：`open_resolved` 认 `name == "wkfb"`（顺带把 `O_NONBLOCK` 传进去）、`stat_resolved` 的字符设备白名单加 `wkfb`（`0o020666`）、`stat_open_fd` 也认（`fstat` 得到字符设备）。
+- `vfs.rs`：`/dev` 的 `getdents64` 列表加 `("wkfb", DT_CHR)`。
+- `fb.rs` 修的三处：dump 前 `create_dir_all` 父目录（原来 dump 到不存在的 `.cache\fb\` 会静默无输出）；`WM_DESTROY` 里把 `window_started` 复位（原来关一次窗以后再也不开）；新增 `WKERNEL_FB_TRACE=1` 打每次 write/事件。
+
+踩到的坑，按发现顺序：
+
+- **零字节头就没有帧**：头一条冒烟我直接把 320x240 的纯 RGBA 塞进 `/tmp/frame.rgba`，结果 `cat: write error: Invalid argument`。协议是"16 字节头 + 像素"的一整帧，文件必须自带头；`FbState::write` 见到开头不是 `WKFB` 就清空缓冲返回 `-EINVAL`，这是对的，错的是素材。
+- **一帧分两次 write 是常态**：`cat` 把 307216 字节拆成 262144 + 45072，`FbState.pending` 累积分片后才算成帧，所以 trace 里第一行是 `frame 0x0 (pending 262144)`、第二行才是 `frame 320x240 (pending 0)`。Java 侧 `FileOutputStream` 也是先 header 再像素，同样靠这个累积。
+- **"卡死"其实是 JIT 在编译**：`WkfbDemo` 第一次跑到 `Typeface.create("sans-serif", …)` 就再也不往下走，6 s、14 s 都没有下文，`[stuck]` 一次都没打——因为 ART 的 `System.exit` 看门狗线程每 200 ms 一个 nanosleep，会把 `LAST_SYSCALL_MS` 刷掉，idle 检测永远不触发。为此加了 `WKERNEL_PC_DUMP=1`（每秒抢一次 GIL 采当前运行线程的 PC 再对 maps 归位，见下），采样落在 `libart-compiler.so`/`libvixl.so` 上：不是死锁，是 JIT 在 dynarmic 下编译字体那条链路的方法，慢。熬过去之后 `typeface = android.graphics.Typeface@…`、`measureText ok 247.0`、`drawText ok` 全出来了，首帧从进程启动算约 14 s，之后每帧 27~125 ms。
+- **`System.exit()` 结束不掉进程**：一开始用"空闲 N 毫秒就 `System.exit(0)`"做自动退出的看门狗，结果进程永远不消失（`[pc]` 一直停在 `libc +0x604f8`）。主线程此时正阻塞在 `/dev/wkfb` 的 read 上（宿主 condvar），shutdown 等不到它，等于 M3.36 那条"阻塞 syscall 不可被打断"的另一副面孔。改成：read 放 daemon 线程，主线程只在 `doneLock` 上 `wait(200)`，空闲超时或 `EVT_CLOSE` 之后从 `main` 正常返回，`DestroyJavaVM` 一路走完，进程干净退出（`VM exiting` 之前还打印了 `exiting after 2 frame(s) in 15392 ms`）。
+- **d8 不吃目录**：build-tools 35 的 `d8.bat` 拿 `classes` 目录当输入直接 `Unsupported source file type`。先把 class 打成 `classes.jar` 再喂它就好了；另外 `d8`/`javac` 往 stderr 写警告会让 `$ErrorActionPreference='Stop'` 把脚本打断，`build.ps1` 里因此改成 Continue + 查 `$LASTEXITCODE`。
+- **确认窗口别用 `FindWindowW`**：PowerShell 里 `[DllImport(CharSet=CharSet.Unicode)] FindWindowW` 会被 .NET 拼成 `FindWindowWW`，静默返回 0，白等 60 s。改 `EnumWindows` + `GetWindowTextW` 才看到窗口（顺便确认类名、标题、rect）。
+- 顺带一条：`app_process64` 启动时那个 `dex2oat64` 子进程还是老样子会 `Failed to resolve class Lcom/android/i18n/phonenumbers/NumberParseException;` → `Runtime aborting...`（父进程照跑，和 M3.36 记的一致）。
+
+调试脚手架（都带环境变量才开，不设就完全不进热路径）：`WKERNEL_FB_TRACE=1` 打每次 write 的字节数/当前帧尺寸/pending 长度和每条入队事件；`WKERNEL_PC_DUMP=1` 每秒采一次"当前正在跑的客体线程"的 PC，按 `/proc/self/maps` 归到"模块 + 段权限 + 偏移"打 `[pc] pid=… pc=… lib… +0x…`——这是抓"用户态空转、一个 syscall 都不发"那类卡死唯一有效的办法，`[stuck]` 对那种情况无用。`WKERNEL_FB_HEADLESS=1` 不开窗、`WKERNEL_FB_DUMP=<路径>` 每帧落一张 BMP（写的是 BMP，扩展名不影响；内容 32bpp top-down BGRA）、`WKERNEL_FB_AUTOTAP=x,y,延迟毫秒[;…]` 在首帧后注入按下/抬起。
+
+验证（PowerShell，`G:\apk2win`）：
+
+- 宿主冒烟：`$env:WKERNEL_FB_HEADLESS='1'; $env:WKERNEL_FB_DUMP='…\.cache\fb\smoke.bmp'; & native\target\release\wkernel.exe /bin/sh -c "cat /tmp/frame.rgba > /dev/wkfb"` → 退出码 0，trace `[wkfb] write 262144 …` / `[wkfb] write 45072 bytes -> frame 320x240 (pending 0)`；落盘 `.cache\fb\smoke.bmp` 307254 字节（54 字节 BMP 头 + 320x240x4），把 BMP 还原成 RGBA 与输入逐像素比对 → 差异 0。
+- Skia 首帧（无 autotap）：`$env:WKERNEL_FB_DUMP='…\frame1.bmp'` + `--env CLASSPATH=/data/local/tmp/wkfb-demo.jar --env WKFB_DEMO_EXIT_MS=2000 /system/bin/app_process64 /system/bin WkfbDemo` → 退出码 0，`[demo] frame 1 (first frame) 79 ms`，落盘 `.cache\fb\frame1.bmp` 614454 字节（480x320）。取色：`5,5=#181c26`（背景）、`60,60=#e9783c`（圆角矩形）、`300,90=#3cc8be`（圆）、`300,30=#fafafa`（描边）、文字带 y=270..315 近白像素 1753 个（Roboto 真字形）。PNG 版 `.cache\fb\frame1.png`。
+- autotap 后：`WKERNEL_FB_AUTOTAP=120,200,800` → `[wkfb] event kind=0 x=120 y=200`、`[demo] frame 2 (touch kind=0 @120,200) 34 ms`、`[wkfb] event kind=2 …`，落盘 `.cache\fb\frame2.bmp`，`(120,200)` 处像素 `#df3738`（`argb(220,255,60,60)` 叠在 `#181c26` 上的精确值），(90..150,170..240) 附近红色像素 1020 个。PNG 版 `.cache\fb\frame2.png`。
+- 真窗口：不设 headless、`WKERNEL_FB_AUTOTAP=120,200,1200`、`WKFB_DEMO_EXIT_MS=15000` → `EnumWindows` 查到 `723436|7484|WkernelFbWindowClass|wkernel - Android|208,208,496x359`，桌面截图 `.cache\fb\window-desktop.png`、窗口裁剪 `.cache\fb\window-shot.png`（能看见形状、`wkernel + Skia`、以及 autotap 点的红圆）。
+- 回归：`… com.android.commands.am.Am help` → 退出码 0，首行 `usage: am [subcommand] [options]`；`/bin/sh -c "uname -a; echo ok"` → `Linux apk2win 6.6.0-wkernel #1 SMP PREEMPT Mon Dec 14 2026 aarch64 Linux` + `ok`，退出码 0；`.\native\build.ps1 test --no-default-features --features dynarmic --lib` → `8 passed; 0 failed`。
+
+工具与产物：`tools/wkfb-demo/WkfbDemo.java`（Skia 画帧 + 读事件 + 画触点圆）、`tools/wkfb-demo/WkfbPoll.java`（fd 语义自测：ppoll 空闲时只报 POLLOUT、`O_NONBLOCK` 读应 `EAGAIN`、epoll 注册后可读性）、`tools/wkfb-demo/build.ps1`（javac → `classes.jar` → d8 → `wkfb-demo.jar`，顺手拷到 `android-rootfs/data/local/tmp/`）；冒烟素材 `linux-rootfs/tmp/frame.rgba`（自带头的一帧 320x240 横向红/纵向绿渐变）。
+
+还没做到的：
+
+- `WkfbPoll` 只跑到前两项检查就停了（`poll(timeout=0) = 1 revents=4`、`ok poll returns POLLOUT while idle`、`ok poll reports no POLLIN while idle`），`O_NONBLOCK` 的 `EAGAIN`、`epoll_wait` 看到第二条记录这两段还没有结果——类已经编进 jar，命令是 `WKERNEL_FB_HEADLESS=1 WKERNEL_FB_AUTOTAP=20,20,1000 … /system/bin/app_process64 /system/bin WkfbPoll`，下次接着跑即可。
+- 从非主线程 `System.exit()` 结束不掉进程这条没有在内核里解决，只是让 demo 绕开了；根因还是"客体线程阻塞在宿主的等待里时，`exit_group`/挂起请求叫不醒它"（M3.36 已记的同一条）。
+- 只有"整帧拷出来再 write"这一条路（`copyPixelsToBuffer`）。真机的 `Surface`/EGL 那条链（`libui` + gralloc + `eglSwapBuffers` → `/dev/wkfb`）没做，所以窗口尺寸固定跟帧走、没有 resize 重传。
+- 首帧 ~14 s 里大头是 JIT 在 dynarmic 下编译字体/Typeface 相关方法（`WKERNEL_PC_DUMP=1` 能看到 PC 一直落在 `libart-compiler.so`），不是 Skia 慢；要更快得考虑关 JIT（`-Xint`）或让 ART 走 interpreter-only 的 image，没试。
+
+（doubao-dsf4.1）
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

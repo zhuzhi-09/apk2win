@@ -324,6 +324,7 @@ impl Vfs {
                 ("binder", DT_CHR),
                 ("vndbinder", DT_CHR),
                 ("hwbinder", DT_CHR),
+                ("wkfb", DT_CHR),
                 ("__properties__", DT_REG),
                 ("stdin", DT_LNK),
                 ("stdout", DT_LNK),

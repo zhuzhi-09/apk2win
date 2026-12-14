@@ -313,6 +313,7 @@ fn stat_resolved(
                     | "binder"
                     | "vndbinder"
                     | "hwbinder"
+                    | "wkfb"
             ) {
                 Ok((0o020666, 0, fnv1a_64(guest_path), 1, 1700000000, 0))
             } else if name == "__properties__" {
@@ -372,6 +373,7 @@ fn stat_open_fd(fd_entry: &FdEntry) -> (u32, u64, u64, u32, i64, i64) {
         | OpenFd::DevNull
         | OpenFd::DevZero
         | OpenFd::DevUrandom
+        | OpenFd::Wkfb { .. }
         | OpenFd::Binder(_) => (0o020666, 0, fnv1a_64(g.guest_path()), 1, 1700000000, 0),
         OpenFd::PipeRead(_, _) | OpenFd::PipeWrite(_, _) => (0o010600, 0, 9999, 1, 1700000000, 0),
         OpenFd::UnixSocket { .. } => (0o140777, 0, 8888, 1, 1700000000, 0),
@@ -423,6 +425,10 @@ fn open_resolved(t: &GuestThread, resolved: ResolvedKind, flags: u32) -> Result<
             "binder" | "vndbinder" | "hwbinder" => {
                 Ok(OpenFd::Binder(Arc::new(BinderState::new(guest_path))))
             }
+            "wkfb" => Ok(OpenFd::Wkfb {
+                state: t.proc.kernel.fb.clone(),
+                nonblock: (flags & 0o4000) != 0,
+            }),
             "__properties__" => Ok(OpenFd::VirtualFile(VirtualFileState {
                 guest_path,
                 data: t.proc.kernel.prop_area.clone(),

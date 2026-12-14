@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::fb::FbState;
 use super::vfs::{io_to_errno, DirEntryItem};
 
 const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
@@ -742,6 +743,12 @@ pub enum OpenFd {
     TimerFd(Arc<TimerFdState>),
     Epoll(Arc<Mutex<EpollState>>),
     Binder(Arc<BinderState>),
+    /// `/dev/wkfb`: `write` a frame (16-byte header + RGBA pixels) to show it in a
+    /// Win32 window, `read` 16-byte input records back. All fds share one `FbState`.
+    Wkfb {
+        state: Arc<FbState>,
+        nonblock: bool,
+    },
 }
 
 impl OpenFd {
@@ -853,6 +860,7 @@ impl OpenFd {
             OpenFd::TimerFd(_) => "anon_inode:[timerfd]",
             OpenFd::Epoll(_) => "anon_inode:[eventpoll]",
             OpenFd::Binder(b) => &b.path,
+            OpenFd::Wkfb { .. } => "/dev/wkfb",
         }
     }
 
@@ -936,6 +944,7 @@ impl OpenFd {
             OpenFd::UnixSocket { .. } => Err(-11), // EAGAIN
             OpenFd::EventFd(ev) => ev.read(buf),
             OpenFd::TimerFd(tm) => tm.read(buf),
+            OpenFd::Wkfb { state, nonblock } => state.read(*nonblock, buf),
             OpenFd::Epoll(_) | OpenFd::Binder(_) => Err(-22),
         }
     }
@@ -946,6 +955,7 @@ impl OpenFd {
             EventFd(Arc<EventFdState>),
             TimerFd(Arc<TimerFdState>),
             Console(bool, bool), // (is_console, icrnl)
+            Wkfb(Arc<FbState>, bool),
         }
         let detached = {
             let g = fd_arc.lock().unwrap();
@@ -953,6 +963,9 @@ impl OpenFd {
                 OpenFd::PipeRead(end, nb) => Some(DetachedRead::Pipe(end.0.clone(), *nb)),
                 OpenFd::EventFd(ev) => Some(DetachedRead::EventFd(ev.clone())),
                 OpenFd::TimerFd(tm) => Some(DetachedRead::TimerFd(tm.clone())),
+                OpenFd::Wkfb { state, nonblock } => {
+                    Some(DetachedRead::Wkfb(state.clone(), *nonblock))
+                }
                 OpenFd::ConsoleIn(tty) => {
                     Some(DetachedRead::Console(tty.is_console, (tty.c_iflag() & ICRNL) != 0))
                 }
@@ -963,6 +976,7 @@ impl OpenFd {
             Some(DetachedRead::Pipe(state, nb)) => state.read_pipe(nb, buf),
             Some(DetachedRead::EventFd(ev)) => ev.read(buf),
             Some(DetachedRead::TimerFd(tm)) => tm.read(buf),
+            Some(DetachedRead::Wkfb(state, nb)) => state.read(nb, buf),
             Some(DetachedRead::Console(is_console, icrnl)) => {
                 if buf.is_empty() {
                     return Ok(0);
@@ -1013,18 +1027,21 @@ impl OpenFd {
         enum DetachedWrite {
             Pipe(Arc<PipeState>),
             EventFd(Arc<EventFdState>),
+            Wkfb(Arc<FbState>),
         }
         let detached = {
             let g = fd_arc.lock().unwrap();
             match &*g {
                 OpenFd::PipeWrite(end, _) => Some(DetachedWrite::Pipe(end.0.clone())),
                 OpenFd::EventFd(ev) => Some(DetachedWrite::EventFd(ev.clone())),
+                OpenFd::Wkfb { state, .. } => Some(DetachedWrite::Wkfb(state.clone())),
                 _ => None,
             }
         };
         match detached {
             Some(DetachedWrite::Pipe(state)) => state.write_pipe(data),
             Some(DetachedWrite::EventFd(ev)) => ev.write(data),
+            Some(DetachedWrite::Wkfb(state)) => state.write(data),
             None => fd_arc.lock().unwrap().write(data),
         }
     }
@@ -1105,6 +1122,7 @@ impl OpenFd {
                 Ok(data.len())
             }
             OpenFd::EventFd(ev) => ev.write(data),
+            OpenFd::Wkfb { state, .. } => state.write(data),
             OpenFd::TimerFd(_) | OpenFd::Epoll(_) | OpenFd::Binder(_) => Err(-22),
         }
     }
@@ -1189,6 +1207,16 @@ impl OpenFd {
                 let ready = g.next_fire.map(|t| Instant::now() >= t).unwrap_or(false);
                 if ready && (events & POLLIN) != 0 {
                     rev |= POLLIN;
+                }
+            }
+            OpenFd::Wkfb { state, .. } => {
+                // Readable when the window has queued an input record; always writable
+                // (a frame is accepted at any time).
+                if state.has_events() && (events & POLLIN) != 0 {
+                    rev |= POLLIN;
+                }
+                if (events & POLLOUT) != 0 {
+                    rev |= POLLOUT;
                 }
             }
             OpenFd::Epoll(_) | OpenFd::Binder(_) => {}
