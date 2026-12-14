@@ -336,6 +336,45 @@ impl Vfs {
             return Ok(entries);
         }
 
+        if guest_dir == "/sys" || guest_dir.starts_with("/sys/") {
+            let rel = guest_dir.strip_prefix("/sys").unwrap_or("").trim_matches('/');
+            let sys_entries: Vec<(&str, u8)> = match rel {
+                "" => vec![("devices", DT_DIR), ("firmware", DT_DIR)],
+                "firmware" => vec![("devicetree", DT_DIR)],
+                "firmware/devicetree" => vec![("base", DT_DIR)],
+                "firmware/devicetree/base" => vec![("model", DT_REG)],
+                "devices" => vec![("system", DT_DIR), ("virtual", DT_DIR)],
+                "devices/virtual" => vec![("dmi", DT_DIR)],
+                "devices/virtual/dmi" => vec![("id", DT_DIR)],
+                "devices/virtual/dmi/id" => vec![("product_name", DT_REG), ("sys_vendor", DT_REG)],
+                "devices/system" => vec![("cpu", DT_DIR)],
+                "devices/system/cpu" => vec![
+                    ("present", DT_REG),
+                    ("online", DT_REG),
+                    ("possible", DT_REG),
+                    ("cpu0", DT_DIR),
+                    ("cpu1", DT_DIR),
+                    ("cpu2", DT_DIR),
+                    ("cpu3", DT_DIR),
+                ],
+                "devices/system/cpu/cpu0"
+                | "devices/system/cpu/cpu1"
+                | "devices/system/cpu/cpu2"
+                | "devices/system/cpu/cpu3" => vec![("online", DT_REG), ("cpufreq", DT_DIR)],
+                "devices/system/cpu/cpu0/cpufreq"
+                | "devices/system/cpu/cpu1/cpufreq"
+                | "devices/system/cpu/cpu2/cpufreq"
+                | "devices/system/cpu/cpu3/cpufreq" => {
+                    vec![("scaling_max_freq", DT_REG), ("cpuinfo_max_freq", DT_REG)]
+                }
+                _ => return Err(-2),
+            };
+            for (name, dt) in sys_entries {
+                add(&mut entries, &mut seen, name.to_string(), dt);
+            }
+            return Ok(entries);
+        }
+
         let host_dir = self.host_path_for(guest_dir);
         let rd = fs::read_dir(&host_dir).map_err(io_to_errno)?;
         for item in rd.flatten() {
@@ -409,6 +448,9 @@ impl Vfs {
                         .to_vec(),
                 );
             }
+            "sys/kernel/random/boot_id" => {
+                return Some(b"00000000-0000-4000-8000-000000000001\n".to_vec());
+            }
             _ => {}
         }
 
@@ -464,8 +506,18 @@ impl Vfs {
             "devices/system/cpu/present"
             | "devices/system/cpu/online"
             | "devices/system/cpu/possible" => Some(b"0-3\n".to_vec()),
+            "devices/system/cpu/cpu0/online"
+            | "devices/system/cpu/cpu1/online"
+            | "devices/system/cpu/cpu2/online"
+            | "devices/system/cpu/cpu3/online" => Some(b"1\n".to_vec()),
             "devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
-            | "devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq" => Some(b"2400000\n".to_vec()),
+            | "devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"
+            | "devices/system/cpu/cpu1/cpufreq/scaling_max_freq"
+            | "devices/system/cpu/cpu1/cpufreq/cpuinfo_max_freq"
+            | "devices/system/cpu/cpu2/cpufreq/scaling_max_freq"
+            | "devices/system/cpu/cpu2/cpufreq/cpuinfo_max_freq"
+            | "devices/system/cpu/cpu3/cpufreq/scaling_max_freq"
+            | "devices/system/cpu/cpu3/cpufreq/cpuinfo_max_freq" => Some(b"2400000\n".to_vec()),
             _ => None,
         }
     }
@@ -484,6 +536,12 @@ impl Vfs {
                 | "devices/system/cpu"
                 | "devices/system/cpu/cpu0"
                 | "devices/system/cpu/cpu0/cpufreq"
+                | "devices/system/cpu/cpu1"
+                | "devices/system/cpu/cpu1/cpufreq"
+                | "devices/system/cpu/cpu2"
+                | "devices/system/cpu/cpu2/cpufreq"
+                | "devices/system/cpu/cpu3"
+                | "devices/system/cpu/cpu3/cpufreq"
         )
     }
 }

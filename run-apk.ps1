@@ -22,12 +22,55 @@ if (-not (Test-Path -LiteralPath $exe)) {
 $guestApk = $Apk
 if (-not $Apk.StartsWith('/')) {
     $resolved = Resolve-Path -LiteralPath $Apk -ErrorAction Stop
-    $baseName = ([System.IO.Path]::GetFileNameWithoutExtension($resolved.Path) -replace '[^A-Za-z0-9._-]', '_')
-    if ([string]::IsNullOrWhiteSpace($baseName)) { $baseName = 'app' }
-    $dstDir = Join-Path $root "android-rootfs\data\app\$baseName"
-    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    $pkg = $null
+    $detectedAct = $null
+    $aapt2 = $null
+    foreach ($sdkRoot in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, 'D:\DevTools\android-sdk')) {
+        if ($sdkRoot -and (Test-Path -LiteralPath (Join-Path $sdkRoot 'build-tools'))) {
+            $foundAapt = Get-ChildItem (Join-Path $sdkRoot 'build-tools') -Recurse -Filter 'aapt2.exe' -ErrorAction SilentlyContinue |
+                Select-Object -Last 1 -ExpandProperty FullName
+            if ($foundAapt) { $aapt2 = $foundAapt; break }
+        }
+    }
+    if ($aapt2) {
+        $badging = & $aapt2 dump badging $resolved.Path 2>$null
+        foreach ($line in $badging) {
+            if (-not $pkg -and $line -match "^package:\s+name='([^']+)'") {
+                $pkg = $Matches[1]
+            }
+            if (-not $detectedAct -and $line -match "^launchable-activity:\s+name='([^']+)'") {
+                $detectedAct = $Matches[1]
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($pkg)) {
+        $pkg = ([System.IO.Path]::GetFileNameWithoutExtension($resolved.Path) -replace '[^A-Za-z0-9._-]', '_')
+    }
+    if ([string]::IsNullOrWhiteSpace($pkg)) { $pkg = 'app' }
+    if ([string]::IsNullOrWhiteSpace($Activity) -and -not [string]::IsNullOrWhiteSpace($detectedAct)) {
+        $Activity = $detectedAct
+    }
+    $dstDir = Join-Path $root "android-rootfs\data\app\$pkg"
+    $libDir = Join-Path $dstDir 'lib\arm64'
+    New-Item -ItemType Directory -Force -Path $dstDir, $libDir | Out-Null
     Copy-Item -Force $resolved.Path (Join-Path $dstDir 'base.apk')
-    $guestApk = "/data/app/$baseName/base.apk"
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($resolved.Path)
+        try {
+            foreach ($entry in $zip.Entries) {
+                if ($entry.FullName -like 'lib/arm64-v8a/*.so' -and $entry.Length -gt 0) {
+                    $soName = [System.IO.Path]::GetFileName($entry.FullName)
+                    if (-not [string]::IsNullOrWhiteSpace($soName)) {
+                        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $libDir $soName), $true)
+                    }
+                }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {}
+    $guestApk = "/data/app/$pkg/base.apk"
 }
 
 $bcp = '/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/core-icu4j.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/framework-atb-backward-compatibility.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar:/apex/com.android.os.statsd/javalib/framework-statsd.jar:/data/local/tmp/wkhost-bootstubs.jar'

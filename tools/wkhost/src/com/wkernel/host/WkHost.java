@@ -10,6 +10,7 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -33,6 +34,8 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * Boots an APK's launcher Activity using the real Android 11 framework inside wkernel
@@ -140,7 +143,11 @@ public final class WkHost {
 
             System.err.println("[wkhost] 3c getPackageArchiveInfo " + apkPath);
             pi = sysCtx.getPackageManager().getPackageArchiveInfo(
-                    apkPath, PackageManager.GET_ACTIVITIES | PackageManager.GET_META_DATA);
+                    apkPath,
+                    PackageManager.GET_ACTIVITIES
+                            | PackageManager.GET_META_DATA
+                            | PackageManager.GET_PROVIDERS
+                            | PackageManager.GET_SERVICES);
             if (pi == null || pi.applicationInfo == null) {
                 throw new RuntimeException("getPackageArchiveInfo returned null for " + apkPath);
             }
@@ -191,6 +198,34 @@ public final class WkHost {
                     "makeApplication", boolean.class, Instrumentation.class);
             makeAppM.setAccessible(true);
             app = (Application) makeAppM.invoke(loadedApk, Boolean.FALSE, instr);
+
+            if (pi.providers != null && pi.providers.length > 0) {
+                for (ProviderInfo pInfo : pi.providers) {
+                    if (pInfo != null) {
+                        pInfo.applicationInfo = ai;
+                        if (pInfo.processName == null) {
+                            pInfo.processName = ai.packageName;
+                        }
+                    }
+                }
+                try {
+                    Method icpM = null;
+                    for (Method m : at.getClass().getDeclaredMethods()) {
+                        if ("installContentProviders".equals(m.getName()) && m.getParameterTypes().length == 2) {
+                            icpM = m;
+                            break;
+                        }
+                    }
+                    if (icpM != null) {
+                        icpM.setAccessible(true);
+                        icpM.invoke(at, app, Arrays.asList(pi.providers));
+                        System.err.println("[wkhost] 4c installContentProviders (" + pi.providers.length + ")");
+                    }
+                } catch (Throwable pt) {
+                    Throwable cause = pt.getCause() != null ? pt.getCause() : pt;
+                    System.err.println("[wkhost] warn installContentProviders: " + cause);
+                }
+            }
 
             FakeServices.setConfig(app.getResources().getConfiguration());
         } catch (Throwable t) {
@@ -310,6 +345,12 @@ public final class WkHost {
                 return true;
             }
         });
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
+            @Override
+            public void onGlobalLayout() {
+                sNeedsFrame = true;
+            }
+        });
 
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         final Runnable renderTick = new Runnable() {
@@ -346,14 +387,14 @@ public final class WkHost {
         };
         mainHandler.post(renderTick);
 
-        // Force first 3 frames spaced 300ms apart in case OnPreDraw hasn't triggered yet.
-        for (int k = 1; k <= 3; k++) {
+        // Force periodic redraws over the first 5s so async background updates flush without VSync.
+        for (int k = 1; k <= 10; k++) {
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
                     sNeedsFrame = true;
                 }
-            }, k * 300L);
+            }, k * 500L);
         }
 
         startInputThread(mainHandler, activity);
@@ -444,6 +485,11 @@ public final class WkHost {
                 if (override.equals(a.name) || a.name.endsWith("." + override)) {
                     return a;
                 }
+            }
+        }
+        for (ActivityInfo a : pi.activities) {
+            if (a.name != null && a.name.endsWith(".MainActivity")) {
+                return a;
             }
         }
         return pi.activities[0];

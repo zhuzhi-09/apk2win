@@ -984,6 +984,23 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    - 全部回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）。
 5. **性能诊断备注**：对比 `-Xusejit:false`（首帧仍在 25 s 档）与分段日志可见，当前单帧 85%+ 时间（`draw=126~183 ms`）花在 `DecorView.draw` 软光栅路径的 dynarmic CPU 翻译执行与 `precise_faults`（`check_halt_on_memory_access=true` 会关闭 JIT `GetSetElimination` 优化）+ 全局 GIL，而非像素拷贝/写 `/dev/wkfb`。
 
+## M3.41 wkernel：点亮首个真实第三方 APK（`Activity Manager - v5.3.4.apk`）
+
+结果：在不改动 `example-apk/` 源文件的前提下，完成首个真实第三方 AndroidX/Room/Glide APK（`com.activitymanager`）的完整界面渲染与 Win32 窗口展示。
+
+1. **内核系统兼容修复**（`native/src/wkernel/vfs.rs`、`syscall.rs`）：
+   - `vfs.rs`：补充 `/sys` 及 `/sys/devices/system/cpu/{cpu0..cpu3,present,online,possible,cpufreq}` 目录枚举（解决 Glide 线程池按 `/sys/devices/system/cpu/cpu*` 数核得到 `0` 抛出 `IllegalArgumentException`）以及 `/proc/sys/kernel/random/boot_id`（供 `libcutils` ashmem 读取）。
+   - `syscall.rs`：`fcntl` 补充 `F_GETLK`（`5`）/ `F_OFD_GETLK`（`36`）写回 `F_UNLCK`（解决 Android SQLite/Room `PRAGMA journal_mode` 报 `SQLITE_PROTOCOL`）；`/dev/ashmem`（`OpenFd::Memfd` 且 `is_ashmem`）的 `fstat`/`newfstatat`/`statx` 改为字符设备类型 `0o020666`（`S_IFCHR`）、返回非零且与 `/dev/ashmem` 一致的 `st_rdev` 和 inode，并补齐 `ASHMEM_SET_PROT_MASK`/`ASHMEM_GET_PROT_MASK` ioctl（消除 `CursorWindow: ashmem_create_region() failed: errno=25`）。
+2. **`run-apk.ps1` 与 `WkHost`/`FakeServices` 增强**：
+   - `run-apk.ps1`：自动调 `aapt2 dump badging` 提取包名与 `launchable-activity`，按包名部署到 `android-rootfs/data/app/<pkg>/base.apk`，并解压 `lib/arm64-v8a/*.so` 到 `lib/arm64/`。
+   - `tools/wkhost/stubs/android/os/ext/SdkExtensions.java`：提供 `android.os.ext.SdkExtensions` 桩进 `wkhost-bootstubs.jar`（供 `androidx.core.os` 初始化）。
+   - `FakeServices.java`：补充 `ParceledListSlice`、`resolveContentProvider`/`getProviderInfo`/`getServiceInfo`/`getInstalledPackages`/`getInstalledApplications`/`queryIntentActivities`/`getPackageUid`/`getPackagesForUid` 等，补充常用 Android 11 系统服务代理，并让 `IContentProvider.call("LIST_*")` 返回空 `HashMap<String, String>`（修复 `EditText`/`DeviceConfig` 访问空 `entrySet()` 导致 `SearchView` 初始化失败）。
+   - `WkHost.java`：`getPackageArchiveInfo` 拉取 `GET_PROVIDERS | GET_SERVICES`，优先匹配 `.MainActivity`，调用 `ActivityThread.installContentProviders` 安装 App ContentProvider（含 `androidx.startup.InitializationProvider`），增加 `OnGlobalLayoutListener` 与启动前 5 s 定期刷新调度。
+3. **验证结果（PowerShell，`G:\apk2win`）**：
+   - `Activity Manager` 无头验证（55 s）：`installContentProviders (2)` 成功，无 SQLite/`CursorWindow`/SearchView 异常，`frame #1`..`#10` 持续渲染（`frame #9/#10` 降至 `8 ms`）；截图 visually verified 显示蓝色 Material ActionBar（`Activity Manager`、搜索与菜单图标）及 RecyclerView 列表项（Glide 适配图标 + `Activity Manager` / `com.activitymanager`）。
+   - `Activity Manager` Win32 真窗口验证（55 s）：`EnumWindows` 于 `35.66 s` 检出可见窗口（`cls='WkernelFbWindowClass'`、`title='wkernel - Android'`），渲染 `frame #1`..`#9` 且 stderr 无异常。
+   - 全部 5 项回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）、`com.wkernel.demo` AutoTap（`[demo] Taps: 1`、`frame #1`..`#10`）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

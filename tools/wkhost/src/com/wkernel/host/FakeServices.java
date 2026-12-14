@@ -5,6 +5,8 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.ProviderInfo;
+import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Point;
@@ -98,6 +100,19 @@ public final class FakeServices {
         installOne(cache, "uimode", "android.app.IUiModeManager");
         installOne(cache, "power", "android.os.IPowerManager");
         installOne(cache, "accessibility", "android.view.accessibility.IAccessibilityManager");
+        installOne(cache, "connectivity", "android.net.IConnectivityManager");
+        installOne(cache, "audio", "android.media.IAudioService");
+        installOne(cache, "clipboard", "android.content.IClipboard");
+        installOne(cache, "notification", "android.app.INotificationManager");
+        installOne(cache, "autofill", "android.view.autofill.IAutoFillManager");
+        installOne(cache, "content_capture", "android.view.contentcapture.IContentCaptureManager");
+        installOne(cache, "statusbar", "com.android.internal.statusbar.IStatusBarService");
+        installOne(cache, "graphicsstats", "android.view.IGraphicsStats");
+        installOne(cache, "textservices", "com.android.internal.textservice.ITextServicesManager");
+        installOne(cache, "uri_grants", "android.app.IUriGrantsManager");
+        installOne(cache, "vibrator", "android.os.IVibratorService");
+        installOne(cache, "overlay", "android.content.om.IOverlayManager");
+        installOne(cache, "mount", "android.os.storage.IStorageManager");
     }
 
     private static void installOne(Map<String, IBinder> cache, String serviceName, String ifaceName) {
@@ -231,6 +246,84 @@ public final class FakeServices {
             if ("hasSystemFeature".equals(method)) {
                 return Boolean.FALSE;
             }
+            if ("getInstalledPackages".equals(method)) {
+                return sPackageInfo != null
+                        ? makeParceledListSlice(Collections.singletonList(sPackageInfo))
+                        : emptyParceledListSlice();
+            }
+            if ("getInstalledApplications".equals(method)) {
+                return sAppInfo != null
+                        ? makeParceledListSlice(Collections.singletonList(sAppInfo))
+                        : emptyParceledListSlice();
+            }
+            if ("queryIntentActivities".equals(method)) {
+                if (sDefaultActivity != null) {
+                    ResolveInfo ri = new ResolveInfo();
+                    ri.activityInfo = sDefaultActivity;
+                    return makeParceledListSlice(Collections.singletonList(ri));
+                }
+                return emptyParceledListSlice();
+            }
+            if ("getPackageUid".equals(method) && args != null && args.length > 0) {
+                ApplicationInfo ai = sAppInfo;
+                if (ai != null && ai.packageName != null && ai.packageName.equals(args[0])) {
+                    return Integer.valueOf(ai.uid);
+                }
+                return Integer.valueOf(-1);
+            }
+            if ("getPackagesForUid".equals(method)) {
+                ApplicationInfo ai = sAppInfo;
+                if (ai != null && ai.packageName != null) {
+                    return new String[] { ai.packageName };
+                }
+                return new String[0];
+            }
+            if ("getSystemSharedLibraryNames".equals(method)) {
+                return new String[0];
+            }
+            if ("resolveContentProvider".equals(method) && args != null && args.length > 0 && args[0] instanceof String) {
+                String auth = (String) args[0];
+                PackageInfo pi = sPackageInfo;
+                if (pi != null && pi.providers != null) {
+                    for (ProviderInfo pInfo : pi.providers) {
+                        if (pInfo != null && pInfo.authority != null) {
+                            for (String part : pInfo.authority.split(";")) {
+                                if (auth.equals(part)) {
+                                    return pInfo;
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            if ("getServiceInfo".equals(method) && args != null && args.length > 0 && args[0] instanceof ComponentName) {
+                ComponentName cn = (ComponentName) args[0];
+                PackageInfo pi = sPackageInfo;
+                if (pi != null && pi.services != null) {
+                    for (ServiceInfo sInfo : pi.services) {
+                        if (sInfo != null && cn.getClassName().equals(sInfo.name)) {
+                            return sInfo;
+                        }
+                    }
+                }
+                return null;
+            }
+            if ("getProviderInfo".equals(method) && args != null && args.length > 0 && args[0] instanceof ComponentName) {
+                ComponentName cn = (ComponentName) args[0];
+                PackageInfo pi = sPackageInfo;
+                if (pi != null && pi.providers != null) {
+                    for (ProviderInfo pInfo : pi.providers) {
+                        if (pInfo != null && cn.getClassName().equals(pInfo.name)) {
+                            if (pInfo.applicationInfo == null) {
+                                pInfo.applicationInfo = sAppInfo;
+                            }
+                            return pInfo;
+                        }
+                    }
+                }
+                return null;
+            }
         } else if ("android.app.IActivityManager".equals(desc)
                 || "android.app.IActivityTaskManager".equals(desc)) {
             if ("getConfiguration".equals(method)) {
@@ -263,6 +356,19 @@ public final class FakeServices {
                     return createFakeInputDevice(devId);
                 }
                 return null;
+            }
+        } else if ("android.content.IContentProvider".equals(desc)) {
+            if ("call".equals(method)) {
+                Bundle b = new Bundle();
+                if (args != null) {
+                    for (Object a : args) {
+                        if (a instanceof String && ((String) a).startsWith("LIST_")) {
+                            b.putSerializable("value", new HashMap<String, String>());
+                            break;
+                        }
+                    }
+                }
+                return b;
             }
         }
         return UNHANDLED;
@@ -408,6 +514,25 @@ public final class FakeServices {
         }
     }
 
+    private static Object emptyParceledListSlice() {
+        return makeParceledListSlice(Collections.emptyList());
+    }
+
+    private static Object makeParceledListSlice(List<?> items) {
+        try {
+            Class<?> cls = Class.forName("android.content.pm.ParceledListSlice");
+            if (items == null || items.isEmpty()) {
+                try {
+                    return cls.getMethod("emptyList").invoke(null);
+                } catch (Throwable ignored) {}
+            }
+            Constructor<?> ctor = cls.getConstructor(List.class);
+            return ctor.newInstance(items != null ? items : Collections.emptyList());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private static Object defaultReturn(Class<?> rt) {
         if (rt == Void.TYPE) return null;
         if (rt == Boolean.TYPE || rt == Boolean.class) return Boolean.FALSE;
@@ -419,15 +544,11 @@ public final class FakeServices {
         if (rt == Double.TYPE || rt == Double.class) return Double.valueOf(0.0d);
         if (rt == Character.TYPE || rt == Character.class) return Character.valueOf('\0');
         if (rt.isArray()) return Array.newInstance(rt.getComponentType(), 0);
-        if (List.class.isAssignableFrom(rt)) return new ArrayList<Object>();
-        if (Map.class.isAssignableFrom(rt)) return new HashMap<Object, Object>();
-        if (rt == Bundle.class) return new Bundle();
+        if (List.class.isAssignableFrom(rt)) return Collections.emptyList();
+        if (Map.class.isAssignableFrom(rt)) return Collections.emptyMap();
+        if (Bundle.class.isAssignableFrom(rt)) return new Bundle();
         if ("android.content.pm.ParceledListSlice".equals(rt.getName())) {
-            try {
-                return rt.getMethod("emptyList").invoke(null);
-            } catch (Throwable ignored) {
-                return null;
-            }
+            return emptyParceledListSlice();
         }
         return null;
     }

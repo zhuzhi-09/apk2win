@@ -181,7 +181,12 @@ fn write_stat_buf(
     put32(&mut b, 20, nlink);
     put32(&mut b, 24, 0);
     put32(&mut b, 28, 0);
-    put64(&mut b, 32, 0);
+    let rdev = if (mode & 0o170000) == 0o020000 {
+        (10u64 << 8) | (ino & 0xff)
+    } else {
+        0
+    };
+    put64(&mut b, 32, rdev);
     put64(&mut b, 48, size);
     put32(&mut b, 56, 4096);
     put64(&mut b, 64, (size + 511) / 512);
@@ -220,6 +225,10 @@ fn write_statx_buf(
     for off in [64usize, 80, 96, 112] {
         put64(&mut b, off, mtime_sec as u64);
         put32(&mut b, off + 8, mtime_nsec);
+    }
+    if (mode & 0o170000) == 0o020000 {
+        put32(&mut b, 128, 10);
+        put32(&mut b, 132, (ino & 0xff) as u32);
     }
     put32(&mut b, 136, 0);
     put32(&mut b, 140, 1);
@@ -381,8 +390,13 @@ fn stat_open_fd(fd_entry: &FdEntry) -> (u32, u64, u64, u32, i64, i64) {
             (0o100600, 0, fnv1a_64(g.guest_path()), 1, 1700000000, 0)
         }
         OpenFd::Memfd(m) => {
-            let len = m.lock().unwrap().len as u64;
-            (0o100666, len, 7777, 1, 1700000000, 0)
+            let mg = m.lock().unwrap();
+            let (mode, ino) = if mg.is_ashmem {
+                (0o020666, fnv1a_64("/dev/ashmem"))
+            } else {
+                (0o100666, 7777)
+            };
+            (mode, mg.len as u64, ino, 1, 1700000000, 0)
         }
         OpenFd::VirtualFile(v) => {
             let mode = if v.is_dir { 0o040555 } else { 0o100444 };
@@ -907,6 +921,19 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                         None => SyscallOutcome::Continue(-9),
                     }
                 }
+                5 | 36 => {
+                    // F_GETLK / F_OFD_GETLK: report no conflicting lock (F_UNLCK = 2 in flock.l_type).
+                    if t.proc.fds.lock().unwrap().get(fd).is_none() {
+                        return SyscallOutcome::Continue(-9);
+                    }
+                    if arg != 0 {
+                        let cpu = unsafe { &mut *t.proc.vm().cpu };
+                        if cpu.write(arg, &2i16.to_le_bytes()).is_err() {
+                            return SyscallOutcome::Continue(-14);
+                        }
+                    }
+                    SyscallOutcome::Continue(0)
+                }
                 _ => SyscallOutcome::Continue(0),
             }
         }
@@ -1044,7 +1071,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 (OpenFd::Memfd(m), ASHMEM_GET_SIZE) => {
                     SyscallOutcome::Continue(m.lock().unwrap().len as i64)
                 }
-                (OpenFd::Memfd(_), ASHMEM_PIN | ASHMEM_UNPIN) => SyscallOutcome::Continue(0),
+                (OpenFd::Memfd(_), ASHMEM_PIN | ASHMEM_UNPIN | 0x4008_7705) => SyscallOutcome::Continue(0),
+                (OpenFd::Memfd(_), 0x0000_7706) => SyscallOutcome::Continue(7),
                 _ => SyscallOutcome::Continue(-25),
             }
         }
