@@ -14,14 +14,16 @@ struct Raw {
 
 extern "C" {
     fn a2w_dyn_new() -> *mut Raw;
-    fn a2w_dyn_new_with_cache(code_cache_bytes: u64) -> *mut Raw;
+    fn a2w_dyn_new_with_cache(code_cache_bytes: u64, precise_faults: i32) -> *mut Raw;
     fn a2w_dyn_free(c: *mut Raw);
     fn a2w_dyn_base(c: *mut Raw) -> *mut u8;
     fn a2w_dyn_map(c: *mut Raw, addr: u64, size: u64) -> i32;
+    fn a2w_dyn_map_external(c: *mut Raw, addr: u64, size: u64, host_ptr: *mut u8, prot: u32) -> i32;
     fn a2w_dyn_unmap(c: *mut Raw, addr: u64, size: u64) -> i32;
     fn a2w_dyn_protect(c: *mut Raw, addr: u64, size: u64, prot: u32) -> i32;
     fn a2w_dyn_read(c: *mut Raw, addr: u64, buf: *mut c_void, len: usize) -> i32;
     fn a2w_dyn_write(c: *mut Raw, addr: u64, buf: *const c_void, len: usize) -> i32;
+    fn a2w_dyn_invalidate_cache(c: *mut Raw, addr: u64, size: u64);
     fn a2w_dyn_get_x(c: *mut Raw, n: u32) -> u64;
     fn a2w_dyn_set_x(c: *mut Raw, n: u32, v: u64);
     fn a2w_dyn_get_v(c: *mut Raw, n: u32, out: *mut u64);
@@ -33,6 +35,7 @@ extern "C" {
     fn a2w_dyn_get_tpidr(c: *mut Raw) -> u64;
     fn a2w_dyn_set_tpidr(c: *mut Raw, v: u64);
     fn a2w_dyn_run(c: *mut Raw, svc: *mut u32) -> i32;
+    fn a2w_dyn_get_fault(c: *mut Raw, addr: *mut u64, is_write: *mut i32, is_mapped: *mut i32);
     fn a2w_dyn_take_error(c: *mut Raw) -> *const c_char;
     fn a2w_dyn_preempt(c: *mut Raw);
     fn a2w_dyn_save(c: *mut Raw, out: *mut CpuContext);
@@ -57,6 +60,20 @@ pub struct DynarmicCpu {
 // The JIT is only ever used by the thread holding the runtime lock.
 unsafe impl Send for DynarmicCpu {}
 
+pub enum RunStop {
+    Svc {
+        imm: u32,
+        svc_pc: u64,
+        resume_pc: u64,
+    },
+    Preempted,
+    MemoryFault {
+        addr: u64,
+        is_write: bool,
+        is_mapped: bool,
+    },
+}
+
 impl DynarmicCpu {
     pub fn new() -> Result<Self> {
         let raw = unsafe { a2w_dyn_new() };
@@ -66,8 +83,8 @@ impl DynarmicCpu {
         Ok(DynarmicCpu { raw })
     }
 
-    pub fn new_with_cache(code_cache_bytes: u64) -> Result<Self> {
-        let raw = unsafe { a2w_dyn_new_with_cache(code_cache_bytes) };
+    pub fn new_for_wkernel(code_cache_bytes: u64) -> Result<Self> {
+        let raw = unsafe { a2w_dyn_new_with_cache(code_cache_bytes, 1) };
         if raw.is_null() {
             return err("dynarmic: could not reserve 16 GiB of address space for guest memory");
         }
@@ -78,24 +95,50 @@ impl DynarmicCpu {
         unsafe { a2w_dyn_set_pc(self.raw, v) };
     }
 
-    /// Runs from the current PC until an `svc` instruction executes. Returns
-    /// `(imm, svc_pc, resume_pc)`.
-    pub fn run_until_svc(&mut self) -> Result<(u32, u64, u64)> {
-        loop {
-            let mut imm = 0u32;
-            let code = unsafe { a2w_dyn_run(self.raw, &mut imm) };
-            if code == 2 {
-                continue;
+    pub fn map_external(&mut self, addr: u64, size: u64, host_ptr: *mut u8, prot: u32) -> Result<()> {
+        match unsafe { a2w_dyn_map_external(self.raw, addr, size, host_ptr, prot) } {
+            0 => Ok(()),
+            _ => err(format!(
+                "map_external {addr:#x}+{size:#x} prot={prot}: invalid range or pointer"
+            )),
+        }
+    }
+
+    pub fn invalidate_cache(&mut self, addr: u64, size: u64) {
+        unsafe { a2w_dyn_invalidate_cache(self.raw, addr, size) };
+    }
+
+    pub fn run_step(&mut self) -> Result<RunStop> {
+        let mut imm = 0u32;
+        let code = unsafe { a2w_dyn_run(self.raw, &mut imm) };
+        match code {
+            0 => {
+                let resume_pc = self.pc();
+                let svc_pc = resume_pc.wrapping_sub(4);
+                Ok(RunStop::Svc {
+                    imm,
+                    svc_pc,
+                    resume_pc,
+                })
             }
-            if code != 0 {
+            2 => Ok(RunStop::Preempted),
+            3 => {
+                let mut addr = 0u64;
+                let mut is_write = 0i32;
+                let mut is_mapped = 0i32;
+                unsafe { a2w_dyn_get_fault(self.raw, &mut addr, &mut is_write, &mut is_mapped) };
+                Ok(RunStop::MemoryFault {
+                    addr,
+                    is_write: is_write != 0,
+                    is_mapped: is_mapped != 0,
+                })
+            }
+            _ => {
                 let msg = unsafe { CStr::from_ptr(a2w_dyn_take_error(self.raw)) }
                     .to_string_lossy()
                     .into_owned();
-                return Err(CpuError(msg));
+                Err(CpuError(msg))
             }
-            let resume_pc = self.pc();
-            let svc_pc = resume_pc.wrapping_sub(4);
-            return Ok((imm, svc_pc, resume_pc));
         }
     }
 }

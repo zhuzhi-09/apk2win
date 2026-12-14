@@ -1,20 +1,37 @@
-//! Guest process state, VMA tracking, `fork`/`vfork`/`execve`, and main `svc #0` loop.
+//! Guest process (`SharedProc`), guest threads (`GuestThread`), VMA tracking,
+//! `fork`/`vfork`/`execve`/`CLONE_THREAD`, POSIX signals (`rt_sigreturn`), and `svc` loop.
 
-use std::collections::HashSet;
+use std::cell::UnsafeCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::cpu::Cpu;
-use crate::dynarmic_cpu::DynarmicCpu;
+use crate::cpu::{Cpu, CpuContext, Preempter};
+use crate::dynarmic_cpu::{DynarmicCpu, RunStop};
+use crate::threads::{FutexWaiter, Gil};
 
 use super::elf;
-use super::fd::FdTable;
+use super::fd::{FdTable, ShmMapping};
 use super::syscall::{self, SyscallOutcome};
 use super::Kernel;
 
 pub const MMAP_MIN_ADDR: u64 = 0x1_0000_0000;
 pub const MMAP_MAX_ADDR: u64 = 0x3_8000_0000;
 pub const BRK_MAX_ADDR: u64 = 0x0_4000_0000;
+pub const SIGRETURN_TRAMPOLINE: u64 = 0x3_f001_0000;
 pub const CODE_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GuestSigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct Vma {
@@ -22,6 +39,8 @@ pub struct Vma {
     pub end: u64,
     pub prot: u32,
     pub label: String,
+    pub shm: Option<Arc<ShmMapping>>,
+    pub shm_off: u64,
 }
 
 #[derive(Clone, Default)]
@@ -55,13 +74,23 @@ impl VmaTable {
         self.list.iter().any(|v| v.start < end && v.end > start)
     }
 
-    pub fn insert_replace(&mut self, start: u64, end: u64, prot: u32, label: String) {
+    pub fn insert_replace(
+        &mut self,
+        start: u64,
+        end: u64,
+        prot: u32,
+        label: String,
+        shm: Option<Arc<ShmMapping>>,
+        shm_off: u64,
+    ) {
         self.remove_range(start, end);
         self.list.push(Vma {
             start,
             end,
             prot,
             label,
+            shm,
+            shm_off,
         });
         self.list.sort_by_key(|v| v.start);
         self.coalesce();
@@ -74,7 +103,12 @@ impl VmaTable {
         let mut merged: Vec<Vma> = Vec::with_capacity(self.list.len());
         for v in self.list.drain(..) {
             if let Some(last) = merged.last_mut() {
-                if last.end == v.start && last.prot == v.prot && last.label == v.label {
+                if last.end == v.start
+                    && last.prot == v.prot
+                    && last.label == v.label
+                    && last.shm.is_none()
+                    && v.shm.is_none()
+                {
                     last.end = v.end;
                     continue;
                 }
@@ -97,19 +131,23 @@ impl VmaTable {
                     end: start,
                     prot: v.prot,
                     label: v.label.clone(),
+                    shm: v.shm.clone(),
+                    shm_off: v.shm_off,
                 });
             }
             if v.end > end {
+                let delta = end - v.start;
                 next.push(Vma {
                     start: end,
                     end: v.end,
                     prot: v.prot,
                     label: v.label,
+                    shm: v.shm,
+                    shm_off: v.shm_off + delta,
                 });
             }
         }
         self.list = next;
-        self.coalesce();
     }
 
     pub fn protect_range(&mut self, start: u64, end: u64, prot: u32) {
@@ -125,6 +163,8 @@ impl VmaTable {
                     end: start,
                     prot: v.prot,
                     label: v.label.clone(),
+                    shm: v.shm.clone(),
+                    shm_off: v.shm_off,
                 });
             }
             let mid_start = v.start.max(start);
@@ -134,6 +174,8 @@ impl VmaTable {
                 end: mid_end,
                 prot,
                 label: v.label.clone(),
+                shm: v.shm.clone(),
+                shm_off: v.shm_off + (mid_start - v.start),
             });
             if v.end > end {
                 next.push(Vma {
@@ -141,6 +183,8 @@ impl VmaTable {
                     end: v.end,
                     prot: v.prot,
                     label: v.label,
+                    shm: v.shm,
+                    shm_off: v.shm_off + (end - v.start),
                 });
             }
         }
@@ -163,121 +207,14 @@ impl VmaTable {
     }
 }
 
-pub struct ProcInit {
-    pub kernel: Arc<Kernel>,
-    pub pid: i32,
-    pub ppid: i32,
-    pub pgid: i32,
-    pub cwd: String,
-    pub argv: Vec<String>,
-    pub env: Vec<String>,
-    pub fds: FdTable,
-}
-
-pub struct Process {
-    pub kernel: Arc<Kernel>,
-    pub pid: i32,
-    pub ppid: i32,
-    pub pgid: i32,
-    pub cwd: String,
-    pub exe: String,
-    pub comm: String,
-    pub cmdline: Vec<String>,
+pub struct VmState {
     pub cpu: Box<DynarmicCpu>,
     pub vmas: VmaTable,
     pub brk_base: u64,
     pub brk_cur: u64,
-    pub fds: FdTable,
-    pub umask: u32,
-    pub clear_child_tid: u64,
-    pub sigmask: u64,
-    pub sigaltstack: [u8; 24],
-    pub maps_snapshot: Arc<Mutex<String>>,
-    pub fd_snapshot: Arc<Mutex<Vec<(i32, String)>>>,
-    pub vfork_done: Option<Arc<(Mutex<bool>, Condvar)>>,
-    pub unimpl_warned: HashSet<u64>,
 }
 
-impl Process {
-    pub fn spawn_initial(init: ProcInit) -> Result<Self, String> {
-        let cpu = Box::new(
-            DynarmicCpu::new_with_cache(CODE_CACHE_BYTES)
-                .map_err(|e| format!("dynarmic init: {e}"))?,
-        );
-        let maps_snapshot = Arc::new(Mutex::new(String::new()));
-        let fd_snapshot = Arc::new(Mutex::new(init.fds.snapshot()));
-        let mut proc = Process {
-            kernel: init.kernel.clone(),
-            pid: init.pid,
-            ppid: init.ppid,
-            pgid: init.pgid,
-            cwd: init.cwd.clone(),
-            exe: String::new(),
-            comm: "init".to_string(),
-            cmdline: init.argv.clone(),
-            cpu,
-            vmas: VmaTable::default(),
-            brk_base: 0,
-            brk_cur: 0,
-            fds: init.fds,
-            umask: 0o022,
-            clear_child_tid: 0,
-            sigmask: 0,
-            sigaltstack: [0; 24],
-            maps_snapshot: maps_snapshot.clone(),
-            fd_snapshot: fd_snapshot.clone(),
-            vfork_done: None,
-            unimpl_warned: HashSet::new(),
-        };
-
-        let prog = init.argv[0].clone();
-        let img = elf::load_program(
-            &mut proc,
-            &init.kernel.vfs,
-            &init.cwd,
-            &prog,
-            init.argv,
-            &init.env,
-        )
-        .map_err(|errno| format!("exec {} failed (errno {})", prog, -errno))?;
-
-        proc.brk_base = img.brk_start;
-        proc.brk_cur = img.brk_start;
-        proc.exe = img.resolved_exe.clone();
-        proc.comm = img.comm.clone();
-        proc.cmdline = img.cmdline.clone();
-        proc.cpu.set_sp(img.sp);
-        proc.cpu.set_pc(img.entry_pc);
-        proc.refresh_proc_snapshots();
-
-        init.kernel.register_proc(
-            proc.pid,
-            proc.ppid,
-            proc.pgid,
-            proc.comm.clone(),
-            proc.cmdline.clone(),
-            proc.exe.clone(),
-            maps_snapshot,
-            fd_snapshot,
-        );
-        Ok(proc)
-    }
-
-    pub fn refresh_proc_snapshots(&self) {
-        *self.maps_snapshot.lock().unwrap() = self.vmas.format_maps();
-        *self.fd_snapshot.lock().unwrap() = self.fds.snapshot();
-    }
-
-    pub fn signal_vfork_done(&mut self) {
-        if let Some(done) = self.vfork_done.take() {
-            let (lock, cv) = &*done;
-            *lock.lock().unwrap() = true;
-            cv.notify_all();
-        }
-    }
-
-    /// Maps `[addr, addr+size)`, mapping only pages not yet mapped so `MAP_FIXED` / adjacent
-    /// ELF segments never fail due to already-mapped pages.
+impl VmState {
     pub fn map_range_allow_overlap(
         &mut self,
         addr: u64,
@@ -291,9 +228,7 @@ impl Process {
         let end = addr.checked_add(size).ok_or_else(|| "overflow".to_string())?;
         let mut p = addr;
         while p < end {
-            // Find maximal contiguous unmapped run.
             while p < end && self.cpu.is_mapped(p, 0x1000) {
-                // Ensure writable while caller loads data if requested
                 let _ = self.cpu.protect(p, 0x1000, 7);
                 p += 0x1000;
             }
@@ -304,12 +239,33 @@ impl Process {
             while p < end && !self.cpu.is_mapped(p, 0x1000) {
                 p += 0x1000;
             }
-            self.cpu
-                .map(run_start, p - run_start)
-                .map_err(|e| e.0)?;
+            self.cpu.map(run_start, p - run_start).map_err(|e| e.0)?;
         }
         self.cpu.protect(addr, size, prot).map_err(|e| e.0)?;
-        self.vmas.insert_replace(addr, end, prot, label.to_string());
+        self.vmas
+            .insert_replace(addr, end, prot, label.to_string(), None, 0);
+        Ok(())
+    }
+
+    pub fn map_external_shm(
+        &mut self,
+        addr: u64,
+        size: u64,
+        prot: u32,
+        label: &str,
+        shm: Arc<ShmMapping>,
+        shm_off: u64,
+    ) -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(size).ok_or_else(|| "overflow".to_string())?;
+        let ptr = unsafe { shm.ptr.add(shm_off as usize) };
+        self.cpu
+            .map_external(addr, size, ptr, prot)
+            .map_err(|e| e.0)?;
+        self.vmas
+            .insert_replace(addr, end, prot, label.to_string(), Some(shm), shm_off);
         Ok(())
     }
 
@@ -330,9 +286,7 @@ impl Process {
             while p < end && self.cpu.is_mapped(p, 0x1000) {
                 p += 0x1000;
             }
-            self.cpu
-                .unmap(run_start, p - run_start)
-                .map_err(|e| e.0)?;
+            self.cpu.unmap(run_start, p - run_start).map_err(|e| e.0)?;
         }
         self.vmas.remove_range(addr, end);
         Ok(())
@@ -362,6 +316,224 @@ impl Process {
         self.vmas.protect_range(addr, end, prot);
         Ok(())
     }
+}
+
+#[derive(Default)]
+pub struct ThreadControl {
+    pub pending_signals: VecDeque<i32>,
+    pub active_waiter: Option<Arc<FutexWaiter>>,
+}
+
+pub struct ProcInit {
+    pub kernel: Arc<Kernel>,
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub cwd: String,
+    pub argv: Vec<String>,
+    pub env: Vec<String>,
+    pub fds: FdTable,
+}
+
+pub struct SharedProc {
+    pub kernel: Arc<Kernel>,
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: AtomicI32,
+    pub cwd: Mutex<String>,
+    pub exe: Mutex<String>,
+    pub comm: Mutex<String>,
+    pub cmdline: Mutex<Vec<String>>,
+    pub umask: AtomicU32,
+    pub gil: Gil,
+    pub preempter_slot: Arc<Mutex<Option<Preempter>>>,
+    vm: UnsafeCell<VmState>,
+    pub fds: Mutex<FdTable>,
+    pub futexes: Mutex<HashMap<u64, Vec<Arc<FutexWaiter>>>>,
+    pub sigactions: Mutex<HashMap<i32, GuestSigAction>>,
+    pub threads: Mutex<HashMap<i32, Arc<Mutex<ThreadControl>>>>,
+    pub live_threads: AtomicUsize,
+    pub exited: AtomicBool,
+    pub exit_code: AtomicI32,
+    pub maps_snapshot: Arc<Mutex<String>>,
+    pub fd_snapshot: Arc<Mutex<Vec<(i32, String)>>>,
+    pub vfork_done: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
+}
+
+unsafe impl Send for SharedProc {}
+unsafe impl Sync for SharedProc {}
+
+impl SharedProc {
+    /// Safety: caller MUST currently hold `self.gil`.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn vm(&self) -> &mut VmState {
+        debug_assert!(self.gil.held_by_me());
+        &mut *self.vm.get()
+    }
+
+    pub fn refresh_proc_snapshots(&self) {
+        if self.gil.held_by_me() {
+            let maps = unsafe { self.vm().vmas.format_maps() };
+            *self.maps_snapshot.lock().unwrap() = maps;
+        }
+        let fds = self.fds.lock().unwrap().snapshot();
+        *self.fd_snapshot.lock().unwrap() = fds;
+    }
+
+    pub fn signal_vfork_done(&self) {
+        if let Some(done) = self.vfork_done.lock().unwrap().take() {
+            let (lock, cv) = &*done;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
+    pub fn futex_wake(&self, uaddr: u64, count: usize, bitset: u32) -> usize {
+        let mut map = self.futexes.lock().unwrap();
+        let Some(list) = map.get_mut(&uaddr) else {
+            return 0;
+        };
+        let mut woken = 0usize;
+        let mut idx = 0usize;
+        while idx < list.len() && woken < count {
+            if (list[idx].bitset & bitset) != 0 {
+                let w = list.remove(idx);
+                w.wake();
+                woken += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        if list.is_empty() {
+            map.remove(&uaddr);
+        }
+        woken
+    }
+
+    pub fn futex_wake_all_queues(&self) {
+        let mut map = self.futexes.lock().unwrap();
+        for (_, list) in map.drain() {
+            for w in list {
+                w.wake();
+            }
+        }
+    }
+}
+
+pub struct GuestThread {
+    pub proc: Arc<SharedProc>,
+    pub tid: i32,
+    pub ctx: CpuContext,
+    pub clear_child_tid: u64,
+    pub sigmask: u64,
+    pub sigaltstack: [u8; 24],
+    pub unimpl_warned: HashSet<u64>,
+}
+
+impl GuestThread {
+    pub fn spawn_initial(init: ProcInit) -> Result<Self, String> {
+        let cpu = Box::new(
+            DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES)
+                .map_err(|e| format!("dynarmic init: {e}"))?,
+        );
+        let mut vm = VmState {
+            cpu,
+            vmas: VmaTable::default(),
+            brk_base: 0,
+            brk_cur: 0,
+        };
+        let prog = init.argv[0].clone();
+        let img = elf::load_program(
+            &mut vm,
+            &init.kernel.vfs,
+            &init.cwd,
+            &prog,
+            init.argv,
+            &init.env,
+            init.kernel.trace,
+        )
+        .map_err(|errno| format!("exec {} failed (errno {})", prog, -errno))?;
+
+        vm.brk_base = img.brk_start;
+        vm.brk_cur = img.brk_start;
+        vm.cpu.set_sp(img.sp);
+        vm.cpu.set_pc(img.entry_pc);
+        let ctx = vm.cpu.save_context();
+        let preempter = vm.cpu.preempter();
+
+        let maps_snapshot = Arc::new(Mutex::new(vm.vmas.format_maps()));
+        let fd_snapshot = Arc::new(Mutex::new(init.fds.snapshot()));
+
+        let mut threads = HashMap::new();
+        threads.insert(init.pid, Arc::new(Mutex::new(ThreadControl::default())));
+
+        let preempter_slot = Arc::new(Mutex::new(preempter));
+        let slot_clone = preempter_slot.clone();
+        let proc = Arc::new(SharedProc {
+            kernel: init.kernel.clone(),
+            pid: init.pid,
+            ppid: init.ppid,
+            pgid: AtomicI32::new(init.pgid),
+            cwd: Mutex::new(init.cwd),
+            exe: Mutex::new(img.resolved_exe.clone()),
+            comm: Mutex::new(img.comm.clone()),
+            cmdline: Mutex::new(img.cmdline.clone()),
+            umask: AtomicU32::new(0o022),
+            gil: Gil::default(),
+            preempter_slot,
+            vm: UnsafeCell::new(vm),
+            fds: Mutex::new(init.fds),
+            futexes: Mutex::new(HashMap::new()),
+            sigactions: Mutex::new(HashMap::new()),
+            threads: Mutex::new(threads),
+            live_threads: AtomicUsize::new(1),
+            exited: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+            maps_snapshot: maps_snapshot.clone(),
+            fd_snapshot: fd_snapshot.clone(),
+            vfork_done: Mutex::new(None),
+        });
+        proc.gil.set_preempter(Some(Box::new(move || {
+            if let Some(p) = slot_clone.lock().unwrap().as_ref() {
+                p();
+            }
+        })));
+
+        init.kernel.register_proc(
+            proc.pid,
+            proc.ppid,
+            init.pgid,
+            img.comm,
+            img.cmdline,
+            img.resolved_exe,
+            maps_snapshot,
+            fd_snapshot,
+        );
+
+        Ok(GuestThread {
+            proc,
+            tid: init.pid,
+            ctx,
+            clear_child_tid: 0,
+            sigmask: 0,
+            sigaltstack: [0; 24],
+            unimpl_warned: HashSet::new(),
+        })
+    }
+
+    /// Releases the process GIL around a blocking host operation, saving and restoring
+    /// this thread's CPU context across the unlock.
+    pub fn unlocked<F, R>(&mut self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        self.ctx = unsafe { self.proc.vm().cpu.save_context() };
+        self.proc.gil.release();
+        let res = f();
+        self.proc.gil.acquire();
+        unsafe { self.proc.vm().cpu.load_context(&self.ctx) };
+        res
+    }
 
     pub fn exec_program(
         &mut self,
@@ -370,48 +542,124 @@ impl Process {
         env: Vec<String>,
     ) -> Result<(), i64> {
         let new_cpu = Box::new(
-            DynarmicCpu::new_with_cache(CODE_CACHE_BYTES).map_err(|_| -12i64)?,
+            DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES).map_err(|_| -12i64)?,
         );
-        let old_cpu = std::mem::replace(&mut self.cpu, new_cpu);
-        let old_vmas = std::mem::take(&mut self.vmas);
-        let old_brk_base = self.brk_base;
-        let old_brk_cur = self.brk_cur;
-        let kernel = self.kernel.clone();
-        let cwd = self.cwd.clone();
-
-        match elf::load_program(self, &kernel.vfs, &cwd, &path, argv, &env) {
+        let new_preempter = new_cpu.preempter();
+        let mut new_vm = VmState {
+            cpu: new_cpu,
+            vmas: VmaTable::default(),
+            brk_base: 0,
+            brk_cur: 0,
+        };
+        let cwd = self.proc.cwd.lock().unwrap().clone();
+        match elf::load_program(
+            &mut new_vm,
+            &self.proc.kernel.vfs,
+            &cwd,
+            &path,
+            argv,
+            &env,
+            self.proc.kernel.trace,
+        ) {
             Ok(img) => {
-                drop(old_cpu);
-                self.fds.close_cloexec();
-                self.brk_base = img.brk_start;
-                self.brk_cur = img.brk_start;
-                self.exe = img.resolved_exe.clone();
-                self.comm = img.comm.clone();
-                self.cmdline = img.cmdline.clone();
+                new_vm.brk_base = img.brk_start;
+                new_vm.brk_cur = img.brk_start;
+                new_vm.cpu.set_sp(img.sp);
+                new_vm.cpu.set_pc(img.entry_pc);
+                self.ctx = new_vm.cpu.save_context();
+
+                // Replace VM and update preempter under GIL.
+                let vm = unsafe { self.proc.vm() };
+                *vm = new_vm;
+                *self.proc.preempter_slot.lock().unwrap() = new_preempter;
+
+                self.proc.fds.lock().unwrap().close_cloexec();
+                self.proc.sigactions.lock().unwrap().clear();
+                *self.proc.exe.lock().unwrap() = img.resolved_exe.clone();
+                *self.proc.comm.lock().unwrap() = img.comm.clone();
+                *self.proc.cmdline.lock().unwrap() = img.cmdline.clone();
                 self.clear_child_tid = 0;
-                self.cpu.set_sp(img.sp);
-                self.cpu.set_pc(img.entry_pc);
-                self.refresh_proc_snapshots();
-                self.kernel.update_proc_exec(
-                    self.pid,
-                    self.comm.clone(),
-                    self.cmdline.clone(),
-                    self.exe.clone(),
+                self.proc.refresh_proc_snapshots();
+                self.proc.kernel.update_proc_exec(
+                    self.proc.pid,
+                    img.comm,
+                    img.cmdline,
+                    img.resolved_exe,
                 );
-                self.signal_vfork_done();
+                self.proc.signal_vfork_done();
                 Ok(())
             }
-            Err(errno) => {
-                // Roll back on ENOENT/ENOEXEC so the calling shell can continue.
-                let failed_cpu = std::mem::replace(&mut self.cpu, old_cpu);
-                drop(failed_cpu);
-                self.vmas = old_vmas;
-                self.brk_base = old_brk_base;
-                self.brk_cur = old_brk_cur;
-                let _ = new_cpu_placeholder_unused();
-                Err(errno)
-            }
+            Err(errno) => Err(errno),
         }
+    }
+
+    pub fn spawn_thread(
+        &mut self,
+        flags: u64,
+        child_stack: u64,
+        tls: u64,
+        parent_tid_ptr: u64,
+        child_tid_ptr: u64,
+        resume_pc: u64,
+    ) -> Result<i32, i64> {
+        const CLONE_SETTLS: u64 = 0x0008_0000;
+        const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+        const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+        const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+        let child_tid = self.proc.kernel.alloc_pid();
+        let vm = unsafe { self.proc.vm() };
+        let mut child_ctx = vm.cpu.save_context();
+        child_ctx.x[0] = 0;
+        child_ctx.pc = resume_pc;
+        if child_stack != 0 {
+            child_ctx.sp = child_stack;
+        }
+        if (flags & CLONE_SETTLS) != 0 {
+            child_ctx.tpidr = tls;
+        }
+        if (flags & CLONE_PARENT_SETTID) != 0 && parent_tid_ptr != 0 {
+            let _ = vm.cpu.write_u32(parent_tid_ptr, child_tid as u32);
+        }
+        if (flags & CLONE_CHILD_SETTID) != 0 && child_tid_ptr != 0 {
+            let _ = vm.cpu.write_u32(child_tid_ptr, child_tid as u32);
+        }
+
+        self.proc
+            .threads
+            .lock()
+            .unwrap()
+            .insert(child_tid, Arc::new(Mutex::new(ThreadControl::default())));
+        self.proc.live_threads.fetch_add(1, Ordering::AcqRel);
+
+        let child = GuestThread {
+            proc: self.proc.clone(),
+            tid: child_tid,
+            ctx: child_ctx,
+            clear_child_tid: if (flags & CLONE_CHILD_CLEARTID) != 0 {
+                child_tid_ptr
+            } else {
+                0
+            },
+            sigmask: self.sigmask,
+            sigaltstack: [0; 24],
+            unimpl_warned: HashSet::new(),
+        };
+
+        std::thread::Builder::new()
+            .name(format!("wkernel-tid-{child_tid}"))
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut t = child;
+                let _ = t.run_loop();
+            })
+            .map_err(|_| {
+                self.proc.threads.lock().unwrap().remove(&child_tid);
+                self.proc.live_threads.fetch_sub(1, Ordering::AcqRel);
+                -11i64
+            })?;
+
+        Ok(child_tid)
     }
 
     pub fn fork_child(
@@ -430,43 +678,52 @@ impl Process {
         const CLONE_VFORK: u64 = 0x0000_4000;
 
         let mut child_cpu = Box::new(
-            DynarmicCpu::new_with_cache(CODE_CACHE_BYTES).map_err(|_| -11i64)?,
+            DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES).map_err(|_| -11i64)?,
         );
+        let child_preempter = child_cpu.preempter();
 
+        let vm = unsafe { self.proc.vm() };
         let mut buf = vec![0u8; 64 * 1024];
-        for vma in &self.vmas.list {
+        for vma in &vm.vmas.list {
             let size = vma.end - vma.start;
-            child_cpu.map(vma.start, size).map_err(|_| -12i64)?;
-            let mut off = 0u64;
-            while off < size {
-                let chunk = (size - off).min(buf.len() as u64) as usize;
-                self.cpu
-                    .read(vma.start + off, &mut buf[..chunk])
-                    .map_err(|_| -14i64)?;
+            if let Some(ref shm) = vma.shm {
+                let ptr = unsafe { shm.ptr.add(vma.shm_off as usize) };
                 child_cpu
-                    .write(vma.start + off, &buf[..chunk])
-                    .map_err(|_| -14i64)?;
-                off += chunk as u64;
+                    .map_external(vma.start, size, ptr, vma.prot)
+                    .map_err(|_| -12i64)?;
+            } else {
+                child_cpu.map(vma.start, size).map_err(|_| -12i64)?;
+                let mut off = 0u64;
+                while off < size {
+                    let chunk = (size - off).min(buf.len() as u64) as usize;
+                    vm.cpu
+                        .read(vma.start + off, &mut buf[..chunk])
+                        .map_err(|_| -14i64)?;
+                    child_cpu
+                        .write(vma.start + off, &buf[..chunk])
+                        .map_err(|_| -14i64)?;
+                    off += chunk as u64;
+                }
+                child_cpu
+                    .protect(vma.start, size, vma.prot)
+                    .map_err(|_| -12i64)?;
             }
-            child_cpu
-                .protect(vma.start, size, vma.prot)
-                .map_err(|_| -12i64)?;
         }
 
-        let child_pid = self.kernel.alloc_pid();
-        let mut ctx = self.cpu.save_context();
-        ctx.x[0] = 0;
-        ctx.pc = resume_pc;
+        let child_pid = self.proc.kernel.alloc_pid();
+        let mut child_ctx = vm.cpu.save_context();
+        child_ctx.x[0] = 0;
+        child_ctx.pc = resume_pc;
         if child_stack != 0 {
-            ctx.sp = child_stack;
+            child_ctx.sp = child_stack;
         }
         if (flags & CLONE_SETTLS) != 0 {
-            ctx.tpidr = tls;
+            child_ctx.tpidr = tls;
         }
-        child_cpu.load_context(&ctx);
+        child_cpu.load_context(&child_ctx);
 
         if (flags & CLONE_PARENT_SETTID) != 0 && parent_tid_ptr != 0 {
-            let _ = self.cpu.write_u32(parent_tid_ptr, child_pid as u32);
+            let _ = vm.cpu.write_u32(parent_tid_ptr, child_pid as u32);
         }
         if (flags & CLONE_CHILD_SETTID) != 0 && child_tid_ptr != 0 {
             let _ = child_cpu.write_u32(child_tid_ptr, child_pid as u32);
@@ -479,25 +736,72 @@ impl Process {
             None
         };
 
-        let maps_snapshot = Arc::new(Mutex::new(self.vmas.format_maps()));
-        let child_fds = self.fds.clone();
-        let fd_snapshot = Arc::new(Mutex::new(child_fds.snapshot()));
-
-        let child = Process {
-            kernel: self.kernel.clone(),
-            pid: child_pid,
-            ppid: self.pid,
-            pgid: self.pgid,
-            cwd: self.cwd.clone(),
-            exe: self.exe.clone(),
-            comm: self.comm.clone(),
-            cmdline: self.cmdline.clone(),
+        let child_vm = VmState {
             cpu: child_cpu,
-            vmas: self.vmas.clone(),
-            brk_base: self.brk_base,
-            brk_cur: self.brk_cur,
-            fds: child_fds,
-            umask: self.umask,
+            vmas: vm.vmas.clone(),
+            brk_base: vm.brk_base,
+            brk_cur: vm.brk_cur,
+        };
+        let maps_snapshot = Arc::new(Mutex::new(child_vm.vmas.format_maps()));
+        let child_fds = self.proc.fds.lock().unwrap().clone();
+        let fd_snapshot = Arc::new(Mutex::new(child_fds.snapshot()));
+        let child_sigactions = self.proc.sigactions.lock().unwrap().clone();
+        let cwd = self.proc.cwd.lock().unwrap().clone();
+        let exe = self.proc.exe.lock().unwrap().clone();
+        let comm = self.proc.comm.lock().unwrap().clone();
+        let cmdline = self.proc.cmdline.lock().unwrap().clone();
+        let pgid = self.proc.pgid.load(Ordering::Relaxed);
+
+        let mut threads = HashMap::new();
+        threads.insert(child_pid, Arc::new(Mutex::new(ThreadControl::default())));
+
+        let child_preempter_slot = Arc::new(Mutex::new(child_preempter));
+        let child_slot_clone = child_preempter_slot.clone();
+        let child_proc = Arc::new(SharedProc {
+            kernel: self.proc.kernel.clone(),
+            pid: child_pid,
+            ppid: self.proc.pid,
+            pgid: AtomicI32::new(pgid),
+            cwd: Mutex::new(cwd),
+            exe: Mutex::new(exe.clone()),
+            comm: Mutex::new(comm.clone()),
+            cmdline: Mutex::new(cmdline.clone()),
+            umask: AtomicU32::new(self.proc.umask.load(Ordering::Relaxed)),
+            gil: Gil::default(),
+            preempter_slot: child_preempter_slot,
+            vm: UnsafeCell::new(child_vm),
+            fds: Mutex::new(child_fds),
+            futexes: Mutex::new(HashMap::new()),
+            sigactions: Mutex::new(child_sigactions),
+            threads: Mutex::new(threads),
+            live_threads: AtomicUsize::new(1),
+            exited: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+            maps_snapshot: maps_snapshot.clone(),
+            fd_snapshot: fd_snapshot.clone(),
+            vfork_done: Mutex::new(vfork_done.clone()),
+        });
+        child_proc.gil.set_preempter(Some(Box::new(move || {
+            if let Some(p) = child_slot_clone.lock().unwrap().as_ref() {
+                p();
+            }
+        })));
+
+        self.proc.kernel.register_proc(
+            child_pid,
+            self.proc.pid,
+            pgid,
+            comm,
+            cmdline,
+            exe,
+            maps_snapshot,
+            fd_snapshot,
+        );
+
+        let child_thread = GuestThread {
+            proc: child_proc.clone(),
+            tid: child_pid,
+            ctx: child_ctx,
             clear_child_tid: if (flags & CLONE_CHILD_CLEARTID) != 0 {
                 child_tid_ptr
             } else {
@@ -505,86 +809,286 @@ impl Process {
             },
             sigmask: self.sigmask,
             sigaltstack: self.sigaltstack,
-            maps_snapshot: maps_snapshot.clone(),
-            fd_snapshot: fd_snapshot.clone(),
-            vfork_done: vfork_done.clone(),
             unimpl_warned: HashSet::new(),
         };
 
-        self.kernel.register_proc(
-            child_pid,
-            self.pid,
-            self.pgid,
-            child.comm.clone(),
-            child.cmdline.clone(),
-            child.exe.clone(),
-            maps_snapshot,
-            fd_snapshot,
-        );
-
-        let kernel_ref = self.kernel.clone();
         std::thread::Builder::new()
             .name(format!("wkernel-pid-{child_pid}"))
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let mut child = child;
-                let code = child.run_loop();
-                child.signal_vfork_done();
-                kernel_ref.mark_exited(child_pid, code);
+                let mut t = child_thread;
+                let code = t.run_loop();
+                child_proc.signal_vfork_done();
+                child_proc.kernel.mark_exited(child_pid, code);
             })
             .map_err(|_| -11i64)?;
 
         if let Some(done) = vfork_done {
-            let (lock, cv) = &*done;
-            let mut g = lock.lock().unwrap();
-            while !*g {
-                g = cv.wait(g).unwrap();
-            }
+            self.unlocked(|| {
+                let (lock, cv) = &*done;
+                let mut g = lock.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            });
         }
 
         Ok(child_pid)
     }
 
+    pub fn deliver_signal(&mut self, signo: i32, si_code: i32, fault_addr: u64) -> bool {
+        let act = {
+            let map = self.proc.sigactions.lock().unwrap();
+            map.get(&signo).copied()
+        };
+        let Some(act) = act else {
+            return false;
+        };
+        if act.handler == 0 || act.handler == 1 {
+            // SIG_DFL or SIG_IGN
+            return act.handler == 1;
+        }
+
+        let cpu = unsafe { &mut *self.proc.vm().cpu };
+        let ctx = cpu.save_context();
+
+        const FRAME_SIZE: u64 = 4688; // 128 (siginfo_t) + 4560 (ucontext_t)
+        let alt_sp = u64::from_le_bytes(self.sigaltstack[0..8].try_into().unwrap());
+        let alt_flags = i32::from_le_bytes(self.sigaltstack[8..12].try_into().unwrap());
+        let alt_size = u64::from_le_bytes(self.sigaltstack[16..24].try_into().unwrap());
+        let use_alt = (act.flags & SA_ONSTACK) != 0
+            && alt_sp != 0
+            && (alt_flags & 2) == 0
+            && alt_size >= FRAME_SIZE;
+
+        let frame_sp = if use_alt {
+            (alt_sp + alt_size - FRAME_SIZE) & !0xf
+        } else {
+            ctx.sp.saturating_sub(FRAME_SIZE) & !0xf
+        };
+
+        let mut frame = vec![0u8; FRAME_SIZE as usize];
+        // siginfo_t at offset 0 (128 bytes)
+        frame[0..4].copy_from_slice(&signo.to_le_bytes());
+        frame[8..12].copy_from_slice(&si_code.to_le_bytes());
+        frame[16..24].copy_from_slice(&fault_addr.to_le_bytes());
+
+        // ucontext_t at offset 128 (4560 bytes)
+        let uc = 128usize;
+        frame[uc + 16..uc + 40].copy_from_slice(&self.sigaltstack);
+        frame[uc + 40..uc + 48].copy_from_slice(&self.sigmask.to_le_bytes());
+        // uc_mcontext at uc + 176
+        let mc = uc + 176;
+        frame[mc..mc + 8].copy_from_slice(&fault_addr.to_le_bytes());
+        for i in 0..31 {
+            let off = mc + 8 + i * 8;
+            frame[off..off + 8].copy_from_slice(&ctx.x[i].to_le_bytes());
+        }
+        frame[mc + 256..mc + 264].copy_from_slice(&ctx.sp.to_le_bytes());
+        frame[mc + 264..mc + 272].copy_from_slice(&ctx.pc.to_le_bytes());
+        frame[mc + 272..mc + 280].copy_from_slice(&(ctx.pstate as u64).to_le_bytes());
+
+        // fpsimd_context at mc + 288 (__reserved)
+        let fp = mc + 288;
+        frame[fp..fp + 4].copy_from_slice(&0x4650_8001u32.to_le_bytes());
+        frame[fp + 4..fp + 8].copy_from_slice(&528u32.to_le_bytes());
+        frame[fp + 8..fp + 12].copy_from_slice(&ctx.fpsr.to_le_bytes());
+        frame[fp + 12..fp + 16].copy_from_slice(&ctx.fpcr.to_le_bytes());
+        for i in 0..64 {
+            let off = fp + 16 + i * 8;
+            frame[off..off + 8].copy_from_slice(&ctx.v[i].to_le_bytes());
+        }
+        // End record (magic=0, size=0) already zeroed at fp + 528.
+
+        if cpu.write(frame_sp, &frame).is_err() {
+            return false;
+        }
+
+        let uc_addr = frame_sp + 128;
+        let lr = if (act.flags & SA_RESTORER) != 0 && act.restorer != 0 {
+            act.restorer
+        } else {
+            SIGRETURN_TRAMPOLINE
+        };
+
+        let mut next_ctx = ctx;
+        next_ctx.x[0] = signo as u64;
+        next_ctx.x[1] = frame_sp;
+        next_ctx.x[2] = uc_addr;
+        next_ctx.x[30] = lr;
+        next_ctx.sp = frame_sp;
+        next_ctx.pc = act.handler;
+        cpu.load_context(&next_ctx);
+        self.ctx = next_ctx;
+
+        self.sigmask |= act.mask;
+        if (act.flags & SA_NODEFER) == 0 && (1..=64).contains(&signo) {
+            self.sigmask |= 1u64 << (signo - 1);
+        }
+        true
+    }
+
+    pub fn sigreturn(&mut self) -> Result<(), i64> {
+        let cpu = unsafe { &mut *self.proc.vm().cpu };
+        let frame_sp = cpu.sp();
+        let uc_addr = frame_sp + 128;
+        let buf = cpu.read_vec(uc_addr, 4560).map_err(|_| -14i64)?;
+
+        self.sigmask = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+        let mc = 176usize;
+        let mut next = cpu.save_context();
+        for i in 0..31 {
+            let off = mc + 8 + i * 8;
+            next.x[i] = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        }
+        next.sp = u64::from_le_bytes(buf[mc + 256..mc + 264].try_into().unwrap());
+        next.pc = u64::from_le_bytes(buf[mc + 264..mc + 272].try_into().unwrap());
+        next.pstate = u64::from_le_bytes(buf[mc + 272..mc + 280].try_into().unwrap()) as u32;
+
+        let fp = mc + 288;
+        let magic = u32::from_le_bytes(buf[fp..fp + 4].try_into().unwrap());
+        if magic == 0x4650_8001 {
+            next.fpsr = u32::from_le_bytes(buf[fp + 8..fp + 12].try_into().unwrap());
+            next.fpcr = u32::from_le_bytes(buf[fp + 12..fp + 16].try_into().unwrap());
+            for i in 0..64 {
+                let off = fp + 16 + i * 8;
+                next.v[i] = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            }
+        }
+        cpu.load_context(&next);
+        self.ctx = next;
+        Ok(())
+    }
+
+    fn take_pending_signal(&self) -> Option<i32> {
+        let tctrl = {
+            let map = self.proc.threads.lock().unwrap();
+            map.get(&self.tid).cloned()
+        }?;
+        let mut g = tctrl.lock().unwrap();
+        let mut skipped = VecDeque::new();
+        let mut picked = None;
+        while let Some(sig) = g.pending_signals.pop_front() {
+            if picked.is_none() && (1..=64).contains(&sig) && (self.sigmask & (1u64 << (sig - 1))) == 0 {
+                picked = Some(sig);
+            } else {
+                skipped.push_back(sig);
+            }
+        }
+        g.pending_signals = skipped;
+        picked
+    }
+
     pub fn run_loop(&mut self) -> i32 {
-        loop {
-            match self.cpu.run_until_svc() {
-                Ok((imm, svc_pc, resume_pc)) => {
+        self.proc.gil.acquire();
+        unsafe { self.proc.vm().cpu.load_context(&self.ctx) };
+
+        let exit_code = loop {
+            if self.proc.exited.load(Ordering::Acquire) {
+                break self.proc.exit_code.load(Ordering::Acquire);
+            }
+
+            if let Some(sig) = self.take_pending_signal() {
+                if !self.deliver_signal(sig, -6, 0) && sig != 17 && sig != 28 {
+                    // Unhandled non-CHLD/WINCH signal: ignore benign ones or exit?
+                    // Default for SIGTERM/SIGKILL/SIGABRT terminates; SIGUSR1/2 if default ignored? No, wait:
+                    if matches!(sig, 2 | 3 | 4 | 6 | 7 | 8 | 9 | 11 | 15) {
+                        break 128 + sig;
+                    }
+                }
+            }
+
+            let step = unsafe { self.proc.vm().cpu.run_step() };
+            match step {
+                Ok(RunStop::Svc {
+                    imm,
+                    svc_pc,
+                    resume_pc,
+                }) => {
                     if imm != 0 {
                         eprintln!(
-                            "[wkernel pid={}] unexpected svc #{imm} at {svc_pc:#x}",
-                            self.pid
+                            "[wkernel pid={} tid={}] unexpected svc #{imm} at {svc_pc:#x}",
+                            self.proc.pid, self.tid
                         );
-                        return 127;
+                        break 127;
                     }
                     match syscall::handle(self, resume_pc) {
                         SyscallOutcome::Continue(ret) => {
-                            self.cpu.set_x(0, ret as u64);
-                            self.cpu.set_pc(resume_pc);
+                            let cpu = unsafe { &mut *self.proc.vm().cpu };
+                            cpu.set_x(0, ret as u64);
+                            cpu.set_pc(resume_pc);
                         }
-                        SyscallOutcome::Execed => {
-                            // `exec_program` already updated CPU, PC, and SP.
+                        SyscallOutcome::Execed | SyscallOutcome::SignalReturned => {
+                            // CPU registers/PC already updated.
                         }
-                        SyscallOutcome::Exit(code) => {
-                            self.signal_vfork_done();
-                            return code;
+                        SyscallOutcome::ExitThread(code) => {
+                            if self.clear_child_tid != 0 {
+                                let _ = unsafe { self.proc.vm().cpu.write_u32(self.clear_child_tid, 0) };
+                                self.proc.futex_wake(self.clear_child_tid, 1, u32::MAX);
+                            }
+                            break code;
+                        }
+                        SyscallOutcome::ExitGroup(code) => {
+                            if self.clear_child_tid != 0 {
+                                let _ = unsafe { self.proc.vm().cpu.write_u32(self.clear_child_tid, 0) };
+                                self.proc.futex_wake(self.clear_child_tid, 1, u32::MAX);
+                            }
+                            self.proc.exit_code.store(code, Ordering::Release);
+                            self.proc.exited.store(true, Ordering::Release);
+                            self.proc.futex_wake_all_queues();
+                            break code;
                         }
                     }
                 }
+                Ok(RunStop::Preempted) => {
+                    self.ctx = unsafe { self.proc.vm().cpu.save_context() };
+                    self.proc.gil.release();
+                    std::thread::yield_now();
+                    self.proc.gil.acquire();
+                    unsafe { self.proc.vm().cpu.load_context(&self.ctx) };
+                }
+                Ok(RunStop::MemoryFault {
+                    addr,
+                    is_write: _,
+                    is_mapped,
+                }) => {
+                    let si_code = if is_mapped { 2 } else { 1 }; // SEGV_ACCERR : SEGV_MAPERR
+                    if !self.deliver_signal(11, si_code, addr) {
+                        let pc = unsafe { self.proc.vm().cpu.pc() };
+                        let sp = unsafe { self.proc.vm().cpu.sp() };
+                        let comm = self.proc.comm.lock().unwrap().clone();
+                        eprintln!(
+                            "[wkernel pid={} tid={} ({})] SIGSEGV at pc={:#x} addr={:#x} sp={:#x}",
+                            self.proc.pid, self.tid, comm, pc, addr, sp
+                        );
+                        self.proc.exit_code.store(139, Ordering::Release);
+                        self.proc.exited.store(true, Ordering::Release);
+                        self.proc.futex_wake_all_queues();
+                        break 139;
+                    }
+                }
                 Err(e) => {
+                    let pc = unsafe { self.proc.vm().cpu.pc() };
+                    let sp = unsafe { self.proc.vm().cpu.sp() };
+                    let comm = self.proc.comm.lock().unwrap().clone();
                     eprintln!(
-                        "[wkernel pid={} ({})] cpu fault at pc={:#x} sp={:#x}: {}",
-                        self.pid,
-                        self.comm,
-                        self.cpu.pc(),
-                        self.cpu.sp(),
-                        e
+                        "[wkernel pid={} tid={} ({})] cpu fault at pc={:#x} sp={:#x}: {}",
+                        self.proc.pid, self.tid, comm, pc, sp, e
                     );
-                    self.signal_vfork_done();
-                    return 139; // SIGSEGV-style exit
+                    self.proc.exit_code.store(139, Ordering::Release);
+                    self.proc.exited.store(true, Ordering::Release);
+                    self.proc.futex_wake_all_queues();
+                    break 139;
                 }
             }
+        };
+
+        self.proc.threads.lock().unwrap().remove(&self.tid);
+        let remaining = self.proc.live_threads.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 {
+            self.proc.signal_vfork_done();
         }
+        self.proc.gil.release();
+        exit_code
     }
 }
-
-fn new_cpu_placeholder_unused() {}

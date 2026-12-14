@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use fd::{FdEntry, FdTable, OpenFd};
-use process::{Process, ProcInit};
+use process::{GuestThread, ProcInit};
 use vfs::Vfs;
 
 const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
@@ -263,7 +263,7 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
         cfg.cmd
     };
 
-    let mut proc = match Process::spawn_initial(ProcInit {
+    let mut thread = match GuestThread::spawn_initial(ProcInit {
         kernel: kernel.clone(),
         pid,
         ppid: 1,
@@ -280,7 +280,7 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
         }
     };
 
-    let exit_code = proc.run_loop();
+    let exit_code = thread.run_loop();
     kernel.mark_exited(pid, exit_code);
     exit_code
 }

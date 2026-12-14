@@ -4,7 +4,7 @@ use goblin::elf::{program_header::PT_INTERP, program_header::PT_LOAD, Elf};
 
 use crate::cpu::Cpu;
 
-use super::process::Process;
+use super::process::{VmState, SIGRETURN_TRAMPOLINE};
 use super::vfs::{ResolvedKind, Vfs};
 
 const ET_EXEC: u16 = 2;
@@ -81,7 +81,7 @@ struct MappedElf {
 }
 
 fn map_elf_bytes(
-    proc: &mut Process,
+    vm: &mut VmState,
     bytes: &[u8],
     default_pie_bias: u64,
     label: &str,
@@ -130,7 +130,7 @@ fn map_elf_bytes(
         if seg_end > seg_start {
             // Map RW first so we can copy file bytes and zero BSS cleanly even when
             // adjacent segments share a page boundary.
-            proc.map_range_allow_overlap(seg_start, seg_end - seg_start, 7, label)
+            vm.map_range_allow_overlap(seg_start, seg_end - seg_start, 7, label)
                 .map_err(|e| format!("{label}: map {seg_start:#x}..{seg_end:#x}: {e}"))?;
         }
 
@@ -140,7 +140,7 @@ fn map_elf_bytes(
             if fend > bytes.len() {
                 return Err(format!("{label}: truncated PT_LOAD"));
             }
-            proc.cpu
+            vm.cpu
                 .write(bias + ph.p_vaddr, &bytes[fstart..fend])
                 .map_err(|e| format!("{label}: write segment: {e}"))?;
         }
@@ -163,7 +163,7 @@ fn map_elf_bytes(
         }
     }
     for (page, prot) in page_prots {
-        proc.protect_range(page, 0x1000, prot)
+        vm.protect_range(page, 0x1000, prot)
             .map_err(|e| format!("{label}: protect {page:#x}: {e}"))?;
     }
 
@@ -210,12 +210,13 @@ fn read_guest_binary(vfs: &Vfs, cwd: &str, path: &str) -> Result<(String, Vec<u8
 }
 
 pub fn load_program(
-    proc: &mut Process,
+    vm: &mut VmState,
     vfs: &Vfs,
     cwd: &str,
     path: &str,
     orig_argv: Vec<String>,
     env: &[String],
+    trace: bool,
 ) -> Result<LoadedImage, i64> {
     let mut cur_path = path.to_string();
     let mut cur_argv = if orig_argv.is_empty() {
@@ -261,8 +262,8 @@ pub fn load_program(
         }
     };
 
-    let main_elf = map_elf_bytes(proc, &bytes, MAIN_PIE_BIAS, &resolved_exe).map_err(|e| {
-        if proc.kernel.trace {
+    let main_elf = map_elf_bytes(vm, &bytes, MAIN_PIE_BIAS, &resolved_exe).map_err(|e| {
+        if trace {
             eprintln!("[wkernel] {e}");
         }
         -8 // ENOEXEC
@@ -271,8 +272,8 @@ pub fn load_program(
     let (entry_pc, interp_base) = if let Some(interp_path) = &main_elf.interp {
         let (interp_gp, interp_bytes) = read_guest_binary(vfs, "/", interp_path)?;
         let interp_elf =
-            map_elf_bytes(proc, &interp_bytes, INTERP_BIAS, &interp_gp).map_err(|e| {
-                if proc.kernel.trace {
+            map_elf_bytes(vm, &interp_bytes, INTERP_BIAS, &interp_gp).map_err(|e| {
+                if trace {
                     eprintln!("[wkernel] {e}");
                 }
                 -8
@@ -282,12 +283,20 @@ pub fn load_program(
         (main_elf.entry, 0)
     };
 
-    // Map 8 MiB stack.
-    proc.map_range_allow_overlap(STACK_BASE, STACK_SIZE, 3, "[stack]")
+    // Map 8 MiB stack and sigreturn trampoline (`mov x8, #139; svc #0`).
+    vm.map_range_allow_overlap(STACK_BASE, STACK_SIZE, 3, "[stack]")
+        .map_err(|_| -12)?;
+    vm.map_range_allow_overlap(SIGRETURN_TRAMPOLINE, 0x1000, 7, "[sigreturn]")
+        .map_err(|_| -12)?;
+    let tramp: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+    vm.cpu
+        .write(SIGRETURN_TRAMPOLINE, &tramp)
+        .map_err(|_| -14)?;
+    vm.protect_range(SIGRETURN_TRAMPOLINE, 0x1000, 5)
         .map_err(|_| -12)?;
 
     let sp = write_initial_stack(
-        proc.cpu.as_mut(),
+        vm.cpu.as_mut(),
         STACK_TOP,
         &cur_argv,
         env,

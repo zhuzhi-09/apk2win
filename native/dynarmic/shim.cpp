@@ -13,6 +13,7 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -76,6 +77,7 @@ struct Callbacks final : Dynarmic::A64::UserCallbacks {
     void InterpreterFallback(u64 pc, size_t n) override;
     void CallSVC(u32 swi) override;
     void ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) override;
+    void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override;
     void AddTicks(u64) override {}
     u64 GetTicksRemaining() override { return ~0ull; }
     u64 GetCNTPCT() override {
@@ -88,13 +90,18 @@ struct Callbacks final : Dynarmic::A64::UserCallbacks {
 struct Cpu {
     u8* base = nullptr;
     // Per-page arrays, committed zero pages from VirtualAlloc: untouched parts cost no memory.
-    u8* mapped = nullptr;        // per page: 1 = committed
+    u8* mapped = nullptr;        // per page: 0 = unmapped, 1 = private VirtualAlloc, 2 = external shared
     u8* protection = nullptr;    // per page: Linux PROT_READ/WRITE/EXEC bits
     u8* code = nullptr;          // per page: 1 = translated code was read from it
+    u8** page_host = nullptr;    // per page: host backing pointer for that 4 KiB page
     void** table = nullptr;      // dynarmic page table (absolute offsets)
     u64 tpidr = 0;
     u64 tpidrro = 0;
     u32 svc = 0;
+    bool precise_faults = false;
+    u64 fault_addr = 0;
+    int fault_is_write = 0;
+    int fault_is_mapped = 0;
     std::string error;
     Callbacks cb{this};
     Dynarmic::ExclusiveMonitor monitor{1};
@@ -118,6 +125,39 @@ struct Cpu {
         return true;
     }
 
+    void CopyFromGuest(u64 vaddr, void* dst, size_t len) const {
+        u8* out = static_cast<u8*>(dst);
+        while (len > 0) {
+            u64 page = vaddr >> kPageBits;
+            size_t off = static_cast<size_t>(vaddr & (kPage - 1));
+            size_t chunk = std::min(len, static_cast<size_t>(kPage - off));
+            std::memcpy(out, page_host[page] + off, chunk);
+            vaddr += chunk;
+            out += chunk;
+            len -= chunk;
+        }
+    }
+
+    void CopyToGuest(u64 vaddr, const void* src, size_t len) {
+        const u8* inp = static_cast<const u8*>(src);
+        while (len > 0) {
+            u64 page = vaddr >> kPageBits;
+            size_t off = static_cast<size_t>(vaddr & (kPage - 1));
+            size_t chunk = std::min(len, static_cast<size_t>(kPage - off));
+            std::memcpy(page_host[page] + off, inp, chunk);
+            vaddr += chunk;
+            inp += chunk;
+            len -= chunk;
+        }
+    }
+
+    void RecordFault(u64 vaddr, size_t len, int is_write) {
+        fault_addr = vaddr;
+        fault_is_write = is_write;
+        fault_is_mapped = IsMapped(vaddr, len) ? 1 : 0;
+        jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    }
+
     void Fail(std::string msg) {
         if (error.empty()) error = std::move(msg);
         jit->HaltExecution(kHaltError);
@@ -127,7 +167,9 @@ struct Cpu {
 template<typename T> T Callbacks::Read(u64 vaddr) {
     T v{};
     if (cpu->Allows(vaddr, sizeof(T), 1)) {
-        std::memcpy(&v, cpu->base + vaddr, sizeof(T));
+        cpu->CopyFromGuest(vaddr, &v, sizeof(T));
+    } else if (cpu->precise_faults) {
+        cpu->RecordFault(vaddr, sizeof(T), 0);
     } else {
         char msg[96];
         std::snprintf(msg, sizeof msg, "read from inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
@@ -138,7 +180,9 @@ template<typename T> T Callbacks::Read(u64 vaddr) {
 
 template<typename T> void Callbacks::Write(u64 vaddr, T value) {
     if (cpu->Allows(vaddr, sizeof(T), 2)) {
-        std::memcpy(cpu->base + vaddr, &value, sizeof(T));
+        cpu->CopyToGuest(vaddr, &value, sizeof(T));
+    } else if (cpu->precise_faults) {
+        cpu->RecordFault(vaddr, sizeof(T), 1);
     } else {
         char msg[96];
         std::snprintf(msg, sizeof msg, "write to inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)vaddr, sizeof(T));
@@ -148,10 +192,20 @@ template<typename T> void Callbacks::Write(u64 vaddr, T value) {
 
 template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expected) {
     if (!cpu->Allows(vaddr, sizeof(T), 2)) {
-        Write(vaddr, value);  // reports the error
+        Write(vaddr, value);  // reports fault or error
         return false;
     }
-    void* p = cpu->base + vaddr;
+    u64 p0 = vaddr >> kPageBits;
+    u64 p1 = (vaddr + sizeof(T) - 1) >> kPageBits;
+    if (p0 != p1) {
+        // Cross-page exclusive fallback: check and write bytewise.
+        T cur{};
+        cpu->CopyFromGuest(vaddr, &cur, sizeof(T));
+        if (std::memcmp(&cur, &expected, sizeof(T)) != 0) return false;
+        cpu->CopyToGuest(vaddr, &value, sizeof(T));
+        return true;
+    }
+    void* p = cpu->page_host[p0] + (vaddr & (kPage - 1));
     if constexpr (sizeof(T) == 1) {
         return (u8)_InterlockedCompareExchange8((volatile char*)p, (char)value, (char)expected) == expected;
     } else if constexpr (sizeof(T) == 2) {
@@ -170,7 +224,7 @@ std::optional<u32> Callbacks::MemoryReadCode(u64 vaddr) {
     if (!cpu->Allows(vaddr, 4, 4)) return std::nullopt;  // raises NoExecuteFault
     cpu->code[vaddr >> kPageBits] = 1;
     u32 insn;
-    std::memcpy(&insn, cpu->base + vaddr, 4);
+    cpu->CopyFromGuest(vaddr, &insn, 4);
     return insn;
 }
 
@@ -192,6 +246,10 @@ void Callbacks::ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) {
         e == E::WaitForInterrupt) {
         return;
     }
+    if (e == E::NoExecuteFault && cpu->precise_faults) {
+        cpu->RecordFault(pc, 4, 0);
+        return;
+    }
     const char* what = "exception";
     switch (e) {
     case E::UnallocatedEncoding: what = "undefined instruction"; break;
@@ -202,10 +260,23 @@ void Callbacks::ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) {
     default: break;
     }
     u32 insn = 0;
-    if (cpu->IsMapped(pc, 4)) std::memcpy(&insn, cpu->base + pc, 4);
+    if (cpu->IsMapped(pc, 4)) cpu->CopyFromGuest(pc, &insn, 4);
     char msg[128];
     std::snprintf(msg, sizeof msg, "%s at pc %#llx (insn %08x)", what, (unsigned long long)pc, insn);
     cpu->Fail(msg);
+}
+
+void Callbacks::InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) {
+    using Op = Dynarmic::A64::InstructionCacheOperation;
+    switch (op) {
+    case Op::InvalidateByVAToPoU:
+        cpu->jit->InvalidateCacheRange(value & ~63ull, 64);
+        break;
+    case Op::InvalidateAllToPoU:
+    case Op::InvalidateAllToPoUInnerSharable:
+        cpu->jit->ClearCache();
+        break;
+    }
 }
 
 }  // namespace
@@ -214,8 +285,9 @@ extern "C" {
 
 void a2w_dyn_free(Cpu* c);
 
-Cpu* a2w_dyn_new_with_cache(u64 code_cache_bytes) {
+Cpu* a2w_dyn_new_with_cache(u64 code_cache_bytes, int precise_faults) {
     auto* c = new Cpu();
+    c->precise_faults = (precise_faults != 0);
     c->base = static_cast<u8*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_READWRITE));
     if (!c->base) {
         delete c;
@@ -225,8 +297,9 @@ Cpu* a2w_dyn_new_with_cache(u64 code_cache_bytes) {
     c->mapped = static_cast<u8*>(zeroed(kPages));
     c->protection = static_cast<u8*>(zeroed(kPages));
     c->code = static_cast<u8*>(zeroed(kPages));
+    c->page_host = static_cast<u8**>(zeroed(kPages * sizeof(u8*)));
     c->table = static_cast<void**>(zeroed(kPages * sizeof(void*)));
-    if (!c->mapped || !c->protection || !c->code || !c->table) {
+    if (!c->mapped || !c->protection || !c->code || !c->page_host || !c->table) {
         a2w_dyn_free(c);
         return nullptr;
     }
@@ -246,6 +319,7 @@ Cpu* a2w_dyn_new_with_cache(u64 code_cache_bytes) {
     // Accesses that straddle a page go through the callbacks, which check both pages.
     conf.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
+    conf.check_halt_on_memory_access = c->precise_faults;
     conf.enable_cycle_counting = false;
     conf.wall_clock_cntpct = true;
     conf.code_cache_size = static_cast<size_t>(code_cache_bytes);
@@ -254,7 +328,7 @@ Cpu* a2w_dyn_new_with_cache(u64 code_cache_bytes) {
 }
 
 Cpu* a2w_dyn_new() {
-    return a2w_dyn_new_with_cache(64 * 1024 * 1024);
+    return a2w_dyn_new_with_cache(64 * 1024 * 1024, 0);
 }
 
 u8* a2w_dyn_base(Cpu* c) {
@@ -265,7 +339,7 @@ void a2w_dyn_free(Cpu* c) {
     if (!c) return;
     c->jit.reset();
     for (void* p : {static_cast<void*>(c->base), static_cast<void*>(c->mapped), static_cast<void*>(c->protection),
-                    static_cast<void*>(c->code), static_cast<void*>(c->table)}) {
+                    static_cast<void*>(c->code), static_cast<void*>(c->page_host), static_cast<void*>(c->table)}) {
         if (p) VirtualFree(p, 0, MEM_RELEASE);
     }
     delete c;
@@ -278,8 +352,32 @@ int a2w_dyn_map(Cpu* c, u64 addr, u64 size) {
     for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
         c->mapped[p] = 1;
         c->protection[p] = 7;
+        c->page_host[p] = c->base + (p << kPageBits);
         c->table[p] = c->base;  // absolute offset: host = entry + vaddr
     }
+    return 0;
+}
+
+/// Maps [addr, addr+size) directly to an external host memory buffer (e.g. memfd/ashmem).
+int a2w_dyn_map_external(Cpu* c, u64 addr, u64 size, u8* host_ptr, u32 prot) {
+    if ((addr | size) & (kPage - 1) || size == 0 || !host_ptr || addr >= kSpace || size > kSpace - addr || (prot & ~7u)) {
+        return 1;
+    }
+    u64 start_p = addr >> kPageBits;
+    u64 end_p = (addr + size) >> kPageBits;
+    for (u64 p = start_p; p < end_p; p++) {
+        if (c->mapped[p] == 1) {
+            VirtualFree(c->base + (p << kPageBits), kPage, MEM_DECOMMIT);
+        }
+        u8* hp = host_ptr + ((p - start_p) << kPageBits);
+        c->mapped[p] = 2;
+        c->protection[p] = static_cast<u8>(prot);
+        c->page_host[p] = hp;
+        c->table[p] = (prot == 7)
+            ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hp) - static_cast<uintptr_t>(p << kPageBits))
+            : nullptr;
+    }
+    c->jit->InvalidateCacheRange(addr, size);
     return 0;
 }
 
@@ -287,11 +385,14 @@ int a2w_dyn_map(Cpu* c, u64 addr, u64 size) {
 int a2w_dyn_unmap(Cpu* c, u64 addr, u64 size) {
     if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
     if (!c->IsMapped(addr, size)) return 2;
-    if (!VirtualFree(c->base + addr, size, MEM_DECOMMIT)) return 3;
     for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
+        if (c->mapped[p] == 1) {
+            VirtualFree(c->base + (p << kPageBits), kPage, MEM_DECOMMIT);
+        }
         c->mapped[p] = 0;
         c->protection[p] = 0;
         c->code[p] = 0;
+        c->page_host[p] = nullptr;
         c->table[p] = nullptr;
     }
     c->jit->InvalidateCacheRange(addr, size);
@@ -306,7 +407,9 @@ int a2w_dyn_protect(Cpu* c, u64 addr, u64 size, u32 prot) {
         c->protection[p] = static_cast<u8>(prot);
         // Fully accessible pages retain the fast direct page-table path. Restricted pages use
         // callbacks so every access can check its read/write/execute permission.
-        c->table[p] = prot == 7 ? c->base : nullptr;
+        c->table[p] = (prot == 7)
+            ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(c->page_host[p]) - static_cast<uintptr_t>(p << kPageBits))
+            : nullptr;
     }
     c->jit->InvalidateCacheRange(addr, size);
     return 0;
@@ -314,13 +417,13 @@ int a2w_dyn_protect(Cpu* c, u64 addr, u64 size, u32 prot) {
 
 int a2w_dyn_read(Cpu* c, u64 addr, void* buf, size_t len) {
     if (!c->IsMapped(addr, len)) return 1;
-    std::memcpy(buf, c->base + addr, len);
+    c->CopyFromGuest(addr, buf, len);
     return 0;
 }
 
 int a2w_dyn_write(Cpu* c, u64 addr, const void* buf, size_t len) {
     if (!c->IsMapped(addr, len)) return 1;
-    std::memcpy(c->base + addr, buf, len);
+    c->CopyToGuest(addr, buf, len);
     if (len == 0) return 0;
     // Host writes into pages that hold translated code (loader, relocations, stubs) drop the
     // translations; pure data writes cost only this check.
@@ -331,6 +434,10 @@ int a2w_dyn_write(Cpu* c, u64 addr, const void* buf, size_t len) {
         }
     }
     return 0;
+}
+
+void a2w_dyn_invalidate_cache(Cpu* c, u64 addr, u64 size) {
+    if (size > 0) c->jit->InvalidateCacheRange(addr, size);
 }
 
 u64 a2w_dyn_get_x(Cpu* c, u32 n) { return c->jit->GetRegister(n); }
@@ -348,11 +455,14 @@ void a2w_dyn_set_pc(Cpu* c, u64 v) { c->jit->SetPC(v); }
 u64 a2w_dyn_get_tpidr(Cpu* c) { return c->tpidr; }
 void a2w_dyn_set_tpidr(Cpu* c, u64 v) { c->tpidr = v; }
 
-/// Runs from the current PC. Returns 0 after an `svc` (immediate in *svc; PC is past the svc),
-/// 1 on an error (see a2w_dyn_error), 2 when another thread asked for the CPU (a2w_dyn_preempt).
+/// Runs from the current PC. Returns 0 after an `svc`, 1 on an error, 2 on preempt, 3 on memory fault.
 int a2w_dyn_run(Cpu* c, u32* svc) {
     for (;;) {
         auto r = c->jit->Run();
+        if ((r & Dynarmic::HaltReason::MemoryAbort) != Dynarmic::HaltReason{}) {
+            c->jit->ClearHalt(Dynarmic::HaltReason::MemoryAbort);
+            return 3;
+        }
         if ((r & kHaltError) != Dynarmic::HaltReason{}) {
             c->jit->ClearHalt(kHaltError | kHaltSvc);
             return 1;
@@ -369,6 +479,12 @@ int a2w_dyn_run(Cpu* c, u32* svc) {
         // Other halt reasons (cache invalidation) just resume.
         c->jit->ClearHalt(r);
     }
+}
+
+void a2w_dyn_get_fault(Cpu* c, u64* addr, int* is_write, int* is_mapped) {
+    *addr = c->fault_addr;
+    *is_write = c->fault_is_write;
+    *is_mapped = c->fault_is_mapped;
 }
 
 /// The last error (and clears it). The pointer stays valid until the next call.

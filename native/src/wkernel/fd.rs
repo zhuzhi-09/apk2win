@@ -21,6 +21,16 @@ const ENABLE_ECHO_INPUT: u32 = 0x0004;
 const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
 
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const PAGE_READWRITE: u32 = 0x04;
+const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+pub const ASHMEM_SET_NAME: u64 = 0x4100_7701;
+pub const ASHMEM_GET_NAME: u64 = 0x8100_7702;
+pub const ASHMEM_SET_SIZE: u64 = 0x4008_7703;
+pub const ASHMEM_GET_SIZE: u64 = 0x0000_7704;
+pub const ASHMEM_PIN: u64 = 0x4008_7707;
+pub const ASHMEM_UNPIN: u64 = 0x4008_7708;
 
 // Termios flags (Linux ARM64)
 pub const ICRNL: u32 = 0x0100;
@@ -98,6 +108,23 @@ extern "system" {
         written: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
+    fn CreateFileMappingW(
+        file: *mut c_void,
+        sa: *mut c_void,
+        protect: u32,
+        max_high: u32,
+        max_low: u32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn MapViewOfFile(
+        mapping: *mut c_void,
+        access: u32,
+        off_high: u32,
+        off_low: u32,
+        bytes: usize,
+    ) -> *mut u8;
+    fn UnmapViewOfFile(base: *const u8) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 #[derive(Clone)]
@@ -246,11 +273,137 @@ pub struct VirtualFileState {
     pub dir_pos: usize,
 }
 
+#[derive(Debug)]
+pub struct ShmMapping {
+    pub ptr: *mut u8,
+    pub cap: usize,
+    handle: *mut c_void,
+}
+
+unsafe impl Send for ShmMapping {}
+unsafe impl Sync for ShmMapping {}
+
+impl ShmMapping {
+    pub fn new(size_bytes: usize) -> Result<Arc<Self>, i64> {
+        let cap = ((size_bytes.max(4096) + 4095) & !4095) as usize;
+        let hi = ((cap as u64) >> 32) as u32;
+        let lo = (cap as u64 & 0xffff_ffff) as u32;
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                hi,
+                lo,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(-12); // ENOMEM
+        }
+        let ptr = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, cap) };
+        if ptr.is_null() {
+            unsafe { CloseHandle(handle) };
+            return Err(-12);
+        }
+        Ok(Arc::new(ShmMapping { ptr, cap, handle }))
+    }
+}
+
+impl Drop for ShmMapping {
+    fn drop(&mut self) {
+        unsafe {
+            UnmapViewOfFile(self.ptr);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+pub struct MemfdState {
+    pub name: String,
+    pub len: usize,
+    pub pos: usize,
+    pub mapping: Option<Arc<ShmMapping>>,
+    pub is_ashmem: bool,
+}
+
+impl MemfdState {
+    pub fn new(name: String, is_ashmem: bool) -> Self {
+        MemfdState {
+            name,
+            len: 0,
+            pos: 0,
+            mapping: None,
+            is_ashmem,
+        }
+    }
+
+    pub fn ensure_capacity(&mut self, min_bytes: usize) -> Result<(), i64> {
+        if min_bytes == 0 {
+            return Ok(());
+        }
+        let cur_cap = self.mapping.as_ref().map(|m| m.cap).unwrap_or(0);
+        if min_bytes <= cur_cap {
+            return Ok(());
+        }
+        let next = ShmMapping::new(min_bytes)?;
+        if let Some(old) = &self.mapping {
+            let copy_len = self.len.min(next.cap);
+            if copy_len > 0 {
+                unsafe { std::ptr::copy_nonoverlapping(old.ptr, next.ptr, copy_len) };
+            }
+        }
+        self.mapping = Some(next);
+        Ok(())
+    }
+
+    pub fn resize(&mut self, new_len: usize) -> Result<(), i64> {
+        self.ensure_capacity(new_len)?;
+        if new_len < self.len {
+            if let Some(m) = &self.mapping {
+                let clear_len = self.len.min(m.cap) - new_len;
+                if clear_len > 0 {
+                    unsafe { std::ptr::write_bytes(m.ptr.add(new_len), 0, clear_len) };
+                }
+            }
+        }
+        self.len = new_len;
+        Ok(())
+    }
+
+    pub fn read_at(&self, off: usize, dst: &mut [u8]) -> usize {
+        if off >= self.len || dst.is_empty() {
+            return 0;
+        }
+        let n = dst.len().min(self.len - off);
+        if let Some(m) = &self.mapping {
+            unsafe { std::ptr::copy_nonoverlapping(m.ptr.add(off), dst.as_mut_ptr(), n) };
+        }
+        n
+    }
+
+    pub fn write_at(&mut self, off: usize, src: &[u8]) -> Result<usize, i64> {
+        if src.is_empty() {
+            return Ok(0);
+        }
+        let end = off.checked_add(src.len()).ok_or(-22i64)?;
+        self.ensure_capacity(end)?;
+        if let Some(m) = &self.mapping {
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), m.ptr.add(off), src.len()) };
+        }
+        if end > self.len {
+            self.len = end;
+        }
+        Ok(src.len())
+    }
+}
+
 pub enum OpenFd {
     ConsoleIn(TtyState),
     ConsoleOut { is_err: bool },
     HostFile(HostFileState),
     VirtualFile(VirtualFileState),
+    Memfd(Arc<Mutex<MemfdState>>),
     DevNull,
     DevZero,
     DevUrandom,
@@ -356,6 +509,7 @@ impl OpenFd {
             OpenFd::ConsoleOut { is_err: true } => "/dev/tty",
             OpenFd::HostFile(h) => &h.guest_path,
             OpenFd::VirtualFile(v) => &v.guest_path,
+            OpenFd::Memfd(_) => "/memfd:anon",
             OpenFd::DevNull => "/dev/null",
             OpenFd::DevZero => "/dev/zero",
             OpenFd::DevUrandom => "/dev/urandom",
@@ -411,6 +565,12 @@ impl OpenFd {
                 let n = avail.min(buf.len());
                 buf[..n].copy_from_slice(&v.data[v.pos..v.pos + n]);
                 v.pos += n;
+                Ok(n)
+            }
+            OpenFd::Memfd(m) => {
+                let mut g = m.lock().unwrap();
+                let n = g.read_at(g.pos, buf);
+                g.pos += n;
                 Ok(n)
             }
             OpenFd::DevNull => Ok(0),
@@ -487,6 +647,13 @@ impl OpenFd {
                 h.file.write(data).map_err(io_to_errno)
             }
             OpenFd::VirtualFile(_) => Err(-13),
+            OpenFd::Memfd(m) => {
+                let mut g = m.lock().unwrap();
+                let off = g.pos;
+                let n = g.write_at(off, data)?;
+                g.pos += n;
+                Ok(n)
+            }
             OpenFd::DevNull | OpenFd::DevZero | OpenFd::DevUrandom => Ok(data.len()),
             OpenFd::PipeRead(_, _) => Err(-9),
             OpenFd::PipeWrite(end, _nonblock) => {
@@ -540,7 +707,7 @@ impl OpenFd {
                     rev |= POLLOUT;
                 }
             }
-            OpenFd::HostFile(_) | OpenFd::VirtualFile(_) | OpenFd::DevNull | OpenFd::DevZero | OpenFd::DevUrandom => {
+            OpenFd::HostFile(_) | OpenFd::VirtualFile(_) | OpenFd::Memfd(_) | OpenFd::DevNull | OpenFd::DevZero | OpenFd::DevUrandom => {
                 rev |= events & (POLLIN | POLLOUT);
             }
             OpenFd::PipeRead(end, _) => {

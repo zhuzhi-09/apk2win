@@ -320,6 +320,7 @@ impl Vfs {
                 ("random", DT_CHR),
                 ("tty", DT_CHR),
                 ("console", DT_CHR),
+                ("ashmem", DT_CHR),
                 ("stdin", DT_LNK),
                 ("stdout", DT_LNK),
                 ("stderr", DT_LNK),
