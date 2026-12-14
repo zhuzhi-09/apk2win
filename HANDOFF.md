@@ -1019,6 +1019,28 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    - 真 Win32 窗口模式（`WKERNEL_GPU_WINDOW=1`）：`EnumWindows` 检出可见窗口 `cls='WkernelGpuWindowClass'`、`title='wkernel - Android GPU'`，120 帧耗时 `1946 ms`（**`61.7 FPS`**，D3D11 DXGI VSync），退出码 `0`。
    - 全部 5 项回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）、`com.wkernel.demo` AutoTap（`[demo] Taps: 1`、`frame #1`..`#9`）。
 
+## M3.42b wkernel：将 `WkHost` Android UI 接入硬件 GPU 渲染（`HardwareRenderer` + `SkiaOpenGLPipeline` → ANGLE D3D11）
+
+结果：在 M3.42a GPU 透传管道基础上，打通 `SurfaceFlinger` Binder 显示查询与 `IDisplayEventConnection` 桩、`WkHost` 的 `HardwareRenderer` + `RenderNode` + `Surface(new SurfaceTexture(0))` 硬件加速链路及 D3D11 窗口鼠标/关闭输入闭环；无需 `gralloc` HAL 分配器即可直接在真 Win32 D3D11 GPU 窗口与无头离屏模式渲染 `com.wkernel.demo` 与真实第三方 APK `Activity Manager - v5.3.4.apk`。
+
+1. **`SurfaceFlinger` 与 `IDisplayEventConnection` Binder 桩**（`native/src/wkernel/syscall.rs`）：
+   - `libhwui.so` 的 `RenderThread` 启动时经由 `libnativedisplay.so` 的 `ADisplay_acquirePhysicalDisplays` 与 `AChoreographer_create` 请求真实 `SurfaceFlinger` Binder 服务。
+   - 在 `syscall.rs` 补充 `"SurfaceFlinger"` 事务分发：`code=35`（`GET_PHYSICAL_DISPLAY_IDS`）、`code=7`（`GET_PHYSICAL_DISPLAY_TOKEN`）、`code=3`（`GET_DISPLAY_INFO`）、`code=11`（`GET_DISPLAY_CONFIGS`）、`code=12`（`GET_ACTIVE_CONFIG`）、`code=27`（`GET_COMPOSITION_PREFERENCE`）、`code=4`（`CREATE_DISPLAY_EVENT_CONNECTION` 返回 `"SurfaceFlinger:display_event"` 句柄）。
+   - 补充 `"SurfaceFlinger:display_event"` 事务分发：`code=1`（`STEAL_RECEIVE_CHANNEL` 分配非阻塞 `EventFd` 经 `BINDER_TYPE_FD` 返回给 `BitTube::readFromParcel`）、`code=2`（`SET_VSYNC_RATE`）、`code=3/4`（`REQUEST_NEXT_VSYNC`/`REQUEST_LATEST_CONFIG`），使 `RenderThread`、`Choreographer` 与 `EglManager` 在零 `SurfaceFlinger` 进程下完整就绪。
+2. **D3D11 GPU 窗口输入/关闭闭环、尺寸与双 config 支持**（`native/src/wkernel/fb.rs`、`gpu.rs`）：
+   - `fb.rs` 将 `set_dimensions`、`scale_client_coords`、`set_lbutton_down`、`is_lbutton_down`、`start_autotap_if_needed` 提取为 `pub(crate)` 与 `gpu.rs` 共用。
+   - `gpu.rs` 将 `Arc<FbState>` 绑定到 `WkernelGpuWindowClass` 的 `GWLP_USERDATA`，把 `WM_LBUTTONDOWN` / `WM_MOUSEMOVE` / `WM_LBUTTONUP` 与 `WM_CLOSE` 实时写入 `/dev/wkfb` 事件队列；解析 `WKERNEL_GPU_SIZE` 同步目标窗口尺寸；`eglChooseConfig` 在窗口模式下保留 `EGL_WINDOW_BIT | EGL_PBUFFER_BIT` 双位以兼容 `libhwui.so` 的 1x1 哑 pbuffer + 主窗口双 surface；`handle_swap` 在尺寸 `>= 64x64` 时触发 AutoTap 并支持 `WKERNEL_GPU_DUMP`（回退 `WKERNEL_FB_DUMP`）回读 BMP。
+3. **`WkHost` 硬件渲染管线与 `run-apk.ps1` 默认启用 GPU**（`tools/wkhost/src/com/wkernel/host/WkHost.java`、`run-apk.ps1`）：
+   - `WkHost.java` 新增 `--gpu` / `--software`，保留 `ThreadedRenderer.disable(true)` 避免 `ViewRootImpl` 与宿主冲突，通过反射调用 `HardwareRenderer.disableVsync()`，创建 `SurfaceTexture(0)` → `Surface` 并强引用保活，创建绑定 `RenderNode$AnimationHost` 动态代理（`isAttached=true`、转发 `registerAnimatingRenderNode` / `registerVectorDrawableAnimator` 到 `HardwareRenderer`，支持点击时的 Material `RippleForeground` 硬件动画）的 `RenderNode`；每帧 `try/finally` 保证 `endRecording()` 后调用 `createRenderRequest().setWaitForPresent(true).syncAndDraw()`；初始化失败时自动回退 `/dev/wkfb`。
+   - `run-apk.ps1` 默认启用 `--gpu` 并配置 `WKERNEL_GPU_{WINDOW,HEADLESS,SIZE,DUMP}`，提供 `-Software` 切换软光栅，同时修复原地运行已部署 APK 时的 `Copy-Item` 自覆盖报错。
+4. **验证结果（PowerShell，`G:\apk2win`）**：
+   - 无头 GPU `com.wkernel.demo` + AutoTap `"270,510,1500"`（带落盘）：`GPU HardwareRenderer initialized (540x960)`、`ANGLE loaded`、`gpu frame #1..#7` 全部 `res=0` 且无任何渲染异常、`[demo] Taps: 1`，截图 PNG 视觉确认 `"Wkernel Demo"`、`"Hello from an APK on wkernel"`、`"TAP ME"` 与橙色 `"Taps: 1"`；关闭落盘纯跑无头 GPU：`gpu frame #1..#6` 均 `res=0`（`record=85..207 ms`、`syncDraw=159..618 ms`、`total=285..817 ms`，当前包含帧同步与 JIT 编译开销，尚未超过 CPU 软光栅直出路径，主要为基线能力打通）。
+   - 无头 GPU `Activity Manager - v5.3.4.apk`（60 s 窗口，`example-apk/` 只读未改）：`gpu frame #1..#8` 全部 `res=0`（`#8` 含落盘 `265 ms`：`record=64` / `syncDraw=201`），截图 PNG 视觉确认蓝色 Material Toolbar、搜索/菜单图标、Glide 图标与 `Activity Manager` / `com.activitymanager` 列表项完整渲染。
+   - 真 Win32 D3D11 GPU 窗口冒烟：
+     - `com.wkernel.demo`：`EnumWindows` 检出可见窗口 `cls=WkernelGpuWindowClass`、`title='wkernel - Android GPU'`（`556x938`），AutoTap 触发 `[demo] Taps: 1`，发送 `WM_CLOSE` 后经 `/dev/wkfb` 事件通知 `System.exit(0)` 干净退出（`VM exiting with result code 0`）。
+     - `Activity Manager - v5.3.4.apk`：`EnumWindows` 检出可见窗口 `cls=WkernelGpuWindowClass`、`title='wkernel - Android GPU'`（`556x938`），`gpu frame #1..#6` 全通过，发送 `WM_CLOSE` 干净退出（`VM exiting with result code 0`）。
+   - 全部 6 项回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）、`WkgpuDemo` 无头（`120 frames in 96 ms (1250.0 FPS)`，`GPU DEMO OK`）、`.\run-apk.ps1 -Software` 软光栅回退（`[demo] Taps: 1`，`frame #1..#9`）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

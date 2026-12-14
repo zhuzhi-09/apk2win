@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::fb;
 use super::process::{GuestThread, MMAP_MAX_ADDR, MMAP_MIN_ADDR};
@@ -37,7 +37,12 @@ const CW_USEDEFAULT: i32 = i32::MIN;
 const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
+const WM_NCCREATE: u32 = 0x0081;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
 const IDC_ARROW: usize = 32512;
+const GWLP_USERDATA: i32 = -21;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -80,6 +85,22 @@ struct WndClassW {
     lpsz_class_name: *const u16,
 }
 
+#[repr(C)]
+struct CreateStructW {
+    lp_create_params: *mut c_void,
+    h_instance: *mut c_void,
+    h_menu: *mut c_void,
+    hwnd_parent: *mut c_void,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: i32,
+    lpsz_name: *const u16,
+    lpsz_class: *const u16,
+    dw_ex_style: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
@@ -114,7 +135,11 @@ extern "system" {
     fn PostQuitMessage(exit_code: i32);
     fn DestroyWindow(hwnd: *mut c_void) -> i32;
     fn ValidateRect(hwnd: *mut c_void, rect: *const Rect) -> i32;
+    fn SetCapture(hwnd: *mut c_void) -> *mut c_void;
+    fn ReleaseCapture() -> i32;
     fn LoadCursorW(instance: *mut c_void, name: *const u16) -> *mut c_void;
+    fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
 }
 
 struct Angle {
@@ -417,16 +442,51 @@ unsafe extern "system" fn gpu_wnd_proc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam as *const CreateStructW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lp_create_params as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const fb::FbState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let fb = &*ptr;
     match msg {
         WM_PAINT => {
             ValidateRect(hwnd, std::ptr::null());
             0
         }
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            fb.set_lbutton_down(true);
+            let (x, y) = fb.scale_client_coords(hwnd, lparam);
+            fb.push_event(fb::EVT_DOWN, x, y, 0);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if fb.is_lbutton_down() {
+                let (x, y) = fb.scale_client_coords(hwnd, lparam);
+                fb.push_event(fb::EVT_MOVE, x, y, 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if fb.set_lbutton_down(false) {
+                ReleaseCapture();
+                let (x, y) = fb.scale_client_coords(hwnd, lparam);
+                fb.push_event(fb::EVT_UP, x, y, 0);
+            }
+            0
+        }
         WM_CLOSE => {
+            fb.push_event(fb::EVT_CLOSE, 0, 0, 0);
             DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Arc::from_raw(ptr));
             PostQuitMessage(0);
             0
         }
@@ -434,7 +494,7 @@ unsafe extern "system" fn gpu_wnd_proc(
     }
 }
 
-fn create_gpu_window(w: i32, h: i32) -> usize {
+fn create_gpu_window(fb: Arc<fb::FbState>, w: i32, h: i32) -> usize {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
         let class_name = wide("WkernelGpuWindowClass");
@@ -462,6 +522,7 @@ fn create_gpu_window(w: i32, h: i32) -> usize {
             bottom: h.max(1),
         };
         AdjustWindowRect(&mut rc, style, 0);
+        let raw_fb = Arc::into_raw(fb) as *mut c_void;
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -474,10 +535,11 @@ fn create_gpu_window(w: i32, h: i32) -> usize {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             h_instance,
-            std::ptr::null_mut(),
+            raw_fb,
         );
         let _ = tx.send(hwnd as usize);
         if hwnd.is_null() {
+            drop(Arc::from_raw(raw_fb as *const fb::FbState));
             return;
         }
         let mut msg = Msg::default();
@@ -487,6 +549,19 @@ fn create_gpu_window(w: i32, h: i32) -> usize {
         }
     });
     rx.recv().unwrap_or(0)
+}
+
+pub(crate) fn gpu_target_size() -> (i32, i32) {
+    if let Ok(raw) = std::env::var("WKERNEL_GPU_SIZE") {
+        let parts: Vec<&str> = raw.trim().split(['x', 'X']).collect();
+        if parts.len() == 2 {
+            if let (Ok(w), Ok(h)) = (parts[0].trim().parse::<i32>(), parts[1].trim().parse::<i32>())
+            {
+                return (w.clamp(1, 8192), h.clamp(1, 8192));
+            }
+        }
+    }
+    (540, 960)
 }
 
 fn gpu_window_mode() -> bool {
@@ -664,7 +739,7 @@ fn get_or_create_window(t: &GuestThread, w: i32, h: i32) -> usize {
     if existing != 0 {
         return existing;
     }
-    let hwnd = create_gpu_window(w, h);
+    let hwnd = create_gpu_window(t.proc.kernel.fb.clone(), w, h);
     let mut g = t.proc.gpu.lock().unwrap();
     g.win_hwnd = hwnd;
     g.win_size = (w, h);
@@ -732,8 +807,14 @@ fn dump_pbuffer_bmp(path: &PathBuf, w: i32, h: i32) {
 fn handle_swap(t: &GuestThread, dpy: u64, h: u64) -> u64 {
     let surf = t.proc.gpu.lock().unwrap().surfaces.get(&h).copied();
     if let Some(s) = surf {
-        if let Some(dump) = std::env::var_os("WKERNEL_GPU_DUMP").filter(|v| !v.is_empty()) {
-            dump_pbuffer_bmp(&PathBuf::from(dump), s.w, s.h);
+        if s.w >= 64 && s.h >= 64 {
+            t.proc.kernel.fb.start_autotap_if_needed();
+            let dump_path = std::env::var_os("WKERNEL_GPU_DUMP")
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("WKERNEL_FB_DUMP").filter(|v| !v.is_empty()));
+            if let Some(dump) = dump_path {
+                dump_pbuffer_bmp(&PathBuf::from(dump), s.w, s.h);
+            }
         }
         if s.is_hwnd {
             return unsafe { host!("eglSwapBuffers", fn(u64, u64) -> u32)(dpy, s.host) } as u64;
@@ -833,7 +914,7 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
             for a in attrs.iter_mut() {
                 if a.0 == EGL_SURFACE_TYPE {
                     if want_win {
-                        a.1 = (a.1 & !EGL_PBUFFER_BIT) | EGL_WINDOW_BIT;
+                        a.1 |= EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
                     } else {
                         a.1 = (a.1 & !EGL_WINDOW_BIT) | EGL_PBUFFER_BIT;
                     }
@@ -842,7 +923,11 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
             if !attrs.iter().any(|a| a.0 == EGL_SURFACE_TYPE) {
                 attrs.push((
                     EGL_SURFACE_TYPE,
-                    if want_win { EGL_WINDOW_BIT } else { EGL_PBUFFER_BIT },
+                    if want_win {
+                        EGL_WINDOW_BIT | EGL_PBUFFER_BIT
+                    } else {
+                        EGL_PBUFFER_BIT
+                    },
                 ));
             }
             let flat = flat(&attrs);
@@ -872,8 +957,8 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
         | "eglCreatePlatformWindowSurface"
         | "eglCreatePlatformWindowSurfaceEXT" => {
             let (dpy, config) = (x[0], x[1]);
-            let w = 540;
-            let h = 960;
+            let (w, h) = gpu_target_size();
+            t.proc.kernel.fb.set_dimensions(w as u32, h as u32);
             if gpu_window_mode() {
                 let hwnd = get_or_create_window(t, w, h);
                 if hwnd != 0 {

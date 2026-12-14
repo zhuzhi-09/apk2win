@@ -20,6 +20,7 @@ use super::fd::{
     POLLIN, POLLOUT, SHELL_COMMAND_TRANSACTION, TCGETS, TCSETS, TCSETSF, TCSETSW, TF_ONE_WAY,
     TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, TIOCSWINSZ,
 };
+use super::gpu;
 use super::process::{
     GuestSigAction, GuestThread, BRK_MAX_ADDR, MMAP_MAX_ADDR, MMAP_MIN_ADDR,
 };
@@ -3714,6 +3715,145 @@ fn queue_binder_reply(
     true
 }
 
+fn handle_surfaceflinger_transaction(
+    t: &GuestThread,
+    b: &BinderState,
+    tid: i32,
+    code: u32,
+) -> bool {
+    let (w, h) = gpu::gpu_target_size();
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    match code {
+        35 => {
+            // GET_PHYSICAL_DISPLAY_IDS: int32 count=1 + uint64 id=1
+            data.extend_from_slice(&1i32.to_le_bytes());
+            data.extend_from_slice(&1u64.to_le_bytes());
+        }
+        4 => {
+            // CREATE_DISPLAY_EVENT_CONNECTION: flat_binder_object + system stability (12)
+            let conn_h = b.service_handle("SurfaceFlinger:display_event");
+            data.extend_from_slice(&BINDER_TYPE_HANDLE.to_le_bytes());
+            data.extend_from_slice(&0x17fu32.to_le_bytes());
+            data.extend_from_slice(&conn_h.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            data.extend_from_slice(&12i32.to_le_bytes());
+            offsets.extend_from_slice(&0u64.to_le_bytes());
+        }
+        7 => {
+            // GET_PHYSICAL_DISPLAY_TOKEN: flat_binder_object + system stability (12)
+            let disp_h = b.service_handle("SurfaceFlinger:display:1");
+            data.extend_from_slice(&BINDER_TYPE_HANDLE.to_le_bytes());
+            data.extend_from_slice(&0x17fu32.to_le_bytes());
+            data.extend_from_slice(&disp_h.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            data.extend_from_slice(&12i32.to_le_bytes());
+            offsets.extend_from_slice(&0u64.to_le_bytes());
+        }
+        3 => {
+            // GET_DISPLAY_INFO: int32 status=0 + 76-byte android::DisplayInfo
+            data.extend_from_slice(&0i32.to_le_bytes());
+            let mut info = [0u8; 76];
+            info[0x00..0x04].copy_from_slice(&(w as u32).to_le_bytes());
+            info[0x04..0x08].copy_from_slice(&(h as u32).to_le_bytes());
+            info[0x08..0x0c].copy_from_slice(&240.0f32.to_le_bytes());
+            info[0x0c..0x10].copy_from_slice(&240.0f32.to_le_bytes());
+            info[0x10..0x14].copy_from_slice(&60.0f32.to_le_bytes());
+            info[0x14..0x18].copy_from_slice(&1.5f32.to_le_bytes());
+            info[0x18] = 0; // orientation
+            info[0x19] = 0; // secure
+            info[0x20..0x28].copy_from_slice(&1_000_000i64.to_le_bytes());
+            info[0x28..0x30].copy_from_slice(&16_666_667i64.to_le_bytes());
+            info[0x30..0x34].copy_from_slice(&(w as u32).to_le_bytes());
+            info[0x34..0x38].copy_from_slice(&(h as u32).to_le_bytes());
+            data.extend_from_slice(&info);
+        }
+        11 => {
+            // GET_DISPLAY_CONFIGS: int32 status=0 + uint32 count=1 + 56-byte DisplayConfig
+            data.extend_from_slice(&0i32.to_le_bytes());
+            data.extend_from_slice(&1u32.to_le_bytes());
+            let mut cfg = [0u8; 56];
+            cfg[0x00..0x04].copy_from_slice(&w.to_le_bytes());
+            cfg[0x04..0x08].copy_from_slice(&h.to_le_bytes());
+            cfg[0x08..0x0c].copy_from_slice(&240.0f32.to_le_bytes());
+            cfg[0x0c..0x10].copy_from_slice(&240.0f32.to_le_bytes());
+            cfg[0x10..0x14].copy_from_slice(&60.0f32.to_le_bytes());
+            cfg[0x18..0x20].copy_from_slice(&1_000_000i64.to_le_bytes());
+            cfg[0x20..0x28].copy_from_slice(&1_000_000i64.to_le_bytes());
+            cfg[0x28..0x30].copy_from_slice(&16_666_667i64.to_le_bytes());
+            cfg[0x30..0x34].copy_from_slice(&0i32.to_le_bytes());
+            data.extend_from_slice(&cfg);
+        }
+        12 => {
+            // GET_ACTIVE_CONFIG: int32 activeConfigIndex=0
+            data.extend_from_slice(&0i32.to_le_bytes());
+        }
+        27 => {
+            // GET_COMPOSITION_PREFERENCE: 5 x int32
+            data.extend_from_slice(&0i32.to_le_bytes());
+            data.extend_from_slice(&0x0881_0000i32.to_le_bytes());
+            data.extend_from_slice(&1i32.to_le_bytes());
+            data.extend_from_slice(&0x0881_0000i32.to_le_bytes());
+            data.extend_from_slice(&1i32.to_le_bytes());
+        }
+        _ => return false,
+    }
+    trace_log(
+        t,
+        format!("SurfaceFlinger binder tx code={code} tid={tid} -> reply {}B", data.len()),
+    );
+    queue_binder_reply(t, b, tid, &data, &offsets)
+}
+
+fn handle_display_event_conn_transaction(
+    t: &GuestThread,
+    b: &BinderState,
+    tid: i32,
+    code: u32,
+) -> bool {
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    match code {
+        1 => {
+            // STEAL_RECEIVE_CHANNEL: int32 have_parcelable=1 + flat_binder_object(FD) + int32 status=0
+            let ev = EventFdState::new(0, false, true);
+            let guest_fd = t
+                .proc
+                .fds
+                .lock()
+                .unwrap()
+                .alloc(0, FdEntry::new(OpenFd::EventFd(ev), true));
+            if guest_fd < 0 {
+                return false;
+            }
+            t.proc.refresh_proc_snapshots();
+            data.extend_from_slice(&1i32.to_le_bytes());
+            data.extend_from_slice(&BINDER_TYPE_FD.to_le_bytes());
+            data.extend_from_slice(&0x7fu32.to_le_bytes());
+            data.extend_from_slice(&(guest_fd as u32).to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            data.extend_from_slice(&0i32.to_le_bytes());
+            offsets.extend_from_slice(&4u64.to_le_bytes());
+        }
+        2 => {
+            // SET_VSYNC_RATE: int32 status=0
+            data.extend_from_slice(&0i32.to_le_bytes());
+        }
+        3 | 4 => {
+            // REQUEST_NEXT_VSYNC | REQUEST_LATEST_CONFIG: empty reply
+        }
+        _ => return false,
+    }
+    trace_log(
+        t,
+        format!("SurfaceFlinger:display_event binder tx code={code} tid={tid} -> reply {}B", data.len()),
+    );
+    queue_binder_reply(t, b, tid, &data, &offsets)
+}
+
 /// Write `data` to a guest fd exactly like `write(2)` would.
 fn write_guest_fd(t: &GuestThread, fd: i32, data: &[u8]) -> Result<usize, i64> {
     let Some(e) = t.proc.fds.lock().unwrap().get(fd).cloned() else {
@@ -3991,6 +4131,15 @@ fn handle_binder_ioctl(
                                 ) {
                                     b.push_cmd(tid, BR_FAILED_REPLY);
                                 }
+                            } else if match b.service_name(handle).as_deref() {
+                                Some("SurfaceFlinger") => {
+                                    handle_surfaceflinger_transaction(t, b, tid, code)
+                                }
+                                Some("SurfaceFlinger:display_event") => {
+                                    handle_display_event_conn_transaction(t, b, tid, code)
+                                }
+                                _ => false,
+                            } {
                             } else {
                                 trace_log(
                                     t,

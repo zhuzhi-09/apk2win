@@ -15,6 +15,10 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.HardwareRenderer;
+import android.graphics.RecordingCanvas;
+import android.graphics.RenderNode;
+import android.graphics.SurfaceTexture;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
@@ -23,6 +27,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.View;
 import android.view.ViewTreeObserver;
 import android.view.WindowManager;
@@ -32,7 +37,9 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
@@ -51,10 +58,15 @@ public final class WkHost {
 
     private static volatile boolean sNeedsFrame = true;
     private static int sFrameNum = 0;
+    private static boolean sUseGpu = false;
+    private static SurfaceTexture sGpuTex;
+    private static Surface sGpuSurface;
+    private static HardwareRenderer sHwRenderer;
+    private static RenderNode sRootNode;
 
     public static void main(String[] args) {
         if (args.length < 1) {
-            System.err.println("Usage: WkHost <apkPath> [--activity <cls>] [--size WxH] [--density dpi]");
+            System.err.println("Usage: WkHost <apkPath> [--activity <cls>] [--size WxH] [--density dpi] [--gpu|--software]");
             System.exit(1);
         }
 
@@ -76,6 +88,10 @@ public final class WkHost {
                 }
             } else if ("--density".equals(arg) && i + 1 < args.length) {
                 dpi = Integer.parseInt(args[++i]);
+            } else if ("--gpu".equals(arg)) {
+                sUseGpu = true;
+            } else if ("--software".equals(arg)) {
+                sUseGpu = false;
             }
         }
 
@@ -311,7 +327,6 @@ public final class WkHost {
         }
 
         final View decor;
-        final FileOutputStream fbOut;
         try {
             System.err.println("[wkhost] 6a makeVisible");
             decor = activity.getWindow().getDecorView();
@@ -319,24 +334,72 @@ public final class WkHost {
             Method makeVisM = Activity.class.getDeclaredMethod("makeVisible");
             makeVisM.setAccessible(true);
             makeVisM.invoke(activity);
-
-            fbOut = new FileOutputStream(FB_DEV);
         } catch (Throwable t) {
-            fail("6 (makeVisible & /dev/wkfb)", t);
+            fail("6 (makeVisible)", t);
             return;
         }
 
-        final Bitmap bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        final Canvas canvas = new Canvas(bmp);
-        final byte[] wireBuf = new byte[16 + width * height * 4];
-        wireBuf[0] = 'W';
-        wireBuf[1] = 'K';
-        wireBuf[2] = 'F';
-        wireBuf[3] = 'B';
-        putU32(wireBuf, 4, width);
-        putU32(wireBuf, 8, height);
-        putU32(wireBuf, 12, 1);
-        final ByteBuffer pixBuf = ByteBuffer.wrap(wireBuf, 16, width * height * 4).slice();
+        if (sUseGpu) {
+            try {
+                try {
+                    Method disVsync = HardwareRenderer.class.getDeclaredMethod("disableVsync");
+                    disVsync.setAccessible(true);
+                    disVsync.invoke(null);
+                } catch (Throwable vt) {
+                    System.err.println("[wkhost] warn HardwareRenderer.disableVsync: " + vt);
+                }
+                sGpuTex = new SurfaceTexture(0);
+                sGpuTex.setDefaultBufferSize(width, height);
+                sGpuSurface = new Surface(sGpuTex);
+                sHwRenderer = new HardwareRenderer();
+                sHwRenderer.setName("wkhost");
+                sHwRenderer.setOpaque(true);
+                sHwRenderer.setSurface(sGpuSurface);
+                sRootNode = createRootRenderNode(sHwRenderer);
+                sRootNode.setPosition(0, 0, width, height);
+                sHwRenderer.setContentRoot(sRootNode);
+                System.out.println("[wkhost] GPU HardwareRenderer initialized (" + width + "x" + height + ")");
+            } catch (Throwable t) {
+                System.err.println("[wkhost] GPU init failed, falling back to /dev/wkfb: " + t);
+                t.printStackTrace(System.err);
+                sHwRenderer = null;
+                sRootNode = null;
+                sGpuSurface = null;
+                sGpuTex = null;
+                sUseGpu = false;
+            }
+        }
+
+        final FileOutputStream fbOut;
+        final Bitmap bmp;
+        final Canvas canvas;
+        final byte[] wireBuf;
+        final ByteBuffer pixBuf;
+        if (!sUseGpu) {
+            try {
+                fbOut = new FileOutputStream(FB_DEV);
+            } catch (Throwable t) {
+                fail("6b (/dev/wkfb)", t);
+                return;
+            }
+            bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            canvas = new Canvas(bmp);
+            wireBuf = new byte[16 + width * height * 4];
+            wireBuf[0] = 'W';
+            wireBuf[1] = 'K';
+            wireBuf[2] = 'F';
+            wireBuf[3] = 'B';
+            putU32(wireBuf, 4, width);
+            putU32(wireBuf, 8, height);
+            putU32(wireBuf, 12, 1);
+            pixBuf = ByteBuffer.wrap(wireBuf, 16, width * height * 4).slice();
+        } else {
+            fbOut = null;
+            bmp = null;
+            canvas = null;
+            wireBuf = null;
+            pixBuf = null;
+        }
 
         decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
             @Override
@@ -359,23 +422,49 @@ public final class WkHost {
                 if (sNeedsFrame || decor.isLayoutRequested()) {
                     sNeedsFrame = false;
                     try {
-                        long t0 = SystemClock.uptimeMillis();
-                        ensureMeasuredAndLaidOut(decor, width, height);
-                        bmp.eraseColor(Color.WHITE);
-                        decor.draw(canvas);
-                        long t1 = SystemClock.uptimeMillis();
-                        pixBuf.rewind();
-                        bmp.copyPixelsToBuffer(pixBuf);
-                        long t2 = SystemClock.uptimeMillis();
-                        fbOut.write(wireBuf);
-                        long t3 = SystemClock.uptimeMillis();
-                        sFrameNum++;
-                        if (sFrameNum <= 10) {
-                            System.out.println(
-                                    "[wkhost] frame #" + sFrameNum + " in " + (t3 - t0)
-                                            + " ms (draw=" + (t1 - t0)
-                                            + " copy=" + (t2 - t1)
-                                            + " write=" + (t3 - t2) + ")");
+                        if (sUseGpu) {
+                            long t0 = SystemClock.uptimeMillis();
+                            ensureMeasuredAndLaidOut(decor, width, height);
+                            sRootNode.setPosition(0, 0, width, height);
+                            RecordingCanvas rc = sRootNode.beginRecording(width, height);
+                            try {
+                                rc.drawColor(Color.WHITE);
+                                decor.draw(rc);
+                            } finally {
+                                sRootNode.endRecording();
+                            }
+                            long t1 = SystemClock.uptimeMillis();
+                            int syncRes = sHwRenderer.createRenderRequest()
+                                    .setWaitForPresent(true)
+                                    .syncAndDraw();
+                            long t2 = SystemClock.uptimeMillis();
+                            sFrameNum++;
+                            if (sFrameNum <= 10) {
+                                System.out.println(
+                                        "[wkhost] gpu frame #" + sFrameNum + " in " + (t2 - t0)
+                                                + " ms (record=" + (t1 - t0)
+                                                + " syncDraw=" + (t2 - t1)
+                                                + " res=" + syncRes + ")");
+                            }
+                        } else {
+                            long t0 = SystemClock.uptimeMillis();
+                            ensureMeasuredAndLaidOut(decor, width, height);
+                            bmp.eraseColor(Color.WHITE);
+                            decor.draw(canvas);
+                            long t1 = SystemClock.uptimeMillis();
+                            pixBuf.rewind();
+                            bmp.copyPixelsToBuffer(pixBuf);
+                            long t2 = SystemClock.uptimeMillis();
+                            fbOut.write(wireBuf);
+                            long t3 = SystemClock.uptimeMillis();
+                            sFrameNum++;
+                            if (sFrameNum <= 10) {
+                                System.out.println(
+                                        "[wkhost] frame #" + sFrameNum + " in " + (t3 - t0)
+                                                + " ms (draw=" + (t1 - t0)
+                                                + " copy=" + (t2 - t1)
+                                                + " write=" + (t3 - t2) + ")");
+                            }
                         }
                     } catch (Throwable t) {
                         System.err.println("[wkhost] render error: " + t);
@@ -474,6 +563,58 @@ public final class WkHost {
         }, "wkfb-input");
         th.setDaemon(true);
         th.start();
+    }
+
+    private static RenderNode createRootRenderNode(final HardwareRenderer renderer) {
+        try {
+            Class<?> animHostCls = Class.forName("android.graphics.RenderNode$AnimationHost");
+            Method regAnimTmp = null;
+            try {
+                regAnimTmp = HardwareRenderer.class.getDeclaredMethod("registerAnimatingRenderNode", RenderNode.class);
+                regAnimTmp.setAccessible(true);
+            } catch (Throwable ignored) {}
+            Method regVecTmp = null;
+            try {
+                Class<?> vecCls = Class.forName("android.view.NativeVectorDrawableAnimator");
+                regVecTmp = HardwareRenderer.class.getDeclaredMethod("registerVectorDrawableAnimator", vecCls);
+                regVecTmp.setAccessible(true);
+            } catch (Throwable ignored) {}
+            final Method regAnimM = regAnimTmp;
+            final Method regVecM = regVecTmp;
+            Object animHost = Proxy.newProxyInstance(
+                    WkHost.class.getClassLoader(),
+                    new Class<?>[] { animHostCls },
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                            String name = method.getName();
+                            if ("isAttached".equals(name)) {
+                                return Boolean.TRUE;
+                            }
+                            if ("registerAnimatingRenderNode".equals(name)) {
+                                if (regAnimM != null && args != null && args.length > 0 && args[0] != null) {
+                                    regAnimM.invoke(renderer, args[0]);
+                                    sNeedsFrame = true;
+                                }
+                                return null;
+                            }
+                            if ("registerVectorDrawableAnimator".equals(name)) {
+                                if (regVecM != null && args != null && args.length > 0 && args[0] != null) {
+                                    regVecM.invoke(renderer, args[0]);
+                                    sNeedsFrame = true;
+                                }
+                                return null;
+                            }
+                            return null;
+                        }
+                    });
+            Method createM = RenderNode.class.getDeclaredMethod("create", String.class, animHostCls);
+            createM.setAccessible(true);
+            return (RenderNode) createM.invoke(null, "wkhost-root", animHost);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn AnimationHost proxy: " + t);
+            return new RenderNode("wkhost-root");
+        }
     }
 
     private static ActivityInfo selectActivity(PackageInfo pi, String override) {

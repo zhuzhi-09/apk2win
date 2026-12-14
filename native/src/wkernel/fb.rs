@@ -322,6 +322,46 @@ impl FbState {
         })
     }
 
+    pub(crate) fn set_dimensions(&self, w: u32, h: u32) {
+        let mut g = self.inner.lock().unwrap();
+        g.w = w;
+        g.h = h;
+    }
+
+    pub(crate) fn set_lbutton_down(&self, down: bool) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let prev = g.lbutton_down;
+        g.lbutton_down = down;
+        prev
+    }
+
+    pub(crate) fn is_lbutton_down(&self) -> bool {
+        self.inner.lock().unwrap().lbutton_down
+    }
+
+    pub(crate) fn start_autotap_if_needed(self: &Arc<Self>) {
+        if self.autotap.is_empty() {
+            return;
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.autotap_started {
+                return;
+            }
+            g.autotap_started = true;
+        }
+        let fb = self.clone();
+        let taps = self.autotap.clone();
+        std::thread::spawn(move || {
+            for (x, y, delay_ms) in taps {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                fb.push_event(EVT_DOWN, x, y, 0);
+                std::thread::sleep(Duration::from_millis(30));
+                fb.push_event(EVT_UP, x, y, 0);
+            }
+        });
+    }
+
     pub fn push_event(&self, kind: u32, x: i32, y: i32, code: u32) {
         if self.trace {
             eprintln!("[wkfb] event kind={kind} x={x} y={y} code={code}");
@@ -382,7 +422,6 @@ impl FbState {
         let mut completed: Option<(u32, u32, Arc<Vec<u8>>)> = None;
         let mut spawn_win: Option<(u32, u32)> = None;
         let mut hwnd_to_invalidate: usize = 0;
-        let mut start_autotap = false;
 
         {
             let mut g = self.inner.lock().unwrap();
@@ -433,10 +472,6 @@ impl FbState {
                         hwnd_to_invalidate = g.hwnd;
                     }
                 }
-                if !self.autotap.is_empty() && !g.autotap_started {
-                    g.autotap_started = true;
-                    start_autotap = true;
-                }
             }
         }
 
@@ -460,22 +495,11 @@ impl FbState {
                 InvalidateRect(hwnd_to_invalidate as *mut c_void, std::ptr::null(), 0);
             }
         }
-        if start_autotap {
-            let fb = self.clone();
-            let taps = self.autotap.clone();
-            std::thread::spawn(move || {
-                for (x, y, delay_ms) in taps {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                    fb.push_event(EVT_DOWN, x, y, 0);
-                    std::thread::sleep(Duration::from_millis(30));
-                    fb.push_event(EVT_UP, x, y, 0);
-                }
-            });
-        }
+        self.start_autotap_if_needed();
         Ok(data.len())
     }
 
-    fn scale_client_coords(&self, hwnd: *mut c_void, lparam: isize) -> (i32, i32) {
+    pub(crate) fn scale_client_coords(&self, hwnd: *mut c_void, lparam: isize) -> (i32, i32) {
         let cx = (lparam & 0xffff) as i16 as i32;
         let cy = ((lparam >> 16) & 0xffff) as i16 as i32;
         let mut rc = Rect::default();

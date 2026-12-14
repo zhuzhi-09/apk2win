@@ -8,7 +8,8 @@ param(
     [string]$Size = '540x960',
     [int]$Density = 240,
     [int]$TimeoutSec = 0,
-    [switch]$Trace
+    [switch]$Trace,
+    [switch]$Software
 )
 
 $ErrorActionPreference = 'Continue'
@@ -53,7 +54,10 @@ if (-not $Apk.StartsWith('/')) {
     $dstDir = Join-Path $root "android-rootfs\data\app\$pkg"
     $libDir = Join-Path $dstDir 'lib\arm64'
     New-Item -ItemType Directory -Force -Path $dstDir, $libDir | Out-Null
-    Copy-Item -Force $resolved.Path (Join-Path $dstDir 'base.apk')
+    $dstApk = Join-Path $dstDir 'base.apk'
+    if (-not ([System.IO.Path]::GetFullPath($resolved.Path).Equals([System.IO.Path]::GetFullPath($dstApk), [System.StringComparison]::OrdinalIgnoreCase))) {
+        Copy-Item -Force $resolved.Path $dstApk
+    }
     try {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [System.IO.Compression.ZipFile]::OpenRead($resolved.Path)
@@ -88,6 +92,11 @@ $argList = @(
 )
 if ($Trace) { $argList += '--trace' }
 $argList += @('/system/bin/app_process64', '/system/bin', 'com.wkernel.host.WkHost', $guestApk, '--size', $Size, '--density', "$Density")
+if ($Software) {
+    $argList += '--software'
+} else {
+    $argList += '--gpu'
+}
 if ($Activity) {
     $argList += @('--activity', $Activity)
 }
@@ -95,10 +104,34 @@ if ($Activity) {
 $prevHeadless = $env:WKERNEL_FB_HEADLESS
 $prevDump = $env:WKERNEL_FB_DUMP
 $prevTap = $env:WKERNEL_FB_AUTOTAP
+$prevGpuWindow = $env:WKERNEL_GPU_WINDOW
+$prevGpuSize = $env:WKERNEL_GPU_SIZE
+$prevGpuHeadless = $env:WKERNEL_GPU_HEADLESS
+$prevGpuDump = $env:WKERNEL_GPU_DUMP
 try {
     if ($Headless) { $env:WKERNEL_FB_HEADLESS = '1' } else { Remove-Item Env:\WKERNEL_FB_HEADLESS -ErrorAction SilentlyContinue }
     if ($Dump) { $env:WKERNEL_FB_DUMP = $Dump } else { Remove-Item Env:\WKERNEL_FB_DUMP -ErrorAction SilentlyContinue }
     if ($AutoTap) { $env:WKERNEL_FB_AUTOTAP = $AutoTap } else { Remove-Item Env:\WKERNEL_FB_AUTOTAP -ErrorAction SilentlyContinue }
+    if (-not $Software) {
+        $env:WKERNEL_GPU_SIZE = $Size
+        if ($Headless) {
+            $env:WKERNEL_GPU_HEADLESS = '1'
+            Remove-Item Env:\WKERNEL_GPU_WINDOW -ErrorAction SilentlyContinue
+        } else {
+            $env:WKERNEL_GPU_WINDOW = '1'
+            Remove-Item Env:\WKERNEL_GPU_HEADLESS -ErrorAction SilentlyContinue
+        }
+        if ($Dump) {
+            $env:WKERNEL_GPU_DUMP = $Dump
+        } else {
+            Remove-Item Env:\WKERNEL_GPU_DUMP -ErrorAction SilentlyContinue
+        }
+    } else {
+        Remove-Item Env:\WKERNEL_GPU_WINDOW -ErrorAction SilentlyContinue
+        Remove-Item Env:\WKERNEL_GPU_HEADLESS -ErrorAction SilentlyContinue
+        Remove-Item Env:\WKERNEL_GPU_DUMP -ErrorAction SilentlyContinue
+        Remove-Item Env:\WKERNEL_GPU_SIZE -ErrorAction SilentlyContinue
+    }
 
     if ($TimeoutSec -gt 0) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -126,4 +159,8 @@ try {
     if ($null -ne $prevHeadless) { $env:WKERNEL_FB_HEADLESS = $prevHeadless } else { Remove-Item Env:\WKERNEL_FB_HEADLESS -ErrorAction SilentlyContinue }
     if ($null -ne $prevDump) { $env:WKERNEL_FB_DUMP = $prevDump } else { Remove-Item Env:\WKERNEL_FB_DUMP -ErrorAction SilentlyContinue }
     if ($null -ne $prevTap) { $env:WKERNEL_FB_AUTOTAP = $prevTap } else { Remove-Item Env:\WKERNEL_FB_AUTOTAP -ErrorAction SilentlyContinue }
+    if ($null -ne $prevGpuWindow) { $env:WKERNEL_GPU_WINDOW = $prevGpuWindow } else { Remove-Item Env:\WKERNEL_GPU_WINDOW -ErrorAction SilentlyContinue }
+    if ($null -ne $prevGpuSize) { $env:WKERNEL_GPU_SIZE = $prevGpuSize } else { Remove-Item Env:\WKERNEL_GPU_SIZE -ErrorAction SilentlyContinue }
+    if ($null -ne $prevGpuHeadless) { $env:WKERNEL_GPU_HEADLESS = $prevGpuHeadless } else { Remove-Item Env:\WKERNEL_GPU_HEADLESS -ErrorAction SilentlyContinue }
+    if ($null -ne $prevGpuDump) { $env:WKERNEL_GPU_DUMP = $prevGpuDump } else { Remove-Item Env:\WKERNEL_GPU_DUMP -ErrorAction SilentlyContinue }
 }
