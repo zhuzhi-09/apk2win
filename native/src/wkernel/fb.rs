@@ -317,11 +317,24 @@ impl FbState {
         self.events_cv.notify_all();
     }
 
+    pub fn wake_all(&self) {
+        self.events_cv.notify_all();
+    }
+
     pub fn has_events(&self) -> bool {
         !self.events.lock().unwrap().is_empty()
     }
 
     pub fn read(&self, nonblock: bool, buf: &mut [u8]) -> Result<usize, i64> {
+        self.read_interruptible(nonblock, buf, &|| false)
+    }
+
+    pub fn read_interruptible(
+        &self,
+        nonblock: bool,
+        buf: &mut [u8],
+        should_wake: &dyn Fn() -> bool,
+    ) -> Result<usize, i64> {
         if buf.len() < 16 {
             return Err(-22);
         }
@@ -330,7 +343,14 @@ impl FbState {
             if nonblock {
                 return Err(-11);
             }
-            q = self.events_cv.wait(q).unwrap();
+            if should_wake() {
+                return Err(-4);
+            }
+            let (ng, _) = self
+                .events_cv
+                .wait_timeout(q, Duration::from_millis(20))
+                .unwrap();
+            q = ng;
         }
         let max_recs = buf.len() / 16;
         let mut written = 0usize;

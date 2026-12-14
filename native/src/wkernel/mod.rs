@@ -278,14 +278,19 @@ fn android_init_env(rootfs: &std::path::Path) -> Vec<&'static str> {
         "ANDROID_ART_ROOT=/apex/com.android.art",
         "ANDROID_I18N_ROOT=/apex/com.android.i18n",
         "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
-        // Boot class path baked into boot.art + boot-framework.art (Android 11).
+        // Boot class path matching boot.art + boot-framework.art + component boot images (Android 11).
         "BOOTCLASSPATH=/apex/com.android.art/javalib/core-oj.jar:\
 /apex/com.android.art/javalib/core-libart.jar:\
 /apex/com.android.art/javalib/core-icu4j.jar:\
 /apex/com.android.art/javalib/okhttp.jar:\
 /apex/com.android.art/javalib/bouncycastle.jar:\
 /apex/com.android.art/javalib/apache-xml.jar:\
-/system/framework/framework.jar",
+/system/framework/framework.jar:\
+/system/framework/ext.jar:\
+/system/framework/telephony-common.jar:\
+/system/framework/voip-common.jar:\
+/system/framework/ims-common.jar:\
+/system/framework/framework-atb-backward-compatibility.jar",
     ]
 }
 

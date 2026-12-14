@@ -930,6 +930,19 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 （doubao-dsf4.1）
 
+## M3.38 wkernel：修完 BOOTCLASSPATH/dex2oat64、WkfbPoll 全项与可中断阻塞 syscall
+
+结果：M3.37 遗留的三项内核/自检问题全部收尾通过。
+
+1. **补全 12 jar `BOOTCLASSPATH` 消除 `dex2oat64` 启动中止**（`native/src/wkernel/mod.rs` `android_init_env`）：
+   - `NumberParseException` 位于 `/system/framework/ext.jar`，此前只列到 `framework.jar` 导致 ART 判定 boot image 校验不匹配并派生 `dex2oat64` 中止。补全 `ext.jar:telephony-common.jar:voip-common.jar:ims-common.jar:framework-atb-backward-compatibility.jar` 后，`WKERNEL_LOGD=1` 下 `WkfbDemo`、`WkfbPoll`、`Am help` 均无 `dex2oat64` 报错或中止；`WkfbDemo` 进程内耗时从 ~15.4 s（M3.37）降至 `9.86 s`（`wall_ms=17243`，2 帧+2 s 退出）。
+2. **`/dev/wkfb` 非阻塞语义与 `WkfbPoll` 全项通过**：
+   - `syscall.rs` 补全 `fcntl(F_GETFL/F_SETFL)` 与 `ioctl(FIONBIO)` 对 `OpenFd::Wkfb` 的 `nonblock` 支持。
+   - Android 11 的 `android.system.Os` 未公开 `epollCreate1`，`tools/wkfb-demo/WkfbPoll.java` 补充走 `android.os.MessageQueue.addOnFileDescriptorEventListener`（底层为 `libutils` `Looper` 的原生 `epoll_create1`/`epoll_ctl`/`epoll_pwait`）。实测 `POLL TEST OK`（退出码 `0`）：`POLLOUT` 空闲就绪、无 `POLLIN`、`O_NONBLOCK` 读返回 `EAGAIN`、`ppoll` 唤醒读取第一条 `DOWN`（16 B）、`MessageQueue` epoll 读取第二条 `UP`（16 B）。
+3. **可中断阻塞 syscall**（`fb.rs`、`fd.rs`、`process.rs`、`syscall.rs`）：
+   - 为 `FbState`、管道、eventfd、timerfd、`wait_poll` 及 `nanosleep`/`clock_nanosleep` 实现按 ≤20 ms 分片等待 + `should_wake()` 检查；`exit_group` 与线程信号投递均调用 `wake_all_blocked()` / `fb.wake_all()`。实测主线程阻塞在 `/dev/wkfb` 读时，守护线程调 `System.exit(0)` 可立即唤醒并以退出码 `0` 干净退出（`6.27 s`）。
+4. **回归**：`cargo test --lib --no-default-features --features dynarmic`（8 passed / 0 failed）、`/bin/sh -c "uname -a; echo ok"`、`fastfetch --pipe`、`Am help`（退出码 `0`，无 dex2oat 中止）、`getprop ro.product.cpu.abilist64`（`arm64-v8a`）全部通过。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

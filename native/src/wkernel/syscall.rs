@@ -10,15 +10,15 @@ use crate::cpu::Cpu;
 use crate::threads::FutexWaiter;
 
 use super::fd::{
-    wait_poll, BinderState, EpollEntry, EpollState, EventFdState, FdEntry, MemfdState, OpenFd,
-    PipeState, TimerFdState, VirtualFileState, ASHMEM_GET_NAME, ASHMEM_GET_SIZE, ASHMEM_PIN,
-    ASHMEM_SET_NAME, ASHMEM_SET_SIZE, ASHMEM_UNPIN, BC_FREE_BUFFER, BC_REPLY, BC_TRANSACTION,
-    BC_TRANSACTION_SG, BINDER_ENABLE_ONEWAY_SPAM_DETECTION, BINDER_SET_CONTEXT_MGR,
-    BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT, BINDER_TYPE_BINDER,
-    BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BINDER_VERSION, BINDER_WRITE_READ, BR_FAILED_REPLY,
-    BR_REPLY, BR_TRANSACTION_COMPLETE, FIONBIO, FIONREAD, PING_TRANSACTION,
-    SHELL_COMMAND_TRANSACTION, POLLIN, POLLOUT, TCGETS,
-    TCSETS, TCSETSF, TCSETSW, TF_ONE_WAY, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, TIOCSWINSZ,
+    wait_poll_interruptible, BinderState, EpollEntry, EpollState, EventFdState, FdEntry,
+    MemfdState, OpenFd, PipeState, TimerFdState, VirtualFileState, ASHMEM_GET_NAME,
+    ASHMEM_GET_SIZE, ASHMEM_PIN, ASHMEM_SET_NAME, ASHMEM_SET_SIZE, ASHMEM_UNPIN, BC_FREE_BUFFER,
+    BC_REPLY, BC_TRANSACTION, BC_TRANSACTION_SG, BINDER_ENABLE_ONEWAY_SPAM_DETECTION,
+    BINDER_SET_CONTEXT_MGR, BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT,
+    BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BINDER_VERSION, BINDER_WRITE_READ,
+    BR_FAILED_REPLY, BR_REPLY, BR_TRANSACTION_COMPLETE, FIONBIO, FIONREAD, PING_TRANSACTION,
+    POLLIN, POLLOUT, SHELL_COMMAND_TRANSACTION, TCGETS, TCSETS, TCSETSF, TCSETSW, TF_ONE_WAY,
+    TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, TIOCSWINSZ,
 };
 use super::process::{
     GuestSigAction, GuestThread, BRK_MAX_ADDR, MMAP_MAX_ADDR, MMAP_MIN_ADDR,
@@ -730,7 +730,24 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             };
             if watched.is_empty() {
                 if timeout_ms > 0 {
-                    t.unlocked(|| std::thread::sleep(Duration::from_millis(timeout_ms as u64)));
+                    let check = t.make_interrupt_check();
+                    let dur = Duration::from_millis(timeout_ms as u64);
+                    let dl = Instant::now() + dur;
+                    let interrupted = t.unlocked(|| {
+                        while Instant::now() < dl {
+                            if check() {
+                                return true;
+                            }
+                            let step = (dl - Instant::now()).min(Duration::from_millis(20));
+                            if !step.is_zero() {
+                                std::thread::sleep(step);
+                            }
+                        }
+                        false
+                    });
+                    if interrupted {
+                        return SyscallOutcome::Continue(-4);
+                    }
                 }
                 return SyscallOutcome::Continue(0);
             }
@@ -747,7 +764,11 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     (fd_arc.clone(), mask)
                 })
                 .collect();
-            let revents = t.unlocked(|| wait_poll(&poll_list, timeout_ms as i64));
+            let check = t.make_interrupt_check();
+            let revents = match t.unlocked(|| wait_poll_interruptible(&poll_list, timeout_ms as i64, &check)) {
+                Ok(v) => v,
+                Err(e) => return SyscallOutcome::Continue(e),
+            };
             let cpu = unsafe { &mut *t.proc.vm().cpu };
             let mut ready = 0usize;
             for (i, &rev) in revents.iter().enumerate() {
@@ -854,6 +875,9 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                                 OpenFd::TimerFd(tm) => {
                                     if tm.inner.lock().unwrap().nonblock { O_NONBLOCK } else { 0 }
                                 }
+                                OpenFd::Wkfb { nonblock, .. } => {
+                                    if *nonblock { O_NONBLOCK } else { 0 }
+                                }
                                 _ => 0,
                             };
                             SyscallOutcome::Continue(fl as i64)
@@ -875,6 +899,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                                 OpenFd::PipeRead(_, b) | OpenFd::PipeWrite(_, b) => *b = nb,
                                 OpenFd::EventFd(ev) => ev.inner.lock().unwrap().nonblock = nb,
                                 OpenFd::TimerFd(tm) => tm.inner.lock().unwrap().nonblock = nb,
+                                OpenFd::Wkfb { nonblock, .. } => *nonblock = nb,
                                 _ => {}
                             }
                             SyscallOutcome::Continue(0)
@@ -988,6 +1013,11 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 (OpenFd::TimerFd(tm), FIONBIO) => {
                     let v = cpu.read_u32(arg).unwrap_or(0);
                     tm.inner.lock().unwrap().nonblock = v != 0;
+                    SyscallOutcome::Continue(0)
+                }
+                (OpenFd::Wkfb { nonblock, .. }, FIONBIO) => {
+                    let v = cpu.read_u32(arg).unwrap_or(0);
+                    *nonblock = v != 0;
                     SyscallOutcome::Continue(0)
                 }
                 (OpenFd::Memfd(m), ASHMEM_SET_NAME) => {
@@ -1544,7 +1574,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 return SyscallOutcome::Continue(0);
             }
             let mut buf = vec![0u8; count.min(4 * 1024 * 1024)];
-            let res = t.unlocked(|| OpenFd::read_arc(&e.fd, &mut buf));
+            let check = t.make_interrupt_check();
+            let res = t.unlocked(|| OpenFd::read_arc_interruptible(&e.fd, &mut buf, &check));
             let cpu = unsafe { &mut *t.proc.vm().cpu };
             match res {
                 Ok(n) => {
@@ -1595,7 +1626,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     continue;
                 }
                 let mut buf = vec![0u8; len.min(4 * 1024 * 1024)];
-                let res = t.unlocked(|| OpenFd::read_arc(&e.fd, &mut buf));
+                let check = t.make_interrupt_check();
+                let res = t.unlocked(|| OpenFd::read_arc_interruptible(&e.fd, &mut buf, &check));
                 let n = match res {
                     Ok(n) => n,
                     Err(err) => {
@@ -1785,7 +1817,11 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     }
                 }
             }
-            let revents = t.unlocked(|| wait_poll(&list, timeout_ms));
+            let check = t.make_interrupt_check();
+            let revents = match t.unlocked(|| wait_poll_interruptible(&list, timeout_ms, &check)) {
+                Ok(v) => v,
+                Err(e) => return SyscallOutcome::Continue(e),
+            };
             let cpu = unsafe { &mut *t.proc.vm().cpu };
             rbits.fill(0);
             wbits.fill(0);
@@ -1841,7 +1877,11 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     }
                 }
             }
-            let revents = t.unlocked(|| wait_poll(&items, timeout_ms));
+            let check = t.make_interrupt_check();
+            let revents = match t.unlocked(|| wait_poll_interruptible(&items, timeout_ms, &check)) {
+                Ok(v) => v,
+                Err(e) => return SyscallOutcome::Continue(e),
+            };
             let cpu = unsafe { &mut *t.proc.vm().cpu };
             let mut count = 0i64;
             for (i, &rev) in revents.iter().enumerate() {
@@ -2218,13 +2258,18 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     if t.proc.exited.load(Ordering::Acquire) {
                         return SyscallOutcome::Continue(-4);
                     }
+                    let sigmask = t.sigmask;
                     let has_pending = t
                         .proc
                         .threads
                         .lock()
                         .unwrap()
                         .get(&t.tid)
-                        .map(|tc| !tc.lock().unwrap().pending_signals.is_empty())
+                        .map(|tc| {
+                            tc.lock().unwrap().pending_signals.iter().any(|&s| {
+                                (1..=64).contains(&s) && (sigmask & (1u64 << (s - 1))) == 0
+                            })
+                        })
                         .unwrap_or(false);
                     if has_pending {
                         return SyscallOutcome::Continue(-4); // EINTR
@@ -2278,16 +2323,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
         99 => SyscallOutcome::Continue(0),
 
         // nanosleep(req, rem)
-        101 => {
-            let req = a[0];
-            if req != 0 {
-                let sec = cpu.read_u64(req).unwrap_or(0);
-                let nsec = cpu.read_u64(req + 8).unwrap_or(0);
-                let dur = Duration::new(sec, (nsec as u32).min(999_999_999));
-                t.unlocked(|| std::thread::sleep(dur));
-            }
-            SyscallOutcome::Continue(0)
-        }
+        101 => sleep_interruptible(t, a[0], a[1]),
 
         // clock_gettime(clk_id, tp)
         113 => {
@@ -2317,16 +2353,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
         }
 
         // clock_nanosleep(clk, flags, req, rem)
-        115 => {
-            let req = a[2];
-            if req != 0 {
-                let sec = cpu.read_u64(req).unwrap_or(0);
-                let nsec = cpu.read_u64(req + 8).unwrap_or(0);
-                let dur = Duration::new(sec, (nsec as u32).min(999_999_999));
-                t.unlocked(|| std::thread::sleep(dur));
-            }
-            SyscallOutcome::Continue(0)
-        }
+        115 => sleep_interruptible(t, a[2], a[3]),
 
         // sched_setparam(118), sched_setscheduler(119), sched_getscheduler(120), sched_getparam(121)
         118 | 119 | 120 => SyscallOutcome::Continue(0),
@@ -3422,6 +3449,45 @@ fn dispatch_thread_signal(
     }
     if let Some(p) = t.proc.preempter_slot.lock().unwrap().as_ref() {
         p();
+    }
+    t.proc.kernel.fb.wake_all();
+    SyscallOutcome::Continue(0)
+}
+
+fn sleep_interruptible(t: &mut GuestThread, req: u64, rem: u64) -> SyscallOutcome {
+    if req == 0 {
+        return SyscallOutcome::Continue(0);
+    }
+    let (sec, nsec) = {
+        let cpu = unsafe { &*t.proc.vm().cpu };
+        (cpu.read_u64(req).unwrap_or(0), cpu.read_u64(req + 8).unwrap_or(0))
+    };
+    let dur = Duration::new(sec, (nsec as u32).min(999_999_999));
+    if dur.is_zero() {
+        return SyscallOutcome::Continue(0);
+    }
+    let dl = Instant::now() + dur;
+    let check = t.make_interrupt_check();
+    let interrupted = t.unlocked(|| {
+        loop {
+            if check() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= dl {
+                return false;
+            }
+            std::thread::sleep((dl - now).min(Duration::from_millis(20)));
+        }
+    });
+    if interrupted {
+        if rem != 0 {
+            let left = dl.saturating_duration_since(Instant::now());
+            let cpu = unsafe { &mut *t.proc.vm().cpu };
+            let _ = cpu.write_u64(rem, left.as_secs());
+            let _ = cpu.write_u64(rem + 8, left.subsec_nanos() as u64);
+        }
+        return SyscallOutcome::Continue(-4);
     }
     SyscallOutcome::Continue(0)
 }

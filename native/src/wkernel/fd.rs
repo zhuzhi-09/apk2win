@@ -265,6 +265,15 @@ impl PipeState {
     }
 
     pub fn read_pipe(&self, nonblock: bool, buf: &mut [u8]) -> Result<usize, i64> {
+        self.read_pipe_interruptible(nonblock, buf, &|| false)
+    }
+
+    pub fn read_pipe_interruptible(
+        &self,
+        nonblock: bool,
+        buf: &mut [u8],
+        should_wake: &dyn Fn() -> bool,
+    ) -> Result<usize, i64> {
         let mut g = self.inner.lock().unwrap();
         while g.buf.is_empty() {
             if g.writers == 0 {
@@ -273,7 +282,11 @@ impl PipeState {
             if nonblock {
                 return Err(-11);
             }
-            g = self.cv.wait(g).unwrap();
+            if should_wake() {
+                return Err(-4);
+            }
+            let (ng, _) = self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
+            g = ng;
         }
         let n = buf.len().min(g.buf.len());
         for slot in buf[..n].iter_mut() {
@@ -481,6 +494,14 @@ impl EventFdState {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, i64> {
+        self.read_interruptible(buf, &|| false)
+    }
+
+    pub fn read_interruptible(
+        &self,
+        buf: &mut [u8],
+        should_wake: &dyn Fn() -> bool,
+    ) -> Result<usize, i64> {
         if buf.len() < 8 {
             return Err(-22);
         }
@@ -489,7 +510,11 @@ impl EventFdState {
             if g.nonblock {
                 return Err(-11);
             }
-            g = self.cv.wait(g).unwrap();
+            if should_wake() {
+                return Err(-4);
+            }
+            let (ng, _) = self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
+            g = ng;
         }
         let val = if g.semaphore {
             g.count -= 1;
@@ -505,6 +530,14 @@ impl EventFdState {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<usize, i64> {
+        self.write_interruptible(data, &|| false)
+    }
+
+    pub fn write_interruptible(
+        &self,
+        data: &[u8],
+        should_wake: &dyn Fn() -> bool,
+    ) -> Result<usize, i64> {
         if data.len() < 8 {
             return Err(-22);
         }
@@ -517,7 +550,11 @@ impl EventFdState {
             if g.nonblock {
                 return Err(-11);
             }
-            g = self.cv.wait(g).unwrap();
+            if should_wake() {
+                return Err(-4);
+            }
+            let (ng, _) = self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
+            g = ng;
         }
         g.count += add;
         self.cv.notify_all();
@@ -572,6 +609,14 @@ impl TimerFdState {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, i64> {
+        self.read_interruptible(buf, &|| false)
+    }
+
+    pub fn read_interruptible(
+        &self,
+        buf: &mut [u8],
+        should_wake: &dyn Fn() -> bool,
+    ) -> Result<usize, i64> {
         if buf.len() < 8 {
             return Err(-22);
         }
@@ -585,10 +630,13 @@ impl TimerFdState {
             if g.nonblock || g.next_fire.is_none() {
                 return Err(-11);
             }
+            if should_wake() {
+                return Err(-4);
+            }
             let target = g.next_fire.unwrap();
             let now = Instant::now();
             if now < target {
-                let dur = (target - now).min(Duration::from_millis(50));
+                let dur = (target - now).min(Duration::from_millis(20));
                 let (ng, _) = self.cv.wait_timeout(g, dur).unwrap();
                 g = ng;
             }
@@ -950,6 +998,14 @@ impl OpenFd {
     }
 
     pub fn read_arc(fd_arc: &Arc<Mutex<OpenFd>>, buf: &mut [u8]) -> Result<usize, i64> {
+        Self::read_arc_interruptible(fd_arc, buf, &|| false)
+    }
+
+    pub fn read_arc_interruptible(
+        fd_arc: &Arc<Mutex<OpenFd>>,
+        buf: &mut [u8],
+        should_wake: &dyn Fn() -> bool,
+    ) -> Result<usize, i64> {
         enum DetachedRead {
             Pipe(Arc<PipeState>, bool),
             EventFd(Arc<EventFdState>),
@@ -973,10 +1029,12 @@ impl OpenFd {
             }
         };
         match detached {
-            Some(DetachedRead::Pipe(state, nb)) => state.read_pipe(nb, buf),
-            Some(DetachedRead::EventFd(ev)) => ev.read(buf),
-            Some(DetachedRead::TimerFd(tm)) => tm.read(buf),
-            Some(DetachedRead::Wkfb(state, nb)) => state.read(nb, buf),
+            Some(DetachedRead::Pipe(state, nb)) => {
+                state.read_pipe_interruptible(nb, buf, should_wake)
+            }
+            Some(DetachedRead::EventFd(ev)) => ev.read_interruptible(buf, should_wake),
+            Some(DetachedRead::TimerFd(tm)) => tm.read_interruptible(buf, should_wake),
+            Some(DetachedRead::Wkfb(state, nb)) => state.read_interruptible(nb, buf, should_wake),
             Some(DetachedRead::Console(is_console, icrnl)) => {
                 if buf.is_empty() {
                     return Ok(0);
@@ -1024,6 +1082,14 @@ impl OpenFd {
     }
 
     pub fn write_arc(fd_arc: &Arc<Mutex<OpenFd>>, data: &[u8]) -> Result<usize, i64> {
+        Self::write_arc_interruptible(fd_arc, data, &|| false)
+    }
+
+    pub fn write_arc_interruptible(
+        fd_arc: &Arc<Mutex<OpenFd>>,
+        data: &[u8],
+        should_wake: &dyn Fn() -> bool,
+    ) -> Result<usize, i64> {
         enum DetachedWrite {
             Pipe(Arc<PipeState>),
             EventFd(Arc<EventFdState>),
@@ -1040,7 +1106,7 @@ impl OpenFd {
         };
         match detached {
             Some(DetachedWrite::Pipe(state)) => state.write_pipe(data),
-            Some(DetachedWrite::EventFd(ev)) => ev.write(data),
+            Some(DetachedWrite::EventFd(ev)) => ev.write_interruptible(data, should_wake),
             Some(DetachedWrite::Wkfb(state)) => state.write(data),
             None => fd_arc.lock().unwrap().write(data),
         }
@@ -1313,6 +1379,14 @@ impl FdTable {
 }
 
 pub fn wait_poll(fds: &[(Arc<Mutex<OpenFd>>, i16)], timeout_ms: i64) -> Vec<i16> {
+    wait_poll_interruptible(fds, timeout_ms, &|| false).unwrap_or_else(|_| vec![0; fds.len()])
+}
+
+pub fn wait_poll_interruptible(
+    fds: &[(Arc<Mutex<OpenFd>>, i16)],
+    timeout_ms: i64,
+    should_wake: &dyn Fn() -> bool,
+) -> Result<Vec<i16>, i64> {
     let deadline = if timeout_ms < 0 {
         None
     } else {
@@ -1329,11 +1403,14 @@ pub fn wait_poll(fds: &[(Arc<Mutex<OpenFd>>, i16)], timeout_ms: i64) -> Vec<i16>
             out.push(r);
         }
         if any || timeout_ms == 0 {
-            return out;
+            return Ok(out);
+        }
+        if should_wake() {
+            return Err(-4);
         }
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
-                return out;
+                return Ok(out);
             }
         }
         std::thread::sleep(Duration::from_millis(5));

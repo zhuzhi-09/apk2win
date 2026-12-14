@@ -564,6 +564,12 @@ impl SharedProc {
         if let Some(p) = self.preempter_slot.lock().unwrap().as_ref() {
             p();
         }
+        self.kernel.fb.wake_all();
+    }
+
+    pub fn wake_all_blocked(&self) {
+        self.futex_wake_all_queues();
+        self.kernel.fb.wake_all();
     }
 }
 
@@ -578,6 +584,28 @@ pub struct GuestThread {
 }
 
 impl GuestThread {
+    pub fn make_interrupt_check(&self) -> impl Fn() -> bool {
+        let proc = self.proc.clone();
+        let tid = self.tid;
+        let sigmask = self.sigmask;
+        let tctrl = proc.threads.lock().unwrap().get(&tid).cloned();
+        move || {
+            if proc.exited.load(Ordering::Acquire) {
+                return true;
+            }
+            if let Some(ref tc) = tctrl {
+                let g = tc.lock().unwrap();
+                if g.pending_signals
+                    .iter()
+                    .any(|&s| (1..=64).contains(&s) && (sigmask & (1u64 << (s - 1))) == 0)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
     pub fn spawn_initial(init: ProcInit) -> Result<Self, String> {
         let cpu = Box::new(
             DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES)
@@ -1192,7 +1220,7 @@ impl GuestThread {
                             }
                             self.proc.exit_code.store(code, Ordering::Release);
                             self.proc.exited.store(true, Ordering::Release);
-                            self.proc.futex_wake_all_queues();
+                            self.proc.wake_all_blocked();
                             break code;
                         }
                     }
@@ -1245,7 +1273,7 @@ impl GuestThread {
                         );
                         self.proc.exit_code.store(139, Ordering::Release);
                         self.proc.exited.store(true, Ordering::Release);
-                        self.proc.futex_wake_all_queues();
+                        self.proc.wake_all_blocked();
                         break 139;
                     }
                 }
@@ -1259,7 +1287,7 @@ impl GuestThread {
                     );
                     self.proc.exit_code.store(139, Ordering::Release);
                     self.proc.exited.store(true, Ordering::Release);
-                    self.proc.futex_wake_all_queues();
+                    self.proc.wake_all_blocked();
                     break 139;
                 }
             }

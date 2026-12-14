@@ -8,6 +8,9 @@
 //
 // Prints "POLL TEST OK" or "POLL TEST FAILED: ..." on stdout.
 
+import android.os.Handler;
+import android.os.Looper;
+import android.os.MessageQueue;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -16,7 +19,6 @@ import android.system.StructPollfd;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.lang.reflect.Constructor;
 
 public final class WkfbPoll {
     static final String DEV = "/dev/wkfb";
@@ -53,8 +55,8 @@ public final class WkfbPoll {
         Os.fcntlInt(in, OsConstants.F_SETFL, 0);
 
         // 3. epoll: register the device for readability, expect nothing before a frame.
-        //    android.jar only carries the public @hide-stripped surface, so epoll is reached
-        //    through reflection (same reason the fd-level constants are spelled out here).
+        //    Android 11 hides raw Os.epoll*; try reflection first and fall back to
+        //    MessageQueue's native epoll (libutils Looper -> epoll_create1/ctl/pwait).
         Object ep = null;
         try {
             ep = epollCreate();
@@ -63,7 +65,6 @@ public final class WkfbPoll {
             System.out.println("[poll] epoll_wait(timeout=0) before any frame = " + before);
             check("epoll reports nothing yet", before == 0);
         } catch (Throwable e) {
-            System.out.println("[poll] epoll unavailable: " + e);
             ep = null;
         }
 
@@ -91,6 +92,8 @@ public final class WkfbPoll {
             System.out.println("[poll] read #2 = " + got + " bytes " + describe(rec));
             check("second record is 16 bytes", got == 16);
             Os.close((FileDescriptor) ep);
+        } else {
+            runLooperEpollTest(in);
         }
         if (failures == 0) {
             System.out.println("POLL TEST OK");
@@ -118,6 +121,45 @@ public final class WkfbPoll {
                 .getMethod("epollWait", FileDescriptor.class, events.getClass(), int.class)
                 .invoke(null, epfd, events, timeoutMs);
         return (Integer) r;
+    }
+
+    static void runLooperEpollTest(FileDescriptor in) {
+        Looper.prepare();
+        final Looper looper = Looper.myLooper();
+        final MessageQueue queue = Looper.myQueue();
+        final Handler h = new Handler(looper);
+        final boolean[] fired = new boolean[] { false };
+        final int[] gotBytes = new int[] { 0 };
+        final byte[] rec = new byte[16];
+
+        final Runnable timeout = () -> {
+            if (!fired[0]) {
+                System.out.println("[poll] epoll Looper timed out");
+                queue.removeOnFileDescriptorEventListener(in);
+                looper.quit();
+            }
+        };
+        h.postDelayed(timeout, 5000);
+
+        queue.addOnFileDescriptorEventListener(in,
+                MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT,
+                (fd, events) -> {
+                    try {
+                        gotBytes[0] = Os.read(fd, rec, 0, 16);
+                        fired[0] = true;
+                        System.out.println("[poll] epoll read #2 = " + gotBytes[0] + " bytes " + describe(rec));
+                    } catch (Throwable t) {
+                        System.out.println("[poll] epoll read error: " + t);
+                    }
+                    h.removeCallbacks(timeout);
+                    queue.removeOnFileDescriptorEventListener(in);
+                    looper.quit();
+                    return 0;
+                });
+
+        Looper.loop();
+        check("epoll_wait sees the second record", fired[0]);
+        check("second record is 16 bytes", gotBytes[0] == 16);
     }
 
     static void writeSolidFrame(FileDescriptor out, int argb) throws Exception {
