@@ -843,6 +843,50 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 （doubao-dsf4.1）
 
+## M3.36 wkernel：app_process64 跑通 am help
+
+结果：`wkernel.exe --rootfs android-rootfs --env CLASSPATH=/system/framework/am.jar /system/bin/app_process64 /system/bin com.android.commands.am.Am help` 现在把 `STUB_ACTIVITY_HELP` 的 603 字节用法说明打到 stdout（首行 `usage: am [subcommand] [options]`；换行按 CRLF 落盘后 617 字节），并以退出码 0 结束；`… com.android.commands.am.Am start -n x/y` 也能走完 Java 层：stub 把 `Error: wkernel has no activity manager service; "am start -n x/y" cannot run.` 写到调用方 err fd，退出码 0，不是静默消失也不是崩溃。`/bin/sh -c "uname -a; echo ok"`、`dalvikvm64 -help` 输出不变。
+
+一共四层根因，按发现顺序：
+
+- **第一层：缺 init 环境变量，`AndroidRuntime::start` 直接返回、静默 exit(0)。** 现象是 stderr 里 `[android D/AndroidRuntime] >>>>>> START com.android.internal.os.RuntimeInit uid 0 <<<<<<` 之后一次 `nr=79`(newfstatat) 返回 0 就结束，stdout 空，退出码 0。原因是 `AndroidRuntime::start` 里 `getenv("ANDROID_ROOT"/"ANDROID_ART_ROOT"/"ANDROID_I18N_ROOT"/"ANDROID_TZDATA_ROOT")` 任一为 NULL 时直接跳 epilogue，不打任何日志。
+  - 修法：`mod.rs` 新增 `android_init_env(rootfs)`（只在 rootfs 下存在 `system/bin/app_process64`/`app_process` 时生效），在 `run_cli` 的默认 env 之后、`cfg.env` 之前 push `ANDROID_ROOT=/system`、`ANDROID_DATA=/data`、`ANDROID_ART_ROOT=/apex/com.android.art`、`ANDROID_I18N_ROOT=/apex/com.android.i18n`、`ANDROID_TZDATA_ROOT=/apex/com.android.tzdata` 和 `BOOTCLASSPATH=/apex/com.android.art/javalib/{core-oj,core-libart,core-icu4j,okhttp,bouncycastle,apache-xml}.jar:/system/framework/framework.jar`（BCP 顺序是从 `boot.oat`/`boot-framework.oat` 里读出的构建期原文）。修完立刻出现 `[android I/AndroidRuntime] Using default boot image`、`Calling main entry com.android.commands.am.Am`。
+- **第二层：servicemanager 回的不是可用 binder。** 原来 `build_svcmgr_reply` 只对 `SurfaceFlinger` 给 handle，其它服务回 `binder=0`（等于 null），Am 报 "Can't connect to activity manager"；改成所有服务都给 handle 后又撞上 libbinder 的 `Stability::set` 拒绝 0（`Can only set known stability, not 0.`，合法值 {3=vendor,12=system,63=vintf}）。
+  - 修法：`fd.rs` 的 `BinderState` 加 `services: Mutex<Vec<String>>` + `service_handle`/`service_name`（同名复用，handle=index+1；trace 里能看到 `servicemanager lookup "activity" -> handle 1`、`"package" -> handle 2`），reply 里的 stability 从 `0i32` 改成 `12i32`(system)。
+- **第三层：`am help` 的用法文本不在客户端，是服务端回给它的。** 用 `dexdump -d` 反汇编 `am.jar`（导出 `.cache/am_classes.dex`、`.cache/am_dump.txt`）确认 `Am.onRun()` 只有 `instrument` 和 `runAmCmd(getRawArgs())` 两条分支，`onShowUsage` 也只是 `runAmCmd(new String[]{"help"})`；整个 dex 里不存在 `usage`/`subcommand`/`start-activity` 字样，`services.jar` 里也只有 `"Activity manager (activity) commands:"`。真机的文案来自 system_server 的 `IBinder.shellCommand`。
+  - 修法：`fd.rs` 加 `BINDER_TYPE_FD=0x6664_2a85`、`SHELL_COMMAND_TRANSACTION=0x5f43_4d44`（`'_CMD'`，trace 里是 `code=1598246212`）；`syscall.rs` 新增 `handle_shell_command`：按 offsets 读 flat_binder_object，取 `BINDER_TYPE_FD` 的 `data[off+8..off+12]` 当调用方 fd（实测 14/15/16 = dup 出来的 0/1/2），再解析 `writeStringArray`（count + 每条 len/utf16/NUL，4 字节对齐）得 args；`args[0]=="help"` 或空 → 把 `STUB_ACTIVITY_HELP` 写进 out fd，否则把 `Error: wkernel has no activity manager service; …` 写进 err fd，最后 `queue_binder_reply` 回 int 0（`Parcel.readException()` 读 0 = 无异常）。
+  - 这里踩过一个坑：第一版拿"整个对象区末尾"当字符串数组起点，但 `shellCommand` 的 parcel 顺序是 3 个 fd 对象 → 字符串数组 → 2 个尾随 binder 对象（ShellCallback、ResultReceiver），于是 count 从 binder 对象里读成 0、args 恒空（靠 `args.is_empty()` 兜底才凑合走 help 分支，`am start` 完全不行）。改成用最后一个 fd 对象末尾（`fds_end`）当起点后 `args` 正常，trace 里能看到 `args=["help"]`、`args=["start","-n","x/y"]`。
+- **第四层：usage 打出来了，进程却不退出。** 主线程停在 `art::JII::DestroyJavaVM` → `ThreadList::WaitForOtherNonDaemonThreadsToExit` → `ConditionVariable::WaitHoldingLocks`，13 个客体线程全在阻塞（5 个 JIT、Signal Catcher、perfetto_hprof、HeapTaskDaemon、RefQueue/Finalizer/FinalizerWatchdog、libbinder 池线程）。取证（对 libart.so 反汇编，符号化 `libart` 要加 0x12a000，`WaitForOtherNonDaemonThreadsToExit` 在 0x5c0b80）：
+  - `5c0b8c: mrs x8, TPIDR_EL0` / `5c0b90: ldr x21, [x8, #0x38]` → `Thread::Current()` 就是 TLS slot 7；等待循环里 `5c0c64: ldr w9, [x9, #0x14]` / `5c0c68: cbnz w9, …` → `Thread::daemon_` 在 `Thread+0x14`（非 0 即 daemon）。
+  - 按这两个偏移逐线程读客体内存（`WKERNEL_DUMP_ART=1` 的 `[art]` 行）：主线程 slot 7 是 0，其余 12 个线程 `daemon=1`，只有 `tid=115`（`Binder:100_1`，libbinder 池线程）是 `daemon=0`。
+  - 主线程 slot 7 为 0 不是 bug：AOSP 的 `ThreadList::ShutDown()` 是 `if (contains) { Runtime::Current()->DetachCurrentThread(); } WaitForOtherNonDaemonThreadsToExit();`，先把自己 detach 掉再等别人，所以此时 `self == nullptr` 正常，真正卡住的是"表里还有一个非 daemon 线程"。
+  - 那个线程永远退不出去：它 attach 到 JVM 之后一直停在 wkernel 模拟的 `/dev/binder` 阻塞读上（trace 里 `binder(/dev/binder) blocking read tid=115`），而 wkernel 永远不会有 incoming transaction 把它唤醒。
+  - 修法：`BINDER_WRITE_READ` 的纯读分支（`write_size==0` 且本次没读到数据）里，如果调用线程不是进程主线程（即池线程），直接返回 `-EBADF`，并打一行 `binder(...) pooled read tid=… -> EBADF (no incoming transactions)`。libbinder 的 `IPCThreadState::joinThreadPool` 对 `-EBADF` 是跳出循环而不是重试，线程随之退出，ART 的 `thread_exit_cond_` 被唤醒，`DestroyJavaVM` 继续走完（后面 `SuspendAllDaemonThreadsForShutdown` 最多抱怨/等 2 s，然后按"假定已挂起"继续），进程正常退出。
+
+顺带修的真问题：
+
+- **logd 报文头长度不是固定的**：实测 liblog 报文里 prio 落在 index 11（`00 64 00 8b … 06 61 73 68 6d 65 6d 00 …`，prio=`0x06`、tag=`ashmem`），而 Java 侧 `Log.println_native` 的报文头不一样，旧代码硬编码 `data[11]`/`data[12..]` 会把 tag 切错（表现为 `[android ?/�] Oactivity`）。`fd.rs` 新增 `decode_log_msg(data) -> Option<(prio, tag, msg)>`：在 `0..min(40)` 里找"prio∈1..=7 且 NUL 结尾的可打印 tag(≤32)"的位置再切；`WKERNEL_LOGD=1` 时打印全部级别（ART 全量启动日志、abort 信息都从这里看）。
+- `handle_binder_ioctl` 里的 `SHELL_COMMAND_TRANSACTION` 分支和 `write_guest_fd`（走 `t.proc.fds` + `OpenFd::write_arc`）是这轮新加的；`BR_FAILED_REPLY` 兜底分支保留。
+
+调试脚手架（都在环境变量后面，不带就不影响正常跑）：`WKERNEL_SAMPLE_PC=1` 打开看门狗（每 2 s 检查 guest 是否 idle>2 s，打印 `[stuck] tid/nr/pc/a…`、每线程 nr/pc、futex 所在 maps 行、futex 阻塞 backtrace；`WKERNEL_DUMP_MAPS=1` 额外 dump 整个 maps）；`WKERNEL_DUMP_ART=1` 打印每线程 `[art] tid=… attached: slot38 0 -> 0x…`（TLS slot 7 的变化 + guest backtrace，用来抓 JNI attach 现场）和 `[stuck]` 时的 `[art] tid=… thread=0x… daemon=…` 表；`WKERNEL_SIGQUIT=1` 在 idle>6 s 时给客体 Signal Catcher（nr=137 的线程）塞一个 SIGQUIT，让 ART 自己 dump 线程表（实测信号被消费、Signal Catcher 转去 `SuspendAll`，但客体线程全停在我们这边的阻塞 syscall 里、不响应挂起请求，所以 dump 出不来）。符号化用 `llvm-symbolizer`；`libutils.so`/`libandroid_runtime.so` 只有 dynsym，出不来函数名，只能按最近导出符号估（attach 现场落在 `libandroid_runtime+0x8bb4` 附近，也就是 `AndroidRuntime::getJNIEnv()` 那一带，说明池线程是通过 JNI attach 进 ThreadList 的）。
+
+验证（PowerShell，`G:\apk2win`）：
+
+- `& native\target\release\wkernel.exe --rootfs android-rootfs --env CLASSPATH=/system/framework/am.jar /system/bin/app_process64 /system/bin com.android.commands.am.Am help` → stdout 首行 `usage: am [subcommand] [options]`（603 字节文本，CRLF 落盘 617 字节），退出码 0。
+- `… com.android.commands.am.Am start -n x/y` → stderr 末行 `Error: wkernel has no activity manager service; "am start -n x/y" cannot run.`，退出码 0。
+- `& native\target\release\wkernel.exe /bin/sh -c "uname -a; echo ok"` → `Linux apk2win 6.6.0-wkernel #1 SMP PREEMPT Mon Dec 14 2026 aarch64 Linux` + `ok`，退出码 0。
+- `& native\target\release\wkernel.exe --rootfs android-rootfs /apex/com.android.art/bin/dalvikvm64 -help` → `dalvikvm: [options] class [argument ...]` 及完整选项列表，退出码 0。
+- `.\native\build.ps1 test --no-default-features --features dynarmic` → 库单测 8 passed / 0 failed，`bionic_thread_layout_dynarmic` ok；`hellojni` 那 4 个（fib/io/gl/threads）因为工作区里没有 `rootfs\`（`native/fetch-bionic.ps1` 生成、被 gitignore）而报 `libhellojni.so needs libc.so, not found beside the library or in /system/lib64`，与本次改动无关。
+
+还没做到的：
+
+- `am` 的用法文本是 wkernel 自己合成的（`STUB_ACTIVITY_HELP`），不是 `ActivityManagerShellCommand` 的原文；真文案要 system_server 跑起来才有。承载它的链路（ART、JNI、libbinder、`/dev/binder`、带 stdio fd 的 `SHELL_COMMAND_TRANSACTION`）是真实 Android 代码。
+- `am start -n x/y` 只到"Java 层正常报错"：错误文本由 stub 写到调用方 err fd，`Am` 自己没打印 "Error type 2"（那需要一次真的 RemoteException）。
+- 客体线程的挂起/checkpoint 请求仍不生效：线程停在我们这边的阻塞 syscall（futex / binder read / `read(4)`）里时不会跑 ART 的 suspend check，所以 SIGQUIT 的线程 dump、`SuspendAll` 都会卡住；留待以后做"阻塞 syscall 可被挂起请求打断"。
+- 启动期那个 `dex2oat64` 子进程（`--boot-image=/apex/com.android.art/javalib/boot.art --single-image --compiler-filter=verify …`）行为还不稳定：有时 `compiler_driver.cc:1142] Failed to resolve class Lcom/android/i18n/phonenumbers/NumberParseException;` → `Runtime aborting...` → SIGABRT 退出（父进程照跑），有时在 mmap + `PR_SET_VMA` 循环里一直长。`[android I/AndroidRuntime] Using default boot image` 之后没有任何 image 报错，所以"ART 为什么判 boot image 不可用而触发 dex2oat"仍未查明。
+
+（doubao-dsf4.1）
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

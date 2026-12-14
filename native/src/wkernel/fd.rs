@@ -1,6 +1,6 @@
 //! File descriptors, pipes, virtual files, and Windows console TTY handling.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -41,9 +41,25 @@ pub const BINDER_SET_CONTEXT_MGR_EXT: u64 = 0x4018_620d;
 pub const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u64 = 0x4004_6210;
 
 pub const BC_TRANSACTION: u32 = 0x4040_6300;
+pub const BC_REPLY: u32 = 0x4040_6301;
+pub const BC_FREE_BUFFER: u32 = 0x4008_6303;
 pub const BC_TRANSACTION_SG: u32 = 0x4048_6311;
+pub const BR_REPLY: u32 = 0x8040_7203;
+pub const BR_DEAD_REPLY: u32 = 0x7205;
 pub const BR_TRANSACTION_COMPLETE: u32 = 0x7206;
+pub const BR_NOOP: u32 = 0x720c;
 pub const BR_FAILED_REPLY: u32 = 0x7211;
+pub const TF_ONE_WAY: u32 = 0x1;
+pub const PING_TRANSACTION: u32 = 0x5f50_4e47;
+pub const BINDER_TYPE_BINDER: u32 = 0x7362_2a85;
+pub const BINDER_TYPE_HANDLE: u32 = 0x7368_2a85;
+/// `flat_binder_object` carrying an fd (`Parcel::writeFileDescriptor`).
+pub const BINDER_TYPE_FD: u32 = 0x6664_2a85;
+/// `IBinder.SHELL_COMMAND_TRANSACTION` (`"_CMD"`). `am` does not print its own
+/// usage text: it writes argv into a parcel together with its stdin/stdout/stderr
+/// fds and asks the service to run the command, so the text on the terminal is
+/// produced by the service side.
+pub const SHELL_COMMAND_TRANSACTION: u32 = 0x5f43_4d44;
 
 // Termios flags (Linux ARM64)
 pub const ICRNL: u32 = 0x0100;
@@ -591,10 +607,53 @@ pub struct EpollState {
     pub entries: BTreeMap<i32, EpollEntry>,
 }
 
+/// Decode one `logd` write: `[...header...][prio][tag\0][message]`.
+///
+/// The header in front of the priority byte differs by sender (liblog writes 11
+/// bytes here, Java's `Log.println_native` uses a different length), so instead of
+/// hard-coding an offset we look for the first position where a valid priority is
+/// followed by a printable NUL-terminated tag.
+fn decode_log_msg(data: &[u8]) -> Option<(u8, String, String)> {
+    for start in 0..data.len().min(40) {
+        let prio = data[start];
+        if !(1..=7).contains(&prio) {
+            continue;
+        }
+        let rest = &data[start + 1..];
+        let Some(tag_end) = rest.iter().position(|&b| b == 0) else {
+            continue;
+        };
+        if tag_end == 0 || tag_end > 32 {
+            continue;
+        }
+        let tag_bytes = &rest[..tag_end];
+        if !tag_bytes.iter().all(|&b| (0x20..0x7f).contains(&b)) {
+            continue;
+        }
+        let msg = String::from_utf8_lossy(&rest[tag_end + 1..])
+            .trim_end_matches(&['\0', '\r', '\n'][..])
+            .to_string();
+        if msg.is_empty() {
+            continue;
+        }
+        return Some((
+            prio,
+            String::from_utf8_lossy(tag_bytes).into_owned(),
+            msg,
+        ));
+    }
+    None
+}
+
 pub struct BinderState {
     pub path: String,
     pub max_threads: Mutex<u32>,
-    pub pending_replies: Mutex<VecDeque<u32>>,
+    pub pending: Mutex<HashMap<i32, VecDeque<u8>>>,
+    pub mmap: Mutex<Option<(u64, u64)>>,
+    pub alloc_off: Mutex<u64>,
+    /// Names handed out by `servicemanager`, in handle order: `services[i]` is
+    /// handle `i + 1`. The driver keeps handles per driver instance, and so do we.
+    pub services: Mutex<Vec<String>>,
 }
 
 impl BinderState {
@@ -602,8 +661,65 @@ impl BinderState {
         Self {
             path,
             max_threads: Mutex::new(15),
-            pending_replies: Mutex::new(VecDeque::new()),
+            pending: Mutex::new(HashMap::new()),
+            mmap: Mutex::new(None),
+            alloc_off: Mutex::new(0),
+            services: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Handle for `name`, allocating a new one on first lookup. A name always
+    /// maps to the same handle so that clients comparing binds still see equality.
+    pub fn service_handle(&self, name: &str) -> u32 {
+        let mut g = self.services.lock().unwrap();
+        if let Some(i) = g.iter().position(|s| s == name) {
+            return i as u32 + 1;
+        }
+        g.push(name.to_string());
+        g.len() as u32
+    }
+
+    pub fn service_name(&self, handle: u32) -> Option<String> {
+        if handle == 0 {
+            return None;
+        }
+        let g = self.services.lock().unwrap();
+        g.get(handle as usize - 1).cloned()
+    }
+
+    pub fn set_mmap(&self, base: u64, len: u64) {
+        *self.mmap.lock().unwrap() = Some((base, len));
+        *self.alloc_off.lock().unwrap() = 0;
+    }
+
+    pub fn alloc(&self, size: u64) -> Option<u64> {
+        let (base, len) = (*self.mmap.lock().unwrap())?;
+        if size == 0 {
+            return Some(base);
+        }
+        let need = (size + 7) & !7;
+        if need > len {
+            return None;
+        }
+        let mut off = self.alloc_off.lock().unwrap();
+        if *off + need > len {
+            *off = 0;
+        }
+        let ptr = base + *off;
+        *off += need;
+        Some(ptr)
+    }
+
+    pub fn push_cmd(&self, tid: i32, cmd: u32) {
+        let mut g = self.pending.lock().unwrap();
+        g.entry(tid)
+            .or_default()
+            .extend(cmd.to_le_bytes());
+    }
+
+    pub fn push_bytes(&self, tid: i32, bytes: &[u8]) {
+        let mut g = self.pending.lock().unwrap();
+        g.entry(tid).or_default().extend(bytes.iter().copied());
     }
 }
 
@@ -962,22 +1078,12 @@ impl OpenFd {
                 if !*connected_logd {
                     return Err(-107); // ENOTCONN
                 }
-                if data.len() > 12 {
-                    let prio = data[11];
-                    let body = &data[12..];
-                    let mut parts = body.splitn(2, |&b| b == 0);
-                    let tag = parts
-                        .next()
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_default();
-                    let msg = parts
-                        .next()
-                        .map(|b| {
-                            String::from_utf8_lossy(b)
-                                .trim_end_matches(&['\0', '\r', '\n'][..])
-                                .to_string()
-                        })
-                        .unwrap_or_default();
+                let verbose = std::env::var_os("WKERNEL_LOGD").is_some();
+                if *trace || verbose {
+                    let n = data.len().min(40);
+                    eprintln!("[logd raw len={} {:02x?}]", data.len(), &data[..n]);
+                }
+                if let Some((prio, tag, msg)) = decode_log_msg(data) {
                     let pchar = match prio {
                         2 => 'V',
                         3 => 'D',
@@ -987,9 +1093,11 @@ impl OpenFd {
                         7 => 'F',
                         _ => '?',
                     };
-                    if prio >= 6
+                    if verbose
+                        || prio >= 6
                         || *trace
-                        || (prio >= 4 && matches!(tag.as_str(), "System.out" | "System.err" | "AndroidRuntime"))
+                        || (prio >= 4
+                            && matches!(tag.as_str(), "System.out" | "System.err" | "AndroidRuntime"))
                     {
                         eprintln!("[android {pchar}/{tag}] {msg}");
                     }
@@ -1083,12 +1191,7 @@ impl OpenFd {
                     rev |= POLLIN;
                 }
             }
-            OpenFd::Epoll(_) => {}
-            OpenFd::Binder(b) => {
-                if (events & POLLIN) != 0 && !b.pending_replies.lock().unwrap().is_empty() {
-                    rev |= POLLIN;
-                }
-            }
+            OpenFd::Epoll(_) | OpenFd::Binder(_) => {}
         }
         rev
     }

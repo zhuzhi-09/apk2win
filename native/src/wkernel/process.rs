@@ -411,6 +411,31 @@ pub struct ThreadControl {
     pub active_waiter: Option<Arc<FutexWaiter>>,
 }
 
+/// Set by `WKERNEL_SAMPLE_PC`: turns on the idle-spin detector in `run_loop`.
+pub static LAST_SYSCALL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Last syscall a thread entered: nr, guest pc and tid. Read by the watchdog.
+pub static LAST_NR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_TID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// First three syscall arguments of the syscall a thread is sitting in.
+pub static LAST_A: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+pub fn sample_pc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WKERNEL_SAMPLE_PC").is_some())
+}
+
+pub(crate) fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct ProcInit {
     pub kernel: Arc<Kernel>,
     pub pid: i32,
@@ -1131,6 +1156,11 @@ impl GuestThread {
                         );
                         break 127;
                     }
+                    // Debug aid: `WKERNEL_SAMPLE_PC=1` turns on the idle-spin detector
+                    // below, which needs to know when this thread last entered a syscall.
+                    if sample_pc_on() {
+                        LAST_SYSCALL_MS.store(now_millis(), Ordering::Relaxed);
+                    }
                     match syscall::handle(self, resume_pc) {
                         SyscallOutcome::Continue(ret) => {
                             let cpu = unsafe { &mut *self.proc.vm().cpu };
@@ -1165,6 +1195,29 @@ impl GuestThread {
                     std::thread::yield_now();
                     self.proc.gil.acquire();
                     unsafe { self.proc.vm().cpu.load_context(&self.ctx) };
+                    if sample_pc_on() {
+                        static LAST_REPORT: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let now = now_millis();
+                        let last_call = LAST_SYSCALL_MS.load(Ordering::Relaxed);
+                        if now.saturating_sub(last_call) > 2000
+                            && now.saturating_sub(LAST_REPORT.load(Ordering::Relaxed)) > 2000
+                        {
+                            LAST_REPORT.store(now, Ordering::Relaxed);
+                            let bt = {
+                                let cpu = unsafe { &*self.proc.vm().cpu };
+                                syscall::guest_backtrace(cpu, cpu.pc())
+                            };
+                            for (what, addr) in bt.iter().take(12) {
+                                eprintln!(
+                                    "[spin pid={} tid={}] {what} {addr:#x} {}",
+                                    self.proc.pid,
+                                    self.tid,
+                                    syscall::vma_label(self, *addr)
+                                );
+                            }
+                        }
+                    }
                 }
                 Ok(RunStop::MemoryFault {
                     addr,

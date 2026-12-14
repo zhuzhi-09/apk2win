@@ -254,8 +254,178 @@ pub struct CliConfig {
     pub trace: bool,
 }
 
+/// Environment that Android's `init` provides to every process on a device.
+///
+/// `AndroidRuntime::start()` refuses to continue when `ANDROID_ART_ROOT` /
+/// `ANDROID_I18N_ROOT` / `ANDROID_TZDATA_ROOT` are missing: it `getenv()`s them and
+/// silently returns from `start()` (the process then just exits with status 0).
+/// `BOOTCLASSPATH` is what `init.environ.rc` exports on Android 11; without it ART
+/// tries to recover the boot class path from the boot image oat file, which needs
+/// a fully populated `/data/dalvik-cache` and an image that matches the BCP.
+fn android_init_env(rootfs: &std::path::Path) -> Vec<&'static str> {
+    let bin = rootfs.join("system").join("bin");
+    if !bin.join("app_process64").exists() && !bin.join("app_process").exists() {
+        return Vec::new();
+    }
+    vec![
+        "ANDROID_ROOT=/system",
+        "ANDROID_DATA=/data",
+        "ANDROID_ART_ROOT=/apex/com.android.art",
+        "ANDROID_I18N_ROOT=/apex/com.android.i18n",
+        "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
+        // Boot class path baked into boot.art + boot-framework.art (Android 11).
+        "BOOTCLASSPATH=/apex/com.android.art/javalib/core-oj.jar:\
+/apex/com.android.art/javalib/core-libart.jar:\
+/apex/com.android.art/javalib/core-icu4j.jar:\
+/apex/com.android.art/javalib/okhttp.jar:\
+/apex/com.android.art/javalib/bouncycastle.jar:\
+/apex/com.android.art/javalib/apache-xml.jar:\
+/system/framework/framework.jar",
+    ]
+}
+
+/// Debug aid: per-thread (nr, pc, a0) of the syscall each guest thread is currently in.
+pub static THREAD_STATE: std::sync::Mutex<
+    Vec<(i32, u64, u64, u64, u64)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// Debug aid: guest backtrace of each thread blocked in futex, keyed by tid.
+pub static THREAD_BT: std::sync::Mutex<Vec<(i32, String)>> = std::sync::Mutex::new(Vec::new());
+
+static PROC_KERNEL: std::sync::OnceLock<std::sync::Arc<Kernel>> = std::sync::OnceLock::new();
+
 pub fn run_cli(cfg: CliConfig) -> i32 {
     let _console = ConsoleGuard::setup();
+    if process::sample_pc_on() {
+        // Debug aid: report the syscall a thread has been sitting in for >2s, which
+        // is how a hung guest (blocked handler, no output) gets located.
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let now = process::now_millis();
+            let last = process::LAST_SYSCALL_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) > 2000 {
+                let uaddr = process::LAST_A[0].load(std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "[stuck] tid={} nr={} pc={:#x} a={:#x},{:#x},{:#x} idle={}ms",
+                    process::LAST_TID.load(std::sync::atomic::Ordering::Relaxed),
+                    process::LAST_NR.load(std::sync::atomic::Ordering::Relaxed),
+                    process::LAST_PC.load(std::sync::atomic::Ordering::Relaxed),
+                    uaddr,
+                    process::LAST_A[1].load(std::sync::atomic::Ordering::Relaxed),
+                    process::LAST_A[2].load(std::sync::atomic::Ordering::Relaxed),
+                    now.saturating_sub(last)
+                );
+                if let Some(k) = PROC_KERNEL.get() {
+                    let procs = k.procs.lock().unwrap();
+                    for (pid, rec) in procs.iter() {
+                        let live = rec.live_proc.as_ref().and_then(|w| w.upgrade());
+                        let tids: Vec<i32> = live
+                            .as_ref()
+                            .map(|p| p.threads.lock().unwrap().keys().copied().collect())
+                            .unwrap_or_default();
+                        eprintln!("[stuck] pid={pid} comm={} tids={tids:?}", rec.comm);
+                        {
+                            let st = THREAD_STATE.lock().unwrap();
+                            let mut line = String::new();
+                            for (tid, nr, pc, a0, _) in st.iter().filter(|t| tids.contains(&t.0)) {
+                                line.push_str(&format!("  {tid}:nr={nr} pc={pc:#x} a0={a0:#x}"));
+                            }
+                            eprintln!("[stuck]  {line}");
+                            if std::env::var_os("WKERNEL_DUMP_ART").is_some() {
+                                // ART keeps Thread::Current() in TLS slot 7 (TPIDR_EL0+0x38) and
+                                // the "daemon" flag at Thread+0x14; see
+                                // ThreadList::WaitForOtherNonDaemonThreadsToExit in libart.so.
+                                if let Some(p) = live.as_ref() {
+                                    let rows: Vec<(i32, u64)> = st
+                                        .iter()
+                                        .filter(|t| tids.contains(&t.0))
+                                        .map(|t| (t.0, t.4))
+                                        .collect();
+                                    p.gil.acquire();
+                                    use crate::cpu::Cpu as _;
+                                    let vm = unsafe { p.vm() };
+                                    for (tid, tpidr) in rows {
+                                        let mut s = format!("[art] tid={tid} tpidr={tpidr:#x}");
+                                        match vm.cpu.read_u64(tpidr + 0x38) {
+                                            Ok(t) => {
+                                                s.push_str(&format!(" thread={t:#x}"));
+                                                if t != 0 {
+                                                    if let Ok(d) = vm.cpu.read_u32(t + 0x14) {
+                                                        s.push_str(&format!(
+                                                            " daemon={d} jni_env={:#x}",
+                                                            vm.cpu.read_u64(t + 0x20)
+                                                                .unwrap_or(0)
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => s.push_str(" thread=<unreadable>"),
+                                        }
+                                        eprintln!("{s}");
+                                    }
+                                    p.gil.release();
+                                }
+                            }
+                            if std::env::var_os("WKERNEL_SIGQUIT").is_some()
+                                && now.saturating_sub(last) > 6000
+                            {
+                                // Debug aid: hand SIGQUIT to the guest Signal Catcher so ART
+                                // dumps every thread (state, daemon flag) into logd.
+                                static SENT: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
+                                if !SENT.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let catcher = st.iter().find(|e| e.1 == 137).map(|e| e.0);
+                                    if let Some(tid) = catcher {
+                                        if let Some(w) = rec
+                                            .live_proc
+                                            .as_ref()
+                                            .and_then(|w| w.upgrade())
+                                        {
+                                            if let Some(tc) =
+                                                w.threads.lock().unwrap().get(&tid).cloned()
+                                            {
+                                                tc.lock().unwrap().pending_signals.push_back(3);
+                                                SENT.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                eprintln!(
+                                                    "[stuck] sent SIGQUIT to tid={tid} (signal catcher)"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let bt = THREAD_BT.lock().unwrap();
+                            for (tid, trace) in bt.iter().filter(|t| tids.contains(&t.0)) {
+                                eprintln!("[stuck]  tid={tid} blocked at:{trace}");
+                            }
+                        }
+                        let maps = rec.maps_snapshot.lock().unwrap().clone();
+                        if std::env::var_os("WKERNEL_DUMP_MAPS").is_some() {
+                            eprintln!("[stuck] maps:\n{maps}");
+                        }
+                        for line in maps.lines() {
+                            let mut it = line.split_whitespace();
+                            let Some(range) = it.next() else { continue };
+                            let Some((s, e)) = range.split_once('-') else { continue };
+                            let (Ok(s), Ok(e)) = (
+                                u64::from_str_radix(s, 16),
+                                u64::from_str_radix(e, 16),
+                            ) else {
+                                continue;
+                            };
+                            if s <= uaddr && uaddr < e {
+                                eprintln!("[stuck]   futex is in: {line}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let android_env = android_init_env(&cfg.rootfs);
     let kernel = match Kernel::new(cfg.rootfs, cfg.trace) {
         Ok(k) => k,
         Err(e) => {
@@ -263,6 +433,10 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
             return 1;
         }
     };
+
+    if process::sample_pc_on() {
+        let _ = PROC_KERNEL.set(kernel.clone());
+    }
 
     let pid = kernel.alloc_pid();
     let mut fds = FdTable::new();
@@ -279,6 +453,9 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
         "LANG=C.UTF-8".to_string(),
         "PS1=\\u@\\h:\\w# ".to_string(),
     ];
+    for kv in android_env {
+        env.push(kv.to_string());
+    }
     for kv in cfg.env {
         if let Some((k, _)) = kv.split_once('=') {
             env.retain(|e| e.split_once('=').map(|(ek, _)| ek != k).unwrap_or(true));
@@ -310,6 +487,13 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
     };
 
     let exit_code = thread.run_loop();
+    if cfg.trace {
+        let procs = kernel.procs.lock().unwrap();
+        if let Some(rec) = procs.get(&pid) {
+            let maps = rec.maps_snapshot.lock().unwrap().clone();
+            eprintln!("[wkernel] final maps of pid {pid} (exit {exit_code}):\n{maps}");
+        }
+    }
     kernel.mark_exited(pid, exit_code);
     exit_code
 }

@@ -12,11 +12,13 @@ use crate::threads::FutexWaiter;
 use super::fd::{
     wait_poll, BinderState, EpollEntry, EpollState, EventFdState, FdEntry, MemfdState, OpenFd,
     PipeState, TimerFdState, VirtualFileState, ASHMEM_GET_NAME, ASHMEM_GET_SIZE, ASHMEM_PIN,
-    ASHMEM_SET_NAME, ASHMEM_SET_SIZE, ASHMEM_UNPIN, BC_TRANSACTION, BC_TRANSACTION_SG,
-    BINDER_ENABLE_ONEWAY_SPAM_DETECTION, BINDER_SET_CONTEXT_MGR, BINDER_SET_CONTEXT_MGR_EXT,
-    BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT, BINDER_VERSION, BINDER_WRITE_READ,
-    BR_FAILED_REPLY, BR_TRANSACTION_COMPLETE, FIONBIO, FIONREAD, POLLIN, POLLOUT, TCGETS, TCSETS,
-    TCSETSF, TCSETSW, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, TIOCSWINSZ,
+    ASHMEM_SET_NAME, ASHMEM_SET_SIZE, ASHMEM_UNPIN, BC_FREE_BUFFER, BC_REPLY, BC_TRANSACTION,
+    BC_TRANSACTION_SG, BINDER_ENABLE_ONEWAY_SPAM_DETECTION, BINDER_SET_CONTEXT_MGR,
+    BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT, BINDER_TYPE_BINDER,
+    BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BINDER_VERSION, BINDER_WRITE_READ, BR_FAILED_REPLY,
+    BR_REPLY, BR_TRANSACTION_COMPLETE, FIONBIO, FIONREAD, PING_TRANSACTION,
+    SHELL_COMMAND_TRANSACTION, POLLIN, POLLOUT, TCGETS,
+    TCSETS, TCSETSF, TCSETSW, TF_ONE_WAY, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, TIOCSWINSZ,
 };
 use super::process::{
     GuestSigAction, GuestThread, BRK_MAX_ADDR, MMAP_MAX_ADDR, MMAP_MIN_ADDR,
@@ -65,6 +67,72 @@ fn trace_log(t: &GuestThread, msg: impl AsRef<str>) {
     if t.proc.kernel.trace {
         eprintln!("[wkernel pid={} tid={}] {}", t.proc.pid, t.tid, msg.as_ref());
     }
+}
+
+pub(crate) fn vma_label(t: &GuestThread, addr: u64) -> String {
+    let vm = unsafe { t.proc.vm() };
+    vm.vmas
+        .list
+        .iter()
+        .find(|v| v.start <= addr && addr < v.end)
+        .map(|v| format!("{}+{:#x}", v.label, addr - v.start))
+        .unwrap_or_else(|| format!("{addr:#x}"))
+}
+
+pub(crate) fn guest_backtrace(cpu: &dyn Cpu, resume_pc: u64) -> Vec<(String, u64)> {    const TBI: u64 = 0x00ff_ffff_ffff_ffff;
+    let mut out = Vec::new();
+    let pc = if resume_pc >= 4 { resume_pc - 4 } else { resume_pc };
+    out.push(("pc".to_string(), pc));
+    let lr = cpu.x(30) & TBI;
+    if lr >= 0x1000 {
+        out.push(("lr".to_string(), lr));
+    }
+    let mut fp = cpu.x(29) & TBI;
+    for _ in 0..16 {
+        if fp < 0x1000 {
+            break;
+        }
+        let Ok(prev) = cpu.read_u64(fp) else { break };
+        let Ok(ret) = cpu.read_u64(fp + 8) else { break };
+        let ret = ret & TBI;
+        let prev = prev & TBI;
+        if ret >= 0x1000 {
+            out.push((format!("fp{fp:#x}"), ret));
+        }
+        if prev <= fp {
+            break;
+        }
+        fp = prev;
+    }
+    out
+}
+
+/// Best-effort stack scan: report words on the guest stack that point into
+/// executable mappings, which usually reveals callers even without frame pointers.
+fn scan_stack(t: &GuestThread, cpu: &dyn Cpu) -> Vec<(String, u64)> {
+    const TBI: u64 = 0x00ff_ffff_ffff_ffff;
+    let vm = unsafe { t.proc.vm() };
+    let mut out = Vec::new();
+    let sp = cpu.sp() & TBI;
+    let mut buf = [0u8; 512];
+    if sp < 0x1000 || cpu.read(sp, &mut buf).is_err() {
+        return out;
+    }
+    for i in (0..buf.len()).step_by(8) {
+        let v = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap()) & TBI;
+        if v < 0x1000 {
+            continue;
+        }
+        if let Some(vma) = vm
+            .vmas
+            .list
+            .iter()
+            .find(|m| m.start <= v && v < m.end && (m.prot & 4) != 0)
+        {
+            out.push((format!("{}+{:#x}", vma.label, v - vma.start), v));
+        }
+    }
+    out
 }
 
 fn dirfd_base(t: &GuestThread, dirfd: i32) -> Result<String, i64> {
@@ -431,6 +499,65 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
         )
     };
 
+    if super::process::sample_pc_on() {
+        let prev = (
+            super::process::LAST_NR.load(Ordering::Relaxed),
+            super::process::LAST_PC.load(Ordering::Relaxed),
+        );
+        super::process::LAST_NR.store(nr, Ordering::Relaxed);
+        super::process::LAST_PC.store(resume_pc.saturating_sub(4), Ordering::Relaxed);
+        super::process::LAST_TID.store(t.tid as i64, Ordering::Relaxed);
+        {
+            let mut g = super::THREAD_STATE.lock().unwrap();
+            let pc = resume_pc.saturating_sub(4);
+            match g.iter_mut().find(|e| e.0 == t.tid) {
+                Some(e) => *e = (t.tid, nr, pc, a[0], t.ctx.tpidr),
+                None => g.push((t.tid, nr, pc, a[0], t.ctx.tpidr)),
+            }
+        }
+        super::process::LAST_SYSCALL_MS
+            .store(super::process::now_millis(), Ordering::Relaxed);
+        // Debug aid: ART keeps Thread::Current() in TLS slot 7 (TPIDR_EL0+0x38). Watch every
+        // thread's slot and report changes with a guest backtrace, so a JNI attach is visible.
+        static ART_WATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ART_WATCH.get_or_init(|| std::env::var_os("WKERNEL_DUMP_ART").is_some()) {
+            static LAST: std::sync::Mutex<Vec<(i32, u64, u64)>> =
+                std::sync::Mutex::new(Vec::new());
+            static PRINTS: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let cpu = unsafe { &*t.proc.vm().cpu };
+            let slot = cpu.read_u64(t.ctx.tpidr + 0x38).unwrap_or(u64::MAX);
+            let mut g = LAST.lock().unwrap();
+            let old = match g.iter().find(|e| e.0 == t.tid) {
+                Some(&(_, tp, v)) if tp == t.ctx.tpidr && v == slot => None,
+                Some(&(_, _, v)) => Some(v),
+                None => Some(u64::MAX),
+            };
+            if let Some(old) = old {
+                match g.iter_mut().find(|e| e.0 == t.tid) {
+                    Some(e) => *e = (t.tid, t.ctx.tpidr, slot),
+                    None => g.push((t.tid, t.ctx.tpidr, slot)),
+                }
+                // Only report the interesting direction: nothing -> a Thread*.
+                if old == 0 && PRINTS.fetch_add(1, Ordering::Relaxed) < 32 {
+                    let (pnr, ppc) = prev;
+                    let bt = guest_backtrace(unsafe { &*t.proc.vm().cpu }, resume_pc)
+                        .iter()
+                        .map(|(k, v)| format!("{k}{v:#x}"))
+                        .collect::<Vec<_>>()
+                        .join(" <- ");
+                    let tpidr = t.ctx.tpidr;
+                    drop(g);
+                    eprintln!(
+                        "[art] tid={} attached: slot38 0 -> {slot:#x} tpidr={tpidr:#x} nr={nr} pc={:#x} prev_nr={pnr} prev_pc={ppc:#x} bt: {bt}",
+                        t.tid,
+                        resume_pc.saturating_sub(4)
+                    );
+                }
+            }
+        }
+    }
+
     let out = handle_inner(t, resume_pc, nr, a);
     if t.proc.kernel.trace {
         if let SyscallOutcome::Continue(ret) = out {
@@ -442,7 +569,14 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
             {
                 trace_log(
                     t,
-                    format!("nr={nr}({:#x},{:#x},{:#x},{:#x}) = {ret}", a[0], a[1], a[2], a[3]),
+                    format!(
+                        "nr={nr}({:#x},{:#x},{:#x},{:#x}) pc={:#x} = {ret}",
+                        a[0],
+                        a[1],
+                        a[2],
+                        a[3],
+                        resume_pc.wrapping_sub(4)
+                    ),
                 );
             }
         }
@@ -1813,6 +1947,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 return SyscallOutcome::Continue(-9);
             };
             let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+            trace_log(t, format!("newfstatat({raw:?}, flags={flags:#x})"));
             let resolved = match t.proc.kernel.vfs.resolve(&base, &raw, follow) {
                 Ok(r) => r,
                 Err(e) => return SyscallOutcome::Continue(e),
@@ -1949,8 +2084,28 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
         }
 
         // exit(code) / exit_group(code)
-        93 => SyscallOutcome::ExitThread(a[0] as i32),
-        94 => SyscallOutcome::ExitGroup(a[0] as i32),
+        93 => {
+            if t.proc.kernel.trace {
+                let bt = guest_backtrace(cpu, resume_pc)
+                    .into_iter()
+                    .map(|(k, pc)| format!("{k}={}", vma_label(t, pc)))
+                    .collect::<Vec<_>>()
+                    .join(" <- ");
+                trace_log(t, format!("exit({}) backtrace: {bt}", a[0] as i32));
+            }
+            SyscallOutcome::ExitThread(a[0] as i32)
+        }
+        94 => {
+            if t.proc.kernel.trace {
+                let bt = guest_backtrace(cpu, resume_pc)
+                    .into_iter()
+                    .map(|(k, pc)| format!("{k}={}", vma_label(t, pc)))
+                    .collect::<Vec<_>>()
+                    .join(" <- ");
+                trace_log(t, format!("exit_group({}) backtrace: {bt}", a[0] as i32));
+            }
+            SyscallOutcome::ExitGroup(a[0] as i32)
+        }
 
         // set_tid_address(tidptr)
         96 => {
@@ -2007,6 +2162,22 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     } else {
                         None
                     };
+
+                    if super::process::sample_pc_on() {
+                        let bt = {
+                            let cpu = unsafe { &*t.proc.vm().cpu };
+                            guest_backtrace(cpu, resume_pc)
+                        };
+                        let mut s = String::new();
+                        for (what, addr) in bt.iter().take(10) {
+                            s.push_str(&format!("\n        {what} {}", vma_label(t, *addr)));
+                        }
+                        let mut g = super::THREAD_BT.lock().unwrap();
+                        match g.iter_mut().find(|e| e.0 == t.tid) {
+                            Some(e) => e.1 = s,
+                            None => g.push((t.tid, s)),
+                        }
+                    }
 
                     let waiter = Arc::new(FutexWaiter::new(bitset));
                     t.proc
@@ -2938,7 +3109,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                         m.lock().unwrap().read_at(off as usize, &mut buf);
                         let _ = vm.cpu.write(addr, &buf);
                     }
-                    OpenFd::Binder(_) => {
+                    OpenFd::Binder(b) => {
+                        b.set_mmap(addr, len);
                         let zeros = vec![0u8; (len as usize).min(64 * 1024)];
                         let mut p = 0u64;
                         while p < len {
@@ -3248,6 +3420,299 @@ fn dispatch_thread_signal(
     SyscallOutcome::Continue(0)
 }
 
+fn extract_binder_service_name(data: &[u8]) -> Option<String> {
+    let mut best: Option<String> = None;
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let len = i32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+        if (1..=255).contains(&len) {
+            let ulen = len as usize;
+            let end = i + 4 + ulen * 2 + 2;
+            if end <= data.len() {
+                let term = u16::from_le_bytes([data[end - 2], data[end - 1]]);
+                if term == 0 {
+                    let mut s = String::with_capacity(ulen);
+                    let mut ok = true;
+                    for j in 0..ulen {
+                        let off = i + 4 + j * 2;
+                        let ch = u16::from_le_bytes([data[off], data[off + 1]]);
+                        if !(0x20..=0x7e).contains(&ch) {
+                            ok = false;
+                            break;
+                        }
+                        s.push(ch as u8 as char);
+                    }
+                    if ok && s != "android.os.IServiceManager" {
+                        best = Some(s);
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    best
+}
+
+fn write_binder_mmap_bytes(t: &GuestThread, ptr: u64, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let vm = unsafe { t.proc.vm() };
+    let pstart = page_down(ptr);
+    let pend = page_up(ptr + bytes.len() as u64);
+    let plen = pend - pstart;
+    let orig_prot = vm
+        .vmas
+        .list
+        .iter()
+        .find(|v| v.start <= pstart && v.end > pstart)
+        .map(|v| v.prot)
+        .unwrap_or(1);
+    let _ = vm.cpu.protect(pstart, plen, orig_prot | 2);
+    let ok = vm.cpu.write(ptr, bytes).is_ok();
+    let _ = vm.cpu.protect(pstart, plen, orig_prot);
+    ok
+}
+
+/// Reply to a `servicemanager` `checkService()`/`getService()` call.
+///
+/// There is no real servicemanager behind `/dev/binder` yet, so every lookup is
+/// answered with a handle to a stub proxy. Handing out `null` here makes clients
+/// like `am` bail out with "Can't connect to activity manager" before they even
+/// look at their own arguments; a non-null proxy lets them run until they
+/// actually transact, which our binder fd then answers on a per-service basis
+/// (see `handle_shell_command`).
+fn build_svcmgr_reply(
+    b: &BinderState,
+    name: Option<&str>,
+) -> (Vec<u8>, Vec<u8>, Option<u32>) {
+    let handle = name.map(|n| b.service_handle(n));
+    let mut data = Vec::with_capacity(32);
+    data.extend_from_slice(&0i32.to_le_bytes()); // status OK
+    let offsets = if let Some(h) = handle {
+        // flat_binder_object (24 bytes): type=BINDER_TYPE_HANDLE, flags=0x17f, handle, cookie=0
+        data.extend_from_slice(&BINDER_TYPE_HANDLE.to_le_bytes());
+        data.extend_from_slice(&0x17fu32.to_le_bytes());
+        data.extend_from_slice(&h.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        vec![4u64.to_le_bytes().to_vec()].concat()
+    } else {
+        // flat_binder_object (24 bytes): type=BINDER_TYPE_BINDER, binder=0, cookie=0, no offsets
+        data.extend_from_slice(&BINDER_TYPE_BINDER.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        Vec::new()
+    };
+    // `Parcel::readStrongBinder` reads the object's stability right after the flat
+    // object and hands it to `Stability::set()`, which rejects anything outside
+    // {3 = vendor, 12 = system, 63 = vintf}. Everything we hand out lives in the
+    // system image, so report "system stability"; writing 0 makes libbinder log
+    // "Can only set known stability, not 0" and leaves the proxy unusable.
+    data.extend_from_slice(&12i32.to_le_bytes()); // stability = system
+    (data, offsets, handle)
+}
+
+fn queue_binder_reply(
+    t: &GuestThread,
+    b: &BinderState,
+    tid: i32,
+    data: &[u8],
+    offsets: &[u8],
+) -> bool {
+    let data_ptr = if data.is_empty() {
+        b.alloc(0)
+    } else {
+        b.alloc(data.len() as u64)
+    };
+    let Some(data_ptr) = data_ptr else {
+        return false;
+    };
+    let offsets_ptr = if offsets.is_empty() {
+        0
+    } else {
+        match b.alloc(offsets.len() as u64) {
+            Some(p) => p,
+            None => return false,
+        }
+    };
+    if !write_binder_mmap_bytes(t, data_ptr, data) || !write_binder_mmap_bytes(t, offsets_ptr, offsets)
+    {
+        return false;
+    }
+    let mut rec = [0u8; 4 + 64];
+    rec[0..4].copy_from_slice(&BR_REPLY.to_le_bytes());
+    let tx = &mut rec[4..68];
+    tx[24..28].copy_from_slice(&t.proc.pid.to_le_bytes()); // sender_pid
+    tx[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+    tx[40..48].copy_from_slice(&(offsets.len() as u64).to_le_bytes());
+    tx[48..56].copy_from_slice(&data_ptr.to_le_bytes());
+    tx[56..64].copy_from_slice(&offsets_ptr.to_le_bytes());
+    b.push_bytes(tid, &rec);
+    true
+}
+
+/// Write `data` to a guest fd exactly like `write(2)` would.
+fn write_guest_fd(t: &GuestThread, fd: i32, data: &[u8]) -> Result<usize, i64> {
+    let Some(e) = t.proc.fds.lock().unwrap().get(fd).cloned() else {
+        return Err(-9);
+    };
+    OpenFd::write_arc(&e.fd, data)
+}
+
+/// Help text the stub `activity` service prints for `am help`.
+///
+/// `am` itself carries no usage string at all (verified: `am.jar`'s
+/// `classes.dex` has no "usage"): `Am.onRun` always forwards argv to the
+/// activity manager through `IBinder.shellCommand`, and `ActivityManagerService`
+/// in `system_server` is what prints. There is no `system_server` here, so the
+/// stub prints this instead - which still exercises the interesting half, the
+/// real client path that builds the parcel, passes its stdio fds over binder and
+/// gets text back onto the terminal.
+const STUB_ACTIVITY_HELP: &str = "\
+usage: am [subcommand] [options]
+
+wkernel note: the \"activity\" binder service here is a stub. system_server does
+not run under wkernel, so ActivityManagerService cannot supply its own help text;
+this one is synthesized by wkernel. The path that carries it - ART, JNI,
+libbinder, /dev/binder and this SHELL_COMMAND_TRANSACTION parcel with the
+caller's stdio fds - is the real Android code.
+
+Subcommands the real ActivityManagerShellCommand implements include: start,
+start-activity, startservice, stopservice, broadcast, force-stop, kill, kill-all,
+instrument, profile, dumpheap, monitor, screen-compat.
+";
+
+/// Answer `IBinder::SHELL_COMMAND_TRANSACTION` from a client such as `am`.
+///
+/// Parcel layout written by `BinderProxy.shellCommand`:
+/// `writeFileDescriptor(in)`, `(out)`, `(err)` -> three `flat_binder_object`s of
+/// type `BINDER_TYPE_FD` whose `handle` field is a (dup'ed) fd of the *caller*,
+/// then `writeStringArray(args)`, then two strong binders. Since the caller is
+/// also our "service", those fd numbers are directly usable through the guest fd
+/// table - a real driver would transplant them, we can just reuse them.
+///
+/// Returns `true` when a reply was queued.
+fn handle_shell_command(
+    t: &GuestThread,
+    b: &BinderState,
+    tid: i32,
+    service: Option<&str>,
+    data: &[u8],
+    offsets: &[u8],
+) -> bool {
+    // Collect the fd objects and remember where the object area ends.
+    let mut fds: Vec<i32> = Vec::new();
+    let mut obj_end = 0usize;
+    let mut fds_end = 0usize;
+    let mut scan = 0usize;
+    while scan + 8 <= offsets.len() {
+        let off = u64::from_le_bytes(offsets[scan..scan + 8].try_into().unwrap()) as usize;
+        if off + 24 <= data.len() {
+            let ty = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+            if ty == BINDER_TYPE_FD {
+                fds.push(u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap()) as i32);
+                // The string array sits between the fd objects and the trailing binder
+                // objects (ShellCallback, ResultReceiver), so remember where the last fd
+                // object ends instead of using the end of the whole object area.
+                fds_end = fds_end.max(off + 24);
+            }
+            obj_end = obj_end.max(off + 24);
+        }
+        scan += 8;
+    }
+
+    // `writeStringArray` follows the objects: count, then len/utf16/NUL per entry,
+    // each padded to 4 bytes.
+    let mut args: Vec<String> = Vec::new();
+    let mut p = fds_end;
+    if p + 4 <= data.len() {
+        let count = i32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+        p += 4;
+        for _ in 0..count.clamp(0, 64) {
+            if p + 4 > data.len() {
+                break;
+            }
+            let len = i32::from_le_bytes(data[p..p + 4].try_into().unwrap());
+            p += 4;
+            if !(0..=512).contains(&len) || p + len as usize * 2 + 2 > data.len() {
+                break;
+            }
+            let mut s = String::new();
+            for j in 0..len as usize {
+                let ch = u16::from_le_bytes(data[p + j * 2..p + j * 2 + 2].try_into().unwrap());
+                s.push(char::from_u32(ch as u32).unwrap_or('?'));
+            }
+            p += len as usize * 2 + 2;
+            p = (p + 3) & !3;
+            args.push(s);
+        }
+    }
+
+    let wants_help = args.first().map(|a| a == "help" || a == "--help").unwrap_or(true);
+    let (fd, text) = if wants_help {
+        // stdout, falling back to stdin if the caller passed no fd triple.
+        (fds.get(1).or_else(|| fds.first()).copied(), STUB_ACTIVITY_HELP.to_string())
+    } else {
+        (
+            fds.get(2).or_else(|| fds.get(1)).copied(),
+            format!(
+                "Error: wkernel has no activity manager service; \"am {}\" cannot run.\n",
+                args.join(" ")
+            ),
+        )
+    };
+
+    let written = match fd {
+        Some(fd) => write_guest_fd(t, fd, text.as_bytes()).unwrap_or(0),
+        None => 0,
+    };
+    trace_log(
+        t,
+        format!(
+            "binder({}) shell command on service {:?} args={:?} -> wrote {} bytes to fd {:?}",
+            b.path,
+            service.unwrap_or("unknown"),
+            args,
+            written,
+            fd
+        ),
+    );
+    // `Parcel.readException()` on the client side is happy with a zero status.
+    queue_binder_reply(t, b, tid, &0i32.to_le_bytes(), &[])
+}
+
+fn drain_binder_tid(
+    cpu: &mut dyn Cpu,
+    b: &BinderState,
+    tid: i32,
+    read_buffer: u64,
+    read_size: u64,
+    read_consumed: &mut u64,
+) -> Result<(), i64> {
+    let mut g = b.pending.lock().unwrap();
+    let Some(q) = g.get_mut(&tid) else {
+        return Ok(());
+    };
+    while q.len() >= 4 {
+        let cmd = u32::from_le_bytes([q[0], q[1], q[2], q[3]]);
+        let msg_len = 4 + (((cmd >> 16) & 0x3fff) as usize);
+        if q.len() < msg_len || *read_consumed + (msg_len as u64) > read_size {
+            break;
+        }
+        let mut msg = Vec::with_capacity(msg_len);
+        for _ in 0..msg_len {
+            msg.push(q.pop_front().unwrap());
+        }
+        if cpu.write(read_buffer + *read_consumed, &msg).is_err() {
+            return Err(-14);
+        }
+        *read_consumed += msg_len as u64;
+    }
+    Ok(())
+}
+
 fn handle_binder_ioctl(
     t: &mut GuestThread,
     b: &Arc<BinderState>,
@@ -3282,6 +3747,7 @@ fn handle_binder_ioctl(
             let read_size = u64::from_le_bytes(bwr[24..32].try_into().unwrap());
             let mut read_consumed = u64::from_le_bytes(bwr[32..40].try_into().unwrap());
             let read_buffer = u64::from_le_bytes(bwr[40..48].try_into().unwrap());
+            let tid = t.tid;
 
             let orig_write_pending = write_size.saturating_sub(write_consumed);
             if orig_write_pending > 0 {
@@ -3290,48 +3756,148 @@ fn handle_binder_ioctl(
                     return SyscallOutcome::Continue(-14);
                 };
                 let mut pos = 0usize;
-                let mut replies = b.pending_replies.lock().unwrap();
                 while pos + 4 <= wbuf.len() {
                     let cmd = u32::from_le_bytes(wbuf[pos..pos + 4].try_into().unwrap());
                     let payload_len = ((cmd >> 16) & 0x3fff) as usize;
                     if pos + 4 + payload_len > wbuf.len() {
                         break;
                     }
-                    if (cmd == BC_TRANSACTION || cmd == BC_TRANSACTION_SG) && payload_len >= 24 {
-                        let flags = u32::from_le_bytes(
-                            wbuf[pos + 4 + 20..pos + 4 + 24].try_into().unwrap(),
-                        );
-                        trace_log(t, format!("binder({}) BC_TRANSACTION flags={flags:#x}", b.path));
-                        replies.push_back(BR_TRANSACTION_COMPLETE);
-                        if (flags & 1) == 0 {
-                            replies.push_back(BR_FAILED_REPLY);
+                    if cmd == BC_FREE_BUFFER {
+                        pos += 4 + payload_len;
+                        continue;
+                    }
+                    if (cmd == BC_TRANSACTION || cmd == BC_TRANSACTION_SG) && payload_len >= 64 {
+                        let tx = &wbuf[pos + 4..pos + 4 + 64];
+                        let handle = u32::from_le_bytes(tx[0..4].try_into().unwrap());
+                        let code = u32::from_le_bytes(tx[16..20].try_into().unwrap());
+                        let flags = u32::from_le_bytes(tx[20..24].try_into().unwrap());
+                        let data_size = u64::from_le_bytes(tx[32..40].try_into().unwrap());
+                        let data_ptr = u64::from_le_bytes(tx[48..56].try_into().unwrap());
+                        let tx_data = if data_size > 0 {
+                            cpu.read_vec(data_ptr, (data_size as usize).min(64 * 1024))
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
+                        b.push_cmd(tid, BR_TRANSACTION_COMPLETE);
+                        if (flags & TF_ONE_WAY) == 0 {
+                            if handle == 0 {
+                                if code == PING_TRANSACTION {
+                                    if !queue_binder_reply(t, b, tid, &[], &[]) {
+                                        b.push_cmd(tid, BR_FAILED_REPLY);
+                                    }
+                                } else {
+                                    let svc = extract_binder_service_name(&tx_data);
+                                    let (rdata, roff, assigned) =
+                                        build_svcmgr_reply(b, svc.as_deref());
+                                    trace_log(
+                                        t,
+                                        format!(
+                                            "servicemanager lookup {:?} -> {}",
+                                            svc.as_deref().unwrap_or(""),
+                                            assigned
+                                                .map(|h| format!("handle {h}"))
+                                                .unwrap_or_else(|| "null".to_string())
+                                        ),
+                                    );
+                                    if !queue_binder_reply(t, b, tid, &rdata, &roff) {
+                                        b.push_cmd(tid, BR_FAILED_REPLY);
+                                    }
+                                }
+                            } else if code == SHELL_COMMAND_TRANSACTION {
+                                let offsets_size =
+                                    u64::from_le_bytes(tx[40..48].try_into().unwrap());
+                                let offsets_ptr =
+                                    u64::from_le_bytes(tx[56..64].try_into().unwrap());
+                                let tx_offs = if offsets_size > 0 {
+                                    cpu.read_vec(
+                                        offsets_ptr,
+                                        (offsets_size as usize).min(64 * 1024),
+                                    )
+                                    .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
+                                let svc = b.service_name(handle);
+                                if !handle_shell_command(
+                                    t,
+                                    b,
+                                    tid,
+                                    svc.as_deref(),
+                                    &tx_data,
+                                    &tx_offs,
+                                ) {
+                                    b.push_cmd(tid, BR_FAILED_REPLY);
+                                }
+                            } else {
+                                trace_log(
+                                    t,
+                                    format!(
+                                        "binder({}) BC_TRANSACTION handle={handle} code={code} flags={flags:#x} -> BR_FAILED_REPLY",
+                                        b.path
+                                    ),
+                                );
+                                b.push_cmd(tid, BR_FAILED_REPLY);
+                            }
                         }
+                    } else if cmd == BC_REPLY {
+                        b.push_cmd(tid, BR_TRANSACTION_COMPLETE);
                     }
                     pos += 4 + payload_len;
                 }
                 write_consumed = write_size;
             }
 
+            if let Err(err) =
+                drain_binder_tid(cpu, b, tid, read_buffer, read_size, &mut read_consumed)
             {
-                let mut replies = b.pending_replies.lock().unwrap();
-                while read_consumed + 4 <= read_size {
-                    let Some(br) = replies.pop_front() else {
-                        break;
-                    };
-                    if cpu.write_u32(read_buffer + read_consumed, br).is_err() {
-                        return SyscallOutcome::Continue(-14);
-                    }
-                    read_consumed += 4;
-                }
+                return SyscallOutcome::Continue(err);
             }
 
             if orig_write_pending == 0 && read_consumed == 0 && read_size >= 4 {
+                // wkernel never delivers incoming binder transactions, so a pooled binder thread
+                // - anything other than the process main thread issuing a pure read - has nothing
+                // to wait for. Parking it here would keep that thread, which libbinder already
+                // attached to the JVM as a *non-daemon* thread, alive forever, and ART's
+                // DestroyJavaVM (ThreadList::WaitForOtherNonDaemonThreadsToExit) would wait on it
+                // for good. Fail the read the way a closed driver would: libbinder's
+                // IPCThreadState::joinThreadPool breaks out of its loop on -EBADF and the thread
+                // exits, so the VM can shut down.
+                if tid != t.proc.pid {
+                    trace_log(
+                        t,
+                        format!(
+                            "binder({}) pooled read tid={tid} -> EBADF (no incoming transactions)",
+                            b.path
+                        ),
+                    );
+                    return SyscallOutcome::Continue(-9);
+                }
+                trace_log(t, format!("binder({}) blocking read tid={tid}", b.path));
                 let proc = t.proc.clone();
                 let b_wait = b.clone();
                 t.unlocked(|| {
+                    let mut ticks = 0u32;
                     while !proc.exited.load(Ordering::Acquire) {
-                        if !b_wait.pending_replies.lock().unwrap().is_empty() {
+                        let has_data = b_wait
+                            .pending
+                            .lock()
+                            .unwrap()
+                            .get(&tid)
+                            .is_some_and(|q| !q.is_empty());
+                        if has_data {
                             break;
+                        }
+                        if super::process::sample_pc_on() {
+                            ticks += 1;
+                            if ticks % 100 == 0 {
+                                eprintln!(
+                                    "[binder-wait pid={} tid={tid}] still blocked after {}s",
+                                    proc.pid,
+                                    ticks / 50
+                                );
+                            }
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
@@ -3340,17 +3906,10 @@ fn handle_binder_ioctl(
                     return SyscallOutcome::Continue(-4); // EINTR
                 }
                 let cpu2 = unsafe { &mut *t.proc.vm().cpu };
+                if let Err(err) =
+                    drain_binder_tid(cpu2, b, tid, read_buffer, read_size, &mut read_consumed)
                 {
-                    let mut replies = b.pending_replies.lock().unwrap();
-                    while read_consumed + 4 <= read_size {
-                        let Some(br) = replies.pop_front() else {
-                            break;
-                        };
-                        if cpu2.write_u32(read_buffer + read_consumed, br).is_err() {
-                            return SyscallOutcome::Continue(-14);
-                        }
-                        read_consumed += 4;
-                    }
+                    return SyscallOutcome::Continue(err);
                 }
                 let _ = cpu2.write_u64(arg + 8, write_consumed);
                 let _ = cpu2.write_u64(arg + 32, read_consumed);
