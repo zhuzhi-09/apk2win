@@ -3296,6 +3296,67 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             SyscallOutcome::Continue(0)
         }
 
+        // process_vm_readv(pid, local_iov, liovcnt, remote_iov, riovcnt, flags)
+        270 => {
+            let (pid, lvec, liovcnt, rvec, riovcnt) = (
+                a[0] as i32,
+                a[1],
+                (a[2] as usize).min(1024),
+                a[3],
+                (a[4] as usize).min(1024),
+            );
+            if pid != t.proc.pid {
+                return SyscallOutcome::Continue(-3); // ESRCH
+            }
+            const TBI_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+            let read_iovs = |addr: u64, cnt: usize| -> Result<Vec<(u64, usize)>, i64> {
+                let mut out = Vec::with_capacity(cnt);
+                for i in 0..cnt {
+                    let b = cpu.read_vec((addr & TBI_MASK) + (i as u64) * 16, 16).map_err(|_| -14i64)?;
+                    let base = u64::from_le_bytes(b[0..8].try_into().unwrap()) & TBI_MASK;
+                    let len = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
+                    out.push((base, len));
+                }
+                Ok(out)
+            };
+            let l_iovs = match read_iovs(lvec, liovcnt) {
+                Ok(v) => v,
+                Err(e) => return SyscallOutcome::Continue(e),
+            };
+            let r_iovs = match read_iovs(rvec, riovcnt) {
+                Ok(v) => v,
+                Err(e) => return SyscallOutcome::Continue(e),
+            };
+            let mut r_bytes = Vec::new();
+            for (rbase, rlen) in r_iovs {
+                if rlen == 0 {
+                    continue;
+                }
+                let Ok(chunk) = cpu.read_vec(rbase, rlen.min(16 * 1024 * 1024)) else {
+                    if r_bytes.is_empty() {
+                        return SyscallOutcome::Continue(-14); // EFAULT
+                    }
+                    break;
+                };
+                r_bytes.extend_from_slice(&chunk);
+            }
+            let mut written = 0usize;
+            for (lbase, llen) in l_iovs {
+                if written >= r_bytes.len() {
+                    break;
+                }
+                if llen == 0 {
+                    continue;
+                }
+                let take = llen.min(r_bytes.len() - written);
+                if cpu.write(lbase, &r_bytes[written..written + take]).is_err() {
+                    return SyscallOutcome::Continue(if written > 0 { written as i64 } else { -14 });
+                }
+                written += take;
+            }
+            SyscallOutcome::Continue(written as i64)
+        }
+
         // getrandom
         278 => {
             let (buf_addr, len) = (a[0], (a[1] as usize).min(4096));

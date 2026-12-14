@@ -1,0 +1,574 @@
+package com.wkernel.host;
+
+import android.app.Activity;
+import android.app.Application;
+import android.app.Instrumentation;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.os.Binder;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewTreeObserver;
+import android.view.WindowManager;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+
+/**
+ * Boots an APK's launcher Activity using the real Android 11 framework inside wkernel
+ * (without system_server), draws its decor View tree via Skia into /dev/wkfb, and
+ * feeds /dev/wkfb pointer events back as MotionEvents.
+ */
+public final class WkHost {
+    private static final String FB_DEV = "/dev/wkfb";
+    private static final int EVT_DOWN = 0;
+    private static final int EVT_MOVE = 1;
+    private static final int EVT_UP = 2;
+    private static final int EVT_CLOSE = 4;
+
+    private static volatile boolean sNeedsFrame = true;
+    private static int sFrameNum = 0;
+
+    public static void main(String[] args) {
+        if (args.length < 1) {
+            System.err.println("Usage: WkHost <apkPath> [--activity <cls>] [--size WxH] [--density dpi]");
+            System.exit(1);
+        }
+
+        String apkPath = args[0];
+        String activityOverride = null;
+        int w = 540;
+        int h = 960;
+        int dpi = 240;
+
+        for (int i = 1; i < args.length; i++) {
+            String arg = args[i];
+            if ("--activity".equals(arg) && i + 1 < args.length) {
+                activityOverride = args[++i];
+            } else if ("--size".equals(arg) && i + 1 < args.length) {
+                String[] parts = args[++i].toLowerCase().split("x");
+                if (parts.length == 2) {
+                    w = Integer.parseInt(parts[0]);
+                    h = Integer.parseInt(parts[1]);
+                }
+            } else if ("--density".equals(arg) && i + 1 < args.length) {
+                dpi = Integer.parseInt(args[++i]);
+            }
+        }
+
+        final int width = w;
+        final int height = h;
+
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                System.err.println("[wkhost] uncaught on " + t.getName() + ": " + e);
+                e.printStackTrace(System.err);
+                System.exit(1);
+            }
+        });
+
+        try {
+            Looper.prepareMainLooper();
+        } catch (Throwable t) {
+            fail("0 (Looper.prepareMainLooper)", t);
+        }
+
+        try {
+            FakeServices.install(width, height, dpi);
+        } catch (Throwable t) {
+            fail("1 (FakeServices.install)", t);
+        }
+
+        try {
+            try {
+                Class<?> trCls = Class.forName("android.view.ThreadedRenderer");
+                Method disableM = trCls.getDeclaredMethod("disable", boolean.class);
+                disableM.setAccessible(true);
+                disableM.invoke(null, Boolean.TRUE);
+            } catch (Throwable ignored) {}
+
+            long ssStart = SystemClock.uptimeMillis();
+            Class<?> ssCls = Class.forName("android.view.SurfaceSession");
+            Object ss = ssCls.getConstructor().newInstance();
+            long ssMs = SystemClock.uptimeMillis() - ssStart;
+            System.out.println("[wkhost] SurfaceSession ok in " + ssMs + " ms (" + ss + ")");
+        } catch (Throwable t) {
+            fail("2 (SurfaceSession self-test)", t);
+        }
+
+        Object at = null;
+        Instrumentation instr = null;
+        PackageInfo pi = null;
+        ApplicationInfo ai = null;
+        ActivityInfo actInfo = null;
+        try {
+            System.err.println("[wkhost] 3a systemMain");
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Method sysMainM = atCls.getDeclaredMethod("systemMain");
+            sysMainM.setAccessible(true);
+            at = sysMainM.invoke(null);
+
+            Method getInstrM = atCls.getDeclaredMethod("getInstrumentation");
+            getInstrM.setAccessible(true);
+            instr = (Instrumentation) getInstrM.invoke(at);
+
+            System.err.println("[wkhost] 3b getSystemContext");
+            Method getSysCtxM = atCls.getDeclaredMethod("getSystemContext");
+            getSysCtxM.setAccessible(true);
+            Context sysCtx = (Context) getSysCtxM.invoke(at);
+
+            System.err.println("[wkhost] 3c getPackageArchiveInfo " + apkPath);
+            pi = sysCtx.getPackageManager().getPackageArchiveInfo(
+                    apkPath, PackageManager.GET_ACTIVITIES | PackageManager.GET_META_DATA);
+            if (pi == null || pi.applicationInfo == null) {
+                throw new RuntimeException("getPackageArchiveInfo returned null for " + apkPath);
+            }
+            ai = pi.applicationInfo;
+            String pkg = ai.packageName;
+            ai.sourceDir = apkPath;
+            ai.publicSourceDir = apkPath;
+            ai.dataDir = "/data/data/" + pkg;
+            setHiddenField(ai, "credentialProtectedDataDir", "/data/user/0/" + pkg);
+            setHiddenField(ai, "deviceProtectedDataDir", "/data/user_de/0/" + pkg);
+            ai.nativeLibraryDir = "/data/app/" + pkg + "/lib/arm64";
+            setHiddenField(ai, "primaryCpuAbi", "arm64-v8a");
+            ai.uid = Process.myUid();
+            ai.enabled = true;
+
+            ensureDirs(ai.dataDir);
+            ensureDirs("/data/user/0/" + pkg);
+            ensureDirs("/data/user_de/0/" + pkg);
+            ensureDirs(ai.nativeLibraryDir);
+
+            actInfo = selectActivity(pi, activityOverride);
+            if (actInfo == null) {
+                throw new RuntimeException("No activity found in APK " + apkPath);
+            }
+            if (actInfo.applicationInfo == null) {
+                actInfo.applicationInfo = ai;
+            }
+            FakeServices.registerPackage(pi, ai, actInfo);
+        } catch (Throwable t) {
+            fail("3 (ActivityThread & parse APK)", t);
+        }
+
+        Object loadedApk = null;
+        Application app = null;
+        try {
+            System.err.println("[wkhost] 4a LoadedApk");
+            Class<?> ciCls = Class.forName("android.content.res.CompatibilityInfo");
+            Field defCompat = ciCls.getField("DEFAULT_COMPATIBILITY_INFO");
+            Object compatInfo = defCompat.get(null);
+
+            Method getPkgInfoM = at.getClass().getDeclaredMethod(
+                    "getPackageInfoNoCheck", ApplicationInfo.class, ciCls);
+            getPkgInfoM.setAccessible(true);
+            loadedApk = getPkgInfoM.invoke(at, ai, compatInfo);
+
+            System.err.println("[wkhost] 4b makeApplication");
+            Method makeAppM = loadedApk.getClass().getDeclaredMethod(
+                    "makeApplication", boolean.class, Instrumentation.class);
+            makeAppM.setAccessible(true);
+            app = (Application) makeAppM.invoke(loadedApk, Boolean.FALSE, instr);
+
+            FakeServices.setConfig(app.getResources().getConfiguration());
+        } catch (Throwable t) {
+            fail("4 (LoadedApk & Application)", t);
+        }
+
+        final Activity activity;
+        try {
+            String clsName = actInfo.name;
+            if (clsName.startsWith(".")) {
+                clsName = pi.packageName + clsName;
+            }
+            Intent intent = new Intent(Intent.ACTION_MAIN);
+            intent.addCategory(Intent.CATEGORY_LAUNCHER);
+            intent.setComponent(new ComponentName(pi.packageName, clsName));
+
+            IBinder token = new Binder();
+            Class<?> ctxImplCls = Class.forName("android.app.ContextImpl");
+            Method createActCtxM = null;
+            for (Method m : ctxImplCls.getDeclaredMethods()) {
+                if ("createActivityContext".equals(m.getName())) {
+                    createActCtxM = m;
+                    break;
+                }
+            }
+            if (createActCtxM == null) {
+                throw new NoSuchMethodException("ContextImpl.createActivityContext");
+            }
+            System.err.println("[wkhost] 5a createActivityContext " + clsName);
+            createActCtxM.setAccessible(true);
+            Object ctx = createActCtxM.invoke(
+                    null, at, loadedApk, actInfo, token, Integer.valueOf(0), FakeServices.getConfig());
+
+            ClassLoader appCl = (ClassLoader) loadedApk.getClass().getMethod("getClassLoader").invoke(loadedApk);
+            activity = instr.newActivity(appCl, clsName, intent);
+
+            System.err.println("[wkhost] 5b attach");
+            Method attachM = findBestAttach(Activity.class);
+            attachM.setAccessible(true);
+            CharSequence label = actInfo.loadLabel(app.getPackageManager());
+            invokeTypeDrivenAttach(attachM, activity, ctx, at, instr, token,
+                    0, FakeServices.getConfig(), app, intent, actInfo, label);
+
+            Method setOuterM = ctxImplCls.getDeclaredMethod("setOuterContext", Context.class);
+            setOuterM.setAccessible(true);
+            setOuterM.invoke(ctx, activity);
+
+            int themeRes = actInfo.getThemeResource();
+            if (themeRes != 0) {
+                activity.setTheme(themeRes);
+            }
+
+            System.err.println("[wkhost] 5c onCreate");
+            instr.callActivityOnCreate(activity, null);
+
+            System.err.println("[wkhost] 5d start/resume");
+
+            if (!invokeIfPresent(activity, "performStart", "wkhost")) {
+                instr.callActivityOnStart(activity);
+            }
+            try {
+                Method postCreateM = Instrumentation.class.getDeclaredMethod(
+                        "callActivityOnPostCreate", Activity.class, android.os.Bundle.class);
+                postCreateM.setAccessible(true);
+                postCreateM.invoke(instr, activity, null);
+            } catch (Throwable ignored) {}
+
+            if (!invokeIfPresent(activity, "performResume", Boolean.FALSE, "wkhost")) {
+                instr.callActivityOnResume(activity);
+            }
+
+            WindowManager.LayoutParams lp = activity.getWindow().getAttributes();
+            lp.type = WindowManager.LayoutParams.TYPE_BASE_APPLICATION;
+            try {
+                Field inFeat = lp.getClass().getField("inputFeatures");
+                int cur = inFeat.getInt(lp);
+                inFeat.setInt(lp, cur | 0x2); // INPUT_FEATURE_NO_INPUT_CHANNEL
+            } catch (Throwable ignored) {}
+            activity.getWindow().setAttributes(lp);
+        } catch (Throwable t) {
+            fail("5 (Activity lifecycle)", t);
+            return;
+        }
+
+        final View decor;
+        final FileOutputStream fbOut;
+        try {
+            System.err.println("[wkhost] 6a makeVisible");
+            decor = activity.getWindow().getDecorView();
+            setHiddenField(activity, "mDecor", decor);
+            Method makeVisM = Activity.class.getDeclaredMethod("makeVisible");
+            makeVisM.setAccessible(true);
+            makeVisM.invoke(activity);
+
+            fbOut = new FileOutputStream(FB_DEV);
+        } catch (Throwable t) {
+            fail("6 (makeVisible & /dev/wkfb)", t);
+            return;
+        }
+
+        final Bitmap bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        final Canvas canvas = new Canvas(bmp);
+        final byte[] wireBuf = new byte[16 + width * height * 4];
+        wireBuf[0] = 'W';
+        wireBuf[1] = 'K';
+        wireBuf[2] = 'F';
+        wireBuf[3] = 'B';
+        putU32(wireBuf, 4, width);
+        putU32(wireBuf, 8, height);
+        putU32(wireBuf, 12, 1);
+        final ByteBuffer pixBuf = ByteBuffer.wrap(wireBuf, 16, width * height * 4).slice();
+
+        decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                sNeedsFrame = true;
+                return true;
+            }
+        });
+
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final Runnable renderTick = new Runnable() {
+            @Override
+            public void run() {
+                if (sNeedsFrame || decor.isLayoutRequested()) {
+                    sNeedsFrame = false;
+                    try {
+                        long t0 = SystemClock.uptimeMillis();
+                        ensureMeasuredAndLaidOut(decor, width, height);
+                        bmp.eraseColor(Color.WHITE);
+                        decor.draw(canvas);
+                        pixBuf.rewind();
+                        bmp.copyPixelsToBuffer(pixBuf);
+                        fbOut.write(wireBuf);
+                        sFrameNum++;
+                        if (sFrameNum <= 10) {
+                            long dt = SystemClock.uptimeMillis() - t0;
+                            System.out.println("[wkhost] frame #" + sFrameNum + " in " + dt + " ms");
+                        }
+                    } catch (Throwable t) {
+                        System.err.println("[wkhost] render error: " + t);
+                        t.printStackTrace(System.err);
+                    }
+                }
+                mainHandler.postDelayed(this, 16);
+            }
+        };
+        mainHandler.post(renderTick);
+
+        // Force first 3 frames spaced 300ms apart in case OnPreDraw hasn't triggered yet.
+        for (int k = 1; k <= 3; k++) {
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    sNeedsFrame = true;
+                }
+            }, k * 300L);
+        }
+
+        startInputThread(mainHandler, activity);
+        Looper.loop();
+    }
+
+    private static void ensureMeasuredAndLaidOut(View decor, int w, int h) {
+        if (decor.getWidth() != w || decor.getHeight() != h || decor.isLayoutRequested()) {
+            int msW = View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY);
+            int msH = View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY);
+            decor.measure(msW, msH);
+            decor.layout(0, 0, w, h);
+        }
+    }
+
+    private static void startInputThread(final Handler mainHandler, final Activity activity) {
+        Thread th = new Thread(new Runnable() {
+            private long downTime = 0;
+
+            @Override
+            public void run() {
+                byte[] rec = new byte[16];
+                try (FileInputStream fis = new FileInputStream(FB_DEV)) {
+                    while (true) {
+                        int off = 0;
+                        while (off < 16) {
+                            int n = fis.read(rec, off, 16 - off);
+                            if (n < 0) return;
+                            off += n;
+                        }
+                        final int kind = (int) getU32(rec, 0);
+                        final int x = (int) getU32(rec, 4);
+                        final int y = (int) getU32(rec, 8);
+                        if (kind == EVT_CLOSE) {
+                            System.exit(0);
+                            return;
+                        }
+                        final int action;
+                        if (kind == EVT_DOWN) {
+                            action = MotionEvent.ACTION_DOWN;
+                        } else if (kind == EVT_MOVE) {
+                            action = MotionEvent.ACTION_MOVE;
+                        } else if (kind == EVT_UP) {
+                            action = MotionEvent.ACTION_UP;
+                        } else {
+                            continue;
+                        }
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                long now = SystemClock.uptimeMillis();
+                                if (action == MotionEvent.ACTION_DOWN) {
+                                    downTime = now;
+                                }
+                                MotionEvent ev = MotionEvent.obtain(downTime, now, action, x, y, 0);
+                                ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
+                                    System.out.println("[wkhost] touch action=" + action + " x=" + x + " y=" + y);
+                                }
+                                activity.dispatchTouchEvent(ev);
+                                ev.recycle();
+                                sNeedsFrame = true;
+                                mainHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        sNeedsFrame = true;
+                                    }
+                                });
+                                if (action == MotionEvent.ACTION_UP) {
+                                    mainHandler.postDelayed(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            sNeedsFrame = true;
+                                        }
+                                    }, 120);
+                                }
+                            }
+                        });
+                    }
+                } catch (IOException e) {
+                    System.err.println("[wkhost] input thread stopped: " + e);
+                }
+            }
+        }, "wkfb-input");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    private static ActivityInfo selectActivity(PackageInfo pi, String override) {
+        if (pi.activities == null || pi.activities.length == 0) {
+            return null;
+        }
+        if (override != null) {
+            for (ActivityInfo a : pi.activities) {
+                if (override.equals(a.name) || a.name.endsWith("." + override)) {
+                    return a;
+                }
+            }
+        }
+        return pi.activities[0];
+    }
+
+    private static Method findBestAttach(Class<?> cls) throws NoSuchMethodException {
+        Method best = null;
+        for (Method m : cls.getDeclaredMethods()) {
+            if ("attach".equals(m.getName())) {
+                if (best == null || m.getParameterTypes().length > best.getParameterTypes().length) {
+                    best = m;
+                }
+            }
+        }
+        if (best == null) {
+            throw new NoSuchMethodException("Activity.attach");
+        }
+        return best;
+    }
+
+    private static Object invokeTypeDrivenAttach(
+            Method m,
+            Object target,
+            Object ctx,
+            Object at,
+            Object instr,
+            IBinder token,
+            int ident,
+            Configuration cfg,
+            Application app,
+            Intent intent,
+            ActivityInfo actInfo,
+            CharSequence label) throws Exception {
+        Class<?>[] pTypes = m.getParameterTypes();
+        Object[] args = new Object[pTypes.length];
+        boolean usedToken = false;
+        for (int i = 0; i < pTypes.length; i++) {
+            Class<?> pt = pTypes[i];
+            if (pt == Context.class) {
+                args[i] = ctx;
+            } else if ("android.app.ActivityThread".equals(pt.getName())) {
+                args[i] = at;
+            } else if (pt == Instrumentation.class) {
+                args[i] = instr;
+            } else if (pt == IBinder.class) {
+                if (!usedToken) {
+                    args[i] = token;
+                    usedToken = true;
+                } else {
+                    args[i] = null;
+                }
+            } else if (pt == Integer.TYPE || pt == Integer.class) {
+                args[i] = Integer.valueOf(ident);
+            } else if (pt == Application.class) {
+                args[i] = app;
+            } else if (pt == Intent.class) {
+                args[i] = intent;
+            } else if (pt == ActivityInfo.class) {
+                args[i] = actInfo;
+            } else if (pt == CharSequence.class) {
+                args[i] = label;
+            } else if (pt == Configuration.class) {
+                args[i] = cfg;
+            } else if (pt == Boolean.TYPE || pt == Boolean.class) {
+                args[i] = Boolean.FALSE;
+            }
+        }
+        return m.invoke(target, args);
+    }
+
+    private static boolean invokeIfPresent(Activity target, String name, Object... values) {
+        for (Method m : Activity.class.getDeclaredMethods()) {
+            if (!name.equals(m.getName())) continue;
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length != values.length) continue;
+            try {
+                m.setAccessible(true);
+                m.invoke(target, values);
+                return true;
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static void setHiddenField(Object target, String name, Object value) {
+        Class<?> c = target.getClass();
+        while (c != null) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                f.set(target, value);
+                return;
+            } catch (NoSuchFieldException ignored) {
+                c = c.getSuperclass();
+            } catch (Throwable ignored) {
+                return;
+            }
+        }
+    }
+
+    private static void ensureDirs(String base) {
+        new File(base).mkdirs();
+        new File(base, "cache").mkdirs();
+        new File(base, "files").mkdirs();
+        new File(base, "shared_prefs").mkdirs();
+    }
+
+    private static void fail(String step, Throwable t) {
+        System.err.println("[wkhost] step " + step + " failed: " + t);
+        t.printStackTrace(System.err);
+        System.exit(1);
+    }
+
+    private static void putU32(byte[] b, int off, int v) {
+        b[off] = (byte) (v & 0xff);
+        b[off + 1] = (byte) ((v >> 8) & 0xff);
+        b[off + 2] = (byte) ((v >> 16) & 0xff);
+        b[off + 3] = (byte) ((v >> 24) & 0xff);
+    }
+
+    private static long getU32(byte[] b, int off) {
+        return (b[off] & 0xffL)
+                | ((b[off + 1] & 0xffL) << 8)
+                | ((b[off + 2] & 0xffL) << 16)
+                | ((b[off + 3] & 0xffL) << 24);
+    }
+}

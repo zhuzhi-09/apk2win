@@ -943,6 +943,27 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    - 为 `FbState`、管道、eventfd、timerfd、`wait_poll` 及 `nanosleep`/`clock_nanosleep` 实现按 ≤20 ms 分片等待 + `should_wake()` 检查；`exit_group` 与线程信号投递均调用 `wake_all_blocked()` / `fb.wake_all()`。实测主线程阻塞在 `/dev/wkfb` 读时，守护线程调 `System.exit(0)` 可立即唤醒并以退出码 `0` 干净退出（`6.27 s`）。
 4. **回归**：`cargo test --lib --no-default-features --features dynarmic`（8 passed / 0 failed）、`/bin/sh -c "uname -a; echo ok"`、`fastfetch --pipe`、`Am help`（退出码 `0`，无 dex2oat 中止）、`getprop ro.product.cpu.abilist64`（`arm64-v8a`）全部通过。
 
+## M3.39 wkernel：路线 B 首个真实 APK Activity 界面与交互闭环
+
+结果：完成真实 `.apk` Activity 在 Windows Win32 窗口中的首帧渲染与点击交互闭环。
+
+1. **内核支撑**（`native/src/wkernel/syscall.rs`、`process.rs`）：
+   - 实现 Linux ARM64 系统调用 `270`（`process_vm_readv`），使 ART 的 `art::SafeCopy` / `FaultManager::IsInGeneratedCode` 可正常读取受控代码页信息，从而把托管层的隐式空指针访问从致命 `SIGSEGV`/`debuggerd` 中止转为 Java `NullPointerException`。
+   - `process.rs` 的 `deliver_signal` 增加仅在 `--trace` 下输出的 `SIGSEGV` PC/LR/SP 诊断日志。
+2. **WkHost 进程内宿主与 FakeServices**（`tools/wkhost/**`、`tools/build-wkhost.ps1`、`run-apk.ps1`）：
+   - `FakeServices.java` 注入伪系统服务到 `ServiceManager`（`display`、`window`、`package`/`permissionmgr`/`appops`/`user`、`activity`/`activity_task`、`accessibility`、`input_method`、`input` 等），含 `IActivityManager.getContentProvider`（返回带 uid=1000 `ApplicationInfo` 与 `IContentProvider` 代理的 `ContentProviderHolder`）及 `IInputManager.getInputDeviceIds`/`getInputDevice`（通过 `KeyCharacterMap.CREATOR.createFromParcel` + `InputDevice` 14 参构造，消除 `PhoneWindow.preparePanel` 的 `KeyCharacterMap$UnavailableException`）。
+   - `stubs/android/net/...` 补全 `TetheringManager` / `WifiFrameworkInitializer` 编译进 `wkhost-bootstubs.jar`（供 `SystemServiceRegistry.<clinit>` 初始化，配合 `conscrypt.jar` 与 `framework-statsd.jar`）。
+   - `WkHost.java` 完成 `SurfaceSession`、`ActivityThread.systemMain()`、`LoadedApk`、`ContextImpl.createActivityContext()`、`Activity.attach` / `onCreate` / `onStart` / `onResume` / `makeVisible`、`DecorView.draw` 软光栅输出到 `/dev/wkfb` 以及触摸事件回注 `activity.dispatchTouchEvent`。
+   - `tools/demoapp` 提供测试 APK（`com.wkernel.demo`，含 `MainActivity`、`TAP ME` 按钮与 `Taps` 计数展示）。
+3. **验证结果（PowerShell，`G:\apk2win`）**：
+   - 无头 AutoTap（`.\run-apk.ps1 -Apk /data/app/com.wkernel.demo/base.apk -Headless -Dump <scratch>\wkfb-post.bmp -AutoTap "270,510,1500" -TimeoutSec 40`）：输出 `[wkhost] SurfaceSession ok`、`[wkhost] frame #1 in 468 ms`..`frame #7`、`[wkhost] touch action=0/1 x=270 y=510`、`[demo] Taps: 1`，转成 PNG 后视觉确认界面完整渲染 `"Wkernel Demo"`、`"Hello from an APK on wkernel"`、`"TAP ME"` 与 `"Taps: 1"`。
+   - 非无头真窗口冒烟（`.\run-apk.ps1 -Apk /data/app/com.wkernel.demo/base.apk -TimeoutSec 35`）：`EnumWindows` 于 ~24 s 检出可见窗口（`cls='WkernelFbWindowClass'`、`title='wkernel - Android'`），真实鼠标点击触发 `[demo] Taps: 1`..`4` 与 `[wkhost] frame #1`..`#8`（~192–441 ms/帧），stderr 无异常堆栈。
+   - 回归全绿：`.\native\build.ps1 test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`，无 `dex2oat64` 中止）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）。
+4. **已知局限与观测到的延迟瓶颈**：
+   - 实测首帧冷启动 ~22–24 s（dynarmic 下 ART JIT 与框架初始化），单帧软件重绘 ~190–470 ms（~2–5 FPS），且当前触摸一次会触发 2–3 次整屏重绘，叠加全局 GIL 与 `fb.rs` 宿主逐帧拷贝 + `StretchDIBits(HALFTONE)`，交互有明显卡顿。
+   - 当前仍走 `DecorView.draw` 整帧拷贝到 `/dev/wkfb`，尚未接通 SurfaceFlinger / EGL / VSync 及窗口缩放重排。
+   - `.gitignore` 中的 JAR/APK（`wkhost.jar`、`wkhost-bootstubs.jar`、`android-rootfs/data/app/com.wkernel.demo/base.apk`）需通过 `.\tools\build-wkhost.ps1` 重新生成。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

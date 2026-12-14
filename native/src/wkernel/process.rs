@@ -1029,8 +1029,21 @@ impl GuestThread {
             return act.handler == 1;
         }
 
+        let ctx = {
+            let cpu = unsafe { &mut *self.proc.vm().cpu };
+            cpu.save_context()
+        };
+        if self.proc.kernel.trace && signo == 11 {
+            eprintln!(
+                "[wkernel pid={} tid={}] deliver_signal(SIGSEGV, si_code={si_code}, addr={fault_addr:#x}) pc={} lr={} sp={:#x}",
+                self.proc.pid,
+                self.tid,
+                syscall::vma_label(self, ctx.pc),
+                syscall::vma_label(self, ctx.x[30]),
+                ctx.sp
+            );
+        }
         let cpu = unsafe { &mut *self.proc.vm().cpu };
-        let ctx = cpu.save_context();
 
         const FRAME_SIZE: u64 = 4688; // 128 (siginfo_t) + 4560 (ucontext_t)
         let alt_sp = u64::from_le_bytes(self.sigaltstack[0..8].try_into().unwrap());
