@@ -103,6 +103,11 @@ $argList = @(
     '--env', 'ANDROID_I18N_ROOT=/apex/com.android.i18n',
     '--env', 'ANDROID_TZDATA_ROOT=/apex/com.android.tzdata'
 )
+# Graphics buffers (gralloc) and offscreen EGL windows: native/guest/wkgfx.c.
+if (Test-Path -LiteralPath (Join-Path $root 'android-rootfs\system\lib64\libwkgfx.so')) {
+    $argList += @('--env', 'LD_PRELOAD=/system/lib64/libwkgfx.so')
+    if ($env:WKGFX_DEBUG) { $argList += @('--env', 'WKGFX_DEBUG=1') }
+}
 if ($Trace) { $argList += '--trace' }
 $hostArgs = @($guestApk, '--size', $Size, '--density', "$Density")
 if ($Software) {
@@ -135,7 +140,8 @@ function Get-ZygoteSnapshot {
         (Join-Path $root 'android-rootfs\data\local\tmp\wkhost.jar'),
         (Join-Path $root 'android-rootfs\data\local\tmp\wkhost-bootstubs.jar'),
         (Join-Path $root 'android-rootfs\system\framework\framework.jar'),
-        (Join-Path $root 'android-rootfs\system\etc\preloaded-classes')
+        (Join-Path $root 'android-rootfs\system\etc\preloaded-classes'),
+        (Join-Path $root 'android-rootfs\system\lib64\libwkgfx.so')
     )
     $key = ($inputs | ForEach-Object {
         $i = Get-Item -LiteralPath $_ -ErrorAction SilentlyContinue

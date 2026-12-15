@@ -405,6 +405,7 @@ public final class FakeServices {
         {"print", "android.print.IPrintManager"},
         {"country_detector", "android.location.ICountryDetector"},
         {"ethernet", "android.net.IEthernetManager"},
+        {"app_prediction", "android.app.prediction.IPredictionManager"},
     };
 
     /** System process: register every fake service, plus the control binder, with servicemanager. */

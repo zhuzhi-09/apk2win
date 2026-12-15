@@ -1039,6 +1039,15 @@ int a2w_dyn_space_write(Space* s, u64 addr, const void* buf, size_t len) { retur
 void a2w_dyn_space_invalidate_cache(Space* s, u64 addr, u64 size) { s->BroadcastInvalidate(nullptr, addr, size); }
 
 u8* a2w_dyn_base(Cpu* c) { return c->space->base; }
+// Host address of guest `addr`: base + addr, except in pages mapped from elsewhere
+// (MapExternal: memfd / ashmem shared memory), which live at their own host pointer.
+u8* a2w_dyn_host_addr(Cpu* c, u64 addr) {
+    Space* s = c->space;
+    if (addr >= kSpace) return nullptr;
+    u64 p = addr >> kPageBits;
+    if (s->mapped[p] == 2 && s->page_host[p]) return s->page_host[p] + (addr & (kPage - 1));
+    return s->base + addr;
+}
 int a2w_dyn_map(Cpu* c, u64 addr, u64 size) { return c->space->Map(addr, size); }
 int a2w_dyn_map_external(Cpu* c, u64 addr, u64 size, u8* host_ptr, u32 prot) {
     return c->space->MapExternal(c, addr, size, host_ptr, prot);

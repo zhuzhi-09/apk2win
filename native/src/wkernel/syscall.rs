@@ -4610,8 +4610,10 @@ fn sock_end(e: &FdEntry) -> Option<(crate::wkernel::fd::SockRef, bool)> {
     }
 }
 
-/// Binder services implemented inside wkernel; always answered by the kernel.
-const KERNEL_SERVICES: &[&str] = &["SurfaceFlinger"];
+/// Binder services implemented inside wkernel; always answered by the kernel. Native
+/// clients of "sensorservice" (SensorManager) retry a missing service once a second for a
+/// minute, so with a real servicemanager it is answered here too (a stub: no sensors).
+const KERNEL_SERVICES: &[&str] = &["SurfaceFlinger", "sensorservice"];
 
 /// A transaction on a stub handle (single-app mode, no real service behind it).
 #[allow(clippy::too_many_arguments)]

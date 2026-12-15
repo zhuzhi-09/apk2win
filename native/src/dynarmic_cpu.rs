@@ -43,6 +43,7 @@ extern "C" {
     fn a2w_dyn_space_write(s: *mut RawSpace, addr: u64, buf: *const c_void, len: usize) -> i32;
     fn a2w_dyn_space_invalidate_cache(s: *mut RawSpace, addr: u64, size: u64);
     fn a2w_dyn_base(c: *mut Raw) -> *mut u8;
+    fn a2w_dyn_host_addr(c: *mut Raw, addr: u64) -> *mut u8;
     fn a2w_dyn_map(c: *mut Raw, addr: u64, size: u64) -> i32;
     fn a2w_dyn_map_external(c: *mut Raw, addr: u64, size: u64, host_ptr: *mut u8, prot: u32) -> i32;
     fn a2w_dyn_unmap(c: *mut Raw, addr: u64, size: u64) -> i32;
@@ -424,6 +425,10 @@ impl Cpu for DynarmicCpu {
     }
     fn host_base(&self) -> Option<*mut u8> {
         Some(unsafe { a2w_dyn_base(self.raw) })
+    }
+    fn host_addr(&self, addr: u64) -> Option<u64> {
+        let p = unsafe { a2w_dyn_host_addr(self.raw, addr) };
+        (!p.is_null()).then_some(p as u64)
     }
     fn preempter(&self) -> Option<Preempter> {
         let p = RawPtr(self.raw);

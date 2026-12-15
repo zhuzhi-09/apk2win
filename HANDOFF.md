@@ -1284,6 +1284,61 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 下一步（硬件位图）：需要能分配 `AHardwareBuffer`（gralloc 的 allocator 和 mapper），EGL 侧还要支持 `EGL_NATIVE_BUFFER_ANDROID` 导入。EGL 已经经由 `svc #0x7747` 进入 wkernel 的 Rust 实现，导入可以在内核里做；难点在分配端。
 
+## M3.50 wkernel：硬件 Bitmap（gralloc 模拟 + 非屏幕窗口的 EGL）
+
+**问题**：没有 gralloc HAL（allocator/mapper），`Bitmap.createBitmap(Picture)`、`Bitmap.copy(HARDWARE)`、AImageReader、AHardwareBuffer 都拿不到图形缓冲区。另外内核的 EGL 驱动把所有窗口表面都画到屏幕上，从不对 guest 的 `ANativeWindow` 做 dequeue/queue。Launcher3 因此崩在 `DotRenderer`（硬件 Bitmap 为 null）。
+
+**`native/guest/wkgfx.c` → `/system/lib64/libwkgfx.so`**：
+- 第一个 guest 端 C 库，用 NDK 编译：`tools/build-wkgfx.ps1`，由 `build-wkhost.ps1` 一起调用。
+- `run-apk.ps1` 用 `LD_PRELOAD` 注入每个 Android 进程（包括 zygote 快照）。快照 key 包含这个 .so。
+- 只依赖 libc/libdl，EGL/GL 用 dlsym 找。
+
+1. **gralloc**：
+   - 用同名导出符号接管 libui 的 `GraphicBufferAllocator`（构造、`allocate`、`allocateHelper`、`free`）和 `GraphicBufferMapper`（构造、`preloadHal`、`importBuffer`、`freeBuffer`、`getTransportSize`、`isSupported`、`lock*`、`unlock*`）。
+   - libui 内部也经 PLT 调用这些函数，所以预加载库优先生效。
+   - 缓冲区是 memfd。native_handle 带 1 个 fd 加 11 个 int（魔数 `WGKB`、宽、高、stride、格式、层数、usage、大小、全局 id = pid<<32|序号），过 binder、fork 都能用。
+   - 支持 RGBA/RGBX/BGRA/565/888/FP16/1010102/BLOB/Y8/Y16/YV12/NV21/YCbCr_420_888（含 lockYCbCr）。
+2. **非屏幕窗口的 EGL**：
+   - 接管 `eglCreateWindowSurface`、`eglDestroySurface`、`eglSwapBuffers`、`eglSwapBuffersWithDamageKHR`。
+   - 判定屏幕窗口：WkHost 在 `HardwareRenderer.setSurface` 之前用 `Os.setenv("WKGFX_PRESENT", Surface.mNativeObject)` 标出屏幕窗口。注意 `mNativeObject` 是 `android::Surface*`，它的 `ANativeWindow` 基类在 +16 字节处（前面是 RefBase 的 vptr 和 mRefs）。
+   - 其他窗口先 `NATIVE_WINDOW_API_CONNECT`：
+     - 连上的：设格式 RGBA_8888，改用一个 pbuffer 作渲染目标。pbuffer 带私有属性 `0x7747`，内核看到它就不会把这个 pbuffer 当 HWND。swap 时从窗口 dequeue 一块缓冲，`glReadPixels`（上下翻转）写进去，再 queue。
+     - 连不上的（例如没有真合成器的 SurfaceView）：照旧画到屏幕。
+3. **`EGL_NATIVE_BUFFER_ANDROID` 图像**：
+   - 用缓冲区内存建一张 GL_TEXTURE_2D，再 `eglCreateImageKHR(EGL_GL_TEXTURE_2D_KHR)`，随后删掉纹理名（图像保有存储）。
+   - 每块缓冲只建一个 EGLImage，程序调 `eglDestroyImageKHR` 时只减引用，缓冲释放时才真正销毁。这样 HWUI 上传线程（独立 context）`glTexSubImage2D` 写入的内容，渲染线程再建图像时看到的是同一块存储。
+   - 调用线程没有当前 context 时（HWUI 的上传线程正是这样，真驱动不需要 context），借用 wkgfx 的私有 context + 1×1 pbuffer。
+   - CPU 写锁之后标脏，下次建图像时重新上传；离屏 swap 写完后直接刷新已有图像。
+
+**内核**：
+- GL 指针参数改用 `Cpu::host_addr`（shim `a2w_dyn_host_addr`）。memfd/ashmem 的共享映射（`MapExternal`）不在 `host_base + addr`，原先按 `base + addr` 传给 ANGLE，在 `glTexImage2D` 里访问违例。
+- ANGLE 在无表面 context 里拒绝 fence sync（`EGL_BAD_MATCH`），HWUI 会因此丢弃上传结果。现在 `eglCreateSyncKHR`/`eglCreateSync` 失败时改为 `glFinish`，返回一个已触发的假 sync（`FAKE_SYNC`）；对它的 wait、destroy、getAttrib 都直接成功。
+- `sensorservice` 加入 `KERNEL_SERVICES`。native SensorManager 对缺失的服务每秒重试，共 60 秒；模式二里真 servicemanager 查不到它，Launcher3 会卡一分钟。
+
+**WkHost / 假服务**：
+- 补上 `ActivityThread.sMainThreadHandler`（真 `main()` 会设）。SharedPreferences 从后台线程回调监听器时要用它，Launcher3 建数据库时崩在这里。
+- 新增 `app_prediction` 服务（共 62 个）。
+- `build-wkhost.ps1` 的 Stub 正则允许服务名带点（`telephony.registry` 之前没生成）。
+
+**结果**：
+- demoapp 新增两张硬件 Bitmap 自测：左边 `copy(HARDWARE)`（蓝底黄圆），右边 `createBitmap(Picture)`（绿底白叉）。两张都正确显示，方向和颜色无误。
+- Launcher3（QuickstepLauncher）：
+  - 模式一首帧 7.8 s。
+  - 模式二 `-Resident -HomePackage com.android.launcher3` 首帧约 11.8 s（Launcher3 进程启动后约 8.7 s）。
+  - 显示搜索框和底部渐变，桌面是空的：AOSP 默认布局里的拨号、短信、浏览器等应用都不存在，属正常。应用列表已通过 `getLauncherActivities` 拿到，在上滑打开的 All Apps 里，要有输入才能验证。
+- 回归：
+  - 模式一 Activity Manager 首帧 5.46–5.49 s（之前 5.33–5.37 s，多出的是预加载开销）。
+  - 设置首帧 6.8 s。
+  - 模式二默认桌面首帧 7.3 s。
+  - BinderTest OK，单元测试 9 个通过。
+- 调试：`WKGFX_DEBUG=1 run-apk ...` 时，wkgfx 会打印每个离屏窗口。
+
+**后续**：
+- 离屏 swap 现在走 CPU（`glReadPixels` + 上传），可以改成 GPU 直接拷到缓冲区的 EGLImage。
+- 上传线程写入的硬件 Bitmap 只存在于 GPU 图像里，跨进程传递（parcel）的话，对方看到的是空内存。
+- TextureView/SurfaceTexture 消费端（`GL_TEXTURE_EXTERNAL_OES`）还没测。
+- 壁纸（Launcher3 背后现在是 WkHost 画的白底）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

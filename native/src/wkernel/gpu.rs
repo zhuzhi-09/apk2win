@@ -327,6 +327,13 @@ const OFFSETS: &[(&str, usize, u32, u32)] = &[
     ("glDrawElementsIndirect", 2, 0x8F43, 3),
 ];
 
+const EGL_SYNC_FENCE: u32 = 0x30F9;
+/// The handle of an already-signaled fence sync (see eglCreateSyncKHR).
+const FAKE_SYNC: u64 = 0x7747_5359_4e43;
+
+/// Private pbuffer attribute set by libwkgfx (native/guest/wkgfx.c) for offscreen targets.
+const WK_EGL_OFFSCREEN: i32 = 0x7747;
+
 const HIDDEN_EGL_EXTENSIONS: &[&str] = &[
     "EGL_KHR_partial_update",
     "EGL_EXT_buffer_age",
@@ -577,14 +584,16 @@ fn gpu_window_mode() -> bool {
     !headless && std::env::var("WKERNEL_GPU_WINDOW").is_ok_and(|v| v == "1")
 }
 
-fn host_ptr(base: Option<*mut u8>, p: u64) -> Option<u64> {
+/// Host address of a guest pointer argument (shared memory included: it is not at
+/// host_base + p).
+fn host_ptr(cpu: &dyn Cpu, p: u64) -> Option<u64> {
     if p == 0 {
         return Some(0);
     }
     if p >= crate::cpu::GUEST_SPACE {
         return None;
     }
-    base.map(|b| b as u64 + p)
+    cpu.host_addr(p)
 }
 
 fn get_integer(pname: u32) -> i32 {
@@ -889,7 +898,6 @@ fn map_buffer(t: &mut GuestThread, target: u32, host: u64, len: u64, access: u32
 }
 
 fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
-    let base = t.cpu.host_base();
     match name {
         "eglGetDisplay" | "eglGetPlatformDisplay" | "eglGetPlatformDisplayEXT" => {
             Some(ensure_display(t))
@@ -940,8 +948,8 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
             }
             let flat = flat(&attrs);
             let f = host!("eglChooseConfig", fn(u64, *const i32, u64, i32, u64) -> u32);
-            let Some(configs) = host_ptr(base, x[2]) else { return Some(0) };
-            let Some(num) = host_ptr(base, x[4]) else { return Some(0) };
+            let Some(configs) = host_ptr(&t.cpu, x[2]) else { return Some(0) };
+            let Some(num) = host_ptr(&t.cpu, x[4]) else { return Some(0) };
             Some(unsafe { f(x[0], flat.as_ptr(), configs, x[3] as i32, num) } as u64)
         }
         "eglGetConfigAttrib" => {
@@ -1003,7 +1011,11 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
         }
         "eglCreatePbufferSurface" => {
             let (dpy, config) = (x[0], x[1]);
-            let attrs = read_attribs(&t.cpu, x[2]);
+            let mut attrs = read_attribs(&t.cpu, x[2]);
+            // libwkgfx marks the pbuffers it uses for windows that are not the screen
+            // (AImageReader, SurfaceTexture, ...): never present those.
+            let offscreen = attrs.iter().any(|&(k, _)| k == WK_EGL_OFFSCREEN);
+            attrs.retain(|&(k, _)| k != WK_EGL_OFFSCREEN);
             let mut w = 1;
             let mut h = 1;
             for &(k, v) in &attrs {
@@ -1013,7 +1025,12 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
                     h = v.max(1);
                 }
             }
-            if gpu_window_mode() && w >= 64 && h >= 64 && t.proc.gpu.lock().unwrap().win_hwnd == 0 {
+            if !offscreen
+                && gpu_window_mode()
+                && w >= 64
+                && h >= 64
+                && t.proc.gpu.lock().unwrap().win_hwnd == 0
+            {
                 let hwnd = get_or_create_window(t, w, h);
                 if hwnd != 0 {
                     let f = host!("eglCreateWindowSurface", fn(u64, u64, usize, *const i32) -> u64);
@@ -1093,7 +1110,7 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
         }
         "eglQuerySurface" => {
             let f = host!("eglQuerySurface", fn(u64, u64, i32, u64) -> u32);
-            let Some(out) = host_ptr(base, x[3]) else { return Some(0) };
+            let Some(out) = host_ptr(&t.cpu, x[3]) else { return Some(0) };
             Some(unsafe { f(x[0], unwrap_surface(t, x[1]), x[2] as i32, out) } as u64)
         }
         "eglSurfaceAttrib" => {
@@ -1121,6 +1138,49 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
                 unsafe { f(x[0], x[1] as i32) };
             }
             Some(EGL_TRUE)
+        }
+        // ANGLE refuses fence syncs in some contexts (HWUI's surfaceless uploader context:
+        // EGL_BAD_MATCH), and HWUI then drops the upload. Finish instead and hand out a sync
+        // that is already signaled.
+        "eglCreateSyncKHR" | "eglCreateSync" => {
+            let Some(attrs) = host_ptr(&t.cpu, x[2]) else { return Some(0) };
+            let r = unsafe {
+                if name == "eglCreateSync" {
+                    host!("eglCreateSync", fn(u64, u32, u64) -> u64)(x[0], x[1] as u32, attrs)
+                } else {
+                    host!("eglCreateSyncKHR", fn(u64, u32, u64) -> u64)(x[0], x[1] as u32, attrs)
+                }
+            };
+            if r != 0 || x[1] as u32 != EGL_SYNC_FENCE {
+                return Some(r);
+            }
+            unsafe {
+                host!("eglGetError", fn() -> i32)();
+                host!("glFinish", fn() -> ())();
+            }
+            Some(FAKE_SYNC)
+        }
+        "eglClientWaitSyncKHR" | "eglClientWaitSync" if x[1] == FAKE_SYNC => {
+            Some(0x30F6) // EGL_CONDITION_SATISFIED
+        }
+        "eglWaitSyncKHR" | "eglWaitSync" | "eglDestroySyncKHR" | "eglDestroySync"
+            if x[1] == FAKE_SYNC =>
+        {
+            Some(EGL_TRUE)
+        }
+        "eglGetSyncAttribKHR" | "eglGetSyncAttrib" if x[1] == FAKE_SYNC => {
+            let v: u64 = match x[2] as u32 {
+                0x30F1 => 0x30F2,             // EGL_SYNC_STATUS: EGL_SIGNALED
+                0x30F7 => EGL_SYNC_FENCE as u64, // EGL_SYNC_TYPE
+                0x30F8 => 0x30F0,             // EGL_SYNC_CONDITION: prior commands complete
+                _ => return Some(0),
+            };
+            let ok = if name == "eglGetSyncAttrib" {
+                t.cpu.write_u64(x[3], v).is_ok()
+            } else {
+                t.cpu.write_u32(x[3], v as u32).is_ok()
+            };
+            Some(ok as u64)
         }
         "eglGetProcAddress" => {
             let Ok(req) = t.cpu.read_string(x[0]) else { return Some(0) };
@@ -1204,7 +1264,7 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
 }
 
 pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
-    let (idx, x, d, sp, base) = {
+    let (idx, x, d, sp) = {
         let cpu = &t.cpu;
         let mut xs = [0u64; 8];
         let mut ds = [0u64; 8];
@@ -1212,7 +1272,7 @@ pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
             xs[i] = cpu.x(i);
             ds[i] = cpu.d(i);
         }
-        (cpu.x(16) as usize, xs, ds, cpu.sp(), cpu.host_base())
+        (cpu.x(16) as usize, xs, ds, cpu.sp())
     };
 
     let Some(&(name, sig)) = SIGS.get(idx) else {
@@ -1284,7 +1344,7 @@ pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
                 {
                     raw
                 }
-                _ => match host_ptr(base, raw) {
+                _ => match host_ptr(cpu, raw) {
                     Some(hp) => hp,
                     None => return 0,
                 },
@@ -1297,7 +1357,7 @@ pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
                     let mut v = Vec::with_capacity(count.min(4096));
                     for i in 0..count.min(4096) {
                         let gp = cpu.read_u64(raw + (i as u64) * 8).unwrap_or(0);
-                        v.push(host_ptr(base, gp).unwrap_or(0));
+                        v.push(host_ptr(cpu, gp).unwrap_or(0));
                     }
                     let ptr = v.as_ptr() as u64;
                     keep.push(v);

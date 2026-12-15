@@ -123,6 +123,11 @@ pub trait Cpu {
     fn host_base(&self) -> Option<*mut u8> {
         None
     }
+    /// Host address of guest `addr` (only where `host_base` is set). Usually
+    /// `host_base + addr`; shared memory mapped from elsewhere lives at its own address.
+    fn host_addr(&self, addr: u64) -> Option<u64> {
+        self.host_base().map(|b| b as u64 + addr)
+    }
     /// A handle other host threads can use to interrupt `run`, if the backend supports it.
     fn preempter(&self) -> Option<Preempter> {
         None

@@ -330,6 +330,7 @@ public final class WkHost {
                 sHwRenderer = new HardwareRenderer();
                 sHwRenderer.setName("wkhost");
                 sHwRenderer.setOpaque(true);
+                markScreenSurface(sGpuSurface);
                 sHwRenderer.setSurface(sGpuSurface);
                 sRootNode = createRootRenderNode(sHwRenderer);
                 sRootNode.setPosition(0, 0, width, height);
@@ -782,6 +783,19 @@ public final class WkHost {
             Method sysMainM = atCls.getDeclaredMethod("systemMain");
             sysMainM.setAccessible(true);
             sAt = sysMainM.invoke(null);
+            // ActivityThread.main() would also set this; SharedPreferences (and others) post
+            // listener callbacks to it from background threads.
+            try {
+                Method getHandlerM = atCls.getDeclaredMethod("getHandler");
+                getHandlerM.setAccessible(true);
+                Field mainHandler = atCls.getDeclaredField("sMainThreadHandler");
+                mainHandler.setAccessible(true);
+                if (mainHandler.get(null) == null) {
+                    mainHandler.set(null, getHandlerM.invoke(sAt));
+                }
+            } catch (Throwable t) {
+                System.err.println("[wkhost] warn sMainThreadHandler: " + t);
+            }
 
             Method getInstrM = atCls.getDeclaredMethod("getInstrumentation");
             getInstrM.setAccessible(true);
@@ -891,6 +905,21 @@ public final class WkHost {
             } catch (Throwable t) {
                 System.err.println("[wkhost] system: skip " + path + ": " + t);
             }
+        }
+    }
+
+    /**
+     * Tells libwkgfx (LD_PRELOAD) which ANativeWindow is the screen; EGL window surfaces of
+     * every other window (hardware bitmaps, TextureView, ...) are rendered offscreen and
+     * handed to that window's consumer.
+     */
+    private static void markScreenSurface(Surface s) {
+        try {
+            Field f = Surface.class.getDeclaredField("mNativeObject");
+            f.setAccessible(true);
+            android.system.Os.setenv("WKGFX_PRESENT", Long.toHexString(f.getLong(s)), true);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn markScreenSurface: " + t);
         }
     }
 
