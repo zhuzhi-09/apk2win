@@ -18,6 +18,10 @@ struct RawSpace {
 }
 
 extern "C" {
+    fn a2w_host_call_begin();
+    fn a2w_host_call_end() -> i32;
+    #[cfg(test)]
+    fn a2w_test_refuse_host_call_commits(on: i32);
     fn a2w_dyn_new() -> *mut Raw;
     fn a2w_dyn_new_with_cache(code_cache_bytes: u64, precise_faults: i32) -> *mut Raw;
     fn a2w_dyn_clone_core(parent: *mut Raw, code_cache_bytes: u64) -> *mut Raw;
@@ -247,6 +251,17 @@ pub enum RunStop {
     },
 }
 
+/// Runs `f`, a call that hands guest memory to foreign code (the GL driver), with the
+/// emergency commit reserve armed: a lazy guest page the driver touches is committed even
+/// when the host refuses, so the driver never faults. The bool is true when that reserve
+/// had to be used, i.e. the host is out of memory.
+pub fn with_host_call<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    unsafe { a2w_host_call_begin() };
+    let r = f();
+    let oom = unsafe { a2w_host_call_end() } != 0;
+    (r, oom)
+}
+
 impl DynarmicCpu {
     pub fn new() -> Result<Self> {
         let raw = unsafe { a2w_dyn_new() };
@@ -462,6 +477,35 @@ mod tests {
             cpu.set_x(0, v * 3);
             Ok(())
         }
+    }
+
+    #[test]
+    fn host_call_survives_refused_commit() {
+        let mut cpu = DynarmicCpu::new_for_wkernel(4 * 1024 * 1024).unwrap();
+        cpu.map(0x20000, 0x20000).unwrap();
+        // A lazy page written straight through its host address, as the GL driver would,
+        // while the host refuses every commit: the reserve covers it and reports OOM.
+        let hp = cpu.host_addr(0x23000).unwrap() as *mut u64;
+        unsafe { a2w_test_refuse_host_call_commits(1) };
+        let (v, oom) = with_host_call(|| unsafe {
+            hp.write_volatile(0x1234_5678);
+            hp.read_volatile()
+        });
+        unsafe { a2w_test_refuse_host_call_commits(0) };
+        assert_eq!(v, 0x1234_5678);
+        assert!(oom);
+        let mut b = [0u8; 8];
+        cpu.read(0x23000, &mut b).unwrap();
+        assert_eq!(u64::from_le_bytes(b), 0x1234_5678);
+        // Normal commits in a host call do not count as OOM, and the reserve is refilled.
+        let hp2 = cpu.host_addr(0x25000).unwrap() as *mut u8;
+        let ((), oom) = with_host_call(|| unsafe { hp2.write_volatile(7) });
+        assert!(!oom);
+        unsafe { a2w_test_refuse_host_call_commits(1) };
+        let hp3 = cpu.host_addr(0x37000).unwrap() as *mut u8;
+        let ((), oom) = with_host_call(|| unsafe { hp3.write_volatile(9) });
+        unsafe { a2w_test_refuse_host_call_commits(0) };
+        assert!(oom);
     }
 
     #[test]

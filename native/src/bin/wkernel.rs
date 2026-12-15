@@ -23,6 +23,9 @@ fn find_default_rootfs() -> PathBuf {
 }
 
 fn main() {
+    // The main thread runs a guest thread too (and snapshot restore): commit its stack now,
+    // while memory is plentiful, so it cannot die of a refused stack-growth commit later.
+    let _ = a2w_native::wkernel::hoststack::precommit(a2w_native::wkernel::hoststack::GUEST_STACK_COMMIT);
     let mut args = std::env::args().skip(1).peekable();
     let mut rootfs: Option<PathBuf> = None;
     let mut cwd = "/root".to_string();

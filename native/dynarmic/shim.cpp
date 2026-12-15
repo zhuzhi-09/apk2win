@@ -225,6 +225,63 @@ static bool CommitHostMemory(void* p, size_t len, DWORD prot) {
     }
 }
 
+/* Emergency commit reserve for host calls that hand guest memory to code we cannot make
+ * fail softly (the GL driver: it reads client arrays, texture and buffer data through raw
+ * pointers of often unknown length). Committed up front; when such code touches a lazy
+ * guest page and the host refuses the commit, part of the reserve is decommitted to make
+ * room, so the call completes. The caller then learns the reserve was used (OOM) and kills
+ * the guest process; the reserve is refilled when memory allows. */
+constexpr size_t kReserveBytes = 8 * 1024 * 1024;
+static u8* g_reserve = nullptr;
+static size_t g_reserve_left = 0;  // committed bytes at the start of g_reserve
+static SRWLOCK g_reserve_lock = SRWLOCK_INIT;
+static thread_local int t_host_call = 0;
+static thread_local bool t_reserve_used = false;
+static thread_local bool t_test_refuse = false;  // a2w_test_refuse_host_call_commits
+
+static void RefillReserve() {
+    AcquireSRWLockExclusive(&g_reserve_lock);
+    if (!g_reserve) {
+        g_reserve = static_cast<u8*>(VirtualAlloc(nullptr, kReserveBytes, MEM_RESERVE, PAGE_READWRITE));
+    }
+    if (g_reserve && g_reserve_left < kReserveBytes &&
+        VirtualAlloc(g_reserve + g_reserve_left, kReserveBytes - g_reserve_left, MEM_COMMIT, PAGE_READWRITE)) {
+        g_reserve_left = kReserveBytes;
+    }
+    ReleaseSRWLockExclusive(&g_reserve_lock);
+}
+
+/** Commit for a fault inside a host call: on refusal, spends the reserve (64 KiB at a time,
+ *  racing other committers) until the commit succeeds or the reserve is gone. */
+/** LazyCommitHandler's first attempt: the usual retrying commit, but a single try once
+ *  this host call has already fallen back to the reserve (the host is out of memory, and
+ *  a driver call can touch many pages). */
+static bool CommitInHandler(void* p, size_t len, DWORD prot) {
+    // Test switch: inside host calls, treat every commit as refused (exercises the reserve).
+    static const bool test_oom = std::getenv("A2W_TEST_HOSTCALL_OOM") != nullptr;
+    if ((test_oom || t_test_refuse) && t_host_call) return false;
+    if (t_host_call && t_reserve_used) return VirtualAlloc(p, len, MEM_COMMIT, prot) != nullptr;
+    return CommitHostMemory(p, len, prot);
+}
+
+static bool CommitFromReserve(void* p, size_t len, DWORD prot) {
+    if (t_host_call == 0) return false;
+    AcquireSRWLockExclusive(&g_reserve_lock);
+    bool ok = false;
+    while (g_reserve_left > 0) {
+        size_t give = std::min<size_t>(g_reserve_left, std::max<size_t>(len, 0x10000));
+        g_reserve_left -= give;
+        VirtualFree(g_reserve + g_reserve_left, give, MEM_DECOMMIT);
+        if (VirtualAlloc(p, len, MEM_COMMIT, prot)) {
+            ok = true;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_reserve_lock);
+    if (ok) t_reserve_used = true;
+    return ok;
+}
+
 struct Space {
     std::atomic<u32> refcount{1};
     u8* base = nullptr;
@@ -257,6 +314,7 @@ struct Space {
             return p;
         };
         LazyRegister(s->base, kSpace, s);
+        RefillReserve();
         s->mapped = static_cast<u8*>(zeroed(kPages));
         s->protection = static_cast<u8*>(zeroed(kPages));
         s->code = static_cast<u8*>(zeroed(kPages));
@@ -724,8 +782,9 @@ static LONG CALLBACK LazyCommitHandler(EXCEPTION_POINTERS* ep) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         u64 len = std::min<u64>(0x10000, static_cast<u64>(hit.end - page));
-        return CommitHostMemory(page, len, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
-                                                           : EXCEPTION_CONTINUE_SEARCH;
+        return (CommitInHandler(page, len, PAGE_READWRITE) || CommitFromReserve(page, len, PAGE_READWRITE))
+            ? EXCEPTION_CONTINUE_EXECUTION
+            : EXCEPTION_CONTINUE_SEARCH;
     }
     Space* sp = hit.space;
     u64 p = static_cast<u64>(addr - sp->base) >> kPageBits;
@@ -739,13 +798,35 @@ static LONG CALLBACK LazyCommitHandler(EXCEPTION_POINTERS* ep) {
     u64 lo = p, hi = p + 1;
     while (lo > first && sp->mapped[lo - 1] == 3 && sp->protection[lo - 1] == prot) lo--;
     while (hi < first + 16 && hi < kPages && sp->mapped[hi] == 3 && sp->protection[hi] == prot) hi++;
-    if (!CommitHostMemory(sp->base + (lo << kPageBits), (hi - lo) << kPageBits, WinProt(prot))) {
-        return EXCEPTION_CONTINUE_SEARCH;
+    if (!CommitInHandler(sp->base + (lo << kPageBits), (hi - lo) << kPageBits, WinProt(prot))) {
+        // Only the faulting page, from the reserve (inside a host call only).
+        if (!CommitFromReserve(sp->base + (p << kPageBits), kPage, WinProt(prot))) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        lo = p;
+        hi = p + 1;
     }
     for (u64 q = lo; q < hi; q++) {
         _InterlockedCompareExchange8(reinterpret_cast<volatile char*>(&sp->mapped[q]), 1, 3);
     }
     return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+/** Brackets a host call that passes guest memory to foreign code (GL driver). End returns
+ *  1 when the call only completed by spending the emergency reserve (out of memory). */
+extern "C" void a2w_host_call_begin() {
+    if (t_host_call++ == 0) {
+        t_reserve_used = false;
+        if (g_reserve_left < kReserveBytes) RefillReserve();
+    }
+}
+/** Tests: make this thread's commits inside host calls fail as if out of memory. */
+extern "C" void a2w_test_refuse_host_call_commits(int on) { t_test_refuse = on != 0; }
+extern "C" int a2w_host_call_end() {
+    if (--t_host_call > 0) return 0;
+    bool used = t_reserve_used;
+    t_reserve_used = false;
+    return used ? 1 : 0;
 }
 
 extern "C" int a2w_dyn_space_committed(Space* s, u64 addr) {

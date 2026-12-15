@@ -1550,7 +1550,19 @@ impl GuestThread {
                     resume_pc,
                 }) => {
                     if imm == super::gpu::GPU_SVC_IMM {
-                        let ret = super::gpu::handle_hypercall(self);
+                        let (ret, oom) =
+                            crate::dynarmic_cpu::with_host_call(|| super::gpu::handle_hypercall(self));
+                        if oom {
+                            let comm = self.proc.comm.lock().unwrap().clone();
+                            eprintln!(
+                                "[wkernel pid={} tid={} ({comm})] killed: out of host memory in a GPU call",
+                                self.proc.pid, self.tid
+                            );
+                            self.proc.exit_code.store(128 + 9, Ordering::Release);
+                            self.proc.exited.store(true, Ordering::Release);
+                            self.proc.wake_all_blocked();
+                            break 128 + 9;
+                        }
                         self.cpu.set_x(0, ret);
                         self.cpu.set_pc(resume_pc);
                         continue;

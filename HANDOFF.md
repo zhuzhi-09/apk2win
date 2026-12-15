@@ -1591,16 +1591,23 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 线程栈（350/325）：新模块 `wkernel/hoststack.rs`，guest 线程进入 `run_loop` 时一次性提交栈顶 256 KiB（实测最深 164 KiB，`WKERNEL_STACKSTAT=1` 可打印），把 guard 页移到下面，并同步 TEB 的 `StackLimit`。不同步的话异常展开会认为下面的帧非法，直接 fast-fail。提交失败就按 OOM 结束该 guest 进程。
 - `GuestThread` 加 `Drop`，先清掉自己的 preempter 再释放 CPU。原来快照恢复中途 spawn 失败时 `?` 提前返回，没启动的线程 CPU 已经释放，但 preempter 还挂着，被 OOM 结束的线程调 `wake_all_blocked` 时访问已释放内存（0xC0000005）。
 
+- GPU 路径：GL/EGL 调用把 guest 指针（`host_base + addr`）直接交给 ANGLE/显卡驱动，长度往往事先不知道（客户端顶点数组、纹理、读回）。驱动碰到懒页、提交又被拒时，没有能接住的地方。现在用**应急提交储备**：
+  - shim 预先提交 8 MiB 储备（`RefillReserve`，Space 创建时和每次 GPU 调用开始时补满）。
+  - `handle_hypercall` 外面包 `dynarmic_cpu::with_host_call`。调用期间 `LazyCommitHandler` 提交失败，就先释放一部分储备腾出提交额度，再提交出错的那一页，驱动照常执行完。
+  - 本次调用一旦用过储备，后面的缺页只试一次，不再做约 2 s 的重试。
+  - 调用返回后，如果用过储备，就按 OOM 结束该 guest 进程（137，`killed: out of host memory in a GPU call`）。
+  - 测试开关：`A2W_TEST_HOSTCALL_OOM=1`（env）或 `a2w_test_refuse_host_call_commits`（单元测试 `host_call_survives_refused_commit`）。demo 正常跑时驱动碰不到懒页（数据 guest 已经写过），这条路径由单元测试确定性覆盖。
+
 **结果**（第二轮后每档一次，都不再崩溃）：
-- 475/450/425/400/375：宿主存活到超时。
+- 475/450/425：宿主存活到超时。
+- 400/375：guest 页提交失败，进程被 OOM 结束（137）。
 - 350：guest 页提交失败，进程被 OOM 结束（137）。
-- 325：线程栈提交失败，进程被 OOM 结束（137，连跑 3 次一样）。
+- 325：加储备后多占 8 MiB，现在在新建核心时就失败，进程以 1 退出（连跑 3 次一样）。主线程（快照恢复也在它上面跑）启动时也预提交 256 KiB 栈；加储备后它曾先于 guest 线程栈溢出。
 - 300/250/200：新建核心失败，进程以 1 退出。
 - 回归：demo 点击 1、2；acttest 的 ForResult、singleTop、recreate（saves=2，result 保留）、Second → Task、CLEAR_TOP 都正常；模式二 Launcher3 → 设置 → BACK 退出（0）。
 
 **仍未处理**：
 - 栈超过预提交的 256 KiB 之后再增长失败，仍然会崩（概率很低）。
-- GPU 路径把 guest 地址直接交给显卡驱动，驱动读到提交失败的页仍会崩。
 - 在提交上限下建 zygote 快照（峰值约 1380 MiB）会失败，run-apk 退回冷启动。
 
 ## 开源准备
