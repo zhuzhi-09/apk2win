@@ -4665,6 +4665,12 @@ fn stub_transaction(
         }
     };
     if !ok {
+        // Say once per service which system services a program needs that nothing provides.
+        static MISSING: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+            std::sync::Mutex::new(None);
+        if MISSING.lock().unwrap().get_or_insert_with(Default::default).insert(name.clone()) {
+            eprintln!("[wkernel] pid {}: no binder service {name:?} (code {code:#x})", t.proc.pid);
+        }
         trace_log(
             t,
             format!(

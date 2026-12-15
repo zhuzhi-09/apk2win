@@ -189,6 +189,16 @@ public final class FakeServices {
         return null;
     }
 
+    @SuppressWarnings("deprecation")
+    private static android.content.pm.UserInfo ownerUser() {
+        android.content.pm.UserInfo u = new android.content.pm.UserInfo(0, "Owner",
+                android.content.pm.UserInfo.FLAG_PRIMARY | android.content.pm.UserInfo.FLAG_ADMIN
+                        | android.content.pm.UserInfo.FLAG_FULL);
+        u.serialNumber = 0;
+        u.profileGroupId = 0;
+        return u;
+    }
+
     private static ResolveInfo resolveInfo(ActivityInfo a) {
         ResolveInfo ri = new ResolveInfo();
         ri.activityInfo = a;
@@ -213,9 +223,12 @@ public final class FakeServices {
     }
 
     /** Boot: start the home screen (the package with a CATEGORY_HOME activity). */
-    public static void startHome() {
+    public static void startHome(String pkg) {
         android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN)
                 .addCategory(android.content.Intent.CATEGORY_HOME);
+        if (pkg != null) {
+            home.setPackage(pkg);
+        }
         startApp(home);
     }
 
@@ -355,6 +368,43 @@ public final class FakeServices {
         {"vibrator", "android.os.IVibratorService"},
         {"overlay", "android.content.om.IOverlayManager"},
         {"mount", "android.os.storage.IStorageManager"},
+        // Needed by system apps (Launcher3, Settings, ...).
+        {"content", "android.content.IContentService"},
+        {"wallpaper", "android.app.IWallpaperManager"},
+        {"launcherapps", "android.content.pm.ILauncherApps"},
+        {"shortcut", "android.content.pm.IShortcutService"},
+        {"appwidget", "com.android.internal.appwidget.IAppWidgetService"},
+        {"usagestats", "android.app.usage.IUsageStatsManager"},
+        {"role", "android.app.role.IRoleManager"},
+        {"device_policy", "android.app.admin.IDevicePolicyManager"},
+        {"deviceidle", "android.os.IDeviceIdleController"},
+        {"alarm", "android.app.IAlarmManager"},
+        {"jobscheduler", "android.app.job.IJobScheduler"},
+        {"crossprofileapps", "android.content.pm.ICrossProfileApps"},
+        {"batteryproperties", "android.os.IBatteryPropertiesRegistrar"},
+        {"batterystats", "com.android.internal.app.IBatteryStats"},
+        {"trust", "android.app.trust.ITrustManager"},
+        {"lock_settings", "com.android.internal.widget.ILockSettings"},
+        {"thermalservice", "android.os.IThermalService"},
+        {"location", "android.location.ILocationManager"},
+        {"sensor_privacy", "android.hardware.ISensorPrivacyManager"},
+        {"network_management", "android.os.INetworkManagementService"},
+        {"bluetooth_manager", "android.bluetooth.IBluetoothManager"},
+        {"account", "android.accounts.IAccountManager"},
+        {"netstats", "android.net.INetworkStatsService"},
+        {"netpolicy", "android.net.INetworkPolicyManager"},
+        {"telephony.registry", "com.android.internal.telephony.ITelephonyRegistry"},
+        {"phone", "com.android.internal.telephony.ITelephony"},
+        {"isub", "com.android.internal.telephony.ISub"},
+        {"storagestats", "android.app.usage.IStorageStatsManager"},
+        {"permission", "android.os.IPermissionController"},
+        {"dropbox", "com.android.internal.os.IDropBoxManagerService"},
+        {"search", "android.app.ISearchManager"},
+        {"restrictions", "android.content.IRestrictionsManager"},
+        {"biometric", "android.hardware.biometrics.IAuthService"},
+        {"print", "android.print.IPrintManager"},
+        {"country_detector", "android.location.ICountryDetector"},
+        {"ethernet", "android.net.IEthernetManager"},
     };
 
     /** System process: register every fake service, plus the control binder, with servicemanager. */
@@ -503,32 +553,9 @@ public final class FakeServices {
             cacheField.set(null, cache);
         }
 
-        installOne(cache, "window", "android.view.IWindowManager");
-        installOne(cache, "display", "android.hardware.display.IDisplayManager");
-        installOne(cache, "package", "android.content.pm.IPackageManager");
-        installOne(cache, "permissionmgr", "android.permission.IPermissionManager");
-        installOne(cache, "appops", "com.android.internal.app.IAppOpsService");
-        installOne(cache, "user", "android.os.IUserManager");
-        installOne(cache, "activity", "android.app.IActivityManager");
-        installOne(cache, "activity_task", "android.app.IActivityTaskManager");
-        installOne(cache, "input_method", "com.android.internal.view.IInputMethodManager");
-        installOne(cache, "input", "android.hardware.input.IInputManager");
-        installOne(cache, "uimode", "android.app.IUiModeManager");
-        installOne(cache, "power", "android.os.IPowerManager");
-        installOne(cache, "accessibility", "android.view.accessibility.IAccessibilityManager");
-        installOne(cache, "connectivity", "android.net.IConnectivityManager");
-        installOne(cache, "audio", "android.media.IAudioService");
-        installOne(cache, "clipboard", "android.content.IClipboard");
-        installOne(cache, "notification", "android.app.INotificationManager");
-        installOne(cache, "autofill", "android.view.autofill.IAutoFillManager");
-        installOne(cache, "content_capture", "android.view.contentcapture.IContentCaptureManager");
-        installOne(cache, "statusbar", "com.android.internal.statusbar.IStatusBarService");
-        installOne(cache, "graphicsstats", "android.view.IGraphicsStats");
-        installOne(cache, "textservices", "com.android.internal.textservice.ITextServicesManager");
-        installOne(cache, "uri_grants", "android.app.IUriGrantsManager");
-        installOne(cache, "vibrator", "android.os.IVibratorService");
-        installOne(cache, "overlay", "android.content.om.IOverlayManager");
-        installOne(cache, "mount", "android.os.storage.IStorageManager");
+        for (String[] svc : SERVICES) {
+            installOne(cache, svc[0], svc[1]);
+        }
     }
 
     private static void installOne(Map<String, IBinder> cache, String serviceName, String ifaceName) {
@@ -785,6 +812,60 @@ public final class FakeServices {
                     }
                 }
                 return buildContentProviderHolder(auth);
+            }
+        } else if ("android.content.pm.ILauncherApps".equals(desc)) {
+            if ("getLauncherActivities".equals(method)) {
+                String only = args != null && args.length > 1 ? (String) args[1] : null;
+                List<ResolveInfo> out = new ArrayList<ResolveInfo>();
+                for (Pkg k : allPkgs()) {
+                    if (only != null && !only.equals(k.pi.packageName)) continue;
+                    ActivityInfo a = findActivity(k.pi, k.launcher);
+                    if (a != null) out.add(resolveInfo(a));
+                }
+                return makeParceledListSlice(out);
+            }
+            if ("resolveActivity".equals(method) && args != null && args[1] instanceof ComponentName) {
+                ComponentName cn = (ComponentName) args[1];
+                return findActivity(findPi(cn.getPackageName()), cn.getClassName());
+            }
+            if ("getApplicationInfo".equals(method) && args != null && args[1] instanceof String) {
+                PackageInfo pi = findPi((String) args[1]);
+                return pi == null ? null : pi.applicationInfo;
+            }
+            if ("isPackageEnabled".equals(method)) {
+                return Boolean.valueOf(args != null && findPi((String) args[1]) != null);
+            }
+            if ("isActivityEnabled".equals(method)) {
+                return Boolean.TRUE;
+            }
+            if ("startActivityAsUser".equals(method) && args != null && args[3] instanceof ComponentName) {
+                android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                        .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                        .setComponent((ComponentName) args[3]);
+                if (sSystem) startApp(i);
+                return null;
+            }
+        } else if ("android.os.IUserManager".equals(desc)) {
+            // One user (0), the owner, with no other profiles.
+            if ("getProfiles".equals(method) || "getUsers".equals(method)) {
+                return Collections.singletonList(ownerUser());
+            }
+            if ("getUserInfo".equals(method) || "getPrimaryUser".equals(method)
+                    || "getProfileParent".equals(method)) {
+                return "getProfileParent".equals(method) ? null : ownerUser();
+            }
+            if ("getProfileIds".equals(method)) {
+                return new int[] { 0 };
+            }
+            if ("getProfileParentId".equals(method)) {
+                return Integer.valueOf(0);
+            }
+            if ("getUserHandle".equals(method) || "getUserSerialNumber".equals(method)) {
+                return Integer.valueOf(0);
+            }
+            if ("isUserUnlocked".equals(method) || "isUserRunning".equals(method)
+                    || "isSameProfileGroup".equals(method) || "isUserUnlockingOrUnlocked".equals(method)) {
+                return Boolean.TRUE;
             }
         } else if ("android.hardware.input.IInputManager".equals(desc)) {
             if ("getInputDeviceIds".equals(method)) {

@@ -1252,6 +1252,38 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 每个应用一个窗口，还没有合成到一个屏幕、没有任务切换和返回桌面、没有“已运行则切到前台”。
 - 输入仍由各进程自己注入，没走 InputChannel。
 
+## M3.49 wkernel：补上 AOSP 系统组件（Launcher3、设置、相册等）
+
+1. **来源**：Google 官方的 Android 11 arm64 AOSP 模拟器镜像 `arm64-v8a-30_r02.zip`（dl.google.com/android/repository/sys-img/android/，548,363,615 字节，SHA-1 `e96298145a5e0bfd6da4816f51b06c520d8dba72`），构建号 `RSR1.210722.013.A4`。镜像里的 `framework.jar` 与现有 rootfs 的 SHA-1 完全一致（`9ae87c5f…`），确认是同一构建，系统应用自带的 odex/vdex 可以直接用。下载在 `D:\DevTools\dl\sysimg30`；单连接只有约 0.2 MB/s，改用 8 段并行 range 下载（`pget.sh`）后约 3 MB/s。
+2. **`tools/extract-android-apps.py`**：
+   - 这个镜像的 `system.img` 是 GPT 磁盘（vbmeta + super），super 里有 system、system_ext、product、vendor 四个逻辑分区。脚本解析 liblp 元数据，找到各分区的偏移。原来的 `extract-android-rootfs.py` 只读了第一个 ext4，也就是 system。
+   - 按分区提取 `WANT` 列表：
+     - system：SettingsProvider、DocumentsUI、PackageInstaller、ExternalStorageProvider、MediaProviderLegacy，以及 MediaProvider APEX（解出到 `/apex/com.android.mediaprovider`）；
+     - system_ext：Launcher3QuickStep、Settings、StorageManager、etc、framework；
+     - product：Gallery2、DeskClock、Calendar、SettingsIntelligence、etc、lib64。
+   - 补上 `/system/product → /product`、`/system/system_ext → /system_ext` 两个符号链接，新符号链接并入 `.wkernel-symlinks.tsv`。
+   - `--list` 只列出目录和大小，并比对 framework.jar。
+   - rootfs 增加约 110 MB。WebView（128 MB）暂未提取。
+3. **系统服务进程**：
+   - 扫描 `/system/{priv-app,app}`、`/system/product/…`、`/system/system_ext/…`（`<dir>/<dir>.apk`）以及 `/data/app`，共 17 个应用。系统应用加 `FLAG_SYSTEM`，priv-app 再加 `PRIVATE_FLAG_PRIVILEGED`，`nativeLibraryDir` 指向应用目录下的 `lib/arm64`。
+   - 假服务从 26 个扩到 61 个：content、wallpaper、launcherapps、shortcut、appwidget、usagestats、role、device_policy、alarm、jobscheduler、network_management、bluetooth_manager、account、netstats、netpolicy、telephony.registry、phone、isub、storagestats 等。
+   - `install()` 和 `build-wkhost.ps1` 的 Stub 生成都改为从 `SERVICES` 表读取，只需维护一处。
+   - `ILauncherApps`：`getLauncherActivities`、`resolveActivity`、`getApplicationInfo`、`isPackageEnabled`、`startActivityAsUser`（从系统服务进程拉起应用）。
+   - `IUserManager`：只有用户 0（owner，PRIMARY|ADMIN|FULL），没有其他 profile。
+   - 模式二下真 servicemanager 对未知服务返回 null（模式一由内核桩返回一个总是失败的句柄），所以设置会对 `network_management` 等服务直接空指针，这类服务必须真的注册。
+4. **BOOTCLASSPATH** 加入 `/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar`（`MediaStore` 在里面，相册需要）。
+5. **内核**：每个缺失的 binder 服务名只打印一次 `[wkernel] pid N: no binder service "X"`，方便定位还要补什么。
+6. **`run-apk.ps1 -HomePackage`**：模式二的桌面包名，默认还是 `com.wkernel.launcher`；`WkHost --system --home=<pkg>` 用于指定 HOME 包。
+
+现状：
+- **设置**：模式一和模式二都能显示主页面（从桌面拉起，独立进程，uid 10010）。存储一栏显示“NaN% used”，因为存储服务是假的。
+- **相册**：能打开到“Albums”页，但是空的。查询发给了假的 ContentProvider；要显示照片，需要真的 MediaProvider 作为内容提供者进程运行。
+- **日历、时钟、文件**：出现在桌面上，还没逐个测。
+- **Launcher3**：起不来。它用 `Bitmap.createBitmap(Picture)` 生成 `Config.HARDWARE` 位图（图标阴影、角标），需要 gralloc / `AHardwareBuffer` 分配图形缓冲区，我们没有，拿到 null 后崩在 `DotRenderer`。其他用硬件位图的应用（例如 Glide）也会碰到这个问题。
+- 回归：模式一 Activity Manager 首帧 5.33 s。
+
+下一步（硬件位图）：需要能分配 `AHardwareBuffer`（gralloc 的 allocator 和 mapper），EGL 侧还要支持 `EGL_NATIVE_BUFFER_ANDROID` 导入。EGL 已经经由 `svc #0x7747` 进入 wkernel 的 Rust 实现，导入可以在内核里做；难点在分配端。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

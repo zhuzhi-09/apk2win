@@ -60,7 +60,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $genSrc = Join-Path $cacheRoot 'host_gen'
 if (Test-Path -LiteralPath $genSrc) { Remove-Item -Recurse -Force $genSrc }
 $fakeSrc = Get-Content -Raw (Join-Path $root 'tools\wkhost\src\com\wkernel\host\FakeServices.java')
-$stubPairs = @([regex]::Matches($fakeSrc, 'installOne\(cache, "[a-z_]+", "([A-Za-z.]+)"\)') | ForEach-Object { $_.Groups[1].Value + '=' + $_.Groups[1].Value + '$Stub' })
+$stubPairs = @([regex]::Matches($fakeSrc, '\{"[a-z_]+", "([A-Za-z.]+)"\}') | ForEach-Object { $_.Groups[1].Value + '=' + $_.Groups[1].Value + '$Stub' } | Select-Object -Unique)
 $stubPairs += 'android.view.IWindowSession=android.view.IWindowSession$Stub'
 $stubPairs += 'android.content.IContentProvider=android.content.ContentProviderNative'
 & $java -cp "$genToolCls;$toolCp" GenStubs $fwClasses $genSrc @stubPairs | Out-Null

@@ -16,7 +16,10 @@
     # Mode 2: servicemanager + a resident system process hosting the system services, and
     # the app as its own process using them over binder (each ART process restored from
     # the zygote snapshot through /dev/wkzygote unless -NoSnapshot).
-    [switch]$Resident
+    [switch]$Resident,
+    # Mode 2 home screen package. Launcher3 (com.android.launcher3) still needs hardware
+    # bitmaps, so the default is wkernel's own minimal launcher.
+    [string]$HomePackage = 'com.wkernel.launcher'
 )
 
 $ErrorActionPreference = 'Continue'
@@ -87,7 +90,7 @@ if ($Apk -and -not $Apk.StartsWith('/')) {
     $guestApk = "/data/app/$pkg/base.apk"
 }
 
-$bcp = '/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/core-icu4j.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/framework-atb-backward-compatibility.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar:/apex/com.android.os.statsd/javalib/framework-statsd.jar:/data/local/tmp/wkhost-bootstubs.jar'
+$bcp = '/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/core-icu4j.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/framework-atb-backward-compatibility.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar:/apex/com.android.os.statsd/javalib/framework-statsd.jar:/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar:/data/local/tmp/wkhost-bootstubs.jar'
 
 $argList = @(
     '--rootfs', 'android-rootfs',
@@ -182,7 +185,7 @@ if ($Resident) {
         $appArgs = Format-Args ($hostArgs + '--remote')
         $script = "/system/bin/servicemanager & $launch $(Format-Args $sys) & $launch $appArgs"
     } else {
-        $script = "/system/bin/servicemanager & $launch $(Format-Args ($sys + '--home'))"
+        $script = "/system/bin/servicemanager & $launch $(Format-Args ($sys + "--home=$HomePackage"))"
     }
     $argList += @('/system/bin/sh', '-c', $script)
 } elseif ($snapshot) {

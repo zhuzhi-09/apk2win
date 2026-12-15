@@ -806,10 +806,14 @@ public final class WkHost {
         int h = 960;
         int dpi = 240;
         boolean home = false;
+        String homePkg = null;
         List<String> childFlags = new ArrayList<String>();
         for (int i = 1; i < args.length; i++) {
             if ("--home".equals(args[i])) {
                 home = true;
+            } else if (args[i].startsWith("--home=")) {
+                home = true;
+                homePkg = args[i].substring("--home=".length());
             } else if ("--gpu".equals(args[i]) || "--software".equals(args[i])) {
                 childFlags.add(args[i]);
             } else if ("--size".equals(args[i]) && i + 1 < args.length) {
@@ -841,31 +845,61 @@ public final class WkHost {
         FakeServices.setChildArgs(w + "x" + h, dpi, childFlags);
         FakeServices.publish();
         if (home) {
-            FakeServices.startHome();
+            FakeServices.startHome(homePkg);
         }
         Looper.loop();
     }
 
-    /** System process: register every APK under /data/app with the package registry. */
+    /** System process: register system apps and every APK under /data/app. */
     private static void scanApps(Context ctx) {
-        java.io.File[] dirs = new java.io.File("/data/app").listFiles();
+        String[][] systemDirs = {
+            {"/system/priv-app", "priv"}, {"/system/app", ""},
+            {"/system/product/priv-app", "priv"}, {"/system/product/app", ""},
+            {"/system/system_ext/priv-app", "priv"}, {"/system/system_ext/app", ""},
+        };
+        for (String[] d : systemDirs) {
+            scanDir(ctx, d[0], true, "priv".equals(d[1]));
+        }
+        scanDir(ctx, "/data/app", false, false);
+    }
+
+    private static void scanDir(Context ctx, String dir, boolean system, boolean priv) {
+        java.io.File[] dirs = new java.io.File(dir).listFiles();
         if (dirs == null) {
             return;
         }
         for (java.io.File d : dirs) {
-            java.io.File apk = new java.io.File(d, "base.apk");
+            java.io.File apk = new java.io.File(d, system ? d.getName() + ".apk" : "base.apk");
             if (!apk.isFile()) {
                 continue;
             }
             String path = apk.getPath();
             try {
                 PackageInfo pi = parseApk(ctx, path);
+                ApplicationInfo ai = pi.applicationInfo;
+                if (system) {
+                    ai.flags |= ApplicationInfo.FLAG_SYSTEM;
+                    ai.nativeLibraryDir = d.getPath() + "/lib/arm64";
+                    if (priv) {
+                        setHiddenField(ai, "privateFlags",
+                                getHiddenInt(ai, "privateFlags") | 0x8 /* PRIVATE_FLAG_PRIVILEGED */);
+                    }
+                }
                 FakeServices.addPackage(pi, path,
                         findActivity(path, Intent.CATEGORY_LAUNCHER),
                         findActivity(path, Intent.CATEGORY_HOME));
             } catch (Throwable t) {
                 System.err.println("[wkhost] system: skip " + path + ": " + t);
             }
+        }
+    }
+
+    private static int getHiddenInt(Object target, String name) {
+        try {
+            Field f = target.getClass().getField(name);
+            return f.getInt(target);
+        } catch (Throwable t) {
+            return 0;
         }
     }
 
