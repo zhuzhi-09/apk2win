@@ -4,6 +4,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=dynarmic/shim.cpp");
     println!("cargo:rerun-if-changed=dynarmic/CMakeLists.txt");
+    // build.ps1 applies these to the dynarmic checkout; a new patch means rebuilding it.
+    println!("cargo:rerun-if-changed=dynarmic/patches");
     println!("cargo:rerun-if-env-changed=A2W_DYNARMIC_SRC");
     println!("cargo:rerun-if-env-changed=A2W_BOOST");
     if std::env::var_os("CARGO_FEATURE_DYNARMIC").is_none() {

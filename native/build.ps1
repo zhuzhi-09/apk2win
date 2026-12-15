@@ -16,6 +16,18 @@ $kitsVer = Get-Setting 'A2W_WINSDK_VERSION' '10.0.22621.0'
 $env:A2W_DYNARMIC_SRC = Get-Setting 'A2W_DYNARMIC_SRC' "$tools\src\dynarmic"
 $env:A2W_BOOST = Get-Setting 'A2W_BOOST' "$tools\src\boost"
 
+# Local patches to the dynarmic checkout (native\dynarmic\patches\*.patch), applied once.
+if (Test-Path "$env:A2W_DYNARMIC_SRC\.git") {
+    foreach ($p in Get-ChildItem (Join-Path $PSScriptRoot 'dynarmic\patches') -Filter *.patch -ErrorAction SilentlyContinue) {
+        git -C $env:A2W_DYNARMIC_SRC apply --reverse --check $p.FullName 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            git -C $env:A2W_DYNARMIC_SRC apply $p.FullName
+            if ($LASTEXITCODE -ne 0) { throw "dynarmic patch $($p.Name) does not apply" }
+            Write-Host "applied dynarmic patch $($p.Name)"
+        }
+    }
+}
+
 $env:RUSTUP_HOME = "$tools\rustup"
 $env:CARGO_HOME = "$tools\cargo"
 $llvm = "$ndk\toolchains\llvm\prebuilt\windows-x86_64"

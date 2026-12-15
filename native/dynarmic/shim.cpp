@@ -825,12 +825,15 @@ Cpu* CreateCoreUnsafe(Space* space, u64 code_cache_bytes) {
     MEMORYSTATUSEX ms1{};
     ms1.dwLength = sizeof ms1;
     GlobalMemoryStatusEx(&ms1);
-    std::fprintf(stderr,
-                 "[a2w] core %llu MiB: commit used %lld MiB (avail %llu MiB)\n",
-                 (unsigned long long)(code_cache_bytes >> 20),
-                 (long long)(((__int64)ms0.ullTotalPageFile - (__int64)ms0.ullAvailPageFile) >> 20) * -1,
-                 (unsigned long long)(ms1.ullAvailPageFile >> 20));
-    std::fflush(stderr);
+    if (std::getenv("A2W_CORE_LOG")) {
+        std::fprintf(stderr,
+                     "[a2w] core #%llu (%llu MiB code cache): committed %lld KiB (system commit avail %llu MiB)\n",
+                     (unsigned long long)id,
+                     (unsigned long long)(code_cache_bytes >> 20),
+                     (long long)(((__int64)ms0.ullAvailPageFile - (__int64)ms1.ullAvailPageFile) >> 10),
+                     (unsigned long long)(ms1.ullAvailPageFile >> 20));
+        std::fflush(stderr);
+    }
     return c;
 }
 

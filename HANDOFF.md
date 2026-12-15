@@ -1064,6 +1064,25 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - stderr 每建一个核打一行 `[a2w] core N MiB: commit used -XXXX MiB (avail ...)`，"used" 是负数，计算有问题，只影响这行日志。
 - `run-apk.ps1` 结束时退出码 124 是脚本的超时，demo 自己不会退出，不是错误。
 
+## M3.44 wkernel：每个核的内存开销从 24.5 MB 降到 4.5 MB
+
+问题：M3.43 之后每个客体线程有自己的 dynarmic 核，实测每多一个工作核进程私有内存多 24.5 MB。其中 16 MiB 是 dynarmic A64 后端每个核固定一张的快速分派表（`fast_dispatch_table`，0x100000 项 × 16 字节，就算关掉 FastDispatch 也照样分配），8 MiB 是建核时就整块提交的代码缓存（`PRELUDE_COMMIT_SIZE = 16 MiB`，大于缓存本身，所以整块提交）。网易云这类上百线程的应用，光这两项就要 2 GB 以上。
+
+改法：给 dynarmic 打补丁 `native/dynarmic/patches/per-core-memory.patch`：
+- A64 快速分派表缩到 0x10000 项（1 MiB，和 A32 后端一样大），mask 改成 `0xFFFF0`。
+- `PRELUDE_COMMIT_SIZE` 改成 1 MiB。代码缓存的保留大小不变，只是按需提交，dynarmic 原本就会在每个块编译前 `EnsureMemoryCommitted`。
+
+`native/build.ps1` 编译前把 `native/dynarmic/patches/*.patch` 打到 `A2W_DYNARMIC_SRC` 的检出里（已打过就跳过，打不上就报错），`build.rs` 监视 `dynarmic/patches` 目录，补丁变了会重编 dynarmic。换机器重新 clone dynarmic 后直接跑 `build.ps1` 即可。
+
+另外，`shim.cpp` 每建一个核打的那行内存日志原来算出来是负数、而且每次都打。现在只在设了 `A2W_CORE_LOG=1` 时才打，显示这个核实际提交了多少 KiB。
+
+验证（2026-12-15）：
+- 单独建 16 个工作核测进程私有内存：每核 24.5 MB，只缩分派表后 9.5 MB，再改按需提交后 4.5 MB。`A2W_CORE_LOG=1` 显示每核提交约 4.1–4.6 MiB。
+- 无头 GPU `com.wkernel.demo`：进程私有内存 1705 MB → 1461 MB（约 25 个宿主线程）；帧时间不变（`gpu frame #8..#10` 为 5–7 ms）。
+- 多核压力测试：`com.wkernel.demo` 无头 GPU + AutoTap 连跑 20 次，20/20 都打出 `[demo] Taps: 1` 和 `gpu frame #1..#10`，没有卡住。
+- `.\native\build.ps1 test --lib --no-default-features --features dynarmic`：`9 passed; 0 failed`；`Am help` 退出码 0。
+
+剩下的大头（约 1.4 GB）是 ART 自己：boot image、oat 文件和 Java 堆，不是多核造成的。
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。
