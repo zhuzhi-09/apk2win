@@ -19,9 +19,7 @@ import android.os.IInterface;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -134,45 +132,44 @@ public final class FakeServices {
     }
 
     private static IBinder makeProxyBinder(final Class<?> iface, final String descriptor) {
-        final Binder binder = new Binder();
-        Object proxy = makeProxy(iface, binder, descriptor);
-        binder.attachInterface((IInterface) proxy, descriptor);
-        return binder;
+        return (IBinder) makeProxy(iface, null, descriptor);
     }
 
-    private static Object makeProxy(final Class<?> iface, final IBinder binder, final String descriptor) {
-        return Proxy.newProxyInstance(
-                iface.getClassLoader(),
-                new Class<?>[] { iface },
-                new InvocationHandler() {
-                    @Override
-                    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-                        String name = method.getName();
-                        if ("asBinder".equals(name)) {
-                            return binder;
-                        }
-                        if ("toString".equals(name)) {
-                            return "WkFake(" + descriptor + ")";
-                        }
-                        if ("hashCode".equals(name)) {
-                            return System.identityHashCode(proxy);
-                        }
-                        if ("equals".equals(name)) {
-                            return args != null && args.length > 0 && proxy == args[0];
-                        }
+    /**
+     * Instantiates the build-time generated {@code com.wkernel.host.gen.S_*} subclass of the
+     * real AIDL Stub (see tools/wkhost/gen/GenStubs.java). It is a genuine Binder with a real
+     * onTransact, so it answers both in-process calls and binder transactions from other
+     * processes, and looks exactly like a system service object to apps.
+     */
+    private static Object makeProxy(final Class<?> iface, final IBinder unused, final String descriptor) {
+        String cls = "com.wkernel.host.gen.S_" + descriptor.replace('.', '_').replace('$', '_');
+        try {
+            return Class.forName(cls).newInstance();
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("no generated stub " + cls, e);
+        }
+    }
 
-                        String sig = descriptor + "." + name;
-                        if (LOGGED.add(sig)) {
-                            System.err.println("[wkhost] svc " + sig);
-                        }
+    /** Entry point of every generated stub method. */
+    public static Object call(Object self, String descriptor, String name, Object[] args, Class<?> rt) {
+        String sig = descriptor + "." + name;
+        if (LOGGED.add(sig)) {
+            System.err.println("[wkhost] svc " + sig);
+        }
+        try {
+            Object handled = dispatchSpecific(descriptor, name, args);
+            if (handled != UNHANDLED) {
+                return handled == null && rt.isPrimitive() ? defaultReturn(rt) : handled;
+            }
+        } catch (Exception e) {
+            throw FakeServices.<RuntimeException>sneaky(e);
+        }
+        return defaultReturn(rt);
+    }
 
-                        Object handled = dispatchSpecific(descriptor, name, args);
-                        if (handled != UNHANDLED) {
-                            return handled;
-                        }
-                        return defaultReturn(method.getReturnType());
-                    }
-                });
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T sneaky(Throwable t) throws T {
+        throw (T) t;
     }
 
     private static final Object UNHANDLED = new Object();

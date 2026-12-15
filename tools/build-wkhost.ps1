@@ -37,10 +37,39 @@ foreach ($d in @($hostCls, $hostDex, $demoGen, $demoCls, $demoDex)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
 
+# 0. Class-file view of the rootfs framework.jar (hidden AIDL Stubs) + generated service stubs.
+$java = Join-Path $jdkBin 'java.exe'
+$fwDir = Join-Path $root '.cache\fwclasses'
+New-Item -ItemType Directory -Force -Path $fwDir | Out-Null
+$gradleFiles = 'D:\DevTools\gradle-home\caches\modules-2\files-2.1'
+$toolCp = (@(Get-ChildItem (Join-Path $gradleFiles 'de.femtopedia.dex2jar'), (Join-Path $gradleFiles 'org.ow2.asm') -Recurse -Filter '*.jar' |
+    Where-Object { $_.Name -notlike '*sources*' } | ForEach-Object { $_.FullName })) -join ';'
+$fwJar = Join-Path $root 'android-rootfs\system\framework\framework.jar'
+$fwClasses = Join-Path $fwDir 'framework-classes.jar'
+if (-not (Test-Path -LiteralPath $fwClasses) -or (Get-Item $fwClasses).LastWriteTime -lt (Get-Item $fwJar).LastWriteTime) {
+    $fwToolCls = Join-Path $fwDir 'cls'
+    & $javac -d $fwToolCls -cp $toolCp (Join-Path $root 'tools\fwclasses\FwClasses.java')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host "dex2jar framework.jar..."
+    & $java -Xmx3g -cp "$fwToolCls;$toolCp" FwClasses $fwJar $fwClasses
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+$genToolCls = Join-Path $fwDir 'gencls'
+& $javac -d $genToolCls -cp $toolCp (Join-Path $root 'tools\wkhost\gen\GenStubs.java')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$genSrc = Join-Path $cacheRoot 'host_gen'
+if (Test-Path -LiteralPath $genSrc) { Remove-Item -Recurse -Force $genSrc }
+$fakeSrc = Get-Content -Raw (Join-Path $root 'tools\wkhost\src\com\wkernel\host\FakeServices.java')
+$stubPairs = @([regex]::Matches($fakeSrc, 'installOne\(cache, "[a-z_]+", "([A-Za-z.]+)"\)') | ForEach-Object { $_.Groups[1].Value + '=' + $_.Groups[1].Value + '$Stub' })
+$stubPairs += 'android.view.IWindowSession=android.view.IWindowSession$Stub'
+$stubPairs += 'android.content.IContentProvider=android.content.ContentProviderNative'
+& $java -cp "$genToolCls;$toolCp" GenStubs $fwClasses $genSrc @stubPairs | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 # 1. Build wkhost.jar
-$hostSrcs = Get-ChildItem (Join-Path $root 'tools\wkhost\src') -Recurse -Filter '*.java' | ForEach-Object { $_.FullName }
+$hostSrcs = @(Get-ChildItem (Join-Path $root 'tools\wkhost\src'), $genSrc -Recurse -Filter '*.java' | ForEach-Object { $_.FullName })
 Write-Host "javac wkhost ($($hostSrcs.Count) files)..."
-& $javac --release 8 -cp $androidJar -d $hostCls @hostSrcs
+& $javac --release 8 -nowarn -cp "$fwClasses;$androidJar" -d $hostCls @hostSrcs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $hostClassesJar = Join-Path $cacheRoot 'wkhost-classes.jar'
@@ -50,7 +79,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $hostJarDstDir = Join-Path $root 'android-rootfs\data\local\tmp'
 New-Item -ItemType Directory -Force -Path $hostJarDstDir | Out-Null
 $hostJarDst = Join-Path $hostJarDstDir 'wkhost.jar'
-& $d8 --lib $androidJar --min-api 30 --output $hostJarDst $hostClassesJar
+& $d8 --lib $androidJar --classpath $fwClasses --min-api 30 --output $hostJarDst $hostClassesJar
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "wkhost.jar -> $hostJarDst ($((Get-Item $hostJarDst).Length) bytes)"
 
