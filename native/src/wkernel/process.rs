@@ -836,6 +836,17 @@ pub struct GuestThread {
     pub unimpl_warned: HashSet<u64>,
 }
 
+/// A thread's preempter points at its CPU: unregister it before the CPU goes away, whatever
+/// the path (normal exit, or a thread that never started because a spawn failed).
+impl Drop for GuestThread {
+    fn drop(&mut self) {
+        let tc = self.proc.threads.lock().unwrap().get(&self.tid).cloned();
+        if let Some(tc) = tc {
+            tc.lock().unwrap().preempter = None;
+        }
+    }
+}
+
 impl GuestThread {
     pub fn make_interrupt_check(&self) -> impl Fn() -> bool {
         let proc = self.proc.clone();
@@ -1500,6 +1511,19 @@ impl GuestThread {
     }
 
     pub fn run_loop(&mut self) -> i32 {
+        if std::env::var_os("WKERNEL_STACKSTAT").is_none()
+            && !super::hoststack::precommit(super::hoststack::GUEST_STACK_COMMIT)
+        {
+            // No stack to run on safely: the host is out of memory (see hoststack).
+            let comm = self.proc.comm.lock().unwrap().clone();
+            eprintln!(
+                "[wkernel pid={} tid={} ({comm})] killed: out of host memory for its thread stack",
+                self.proc.pid, self.tid
+            );
+            self.proc.exit_code.store(128 + 9, Ordering::Release);
+            self.proc.exited.store(true, Ordering::Release);
+            self.proc.wake_all_blocked();
+        }
         let exit_code = loop {
             if self.proc.exited.load(Ordering::Acquire) {
                 break self.proc.exit_code.load(Ordering::Acquire);
@@ -1517,6 +1541,7 @@ impl GuestThread {
                 }
             }
 
+            super::hoststack::report_depth();
             let step = self.cpu.run_step();
             match step {
                 Ok(RunStop::Svc {
@@ -1603,7 +1628,21 @@ impl GuestThread {
                     addr,
                     is_write: _,
                     is_mapped,
+                    out_of_memory,
                 }) => {
+                    if out_of_memory {
+                        // What Linux's OOM killer does: SIGKILL the process. A SIGSEGV would
+                        // let its handler run into the same refused commit again and again.
+                        let comm = self.proc.comm.lock().unwrap().clone();
+                        eprintln!(
+                            "[wkernel pid={} tid={} ({comm})] killed: out of host memory at {addr:#x}",
+                            self.proc.pid, self.tid
+                        );
+                        self.proc.exit_code.store(128 + 9, Ordering::Release);
+                        self.proc.exited.store(true, Ordering::Release);
+                        self.proc.wake_all_blocked();
+                        break 128 + 9;
+                    }
                     let in_vma = is_mapped
                         || self.proc.vm.lock().unwrap().vmas.is_any_mapped(addr, addr + 1);
                     let si_code = if in_vma { 2 } else { 1 }; // SEGV_ACCERR : SEGV_MAPERR

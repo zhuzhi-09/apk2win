@@ -373,6 +373,25 @@ struct Space {
                 _InterlockedCompareExchange8(reinterpret_cast<volatile char*>(&mapped[p]), 1, 3);
             }
         }
+        // Lazy pages stay out of the page table (see Map); once committed (here or by
+        // LazyCommitHandler after a fastmem access) the fast path may use them again.
+        if (mapped[p] == 1 && table[p] == nullptr && (protection[p] & 3) == 3) {
+            table[p] = base;
+        }
+    }
+
+    /** Commits the per-page metadata of pages [p0, p1) up front, so filling it in cannot
+     *  fault on a lazily committed table page the host refuses to commit. */
+    bool CommitMeta(u64 p0, u64 p1) {
+        auto commit = [](void* arr, u64 elem, u64 p0, u64 p1) {
+            uintptr_t a = reinterpret_cast<uintptr_t>(arr) + p0 * elem;
+            uintptr_t b = reinterpret_cast<uintptr_t>(arr) + p1 * elem;
+            a &= ~uintptr_t(kPage - 1);
+            b = (b + kPage - 1) & ~uintptr_t(kPage - 1);
+            return CommitHostMemory(reinterpret_cast<void*>(a), b - a, PAGE_READWRITE);
+        };
+        return commit(mapped, 1, p0, p1) && commit(protection, 1, p0, p1) && commit(code, 1, p0, p1) &&
+               commit(page_host, sizeof(u8*), p0, p1) && commit(table, sizeof(void*), p0, p1);
     }
 
     /** Commits the lazily mapped pages of [addr, addr + len) before host code touches them
@@ -382,12 +401,17 @@ struct Space {
     bool CommitRangeLocked(u64 addr, u64 len) {
         if (len == 0) return true;
         for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
-            if (mapped[p] == 3) {
-                CommitPage(p);
-                if (mapped[p] == 3) return false;
-            }
+            CommitPage(p);
+            if (mapped[p] == 3) return false;
         }
         return true;
+    }
+
+    /** Why an access the callbacks refused failed: 0 = unmapped, 1 = mapped but not
+     *  allowed, 2 = allowed but the host refused to commit the memory (out of memory). */
+    int FaultKindLocked(u64 addr, u64 len, u8 prot) const {
+        if (!IsMappedLocked(addr, len)) return 0;
+        return AllowsLocked(addr, len, prot) ? 2 : 1;
     }
 
     bool IsMapped(u64 addr, u64 len) {
@@ -400,6 +424,10 @@ struct Space {
     int Map(u64 addr, u64 size) {
         if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
         AcquireSRWLockExclusive(&mem_lock);
+        if (!CommitMeta(addr >> kPageBits, (addr + size) >> kPageBits)) {
+            ReleaseSRWLockExclusive(&mem_lock);
+            return 2;  // out of host memory
+        }
         for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
             // Already committed private pages stay as they are (as before, contents kept).
             if (mapped[p] != 1) {
@@ -407,7 +435,11 @@ struct Space {
             }
             protection[p] = 7;
             page_host[p] = base + (p << kPageBits);
-            table[p] = base;  // absolute offset: host = entry + vaddr
+            // Absolute offset: host = entry + vaddr. A lazy page gets no entry, so translated
+            // code reaches it through the callbacks, which commit it and can report a failed
+            // commit as a guest fault; a direct access there would be an unrecoverable fault
+            // in JIT code. The callbacks put the entry in once it is committed.
+            table[p] = (mapped[p] == 1) ? static_cast<void*>(base) : nullptr;
         }
         ReleaseSRWLockExclusive(&mem_lock);
         return 0;
@@ -420,6 +452,10 @@ struct Space {
         AcquireSRWLockExclusive(&mem_lock);
         u64 start_p = addr >> kPageBits;
         u64 end_p = (addr + size) >> kPageBits;
+        if (!CommitMeta(start_p, end_p)) {
+            ReleaseSRWLockExclusive(&mem_lock);
+            return 2;  // out of host memory
+        }
         bool had_code = false;
         for (u64 p = start_p; p < end_p; p++) {
             if (mapped[p] == 1 || mapped[p] == 3) {
@@ -481,7 +517,7 @@ struct Space {
         bool in_run = false;
         for (u64 p = addr >> kPageBits; p < end_p; p++) {
             protection[p] = static_cast<u8>(prot);
-            table[p] = ((prot & 3) == 3)
+            table[p] = ((prot & 3) == 3 && mapped[p] != 3)
                 ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(page_host[p]) - static_cast<uintptr_t>(p << kPageBits))
                 : nullptr;
             if (code[p]) {
@@ -732,7 +768,7 @@ template<typename T> T Callbacks::Read(u64 vaddr) {
         ReleaseSRWLockShared(&sp->mem_lock);
         return v;
     }
-    int is_mapped = sp->IsMappedLocked(va, sizeof(T)) ? 1 : 0;
+    int is_mapped = sp->FaultKindLocked(va, sizeof(T), 1);
     ReleaseSRWLockShared(&sp->mem_lock);
     if (sp->precise_faults) {
         cpu->RecordFault(va, 0, is_mapped);
@@ -753,7 +789,7 @@ template<typename T> void Callbacks::Write(u64 vaddr, T value) {
         ReleaseSRWLockShared(&sp->mem_lock);
         return;
     }
-    int is_mapped = sp->IsMappedLocked(va, sizeof(T)) ? 1 : 0;
+    int is_mapped = sp->FaultKindLocked(va, sizeof(T), 2);
     ReleaseSRWLockShared(&sp->mem_lock);
     if (sp->precise_faults) {
         cpu->RecordFault(va, 1, is_mapped);
@@ -769,7 +805,7 @@ template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expect
     Space* sp = cpu->space;
     AcquireSRWLockShared(&sp->mem_lock);
     if (!sp->AllowsLocked(va, sizeof(T), 2) || !sp->CommitRangeLocked(va, sizeof(T))) {
-        int is_mapped = sp->IsMappedLocked(va, sizeof(T)) ? 1 : 0;
+        int is_mapped = sp->FaultKindLocked(va, sizeof(T), 2);
         ReleaseSRWLockShared(&sp->mem_lock);
         if (sp->precise_faults) {
             cpu->RecordFault(va, 1, is_mapped);

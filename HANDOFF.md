@@ -1584,16 +1584,24 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
   - `CommitRangeLocked`：回调 Read/Write/WriteExclusive/MemoryReadCode 和 `ReadHost`/`WriteHost` 直接访问前先提交，失败时给 guest 报内存错误、给宿主侧读写返回失败。
   - `a2w_dyn_space_commit`：快照恢复往 `host_base` 直接写之前先提交，失败时 exec 报错。
 
-**结果**（每档一次）：
-- 475/450/425：宿主存活到超时。
-- 375：guest 进程 SIGSEGV（139），宿主存活。
-- 300/250/200：新建核心失败，进程以 1 退出，宿主存活。
-- 回归：demo 点击 1、2；acttest 全部正常；模式二 Launcher3 → 设置 → BACK 退出（0）。
+**第二轮（修掉剩下的崩溃）**：
+- 400 的真正原因不是页表本身：JIT 走页表路径（fastmem 失败后重编译的块、独占访问）时直接写还没提交的懒页（`mov [r11+r12], rax`），提交失败后 dynarmic 发现故障点不是 fastmem 补丁位置，断言退出。修法：懒页（`mapped==3`）不放进页表，页表项为空，JIT 改走回调；回调里提交成功后由 `CommitPage` 补上页表项（fastmem 访问被 `LazyCommitHandler` 提交的页，也是第一次走回调时补上）。`Protect` 对懒页同样不写页表项。
+- `Map`/`MapExternal` 先用 `CommitMeta` 提交 mapped/protection/code/page_host/table 这几张表对应的范围，失败返回 ENOMEM。原来是写表时按需提交，失败直接崩溃。
+- guest 页提交失败（访问本身合法）时，回调报故障类型 2，内核像 Linux 的 OOM killer 一样直接 SIGKILL 该进程（137，日志 `killed: out of host memory`）。原来发 SIGSEGV，guest 的处理函数会反复碰到同一个提交失败，每次重试约 2.4 s，表现为长时间卡住。
+- 线程栈（350/325）：新模块 `wkernel/hoststack.rs`，guest 线程进入 `run_loop` 时一次性提交栈顶 256 KiB（实测最深 164 KiB，`WKERNEL_STACKSTAT=1` 可打印），把 guard 页移到下面，并同步 TEB 的 `StackLimit`。不同步的话异常展开会认为下面的帧非法，直接 fast-fail。提交失败就按 OOM 结束该 guest 进程。
+- `GuestThread` 加 `Drop`，先清掉自己的 preempter 再释放 CPU。原来快照恢复中途 spawn 失败时 `?` 提前返回，没启动的线程 CPU 已经释放，但 preempter 还挂着，被 OOM 结束的线程调 `wake_all_blocked` 时访问已释放内存（0xC0000005）。
 
-**仍会崩溃的情况**：
-- 350/325：线程栈增长时提交不出栈页（0xC00000FD），出现在 C++ 异常展开里。Windows 层面没有可接住的点。
-- 400：JIT 代码里一次不在 fastmem 补丁位置的访问违规（dynarmic `FastmemCallback` 断言），推测是 JIT 读页表时页表的按需提交失败。可能的解法：提交失败时给该 64 KiB 映射共享只读零页。
-- GPU 路径把 guest 地址直接交给显卡驱动，驱动读到提交失败的页也会崩溃。
+**结果**（第二轮后每档一次，都不再崩溃）：
+- 475/450/425/400/375：宿主存活到超时。
+- 350：guest 页提交失败，进程被 OOM 结束（137）。
+- 325：线程栈提交失败，进程被 OOM 结束（137，连跑 3 次一样）。
+- 300/250/200：新建核心失败，进程以 1 退出。
+- 回归：demo 点击 1、2；acttest 的 ForResult、singleTop、recreate（saves=2，result 保留）、Second → Task、CLEAR_TOP 都正常；模式二 Launcher3 → 设置 → BACK 退出（0）。
+
+**仍未处理**：
+- 栈超过预提交的 256 KiB 之后再增长失败，仍然会崩（概率很低）。
+- GPU 路径把 guest 地址直接交给显卡驱动，驱动读到提交失败的页仍会崩。
+- 在提交上限下建 zygote 快照（峰值约 1380 MiB）会失败，run-apk 退回冷启动。
 
 ## 开源准备
 

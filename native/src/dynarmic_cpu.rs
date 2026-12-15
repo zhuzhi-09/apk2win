@@ -131,6 +131,7 @@ impl DynarmicSpace {
     pub fn map_external(&self, addr: u64, size: u64, host_ptr: *mut u8, prot: u32) -> Result<()> {
         match unsafe { a2w_dyn_space_map_external(self.raw, addr, size, host_ptr, prot) } {
             0 => Ok(()),
+            2 => err(format!("map_external {addr:#x}+{size:#x}: out of memory")),
             _ => err(format!("map_external {addr:#x}+{size:#x} prot={prot}: invalid range or pointer")),
         }
     }
@@ -241,6 +242,8 @@ pub enum RunStop {
         addr: u64,
         is_write: bool,
         is_mapped: bool,
+        /// The access was allowed but the host refused to commit the memory behind it.
+        out_of_memory: bool,
     },
 }
 
@@ -314,6 +317,7 @@ impl DynarmicCpu {
                     addr,
                     is_write: is_write != 0,
                     is_mapped: is_mapped != 0,
+                    out_of_memory: is_mapped == 2,
                 })
             }
             _ => {
