@@ -1165,6 +1165,16 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 多进程整机快照；
 - 真正的引用计数和释放。
 
+安全隔离路线（SELinux 现在是宽松模式，以后可以改严格）：
+1. 目前保持宽松。SELinux 守的是 guest 内部的边界（应用之间、应用和系统服务之间）；宿主机的安全靠 wkernel 只暴露 rootfs，与 SELinux 无关。
+2. **先补 uid 隔离（随模式二一起做）**：现在所有进程都是 uid 0，binder 的 `sender_euid` 固定为 0，所以 servicemanager 的“应用 uid 不能 addService”检查形同虚设，应用之间也能互读数据目录。要做的：每个应用分配 uid（10000+）、binder 报告调用方的真实 uid/pid、文件访问按 uid/mode 检查。
+3. **严格模式第一层（用户态查询生效）**，做成开关 `WKERNEL_SELINUX=enforcing`：
+   - 用 `system/etc/selinux/plat_sepolicy.cil`（1.6 MB）加 `mapping/*.cil` 编出二进制策略。rootfs 里没有 vendor 策略和 precompiled_sepolicy，需要补一个最小的 vendor 部分；
+   - wkernel 解析二进制策略，实现 `/sys/fs/selinux/access`、`context`、`class/<name>/index` 和 `perms/`，enforce=1；
+   - 每个进程带真实标签，exec 时按策略做域转换（servicemanager、system_server、untrusted_app 等）。
+   这样 servicemanager、system_server 自己发起的权限检查就会按真实策略判断。
+4. **严格模式第二层（wkernel 内核侧强制）**：按 `file_contexts` 给文件打标签，在 open、binder、socket 等系统调用里查策略。工作量很大，看需要再定。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。
