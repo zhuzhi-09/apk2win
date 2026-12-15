@@ -1610,6 +1610,22 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 栈超过预提交的 256 KiB 之后再增长失败，仍然会崩（概率很低）。
 - 在提交上限下建 zygote 快照（峰值约 1380 MiB）会失败，run-apk 退回冷启动。
 
+## M3.56 窗口适配屏幕、拖动更跟手
+
+**窗口过大**：guest 画面是 540×960，加上标题栏后比笔记本屏幕的工作区（实测高 870）还高。
+- `fb::fitted_window_rect` 按工作区等比缩小客户区（留 3% 边），水平居中、顶部对齐。fb 窗口和 GPU 窗口都用它。
+- GPU 窗口用 `EGL_ANGLE_window_fixed_size`（`create_fixed_window_surface`）：surface 固定为 guest 尺寸，present 时拉伸到客户区，不会被裁掉。扩展不可用时退回普通窗口 surface。
+- 触摸坐标原本就按客户区换算（`scale_client_coords`）。
+- 实测窗口 469×845，画面完整。
+
+**卡顿**（模式二设置页拖动列表，`[wkhost] gpu frames:` 每 2 s 一行，前 10 帧之后才打印）：
+- 渲染节拍：原来每次画完再 `postDelayed(16)`，帧本身约 17 ms，实际只有约 25 fps。现在按开始时间算下一拍。
+- 移动事件合并：原来每个 `EVT_MOVE` 单独 post 到主线程，主线程慢时排起长队，画面越拖越落后。现在一个 move 还在排队时，后来的只更新它的坐标（相当于 Android 的输入批处理）；UP 之前排队的 move 照常先执行。
+- 结果（每 2 s 帧数）：冷启动第一次拖 22 → 52；热身后 49–53 → 73–85（约 40 fps）。
+- 剩下的主要是冷启动：新代码第一次运行要现场 JIT 编译，单帧仍可能到约 1 s。
+
+**回归**：demo 点击 1、2；acttest 全部正常；模式二 Launcher3 → 设置 → BACK 退出（0）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

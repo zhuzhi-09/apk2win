@@ -556,16 +556,17 @@ fn create_gpu_window(fb: Arc<fb::FbState>, w: i32, h: i32) -> usize {
             bottom: h.max(1),
         };
         AdjustWindowRect(&mut rc, style, 0);
+        let (win_x, win_y, win_w, win_h) = fb::fitted_window_rect(w, h, style);
         let raw_fb = Arc::into_raw(fb) as *mut c_void;
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rc.right - rc.left,
-            rc.bottom - rc.top,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             h_instance,
@@ -770,6 +771,28 @@ fn unwrap_surface(t: &GuestThread, h: u64) -> u64 {
         .surfaces
         .get(&h)
         .map_or(h, |s| s.host)
+}
+
+/// The guest always renders at its own screen size; the window may be smaller (scaled to
+/// fit the desktop). EGL_ANGLE_window_fixed_size keeps the surface at the guest size and
+/// stretches it to the client area on present, instead of cropping. Without the extension,
+/// a plain window surface.
+fn create_fixed_window_surface(
+    f: unsafe extern "system" fn(u64, u64, usize, *const i32) -> u64,
+    dpy: u64,
+    config: u64,
+    hwnd: usize,
+    w: i32,
+    h: i32,
+) -> u64 {
+    const EGL_FIXED_SIZE_ANGLE: i32 = 0x3201;
+    let fixed = flat(&[(EGL_FIXED_SIZE_ANGLE, 1), (EGL_WIDTH, w), (EGL_HEIGHT, h)]);
+    let host = unsafe { f(dpy, config, hwnd, fixed.as_ptr()) };
+    if host != 0 {
+        return host;
+    }
+    let plain = [EGL_NONE];
+    unsafe { f(dpy, config, hwnd, plain.as_ptr()) }
 }
 
 fn get_or_create_window(t: &GuestThread, w: i32, h: i32) -> usize {
@@ -1003,8 +1026,7 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
                 let hwnd = get_or_create_window(t, w, h);
                 if hwnd != 0 {
                     let f = host!("eglCreateWindowSurface", fn(u64, u64, usize, *const i32) -> u64);
-                    let attrs = [EGL_NONE];
-                    let host = unsafe { f(dpy, config, hwnd, attrs.as_ptr()) };
+                    let host = create_fixed_window_surface(f, dpy, config, hwnd, w, h);
                     if host != 0 {
                         return Some(wrap_surface(
                             t,
@@ -1059,8 +1081,7 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
                 let hwnd = get_or_create_window(t, w, h);
                 if hwnd != 0 {
                     let f = host!("eglCreateWindowSurface", fn(u64, u64, usize, *const i32) -> u64);
-                    let win_attrs = [EGL_NONE];
-                    let host = unsafe { f(dpy, config, hwnd, win_attrs.as_ptr()) };
+                    let host = create_fixed_window_surface(f, dpy, config, hwnd, w, h);
                     if host != 0 {
                         return Some(wrap_surface(
                             t,

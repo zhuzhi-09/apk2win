@@ -149,6 +149,7 @@ extern "system" {
 extern "system" {
     fn RegisterClassW(wc: *const WndClassW) -> u16;
     fn AdjustWindowRect(rect: *mut Rect, style: u32, menu: i32) -> i32;
+    fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, win_ini: u32) -> i32;
     fn CreateWindowExW(
         ex_style: u32,
         class_name: *const u16,
@@ -672,16 +673,17 @@ impl FbState {
                 bottom: h as i32,
             };
             AdjustWindowRect(&mut rc, style, 0);
+            let (win_x, win_y, win_w, win_h) = fitted_window_rect(w as i32, h as i32, style);
             let raw_fb = Arc::into_raw(fb.clone()) as *mut c_void;
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
                 title.as_ptr(),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                rc.right - rc.left,
-                rc.bottom - rc.top,
+                win_x,
+                win_y,
+                win_w,
+                win_h,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 h_instance,
@@ -830,4 +832,41 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+
+/// Outer window rectangle (x, y, width, height) for a `w`x`h` guest screen: the client
+/// area keeps the guest aspect ratio but is scaled down to fit the desktop work area (a
+/// 960-pixel-tall guest does not fit a laptop screen with title bar and taskbar), and the
+/// window is centred horizontally at the top of the work area. Painting and touch input
+/// scale between client and guest coordinates.
+pub(crate) fn fitted_window_rect(w: i32, h: i32, style: u32) -> (i32, i32, i32, i32) {
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
+    let (w, h) = (w.max(1), h.max(1));
+    let outer = |cw: i32, ch: i32| {
+        let mut rc = Rect { left: 0, top: 0, right: cw, bottom: ch };
+        unsafe { AdjustWindowRect(&mut rc, style, 0) };
+        (rc.right - rc.left, rc.bottom - rc.top)
+    };
+    let (ow, oh) = outer(w, h);
+    let mut work = Rect::default();
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut Rect as *mut c_void, 0) } != 0;
+    if !ok {
+        return (CW_USEDEFAULT, CW_USEDEFAULT, ow, oh);
+    }
+    let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+    let (fw, fh) = (ow - w, oh - h); // frame and title bar
+    // A little room around it.
+    let sx = (ww - fw) as f64 * 0.97 / w as f64;
+    let sy = (wh - fh) as f64 * 0.97 / h as f64;
+    let s = sx.min(sy).min(1.0);
+    let (rw, rh) = if s > 0.0 && s < 1.0 {
+        outer(((w as f64 * s) as i32).max(1), ((h as f64 * s) as i32).max(1))
+    } else {
+        (ow, oh)
+    };
+    let x = work.left + ((ww - rw) / 2).max(0);
+    let y = work.top + ((wh - rh) / 2).max(0);
+    (x, y, rw, rh)
 }

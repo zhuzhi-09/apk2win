@@ -68,6 +68,29 @@ public final class WkHost {
     private static final int EVT_RESUME = 6;
 
     private static volatile boolean sNeedsFrame = true;
+
+    // Frame statistics after the first ten frames: one summary line per 2 s with frames.
+    private static long sStatStart = 0;
+    private static int sStatFrames = 0;
+    private static long sStatTotal = 0;
+    private static long sStatMax = 0;
+
+    private static void noteFrameTime(long ms) {
+        long now = SystemClock.uptimeMillis();
+        if (sStatFrames == 0) sStatStart = now;
+        sStatFrames++;
+        sStatTotal += ms;
+        sStatMax = Math.max(sStatMax, ms);
+        if (now - sStatStart >= 2000) {
+            if (sFrameNum > 10) {
+                System.out.println("[wkhost] gpu frames: " + sStatFrames + " in " + (now - sStatStart)
+                        + " ms, avg " + (sStatTotal / sStatFrames) + " ms, max " + sStatMax + " ms");
+            }
+            sStatFrames = 0;
+            sStatTotal = 0;
+            sStatMax = 0;
+        }
+    }
     private static volatile View sDecor;
     private static int sFrameNum = 0;
     private static boolean sUseGpu = false;
@@ -376,6 +399,7 @@ public final class WkHost {
         final Runnable renderTick = new Runnable() {
             @Override
             public void run() {
+                final long tickStart = SystemClock.uptimeMillis();
                 reapFinished();
                 final int first = firstVisible();
                 boolean need = sNeedsFrame;
@@ -409,6 +433,7 @@ public final class WkHost {
                                     .syncAndDraw();
                             long t2 = SystemClock.uptimeMillis();
                             sFrameNum++;
+                            noteFrameTime(t2 - t0);
                             if (sFrameNum <= 10) {
                                 System.out.println(
                                         "[wkhost] gpu frame #" + sFrameNum + " in " + (t2 - t0)
@@ -445,7 +470,10 @@ public final class WkHost {
                         t.printStackTrace(System.err);
                     }
                 }
-                mainHandler.postDelayed(this, 16);
+                // A steady ~60 Hz cadence: the next tick 16 ms after this one started, not
+                // 16 ms after it finished (that halved the frame rate while scrolling).
+                long spent = SystemClock.uptimeMillis() - tickStart;
+                mainHandler.postDelayed(this, Math.max(1, 16 - spent));
             }
         };
         mainHandler.post(renderTick);
@@ -988,6 +1016,30 @@ public final class WkHost {
         };
         Thread th = new Thread(new Runnable() {
             private long downTime = 0;
+            private final Object moveLock = new Object();
+            private int moveX, moveY;
+            private boolean movePending;
+
+            /** Runs on the main thread. */
+            private void dispatchTouch(int action, int x, int y) {
+                long now = SystemClock.uptimeMillis();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    downTime = now;
+                }
+                MotionEvent ev = MotionEvent.obtain(downTime, now, action, x, y, 0);
+                ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
+                    System.out.println("[wkhost] touch action=" + action + " x=" + x + " y=" + y);
+                }
+                // A floating window (dialog) sits at (x, y); a touch
+                // outside it lands out of its bounds, as on a device.
+                ActivityRecord t = top();
+                ev.offsetLocation(-t.x, -t.y);
+                t.activity.dispatchTouchEvent(ev);
+                ev.recycle();
+                mainHandler.removeCallbacks(scheduleRedraw);
+                mainHandler.post(scheduleRedraw);
+            }
 
             @Override
             public void run() {
@@ -1032,6 +1084,30 @@ public final class WkHost {
                             });
                             continue;
                         }
+                        if (kind == EVT_MOVE) {
+                            // Coalesce moves as Android's input batching does: while one is
+                            // waiting for the main thread, later ones only update its position
+                            // (one move per main-loop turn, not a backlog of stale ones).
+                            synchronized (moveLock) {
+                                moveX = x;
+                                moveY = y;
+                                if (movePending) continue;
+                                movePending = true;
+                            }
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    int mx, my;
+                                    synchronized (moveLock) {
+                                        mx = moveX;
+                                        my = moveY;
+                                        movePending = false;
+                                    }
+                                    dispatchTouch(MotionEvent.ACTION_MOVE, mx, my);
+                                }
+                            });
+                            continue;
+                        }
                         final int action;
                         if (kind == EVT_DOWN) {
                             action = MotionEvent.ACTION_DOWN;
@@ -1042,26 +1118,16 @@ public final class WkHost {
                         } else {
                             continue;
                         }
+                        if (action == MotionEvent.ACTION_UP) {
+                            // A pending move goes first (posted earlier, same queue).
+                            synchronized (moveLock) {
+                                movePending = false;
+                            }
+                        }
                         mainHandler.post(new Runnable() {
                             @Override
                             public void run() {
-                                long now = SystemClock.uptimeMillis();
-                                if (action == MotionEvent.ACTION_DOWN) {
-                                    downTime = now;
-                                }
-                                MotionEvent ev = MotionEvent.obtain(downTime, now, action, x, y, 0);
-                                ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
-                                    System.out.println("[wkhost] touch action=" + action + " x=" + x + " y=" + y);
-                                }
-                                // A floating window (dialog) sits at (x, y); a touch
-                                // outside it lands out of its bounds, as on a device.
-                                ActivityRecord t = top();
-                                ev.offsetLocation(-t.x, -t.y);
-                                t.activity.dispatchTouchEvent(ev);
-                                ev.recycle();
-                                mainHandler.removeCallbacks(scheduleRedraw);
-                                mainHandler.post(scheduleRedraw);
+                                dispatchTouch(action, x, y);
                             }
                         });
                     }
