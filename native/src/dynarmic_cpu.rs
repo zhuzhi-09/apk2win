@@ -28,6 +28,7 @@ extern "C" {
     fn a2w_dyn_core_from_space(s: *mut RawSpace, code_cache_bytes: u64) -> *mut Raw;
     fn a2w_dyn_space_base(s: *mut RawSpace) -> *mut u8;
     fn a2w_dyn_space_map(s: *mut RawSpace, addr: u64, size: u64) -> i32;
+    fn a2w_dyn_space_committed(s: *mut RawSpace, addr: u64) -> i32;
     fn a2w_dyn_space_map_external(
         s: *mut RawSpace,
         addr: u64,
@@ -109,6 +110,12 @@ impl DynarmicSpace {
 
     pub fn host_base(&self) -> Option<*mut u8> {
         Some(unsafe { a2w_dyn_space_base(self.raw) })
+    }
+
+    /// Whether the page holding `addr` has backing memory (private pages are committed on
+    /// first touch; an uncommitted one reads as zero).
+    pub fn is_committed(&self, addr: u64) -> bool {
+        unsafe { a2w_dyn_space_committed(self.raw, addr) != 0 }
     }
 
     pub fn map(&self, addr: u64, size: u64) -> Result<()> {

@@ -1216,6 +1216,42 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - binder `sender_pid` 还没按命名空间翻译。
 - 文件权限还不按 uid 检查。
 
+## M3.48 wkernel：模式二开机进桌面，从桌面拉起应用进程；客体内存按需提交
+
+1. **桌面 `tools/wklauncher`（`com.wkernel.launcher`）**：
+   - 自己写的极简桌面，只有一个 Activity，带 `MAIN` 和 `HOME`。用 `queryIntentActivities(MAIN/LAUNCHER)` 列出应用，显示成 4 列网格，点击就 `startActivity`。之所以不用 Launcher3：rootfs 里没有任何系统应用，Launcher3 需要另外下载或从 AOSP 编译。
+   - 测试钩子：如果存在 `/data/local/tmp/wklauncher.autostart` 且内容是一个包名，桌面起来 1.5 s 后自动点这个应用（无头运行时没法点）。
+   - `build-wkhost.ps1` 把小应用的构建抽成了 `Build-SmallApk`，demo 和 launcher 共用。
+2. **系统服务进程**：
+   - **包注册表**：启动时扫描 `/data/app/*/base.apk`，5 个应用约 0.6 s。用 `WkHost.parseApk` 解析；`findActivity` 用 `PackageParser` 读 intent filter，找出 LAUNCHER/HOME Activity；每个包分配一个 uid。
+   - 假的 PackageManager 改为按包名查注册表：`getPackageInfo/ApplicationInfo/ActivityInfo/ServiceInfo/ProviderInfo`、`getInstalledPackages/Applications`、`getPackageUid/PackagesForUid`、`resolveContentProvider`，以及 `queryIntentActivities`（支持显式组件、LAUNCHER、HOME）。只有一个包时，行为与原来相同。
+   - **`startActivity*`**（只在系统服务进程里生效）：解析出目标包和 Activity。如果该包没在运行，就用 `ProcessBuilder("/dev/wkzygote", apk, "--remote", "--activity", cls, …).inheritIO()` 拉起一个新进程，并起一个线程等它退出；如果已在运行，只返回 `START_TASK_TO_FRONT`（还没做切到前台）。
+   - `--home`：发布服务后启动 HOME 应用；`--gpu`/`--software` 会传给子进程。
+   - 应用模式下，没指定 `--activity` 时，改为按 manifest 里真正的 LAUNCHER Activity 启动，不再用 `MainActivity` 猜。
+3. **内核**：
+   - **`clone(CLONE_VM)` 不带 `CLONE_THREAD`**（vfork / ProcessBuilder 用的就是这种）：子进程借用父进程的地址空间直到 exec，不再复制整个地址空间。原先从系统服务进程 fork 会复制几百 MB，直接撞到 commit 上限。
+   - `execve("/dev/wkzygote")` 成功后，凭据重置为 root，由新进程自己 setuid 到应用 uid（与 zygote 相同）。系统服务进程本身是 uid 1000，不能直接把子进程设成应用 uid。
+4. **客体内存按需提交（`dynarmic/shim.cpp`）**：
+   - `Map` 只把页面标为 `mapped = 3`（已映射，尚未提交）。一个首先被调用的向量化异常处理器 `LazyCommitHandler` 在第一次访问时提交；每次异常提交对齐的 64 KiB 块（相邻、保护属性相同的懒页），按该页的客体保护属性提交。如果是真正的越权访问，第二次异常会交给 dynarmic 或客体处理。
+   - 宿主侧绕过保护的读写（ReadHost/WriteHost 的 unprotect 分支、MemoryReadCode）会先调用 `CommitPage`。
+   - 每个 space 的页表元数据（约 80 MB）改为只保留地址、按 64 KiB 提交。
+   - `DynarmicSpace::is_committed`：fork 复制和快照保存都跳过没碰过的页（读它们会导致提交）。
+   - 原因：ART 会映射很大的区域（例如 768 MB 堆），以前按 VMA 大小全部提交，3 个 ART 进程就超出了这台 8 GB 机器的 commit 上限。
+5. **`run-apk.ps1 -Resident` 不带 `-Apk`**：开机进桌面，相当于 `servicemanager & /dev/wkzygote --system … --home`。
+
+实测（无头模式，快照已缓存）：
+- 开机到桌面首帧 5.97 s，桌面列出 4 个应用（DevCheck 的 APK `getPackageArchiveInfo` 失败，被跳过，这是已有的兼容问题）。
+- 从桌面点 Activity Manager：系统服务进程 0.3 s 拉起新进程（uid 10001），点击后 5.7 s 出首帧。
+- 内存：系统服务进程、桌面、Activity Manager、servicemanager 同时运行时，wkernel commit 1.87 GB，工作集 1.73 GB，每个 ART 进程约 560 MB。
+- 回归：
+  - 模式一快照恢复首帧 5.36–5.37 s（偶尔 5.73 s），冷启动 10.41 s，都与之前持平；
+  - BinderTest OK；单元测试 9 passed。
+
+后续：
+- 快照内存目前每个进程各复制一份（245 MB）。如果改成多进程共享、写时复制，每个应用可以省下大约 200 MB 以上，这是模式二下一步最大的内存收益。
+- 每个应用一个窗口，还没有合成到一个屏幕、没有任务切换和返回桌面、没有“已运行则切到前台”。
+- 输入仍由各进程自己注入，没走 InputChannel。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

@@ -3354,7 +3354,11 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     .unwrap()
                     .insert(t.proc.pid, argv.into_iter().skip(1).collect());
                 return match super::snapshot::exec_restore(t, &snap) {
-                    Ok(()) => SyscallOutcome::Execed,
+                    Ok(()) => {
+                        // Like a set-uid-root zygote: the new process decides its own uid.
+                        *t.proc.cred.lock().unwrap() = Default::default();
+                        SyscallOutcome::Execed
+                    }
                     Err(e) => {
                         eprintln!("[wkernel] /dev/wkzygote restore failed: {e}");
                         SyscallOutcome::Continue(-8) // ENOEXEC

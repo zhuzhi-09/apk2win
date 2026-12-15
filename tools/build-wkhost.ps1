@@ -97,41 +97,47 @@ $stubJarDst = Join-Path $hostJarDstDir 'wkhost-bootstubs.jar'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "wkhost-bootstubs.jar -> $stubJarDst ($((Get-Item $stubJarDst).Length) bytes)"
 
-# 2. Build com.wkernel.demo base.apk
-$demoDir = Join-Path $root 'tools\demoapp'
-$resZip = Join-Path $cacheRoot 'demo-res.zip'
-$unsignedApk = Join-Path $cacheRoot 'demo.apk'
+# 2. Small helper apps: com.wkernel.demo and the mode 2 home screen com.wkernel.launcher.
+function Build-SmallApk([string]$name, [string]$pkg) {
+    $dir = Join-Path $root "tools\$name"
+    $work = Join-Path $cacheRoot $name
+    if (Test-Path -LiteralPath $work) { Remove-Item -Recurse -Force $work }
+    $gen = Join-Path $work 'gen'
+    $cls = Join-Path $work 'cls'
+    $dex = Join-Path $work 'dex'
+    foreach ($d in @($gen, $cls, $dex)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+    $resZip = Join-Path $work 'res.zip'
+    $unsignedApk = Join-Path $work 'base.apk'
 
-& $aapt2 compile --dir (Join-Path $demoDir 'res') -o $resZip
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-& $aapt2 link -I $androidJar --manifest (Join-Path $demoDir 'AndroidManifest.xml') `
-    --min-sdk-version 21 --target-sdk-version 30 --java $demoGen -o $unsignedApk $resZip
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$demoSrcs = @()
-$demoSrcs += Get-ChildItem $demoGen -Recurse -Filter '*.java' | ForEach-Object { $_.FullName }
-$demoSrcs += Get-ChildItem (Join-Path $demoDir 'src') -Recurse -Filter '*.java' | ForEach-Object { $_.FullName }
-& $javac --release 8 -cp $androidJar -d $demoCls @demoSrcs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$demoClassesJar = Join-Path $cacheRoot 'demo-classes.jar'
-& $jarExe cf $demoClassesJar -C $demoCls .
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-& $d8 --lib $androidJar --min-api 21 --output $demoDex $demoClassesJar
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-Push-Location $demoDex
-try {
-    & $aapt add $unsignedApk classes.dex
+    & $aapt2 compile --dir (Join-Path $dir 'res') -o $resZip
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-} finally {
-    Pop-Location
+    & $aapt2 link -I $androidJar --manifest (Join-Path $dir 'AndroidManifest.xml') `
+        --min-sdk-version 21 --target-sdk-version 30 --java $gen -o $unsignedApk $resZip
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $srcs = @()
+    $srcs += Get-ChildItem $gen -Recurse -Filter '*.java' | ForEach-Object { $_.FullName }
+    $srcs += Get-ChildItem (Join-Path $dir 'src') -Recurse -Filter '*.java' | ForEach-Object { $_.FullName }
+    & $javac --release 8 -cp $androidJar -d $cls @srcs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $classesJar = Join-Path $work 'classes.jar'
+    & $jarExe cf $classesJar -C $cls .
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $d8 --lib $androidJar --min-api 21 --output $dex $classesJar
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Push-Location $dex
+    try {
+        & $aapt add $unsignedApk classes.dex
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally {
+        Pop-Location
+    }
+    $dstDir = Join-Path $root "android-rootfs\data\app\$pkg"
+    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    $dst = Join-Path $dstDir 'base.apk'
+    Copy-Item -Force $unsignedApk $dst
+    Write-Host "$name apk -> $dst ($((Get-Item $dst).Length) bytes)"
 }
 
-$demoDstDir = Join-Path $root 'android-rootfs\data\app\com.wkernel.demo'
-New-Item -ItemType Directory -Force -Path $demoDstDir | Out-Null
-$demoDst = Join-Path $demoDstDir 'base.apk'
-Copy-Item -Force $unsignedApk $demoDst
-Write-Host "demo apk -> $demoDst ($((Get-Item $demoDst).Length) bytes)"
+Build-SmallApk 'demoapp' 'com.wkernel.demo'
+Build-SmallApk 'wklauncher' 'com.wkernel.launcher'

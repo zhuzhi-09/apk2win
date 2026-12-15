@@ -114,6 +114,193 @@ public final class FakeServices {
         }
     }
 
+    // ---- Package registry (all processes; filled by the system process's /data/app scan) ----
+
+    static final class Pkg {
+        PackageInfo pi;
+        String apk;
+        String launcher;
+        String home;
+    }
+
+    private static final Map<String, Pkg> PKGS = new java.util.LinkedHashMap<String, Pkg>();
+
+    /** Registers a scanned APK; the system process gives it its uid right away. */
+    public static void addPackage(PackageInfo pi, String apk, String launcher, String home) {
+        Pkg k = new Pkg();
+        k.pi = pi;
+        k.apk = apk;
+        k.launcher = launcher;
+        k.home = home;
+        pi.applicationInfo.uid = uidFor(pi.packageName);
+        synchronized (PKGS) {
+            PKGS.put(pi.packageName, k);
+        }
+    }
+
+    public static int packageCount() {
+        synchronized (PKGS) {
+            return PKGS.size();
+        }
+    }
+
+    private static List<Pkg> allPkgs() {
+        List<Pkg> out;
+        synchronized (PKGS) {
+            out = new ArrayList<Pkg>(PKGS.values());
+        }
+        PackageInfo cur = sPackageInfo;
+        if (cur != null) {
+            boolean found = false;
+            for (Pkg k : out) {
+                if (k.pi.packageName.equals(cur.packageName)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                Pkg k = new Pkg();
+                k.pi = cur;
+                k.launcher = sDefaultActivity == null ? null : sDefaultActivity.name;
+                out.add(k);
+            }
+        }
+        return out;
+    }
+
+    private static PackageInfo findPi(String name) {
+        if (name == null) return null;
+        PackageInfo cur = sPackageInfo;
+        if (cur != null && name.equals(cur.packageName)) return cur;
+        synchronized (PKGS) {
+            Pkg k = PKGS.get(name);
+            return k == null ? null : k.pi;
+        }
+    }
+
+    private static ActivityInfo findActivity(PackageInfo pi, String cls) {
+        if (pi == null || pi.activities == null || cls == null) return null;
+        for (ActivityInfo a : pi.activities) {
+            if (cls.equals(a.name)) {
+                if (a.applicationInfo == null) a.applicationInfo = pi.applicationInfo;
+                return a;
+            }
+        }
+        return null;
+    }
+
+    private static ResolveInfo resolveInfo(ActivityInfo a) {
+        ResolveInfo ri = new ResolveInfo();
+        ri.activityInfo = a;
+        return ri;
+    }
+
+    // ---- System process: starting app processes -----------------------------------------
+
+    /** True in the mode 2 system process. */
+    static volatile boolean sSystem;
+    private static String sChildSize = "540x960";
+    private static int sChildDpi = 240;
+    private static List<String> sChildFlags = new ArrayList<String>();
+    /** Package name -> its running process. */
+    private static final Map<String, java.lang.Process> RUNNING = new HashMap<String, java.lang.Process>();
+
+    public static void setChildArgs(String size, int dpi, List<String> flags) {
+        sSystem = true;
+        sChildSize = size;
+        sChildDpi = dpi;
+        sChildFlags = flags;
+    }
+
+    /** Boot: start the home screen (the package with a CATEGORY_HOME activity). */
+    public static void startHome() {
+        android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_HOME);
+        startApp(home);
+    }
+
+    /**
+     * startActivity from any app: resolve the target and, if its package is not running yet,
+     * start it as a new process (forked here, then turned into a copy of the zygote snapshot
+     * by execve("/dev/wkzygote")). Returns an ActivityManager.START_* code.
+     */
+    static int startApp(android.content.Intent intent) {
+        Pkg target = null;
+        String cls = null;
+        boolean home = intent.hasCategory(android.content.Intent.CATEGORY_HOME);
+        synchronized (PKGS) {
+            if (intent.getComponent() != null) {
+                target = PKGS.get(intent.getComponent().getPackageName());
+                cls = intent.getComponent().getClassName();
+            } else {
+                for (Pkg k : PKGS.values()) {
+                    if (intent.getPackage() != null && !intent.getPackage().equals(k.pi.packageName)) {
+                        continue;
+                    }
+                    String c = home ? k.home : k.launcher;
+                    if (c != null) {
+                        target = k;
+                        cls = c;
+                        break;
+                    }
+                }
+            }
+        }
+        if (target == null) {
+            System.err.println("[wkhost] system: no app for " + intent);
+            return -91; // START_CLASS_NOT_FOUND
+        }
+        final String pkg = target.pi.packageName;
+        synchronized (RUNNING) {
+            java.lang.Process running = RUNNING.get(pkg);
+            if (running != null) {
+                System.err.println("[wkhost] system: " + pkg + " already running");
+                return 2; // START_TASK_TO_FRONT
+            }
+            List<String> cmd = new ArrayList<String>();
+            cmd.add("/dev/wkzygote");
+            cmd.add(target.apk);
+            cmd.add("--remote");
+            if (cls != null) {
+                cmd.add("--activity");
+                cmd.add(cls);
+            }
+            cmd.add("--size");
+            cmd.add(sChildSize);
+            cmd.add("--density");
+            cmd.add(String.valueOf(sChildDpi));
+            cmd.addAll(sChildFlags);
+            long t0 = android.os.SystemClock.uptimeMillis();
+            final java.lang.Process proc;
+            try {
+                proc = new ProcessBuilder(cmd).inheritIO().start();
+            } catch (java.io.IOException e) {
+                System.err.println("[wkhost] system: cannot start " + pkg + ": " + e);
+                return -96; // START_CANCELED
+            }
+            System.err.println("[wkhost] system: started " + pkg + "/" + cls + " in "
+                    + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
+            RUNNING.put(pkg, proc);
+            Thread reaper = new Thread("wk-reap-" + pkg) {
+                @Override
+                public void run() {
+                    int code = -1;
+                    try {
+                        code = proc.waitFor();
+                    } catch (InterruptedException ignored) {
+                    }
+                    synchronized (RUNNING) {
+                        RUNNING.remove(pkg);
+                    }
+                    System.err.println("[wkhost] system: " + pkg + " exited (" + code + ")");
+                }
+            };
+            reaper.setDaemon(true);
+            reaper.start();
+        }
+        return 0; // START_SUCCESS
+    }
+
     /** System process: package name -> uid of the apps registered so far. */
     private static final Map<String, Integer> UIDS = new HashMap<String, Integer>();
     private static final int FIRST_APPLICATION_UID = 10000;
@@ -449,32 +636,24 @@ public final class FakeServices {
             }
         } else if ("android.content.pm.IPackageManager".equals(desc)
                 || "android.permission.IPermissionManager".equals(desc)) {
-            if ("getPackageInfo".equals(method) && args != null && args.length > 0) {
-                PackageInfo pi = sPackageInfo;
-                if (pi != null && pi.packageName != null && pi.packageName.equals(args[0])) {
-                    return pi;
-                }
-                return null;
+            if ("getPackageInfo".equals(method) && args != null && args.length > 0
+                    && args[0] instanceof String) {
+                return findPi((String) args[0]);
             }
-            if ("getApplicationInfo".equals(method) && args != null && args.length > 0) {
-                ApplicationInfo ai = sAppInfo;
-                if (ai != null && ai.packageName != null && ai.packageName.equals(args[0])) {
-                    return ai;
-                }
-                return null;
+            if ("getApplicationInfo".equals(method) && args != null && args.length > 0
+                    && args[0] instanceof String) {
+                PackageInfo pi = findPi((String) args[0]);
+                return pi == null ? null : pi.applicationInfo;
             }
             if ("getActivityInfo".equals(method) && args != null && args.length > 0) {
                 if (args[0] instanceof ComponentName) {
                     ComponentName cn = (ComponentName) args[0];
-                    PackageInfo pi = sPackageInfo;
-                    if (pi != null && pi.activities != null) {
-                        for (ActivityInfo a : pi.activities) {
-                            if (cn.getClassName().equals(a.name)) {
-                                return a;
-                            }
-                        }
+                    PackageInfo pi = findPi(cn.getPackageName());
+                    ActivityInfo a = findActivity(pi, cn.getClassName());
+                    if (a != null) {
+                        return a;
                     }
-                    if (pi != null && pi.packageName != null && pi.packageName.equals(cn.getPackageName())) {
+                    if (pi != null && pi == sPackageInfo) {
                         return sDefaultActivity;
                     }
                 }
@@ -487,45 +666,61 @@ public final class FakeServices {
                 return Boolean.FALSE;
             }
             if ("getInstalledPackages".equals(method)) {
-                return sPackageInfo != null
-                        ? makeParceledListSlice(Collections.singletonList(sPackageInfo))
-                        : emptyParceledListSlice();
+                List<PackageInfo> all = new ArrayList<PackageInfo>();
+                for (Pkg k : allPkgs()) all.add(k.pi);
+                return makeParceledListSlice(all);
             }
             if ("getInstalledApplications".equals(method)) {
-                return sAppInfo != null
-                        ? makeParceledListSlice(Collections.singletonList(sAppInfo))
-                        : emptyParceledListSlice();
+                List<ApplicationInfo> all = new ArrayList<ApplicationInfo>();
+                for (Pkg k : allPkgs()) all.add(k.pi.applicationInfo);
+                return makeParceledListSlice(all);
             }
             if ("queryIntentActivities".equals(method)) {
-                if (sDefaultActivity != null) {
-                    ResolveInfo ri = new ResolveInfo();
-                    ri.activityInfo = sDefaultActivity;
-                    return makeParceledListSlice(Collections.singletonList(ri));
+                List<ResolveInfo> out = new ArrayList<ResolveInfo>();
+                android.content.Intent intent = (args != null && args.length > 0
+                        && args[0] instanceof android.content.Intent) ? (android.content.Intent) args[0] : null;
+                if (intent != null && intent.getComponent() != null) {
+                    ComponentName cn = intent.getComponent();
+                    ActivityInfo a = findActivity(findPi(cn.getPackageName()), cn.getClassName());
+                    if (a != null) out.add(resolveInfo(a));
+                } else if (intent != null && intent.getCategories() != null
+                        && (intent.hasCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                            || intent.hasCategory(android.content.Intent.CATEGORY_HOME))) {
+                    boolean home = intent.hasCategory(android.content.Intent.CATEGORY_HOME);
+                    for (Pkg k : allPkgs()) {
+                        if (intent.getPackage() != null && !intent.getPackage().equals(k.pi.packageName)) {
+                            continue;
+                        }
+                        ActivityInfo a = findActivity(k.pi, home ? k.home : k.launcher);
+                        if (a != null) out.add(resolveInfo(a));
+                    }
+                } else if (sDefaultActivity != null) {
+                    out.add(resolveInfo(sDefaultActivity));
                 }
-                return emptyParceledListSlice();
+                return makeParceledListSlice(out);
             }
-            if ("getPackageUid".equals(method) && args != null && args.length > 0) {
-                ApplicationInfo ai = sAppInfo;
-                if (ai != null && ai.packageName != null && ai.packageName.equals(args[0])) {
-                    return Integer.valueOf(ai.uid);
-                }
-                return Integer.valueOf(-1);
+            if ("getPackageUid".equals(method) && args != null && args.length > 0
+                    && args[0] instanceof String) {
+                PackageInfo pi = findPi((String) args[0]);
+                return Integer.valueOf(pi == null ? -1 : pi.applicationInfo.uid);
             }
-            if ("getPackagesForUid".equals(method)) {
-                ApplicationInfo ai = sAppInfo;
-                if (ai != null && ai.packageName != null) {
-                    return new String[] { ai.packageName };
+            if ("getPackagesForUid".equals(method) && args != null && args.length > 0) {
+                int uid = ((Integer) args[0]).intValue();
+                List<String> names = new ArrayList<String>();
+                for (Pkg k : allPkgs()) {
+                    if (k.pi.applicationInfo.uid == uid) names.add(k.pi.packageName);
                 }
-                return new String[0];
+                if (names.isEmpty() && sAppInfo != null) names.add(sAppInfo.packageName);
+                return names.toArray(new String[0]);
             }
             if ("getSystemSharedLibraryNames".equals(method)) {
                 return new String[0];
             }
             if ("resolveContentProvider".equals(method) && args != null && args.length > 0 && args[0] instanceof String) {
                 String auth = (String) args[0];
-                PackageInfo pi = sPackageInfo;
-                if (pi != null && pi.providers != null) {
-                    for (ProviderInfo pInfo : pi.providers) {
+                for (Pkg k : allPkgs()) {
+                    if (k.pi.providers == null) continue;
+                    for (ProviderInfo pInfo : k.pi.providers) {
                         if (pInfo != null && pInfo.authority != null) {
                             for (String part : pInfo.authority.split(";")) {
                                 if (auth.equals(part)) {
@@ -539,7 +734,7 @@ public final class FakeServices {
             }
             if ("getServiceInfo".equals(method) && args != null && args.length > 0 && args[0] instanceof ComponentName) {
                 ComponentName cn = (ComponentName) args[0];
-                PackageInfo pi = sPackageInfo;
+                PackageInfo pi = findPi(cn.getPackageName());
                 if (pi != null && pi.services != null) {
                     for (ServiceInfo sInfo : pi.services) {
                         if (sInfo != null && cn.getClassName().equals(sInfo.name)) {
@@ -551,12 +746,12 @@ public final class FakeServices {
             }
             if ("getProviderInfo".equals(method) && args != null && args.length > 0 && args[0] instanceof ComponentName) {
                 ComponentName cn = (ComponentName) args[0];
-                PackageInfo pi = sPackageInfo;
+                PackageInfo pi = findPi(cn.getPackageName());
                 if (pi != null && pi.providers != null) {
                     for (ProviderInfo pInfo : pi.providers) {
                         if (pInfo != null && cn.getClassName().equals(pInfo.name)) {
                             if (pInfo.applicationInfo == null) {
-                                pInfo.applicationInfo = sAppInfo;
+                                pInfo.applicationInfo = pi.applicationInfo;
                             }
                             return pInfo;
                         }
@@ -571,6 +766,13 @@ public final class FakeServices {
             }
             if ("checkPermission".equals(method)) {
                 return Integer.valueOf(0);
+            }
+            if (sSystem && method.startsWith("startActivity") && args != null) {
+                for (Object a : args) {
+                    if (a instanceof android.content.Intent) {
+                        return Integer.valueOf(startApp((android.content.Intent) a));
+                    }
+                }
             }
             if ("getContentProvider".equals(method) || "getContentProviderExternal".equals(method)) {
                 String auth = "settings";

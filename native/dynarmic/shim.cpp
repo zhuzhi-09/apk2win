@@ -161,11 +161,48 @@ struct Cpu {
     }
 };
 
+// ---- Commit on demand -----------------------------------------------------------------
+// Guest memory and the per-page tables are only reserved; a page is committed the first time
+// anything touches it (a vectored exception handler that runs before dynarmic's own). This
+// keeps the Windows commit charge proportional to what a process really uses: ART reserves
+// hundreds of MiB it never touches, and several ART processes run at once in mode 2.
+
+struct LazyRange {
+    u8* start;
+    u8* end;
+    struct Space* space;  // non-null: guest memory of this space; null: a metadata table
+};
+
+static SRWLOCK g_lazy_lock = SRWLOCK_INIT;
+static std::vector<LazyRange> g_lazy_ranges;
+static std::once_flag g_lazy_once;
+static LONG CALLBACK LazyCommitHandler(EXCEPTION_POINTERS* ep);
+
+static void LazyRegister(u8* start, u64 len, struct Space* sp) {
+    std::call_once(g_lazy_once, [] { AddVectoredExceptionHandler(1, LazyCommitHandler); });
+    AcquireSRWLockExclusive(&g_lazy_lock);
+    g_lazy_ranges.push_back({start, start + len, sp});
+    ReleaseSRWLockExclusive(&g_lazy_lock);
+}
+
+static void LazyUnregister(u8* start) {
+    AcquireSRWLockExclusive(&g_lazy_lock);
+    g_lazy_ranges.erase(std::remove_if(g_lazy_ranges.begin(), g_lazy_ranges.end(),
+                                       [start](const LazyRange& r) { return r.start == start; }),
+                        g_lazy_ranges.end());
+    ReleaseSRWLockExclusive(&g_lazy_lock);
+}
+
+static DWORD WinProt(u32 prot) {
+    return (prot & 2) ? PAGE_READWRITE : ((prot & 1) ? PAGE_READONLY : PAGE_NOACCESS);
+}
+
 struct Space {
     std::atomic<u32> refcount{1};
     u8* base = nullptr;
     // Per-page arrays, committed zero pages from VirtualAlloc: untouched parts cost no memory.
-    u8* mapped = nullptr;        // per page: 0 = unmapped, 1 = private VirtualAlloc, 2 = external shared
+    u8* mapped = nullptr;        // per page: 0 = unmapped, 1 = private committed, 2 = external shared,
+                                 //           3 = private, not committed yet (see LazyCommitHandler)
     u8* protection = nullptr;    // per page: Linux PROT_READ/WRITE/EXEC bits
     u8* code = nullptr;          // per page: 1 = translated code was read from it
     u8** page_host = nullptr;    // per page: host backing pointer for that 4 KiB page
@@ -186,9 +223,12 @@ struct Space {
             delete s;
             return nullptr;
         }
-        auto zeroed = [](u64 bytes) {
-            return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        auto zeroed = [](u64 bytes) -> void* {
+            void* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_READWRITE);
+            if (p) LazyRegister(static_cast<u8*>(p), bytes, nullptr);
+            return p;
         };
+        LazyRegister(s->base, kSpace, s);
         s->mapped = static_cast<u8*>(zeroed(kPages));
         s->protection = static_cast<u8*>(zeroed(kPages));
         s->code = static_cast<u8*>(zeroed(kPages));
@@ -210,7 +250,10 @@ struct Space {
             for (void* p : {static_cast<void*>(base), static_cast<void*>(mapped),
                             static_cast<void*>(protection), static_cast<void*>(code),
                             static_cast<void*>(page_host), static_cast<void*>(table)}) {
-                if (p) VirtualFree(p, 0, MEM_RELEASE);
+                if (p) {
+                    LazyUnregister(static_cast<u8*>(p));
+                    VirtualFree(p, 0, MEM_RELEASE);
+                }
             }
             delete this;
         }
@@ -292,6 +335,15 @@ struct Space {
         return true;
     }
 
+    /** Commits a lazily mapped private page (with its guest protection). Safe under the
+     *  shared lock: committing an already committed page keeps its contents. */
+    void CommitPage(u64 p) {
+        if (mapped[p] == 3) {
+            VirtualAlloc(base + (p << kPageBits), kPage, MEM_COMMIT, WinProt(protection[p]));
+            _InterlockedCompareExchange8(reinterpret_cast<volatile char*>(&mapped[p]), 1, 3);
+        }
+    }
+
     bool IsMapped(u64 addr, u64 len) {
         AcquireSRWLockShared(&mem_lock);
         bool ok = IsMappedLocked(addr, len);
@@ -302,12 +354,11 @@ struct Space {
     int Map(u64 addr, u64 size) {
         if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
         AcquireSRWLockExclusive(&mem_lock);
-        if (!VirtualAlloc(base + addr, size, MEM_COMMIT, PAGE_READWRITE)) {
-            ReleaseSRWLockExclusive(&mem_lock);
-            return 2;
-        }
         for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
-            mapped[p] = 1;
+            // Already committed private pages stay as they are (as before, contents kept).
+            if (mapped[p] != 1) {
+                mapped[p] = 3;
+            }
             protection[p] = 7;
             page_host[p] = base + (p << kPageBits);
             table[p] = base;  // absolute offset: host = entry + vaddr
@@ -325,7 +376,7 @@ struct Space {
         u64 end_p = (addr + size) >> kPageBits;
         bool had_code = false;
         for (u64 p = start_p; p < end_p; p++) {
-            if (mapped[p] == 1) {
+            if (mapped[p] == 1 || mapped[p] == 3) {
                 VirtualFree(base + (p << kPageBits), kPage, MEM_DECOMMIT);
             }
             if (code[p]) {
@@ -361,7 +412,7 @@ struct Space {
             code[p] = 0;
             page_host[p] = nullptr;
             table[p] = nullptr;
-            if (prev == 1) {
+            if (prev == 1 || prev == 3) {
                 VirtualFree(base + (p << kPageBits), kPage, MEM_DECOMMIT);
             }
         }
@@ -448,7 +499,7 @@ struct Space {
         }
         bool needs_unprotect = false;
         for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
-            if (mapped[p] == 1 && (protection[p] & 1) == 0) {
+            if ((mapped[p] == 1 || mapped[p] == 3) && (protection[p] & 1) == 0) {
                 needs_unprotect = true;
                 break;
             }
@@ -474,6 +525,7 @@ struct Space {
             size_t chunk = std::min(rem, static_cast<size_t>(kPage - off));
             DWORD old_prot = 0;
             bool unprot = false;
+            CommitPage(page);
             if (mapped[page] == 1 && (protection[page] & 1) == 0) {
                 unprot = VirtualProtect(page_host[page], kPage, PAGE_READONLY, &old_prot) != 0;
             }
@@ -499,7 +551,7 @@ struct Space {
         bool needs_unprotect = false;
         bool had_code = false;
         for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
-            if (mapped[p] == 1 && (protection[p] & 2) == 0) {
+            if ((mapped[p] == 1 || mapped[p] == 3) && (protection[p] & 2) == 0) {
                 needs_unprotect = true;
             }
             if (code[p]) had_code = true;
@@ -528,6 +580,7 @@ struct Space {
             size_t chunk = std::min(rem, static_cast<size_t>(kPage - off));
             DWORD old_prot = 0;
             bool unprot = false;
+            CommitPage(page);
             if (mapped[page] == 1 && (protection[page] & 2) == 0) {
                 unprot = VirtualProtect(page_host[page], kPage, PAGE_READWRITE, &old_prot) != 0;
             }
@@ -544,6 +597,61 @@ struct Space {
         return 0;
     }
 };
+
+static LONG CALLBACK LazyCommitHandler(EXCEPTION_POINTERS* ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        ep->ExceptionRecord->NumberParameters < 2) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    u8* addr = reinterpret_cast<u8*>(ep->ExceptionRecord->ExceptionInformation[1]);
+    LazyRange hit{nullptr, nullptr, nullptr};
+    AcquireSRWLockShared(&g_lazy_lock);
+    for (const LazyRange& r : g_lazy_ranges) {
+        if (addr >= r.start && addr < r.end) {
+            hit = r;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_lazy_lock);
+    if (!hit.start) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (!hit.space) {
+        // A per-page table of some space: plain zero-filled memory, commit 64 KiB at a time.
+        u8* page = reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(addr) & ~uintptr_t(0xffff));
+        if (page < hit.start) page = hit.start;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery(addr, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        u64 len = std::min<u64>(0x10000, static_cast<u64>(hit.end - page));
+        return VirtualAlloc(page, len, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                   : EXCEPTION_CONTINUE_SEARCH;
+    }
+    Space* sp = hit.space;
+    u64 p = static_cast<u64>(addr - sp->base) >> kPageBits;
+    if (sp->mapped[p] != 3) {
+        return EXCEPTION_CONTINUE_SEARCH;  // a real fault: let dynarmic / the guest handle it
+    }
+    // Commit the whole aligned 64 KiB block around it (lazy pages with the same protection):
+    // one exception per 16 pages instead of one per page.
+    const u8 prot = sp->protection[p];
+    const u64 first = p & ~u64(15);
+    u64 lo = p, hi = p + 1;
+    while (lo > first && sp->mapped[lo - 1] == 3 && sp->protection[lo - 1] == prot) lo--;
+    while (hi < first + 16 && hi < kPages && sp->mapped[hi] == 3 && sp->protection[hi] == prot) hi++;
+    VirtualAlloc(sp->base + (lo << kPageBits), (hi - lo) << kPageBits, MEM_COMMIT, WinProt(prot));
+    for (u64 q = lo; q < hi; q++) {
+        _InterlockedCompareExchange8(reinterpret_cast<volatile char*>(&sp->mapped[q]), 1, 3);
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+extern "C" int a2w_dyn_space_committed(Space* s, u64 addr) {
+    if (addr >= kSpace) return 0;
+    u8 m = s->mapped[addr >> kPageBits];
+    return (m == 1 || m == 2) ? 1 : 0;
+}
 
 inline u64 Untag(const Cpu* c, u64 va) {
     return c->space->precise_faults ? (va & 0x00ff'ffff'ffff'ffffull) : va;
@@ -646,7 +754,7 @@ std::optional<u32> Callbacks::MemoryReadCode(u64 vaddr) {
     }
     u64 p = vaddr >> kPageBits;
     sp->code[p] = 1;
-    if (sp->mapped[p] == 1 && (sp->protection[p] & 1) == 0) {
+    if ((sp->mapped[p] == 1 || sp->mapped[p] == 3) && (sp->protection[p] & 1) == 0) {
         ReleaseSRWLockShared(&sp->mem_lock);
         u32 insn = 0;
         if (sp->ReadHost(vaddr, &insn, 4) != 0) return std::nullopt;

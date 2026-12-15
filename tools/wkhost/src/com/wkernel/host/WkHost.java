@@ -32,6 +32,7 @@ import android.view.View;
 import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 
+import java.util.ArrayList;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -143,24 +144,9 @@ public final class WkHost {
         ActivityInfo actInfo = null;
         try {
             System.err.println("[wkhost] 3c getPackageArchiveInfo " + apkPath);
-            pi = sysCtx.getPackageManager().getPackageArchiveInfo(
-                    apkPath,
-                    PackageManager.GET_ACTIVITIES
-                            | PackageManager.GET_META_DATA
-                            | PackageManager.GET_PROVIDERS
-                            | PackageManager.GET_SERVICES);
-            if (pi == null || pi.applicationInfo == null) {
-                throw new RuntimeException("getPackageArchiveInfo returned null for " + apkPath);
-            }
+            pi = parseApk(sysCtx, apkPath);
             ai = pi.applicationInfo;
             String pkg = ai.packageName;
-            ai.sourceDir = apkPath;
-            ai.publicSourceDir = apkPath;
-            ai.dataDir = "/data/data/" + pkg;
-            setHiddenField(ai, "credentialProtectedDataDir", "/data/user/0/" + pkg);
-            setHiddenField(ai, "deviceProtectedDataDir", "/data/user_de/0/" + pkg);
-            ai.nativeLibraryDir = "/data/app/" + pkg + "/lib/arm64";
-            setHiddenField(ai, "primaryCpuAbi", "arm64-v8a");
             ai.uid = Process.myUid();
             ai.enabled = true;
 
@@ -169,6 +155,9 @@ public final class WkHost {
             ensureDirs("/data/user_de/0/" + pkg);
             ensureDirs(ai.nativeLibraryDir);
 
+            if (activityOverride == null) {
+                activityOverride = findActivity(apkPath, Intent.CATEGORY_LAUNCHER);
+            }
             actInfo = selectActivity(pi, activityOverride);
             if (actInfo == null) {
                 throw new RuntimeException("No activity found in APK " + apkPath);
@@ -604,6 +593,57 @@ public final class WkHost {
         }
     }
 
+    /** Parses an APK into the PackageInfo the fake package manager hands out. */
+    static PackageInfo parseApk(Context ctx, String apkPath) {
+        PackageInfo pi = ctx.getPackageManager().getPackageArchiveInfo(
+                apkPath,
+                PackageManager.GET_ACTIVITIES
+                        | PackageManager.GET_META_DATA
+                        | PackageManager.GET_PROVIDERS
+                        | PackageManager.GET_SERVICES);
+        if (pi == null || pi.applicationInfo == null) {
+            throw new RuntimeException("getPackageArchiveInfo returned null for " + apkPath);
+        }
+        ApplicationInfo ai = pi.applicationInfo;
+        String pkg = ai.packageName;
+        ai.sourceDir = apkPath;
+        ai.publicSourceDir = apkPath;
+        ai.dataDir = "/data/data/" + pkg;
+        setHiddenField(ai, "credentialProtectedDataDir", "/data/user/0/" + pkg);
+        setHiddenField(ai, "deviceProtectedDataDir", "/data/user_de/0/" + pkg);
+        ai.nativeLibraryDir = "/data/app/" + pkg + "/lib/arm64";
+        setHiddenField(ai, "primaryCpuAbi", "arm64-v8a");
+        ai.enabled = true;
+        if (pi.activities != null) {
+            for (ActivityInfo a : pi.activities) {
+                a.applicationInfo = ai;
+            }
+        }
+        return pi;
+    }
+
+    /**
+     * Class name of the first activity whose intent filters have ACTION_MAIN and
+     * {@code category} (getPackageArchiveInfo drops intent filters, so read the manifest).
+     */
+    @SuppressWarnings("deprecation")
+    static String findActivity(String apkPath, String category) {
+        try {
+            android.content.pm.PackageParser.Package p =
+                    new android.content.pm.PackageParser().parsePackage(new java.io.File(apkPath), 0);
+            for (android.content.pm.PackageParser.Activity a : p.activities) {
+                for (android.content.pm.PackageParser.ActivityIntentInfo ii : a.intents) {
+                    if (ii.hasAction(Intent.ACTION_MAIN) && ii.hasCategory(category)) {
+                        return a.className;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn: cannot read intent filters of " + apkPath + ": " + t);
+        }
+        return null;
+    }
+
     private static ActivityInfo selectActivity(PackageInfo pi, String override) {
         if (pi.activities == null || pi.activities.length == 0) {
             return null;
@@ -765,8 +805,14 @@ public final class WkHost {
         int w = 540;
         int h = 960;
         int dpi = 240;
+        boolean home = false;
+        List<String> childFlags = new ArrayList<String>();
         for (int i = 1; i < args.length; i++) {
-            if ("--size".equals(args[i]) && i + 1 < args.length) {
+            if ("--home".equals(args[i])) {
+                home = true;
+            } else if ("--gpu".equals(args[i]) || "--software".equals(args[i])) {
+                childFlags.add(args[i]);
+            } else if ("--size".equals(args[i]) && i + 1 < args.length) {
                 String[] parts = args[++i].toLowerCase().split("x");
                 if (parts.length == 2) {
                     w = Integer.parseInt(parts[0]);
@@ -788,8 +834,39 @@ public final class WkHost {
         } catch (android.system.ErrnoException e) {
             fail("system (setuid)", e);
         }
+        long t0 = SystemClock.uptimeMillis();
+        scanApps(sSysCtx);
+        System.err.println("[wkhost] system: scanned " + FakeServices.packageCount() + " apps in "
+                + (SystemClock.uptimeMillis() - t0) + " ms");
+        FakeServices.setChildArgs(w + "x" + h, dpi, childFlags);
         FakeServices.publish();
+        if (home) {
+            FakeServices.startHome();
+        }
         Looper.loop();
+    }
+
+    /** System process: register every APK under /data/app with the package registry. */
+    private static void scanApps(Context ctx) {
+        java.io.File[] dirs = new java.io.File("/data/app").listFiles();
+        if (dirs == null) {
+            return;
+        }
+        for (java.io.File d : dirs) {
+            java.io.File apk = new java.io.File(d, "base.apk");
+            if (!apk.isFile()) {
+                continue;
+            }
+            String path = apk.getPath();
+            try {
+                PackageInfo pi = parseApk(ctx, path);
+                FakeServices.addPackage(pi, path,
+                        findActivity(path, Intent.CATEGORY_LAUNCHER),
+                        findActivity(path, Intent.CATEGORY_HOME));
+            } catch (Throwable t) {
+                System.err.println("[wkhost] system: skip " + path + ": " + t);
+            }
+        }
     }
 
     /**

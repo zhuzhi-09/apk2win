@@ -428,13 +428,13 @@ fn write_snapshot<T: Write>(
         while addr < v.end {
             let n = ((v.end - addr) as usize).min(buf.len());
             let chunk = &mut buf[..n];
-            if vm.space.read(addr, chunk).is_err() {
-                // Partly unmapped range: go page by page and skip the holes.
-                for off in (0..n).step_by(PAGE) {
-                    let pg = &mut chunk[off..off + PAGE];
-                    if vm.space.read(addr + off as u64, pg).is_err() {
-                        pg.fill(0);
-                    }
+            // Page by page: never-touched (uncommitted) pages are zero and must not be read,
+            // which would commit them; unmapped holes are skipped too.
+            for off in (0..n).step_by(PAGE) {
+                let pg = &mut chunk[off..off + PAGE];
+                let a = addr + off as u64;
+                if !vm.space.is_committed(a) || vm.space.read(a, pg).is_err() {
+                    pg.fill(0);
                 }
             }
             pages += write_pages(w, addr, chunk)?;

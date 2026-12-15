@@ -989,11 +989,22 @@ impl GuestThread {
         const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
         const CLONE_VFORK: u64 = 0x0000_4000;
 
-        let mut child_cpu = DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES).map_err(|_| -11i64)?;
+        const CLONE_VM: u64 = 0x0000_0100;
+        // vfork-style clone (CLONE_VM, as used by posix_spawn and ProcessBuilder): the child
+        // borrows the parent's address space until it execs, so nothing is copied.
+        let share_vm = (flags & CLONE_VM) != 0;
+        let mut child_cpu = if share_vm {
+            self.cpu.clone_core(WORKER_CODE_CACHE_BYTES).map_err(|_| -11i64)?
+        } else {
+            DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES).map_err(|_| -11i64)?
+        };
         let child_space = child_cpu.space_handle();
         let child_preempter = child_cpu.preempter();
 
-        let (child_vmas, child_brk_base, child_brk_cur) = {
+        let (child_vmas, child_brk_base, child_brk_cur) = if share_vm {
+            let vm = self.proc.vm.lock().unwrap();
+            (vm.vmas.clone(), vm.brk_base, vm.brk_cur)
+        } else {
             let vm = self.proc.vm.lock().unwrap();
             let mut buf = vec![0u8; 64 * 1024];
             for vma in &vm.vmas.list {
@@ -1008,16 +1019,16 @@ impl GuestThread {
                         .map_err(|_| -12i64)?;
                 } else {
                     child_space.map(vma.start, size).map_err(|_| -12i64)?;
+                    // Copy only pages the parent has touched; the rest stay lazily zero.
                     let mut off = 0u64;
                     while off < size {
-                        let chunk = (size - off).min(buf.len() as u64) as usize;
-                        vm.space
-                            .read(vma.start + off, &mut buf[..chunk])
-                            .map_err(|_| -14i64)?;
-                        child_space
-                            .write(vma.start + off, &buf[..chunk])
-                            .map_err(|_| -14i64)?;
-                        off += chunk as u64;
+                        let a = vma.start + off;
+                        if vm.space.is_committed(a) {
+                            let pg = &mut buf[..4096];
+                            vm.space.read(a, pg).map_err(|_| -14i64)?;
+                            child_space.write(a, pg).map_err(|_| -14i64)?;
+                        }
+                        off += 4096;
                     }
                     child_space
                         .protect(vma.start, size, vma.prot)

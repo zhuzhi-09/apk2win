@@ -1,6 +1,7 @@
 ﻿param(
-    [Parameter(Mandatory = $true)]
-    [string]$Apk,
+    # The APK to run. With -Resident it may be left out: the system process then boots to
+    # the home screen (com.wkernel.launcher) and apps are started from there.
+    [string]$Apk = '',
     [string]$Activity = '',
     [switch]$Headless,
     [string]$Dump = '',
@@ -26,8 +27,11 @@ if (-not (Test-Path -LiteralPath $exe)) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+if (-not $Apk -and -not $Resident) {
+    throw '-Apk is required (only -Resident can boot to the home screen without one)'
+}
 $guestApk = $Apk
-if (-not $Apk.StartsWith('/')) {
+if ($Apk -and -not $Apk.StartsWith('/')) {
     $resolved = Resolve-Path -LiteralPath $Apk -ErrorAction Stop
     $pkg = $null
     $detectedAct = $null
@@ -172,9 +176,15 @@ if ($Resident) {
     } else {
         $launch = $appProcess -join ' '
     }
-    $sysArgs = Format-Args @('--system', '--size', $Size, '--density', "$Density")
-    $appArgs = Format-Args ($hostArgs + '--remote')
-    $argList += @('/system/bin/sh', '-c', "/system/bin/servicemanager & $launch $sysArgs & $launch $appArgs")
+    $sys = @('--system', '--size', $Size, '--density', "$Density")
+    if ($Software) { $sys += '--software' } else { $sys += '--gpu' }
+    if ($Apk) {
+        $appArgs = Format-Args ($hostArgs + '--remote')
+        $script = "/system/bin/servicemanager & $launch $(Format-Args $sys) & $launch $appArgs"
+    } else {
+        $script = "/system/bin/servicemanager & $launch $(Format-Args ($sys + '--home'))"
+    }
+    $argList += @('/system/bin/sh', '-c', $script)
 } elseif ($snapshot) {
     $argList = @('--rootfs', 'android-rootfs', '--cwd', '/', '--restore', $snapshot, '--') + $hostArgs
 } else {
