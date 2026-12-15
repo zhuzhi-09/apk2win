@@ -888,6 +888,7 @@ fn restore_impl(
         if !space.is_mapped(addr, n as u64) {
             return Err(format!("snapshot corrupt: page run {addr:#x} not mapped"));
         }
+        space.commit(addr, n as u64).map_err(|e| e.0)?;
         // Freshly mapped private pages are host read/write until `protect` below.
         let dst = unsafe { std::slice::from_raw_parts_mut(base.add(addr as usize), n) };
         r.fill(dst)?;

@@ -1,0 +1,152 @@
+diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
+index b9373f7..46b3b48 100644
+--- a/src/dynarmic/backend/x64/a64_interface.cpp
++++ b/src/dynarmic/backend/x64/a64_interface.cpp
+@@ -86,7 +86,7 @@ public:
+                 return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+             }
+ 
+-            return GetCurrentBlock();
++            return GetCurrentBlockThunk(this);
+         }();
+ 
+         const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
+@@ -241,7 +241,20 @@ public:
+ private:
+     static CodePtr GetCurrentBlockThunk(void* thisptr) {
+         Jit::Impl* this_ = static_cast<Jit::Impl*>(thisptr);
+-        return this_->GetCurrentBlock();
++        // This is called from JIT code: a C++ exception must not unwind through those frames
++        // (no unwind info; on Windows the /GS check fast-fails the process). Compilation can
++        // throw when host memory runs out (bad_alloc, Xbyak ERR_CANT_ALLOC). Drop the whole
++        // cache (the emitter may be half-updated) and leave RunCode with JitOutOfMemory.
++        try {
++            return this_->GetCurrentBlock();
++        } catch (const std::exception&) {
++            {
++                std::unique_lock lock{this_->invalidation_mutex};
++                this_->invalidate_entire_cache = true;
++            }
++            this_->HaltExecution(HaltReason::CacheInvalidation | HaltReason::JitOutOfMemory);
++            return reinterpret_cast<CodePtr>(this_->block_of_code.GetForceReturnFromRunCodeAddress());
++        }
+     }
+ 
+     IR::LocationDescriptor GetCurrentLocation() const {
+@@ -266,7 +279,12 @@ private:
+             invalidate_entire_cache = true;
+             PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
+         }
+-        block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
++        if (!block_of_code.TryEnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE)) {
++            // Host commit exhausted: reuse the space already committed by evacuating the cache.
++            invalidate_entire_cache = true;
++            PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
++            block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
++        }
+ 
+         // JIT Compile
+         const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
+diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
+index 22d9868..a3a72ed 100644
+--- a/src/dynarmic/backend/x64/block_of_code.cpp
++++ b/src/dynarmic/backend/x64/block_of_code.cpp
+@@ -270,17 +270,29 @@ size_t BlockOfCode::SpaceRemaining() const {
+     return &top_[maxSize_] - current_ptr;
+ }
+ 
+-void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
++bool BlockOfCode::TryEnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
+ #ifdef _WIN32
+     if (committed_size < size_ + codesize) {
+-        committed_size = std::min<size_t>(maxSize_, committed_size + codesize);
++        const size_t want = std::min<size_t>(maxSize_, std::max<size_t>(committed_size + codesize, size_ + codesize));
+ #    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+-        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_READWRITE);
++        void* p = VirtualAlloc(top_, want, MEM_COMMIT, PAGE_READWRITE);
+ #    else
+-        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
++        void* p = VirtualAlloc(top_, want, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+ #    endif
++        // Out of host commit: leave committed_size as it was so nothing writes past it.
++        if (p == nullptr) {
++            return false;
++        }
++        committed_size = want;
+     }
+ #endif
++    return true;
++}
++
++void BlockOfCode::EnsureMemoryCommitted(size_t codesize) {
++    if (!TryEnsureMemoryCommitted(codesize)) {
++        throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
++    }
+ }
+ 
+ HaltReason BlockOfCode::RunCode(void* jit_state, CodePtr code_ptr) const {
+diff --git a/src/dynarmic/backend/x64/block_of_code.h b/src/dynarmic/backend/x64/block_of_code.h
+index 3f7573a..f9dd951 100644
+--- a/src/dynarmic/backend/x64/block_of_code.h
++++ b/src/dynarmic/backend/x64/block_of_code.h
+@@ -53,6 +53,9 @@ public:
+     /// Calculates how much space is remaining to use.
+     size_t SpaceRemaining() const;
+     /// Ensure at least codesize bytes of code cache memory are committed at the current code_ptr.
++    /// Returns false (and commits nothing more) when the host refuses the commit.
++    [[nodiscard]] bool TryEnsureMemoryCommitted(size_t codesize);
++    /// As TryEnsureMemoryCommitted, but throws Xbyak::Error(ERR_CANT_ALLOC) on failure.
+     void EnsureMemoryCommitted(size_t codesize);
+ 
+     /// Runs emulated code from code_ptr.
+diff --git a/src/dynarmic/common/memory_pool.cpp b/src/dynarmic/common/memory_pool.cpp
+index a62cd11..af57f9c 100644
+--- a/src/dynarmic/common/memory_pool.cpp
++++ b/src/dynarmic/common/memory_pool.cpp
+@@ -6,6 +6,7 @@
+ #include "dynarmic/common/memory_pool.h"
+ 
+ #include <cstdlib>
++#include <new>
+ 
+ namespace Dynarmic::Common {
+ 
+@@ -24,8 +25,11 @@ Pool::~Pool() {
+ 
+ void* Pool::Alloc() {
+     if (remaining == 0) {
+-        slabs.push_back(current_slab);
++        // Grow slabs first: if either allocation throws, the pool is unchanged.
++        slabs.reserve(slabs.size() + 1);
++        char* old_slab = current_slab;
+         AllocateNewSlab();
++        slabs.push_back(old_slab);
+     }
+ 
+     void* ret = static_cast<void*>(current_ptr);
+@@ -36,7 +40,11 @@ void* Pool::Alloc() {
+ }
+ 
+ void Pool::AllocateNewSlab() {
+-    current_slab = static_cast<char*>(std::malloc(object_size * slab_size));
++    char* slab = static_cast<char*>(std::malloc(object_size * slab_size));
++    if (!slab) {
++        throw std::bad_alloc();
++    }
++    current_slab = slab;
+     current_ptr = current_slab;
+     remaining = slab_size;
+ }
+diff --git a/src/dynarmic/interface/halt_reason.h b/src/dynarmic/interface/halt_reason.h
+index 121a845..341bc4e 100644
+--- a/src/dynarmic/interface/halt_reason.h
++++ b/src/dynarmic/interface/halt_reason.h
+@@ -13,6 +13,8 @@ enum class HaltReason : std::uint32_t {
+     Step = 0x00000001,
+     CacheInvalidation = 0x00000002,
+     MemoryAbort = 0x00000004,
++    /// Block compilation failed for lack of host memory; the code cache was dropped. Retry later.
++    JitOutOfMemory = 0x00000008,
+     UserDefined1 = 0x01000000,
+     UserDefined2 = 0x02000000,
+     UserDefined3 = 0x04000000,

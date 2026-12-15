@@ -197,6 +197,34 @@ static DWORD WinProt(u32 prot) {
     return (prot & 2) ? PAGE_READWRITE : ((prot & 1) ? PAGE_READONLY : PAGE_NOACCESS);
 }
 
+/** MEM_COMMIT with a short retry: under commit pressure Windows refuses commits while the
+ *  pagefile is still growing or other processes are releasing memory, so a refusal is often
+ *  transient (Linux stalls in reclaim in the same situation). Gives up after about 2 s. */
+static bool CommitHostMemory(void* p, size_t len, DWORD prot) {
+    static std::atomic<int> warned{0};
+    for (int i = 0;; i++) {
+        if (VirtualAlloc(p, len, MEM_COMMIT, prot)) {
+            return true;
+        }
+        if (i == 0 && warned.fetch_add(1) < 8) {
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof ms;
+            GlobalMemoryStatusEx(&ms);
+            std::fprintf(stderr,
+                         "[a2w] host commit refused for %llu KiB (system commit avail %llu MiB, error %lu); retrying\n",
+                         (unsigned long long)(len >> 10), (unsigned long long)(ms.ullAvailPageFile >> 20),
+                         GetLastError());
+            std::fflush(stderr);
+        }
+        if (i >= 50) {
+            std::fprintf(stderr, "[a2w] host commit still refused after retries: out of memory\n");
+            std::fflush(stderr);
+            return false;
+        }
+        Sleep(40);
+    }
+}
+
 struct Space {
     std::atomic<u32> refcount{1};
     u8* base = nullptr;
@@ -339,9 +367,27 @@ struct Space {
      *  shared lock: committing an already committed page keeps its contents. */
     void CommitPage(u64 p) {
         if (mapped[p] == 3) {
-            VirtualAlloc(base + (p << kPageBits), kPage, MEM_COMMIT, WinProt(protection[p]));
-            _InterlockedCompareExchange8(reinterpret_cast<volatile char*>(&mapped[p]), 1, 3);
+            // Only flip to "committed" when the commit succeeded; otherwise the access that
+            // follows faults into LazyCommitHandler, which retries.
+            if (CommitHostMemory(base + (p << kPageBits), kPage, WinProt(protection[p]))) {
+                _InterlockedCompareExchange8(reinterpret_cast<volatile char*>(&mapped[p]), 1, 3);
+            }
         }
+    }
+
+    /** Commits the lazily mapped pages of [addr, addr + len) before host code touches them
+     *  directly (safe under the shared lock). False when the host refused the commit (out of
+     *  memory): the caller must not touch the memory and reports a fault instead, so only the
+     *  guest sees the failure rather than an access violation in wkernel. */
+    bool CommitRangeLocked(u64 addr, u64 len) {
+        if (len == 0) return true;
+        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
+            if (mapped[p] == 3) {
+                CommitPage(p);
+                if (mapped[p] == 3) return false;
+            }
+        }
+        return true;
     }
 
     bool IsMapped(u64 addr, u64 len) {
@@ -505,6 +551,10 @@ struct Space {
             }
         }
         if (!needs_unprotect) {
+            if (!CommitRangeLocked(addr, len)) {
+                ReleaseSRWLockShared(&mem_lock);
+                return 1;
+            }
             CopyDirectLocked(addr, buf, len);
             ReleaseSRWLockShared(&mem_lock);
             return 0;
@@ -526,6 +576,10 @@ struct Space {
             DWORD old_prot = 0;
             bool unprot = false;
             CommitPage(page);
+            if (mapped[page] == 3) {
+                ReleaseSRWLockExclusive(&mem_lock);
+                return 1;  // out of host memory
+            }
             if (mapped[page] == 1 && (protection[page] & 1) == 0) {
                 unprot = VirtualProtect(page_host[page], kPage, PAGE_READONLY, &old_prot) != 0;
             }
@@ -557,6 +611,10 @@ struct Space {
             if (code[p]) had_code = true;
         }
         if (!needs_unprotect) {
+            if (!CommitRangeLocked(addr, len)) {
+                ReleaseSRWLockShared(&mem_lock);
+                return 1;
+            }
             WriteDirectLocked(addr, buf, len);
             ReleaseSRWLockShared(&mem_lock);
             if (had_code) BroadcastInvalidate(caller, addr, len);
@@ -581,6 +639,11 @@ struct Space {
             DWORD old_prot = 0;
             bool unprot = false;
             CommitPage(page);
+            if (mapped[page] == 3) {
+                ReleaseSRWLockExclusive(&mem_lock);
+                if (had_code) BroadcastInvalidate(caller, addr, len);
+                return 1;  // out of host memory
+            }
             if (mapped[page] == 1 && (protection[page] & 2) == 0) {
                 unprot = VirtualProtect(page_host[page], kPage, PAGE_READWRITE, &old_prot) != 0;
             }
@@ -625,8 +688,8 @@ static LONG CALLBACK LazyCommitHandler(EXCEPTION_POINTERS* ep) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         u64 len = std::min<u64>(0x10000, static_cast<u64>(hit.end - page));
-        return VirtualAlloc(page, len, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
-                                                                   : EXCEPTION_CONTINUE_SEARCH;
+        return CommitHostMemory(page, len, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
+                                                           : EXCEPTION_CONTINUE_SEARCH;
     }
     Space* sp = hit.space;
     u64 p = static_cast<u64>(addr - sp->base) >> kPageBits;
@@ -640,7 +703,9 @@ static LONG CALLBACK LazyCommitHandler(EXCEPTION_POINTERS* ep) {
     u64 lo = p, hi = p + 1;
     while (lo > first && sp->mapped[lo - 1] == 3 && sp->protection[lo - 1] == prot) lo--;
     while (hi < first + 16 && hi < kPages && sp->mapped[hi] == 3 && sp->protection[hi] == prot) hi++;
-    VirtualAlloc(sp->base + (lo << kPageBits), (hi - lo) << kPageBits, MEM_COMMIT, WinProt(prot));
+    if (!CommitHostMemory(sp->base + (lo << kPageBits), (hi - lo) << kPageBits, WinProt(prot))) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     for (u64 q = lo; q < hi; q++) {
         _InterlockedCompareExchange8(reinterpret_cast<volatile char*>(&sp->mapped[q]), 1, 3);
     }
@@ -662,7 +727,7 @@ template<typename T> T Callbacks::Read(u64 vaddr) {
     Space* sp = cpu->space;
     T v{};
     AcquireSRWLockShared(&sp->mem_lock);
-    if (sp->AllowsLocked(va, sizeof(T), 1)) {
+    if (sp->AllowsLocked(va, sizeof(T), 1) && sp->CommitRangeLocked(va, sizeof(T))) {
         sp->CopyDirectLocked(va, &v, sizeof(T));
         ReleaseSRWLockShared(&sp->mem_lock);
         return v;
@@ -683,7 +748,7 @@ template<typename T> void Callbacks::Write(u64 vaddr, T value) {
     u64 va = Untag(cpu, vaddr);
     Space* sp = cpu->space;
     AcquireSRWLockShared(&sp->mem_lock);
-    if (sp->AllowsLocked(va, sizeof(T), 2)) {
+    if (sp->AllowsLocked(va, sizeof(T), 2) && sp->CommitRangeLocked(va, sizeof(T))) {
         sp->WriteDirectLocked(va, &value, sizeof(T));
         ReleaseSRWLockShared(&sp->mem_lock);
         return;
@@ -703,7 +768,7 @@ template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expect
     u64 va = Untag(cpu, vaddr);
     Space* sp = cpu->space;
     AcquireSRWLockShared(&sp->mem_lock);
-    if (!sp->AllowsLocked(va, sizeof(T), 2)) {
+    if (!sp->AllowsLocked(va, sizeof(T), 2) || !sp->CommitRangeLocked(va, sizeof(T))) {
         int is_mapped = sp->IsMappedLocked(va, sizeof(T)) ? 1 : 0;
         ReleaseSRWLockShared(&sp->mem_lock);
         if (sp->precise_faults) {
@@ -759,6 +824,10 @@ std::optional<u32> Callbacks::MemoryReadCode(u64 vaddr) {
         u32 insn = 0;
         if (sp->ReadHost(vaddr, &insn, 4) != 0) return std::nullopt;
         return insn;
+    }
+    if (!sp->CommitRangeLocked(vaddr, 4)) {
+        ReleaseSRWLockShared(&sp->mem_lock);
+        return std::nullopt;  // out of host memory
     }
     u32 insn = 0;
     sp->CopyDirectLocked(vaddr, &insn, 4);
@@ -947,6 +1016,7 @@ Cpu* CreateCoreUnsafe(Space* space, u64 code_cache_bytes) {
 
 Cpu* CreateCore(Space* space, u64 code_cache_bytes) {
     u64 size = code_cache_bytes;
+    int floor_retries = 0;
     for (;;) {
         if (size < 4 * 1024 * 1024) size = 4 * 1024 * 1024;
         try {
@@ -960,6 +1030,11 @@ Cpu* CreateCore(Space* space, u64 code_cache_bytes) {
             return c;
         } catch (const std::exception& e) {
             if (size <= 4 * 1024 * 1024) {
+                // A refused commit is often transient (pagefile growing): wait a little first.
+                if (floor_retries++ < 25) {
+                    Sleep(80);
+                    continue;
+                }
                 std::fprintf(stderr, "[a2w] CreateCore failed at the 4 MiB floor: %s\n", e.what());
                 std::fflush(stderr);
                 return nullptr;
@@ -1034,6 +1109,14 @@ int a2w_dyn_space_map_external(Space* s, u64 addr, u64 size, u8* host_ptr, u32 p
 int a2w_dyn_space_unmap(Space* s, u64 addr, u64 size) { return s->Unmap(nullptr, addr, size); }
 int a2w_dyn_space_protect(Space* s, u64 addr, u64 size, u32 prot) { return s->Protect(nullptr, addr, size, prot); }
 int a2w_dyn_space_is_mapped(Space* s, u64 addr, u64 size) { return s->IsMapped(addr, size) ? 1 : 0; }
+// Commits the lazily mapped pages of a range before the host writes it directly (snapshot
+// restore). 0 on success, 1 when out of host memory.
+int a2w_dyn_space_commit(Space* s, u64 addr, u64 size) {
+    AcquireSRWLockShared(&s->mem_lock);
+    bool ok = s->CommitRangeLocked(addr, size);
+    ReleaseSRWLockShared(&s->mem_lock);
+    return ok ? 0 : 1;
+}
 int a2w_dyn_space_read(Space* s, u64 addr, void* buf, size_t len) { return s->ReadHost(addr, buf, len); }
 int a2w_dyn_space_write(Space* s, u64 addr, const void* buf, size_t len) { return s->WriteHost(nullptr, addr, buf, len); }
 void a2w_dyn_space_invalidate_cache(Space* s, u64 addr, u64 size) { s->BroadcastInvalidate(nullptr, addr, size); }
@@ -1089,11 +1172,30 @@ int a2w_dyn_run(Cpu* c, u32* svc) {
         // raises a fresh halt inside jit->Run().
         c->jit->ClearHalt(kHaltInvalidate);
         c->DrainInvalidations();
+        int oom_retries = 0;
         for (;;) {
             auto r = c->jit->Run();
             if ((r & kHaltInvalidate) != Dynarmic::HaltReason{}) {
                 c->jit->ClearHalt(kHaltInvalidate);
                 c->DrainInvalidations();
+            }
+            if ((r & Dynarmic::HaltReason::JitOutOfMemory) != Dynarmic::HaltReason{}) {
+                // Compiling the next block ran out of host memory; dynarmic dropped its code
+                // cache. Host memory pressure is often transient, so wait and retry for a
+                // while before failing this thread (and with it only this guest process).
+                c->jit->ClearHalt(Dynarmic::HaltReason::JitOutOfMemory);
+                if (oom_retries++ == 0) {
+                    std::fprintf(stderr, "[a2w] JIT out of host memory at pc %#llx; retrying\n",
+                                 (unsigned long long)c->jit->GetPC());
+                    std::fflush(stderr);
+                }
+                if (oom_retries > 25) {
+                    c->Fail("JIT out of host memory");
+                    c->jit->ClearHalt(kHaltError | kHaltSvc);
+                    return 1;
+                }
+                Sleep(80);
+                continue;
             }
             if ((r & Dynarmic::HaltReason::MemoryAbort) != Dynarmic::HaltReason{}) {
                 c->jit->ClearHalt(Dynarmic::HaltReason::MemoryAbort);

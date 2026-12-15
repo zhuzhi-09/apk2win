@@ -1564,9 +1564,36 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 **已知问题**：
 - 宿主可用提交内存不足时（实测只剩约 1.8 GB），dynarmic 新建核心会失败。即使代码缓存退到 4 MiB 也申请不到。
   - 有时设置进程以 127 退出（`/dev/wkzygote restore failed`）。
-  - 有时宿主直接崩溃：`constant_pool.cpp:19`，代码区内存没提交成功仍然写入，所有 guest 进程一起退出。正确做法是只让这次 clone 或 exec 失败。
+  - 有时宿主直接崩溃：`constant_pool.cpp:19`，代码区内存没提交成功仍然写入，所有 guest 进程一起退出。正确做法是只让这次 clone 或 exec 失败。（M3.55 已修，见下节。）
 - 网易云的线程 EAGAIN 很可能也是这个原因，需要在内存充足时重测。
 - 普通文件上的 FIONREAD 仍返回 ENOTTY（真机返回剩余字节数）。
+
+## M3.55 宿主内存不足时不再整体崩溃
+
+**做法**：用 Job 对象给每个进程设提交上限（`ProcessMemoryLimit`），制造真实的提交失败；再用 ctypes 写的小调试器抓致命异常并符号化。demo 正常峰值约 500 MiB，在 200–475 MiB 之间分档测试。
+
+**根因与修复**：
+- dynarmic `EnsureMemoryCommitted` 不检查 `VirtualAlloc(MEM_COMMIT)` 返回值，提交失败后继续写 → 访问违规。新补丁 `native/dynarmic/patches/host-oom.patch`：
+  - 新增 `TryEnsureMemoryCommitted`，失败时不推进 `committed_size`；构造期失败抛 `Xbyak::Error`，`CreateCore` 会减半重试，到 4 MiB 下限后再等约 2 s。
+  - `GetBlock` 提交失败先清空整个代码缓存复用已提交的空间。
+  - `GetCurrentBlockThunk`（被 JIT 代码调用）接住 C++ 异常：异常穿过 JIT 帧会被 /GS 检查 fast-fail（0xC0000409）。现在清空缓存、以新停止原因 `HaltReason::JitOutOfMemory` 走 FORCE_RETURN 正常退出。
+  - `Common::Pool` 检查 `malloc` 返回值（原来对空指针写，`basic_block.cpp:38`），并修了此时同一块被释放两次的问题。
+- `shim.cpp`：
+  - `JitOutOfMemory` 时每 80 ms 重试，约 2 s 后仍失败只让该线程出错（只结束这个 guest 进程）。
+  - `CommitHostMemory`：按需提交带约 2 s 重试（页文件扩展中的拒绝常是暂时的）。按需提交失败时不再把页标成已提交。
+  - `CommitRangeLocked`：回调 Read/Write/WriteExclusive/MemoryReadCode 和 `ReadHost`/`WriteHost` 直接访问前先提交，失败时给 guest 报内存错误、给宿主侧读写返回失败。
+  - `a2w_dyn_space_commit`：快照恢复往 `host_base` 直接写之前先提交，失败时 exec 报错。
+
+**结果**（每档一次）：
+- 475/450/425：宿主存活到超时。
+- 375：guest 进程 SIGSEGV（139），宿主存活。
+- 300/250/200：新建核心失败，进程以 1 退出，宿主存活。
+- 回归：demo 点击 1、2；acttest 全部正常；模式二 Launcher3 → 设置 → BACK 退出（0）。
+
+**仍会崩溃的情况**：
+- 350/325：线程栈增长时提交不出栈页（0xC00000FD），出现在 C++ 异常展开里。Windows 层面没有可接住的点。
+- 400：JIT 代码里一次不在 fastmem 补丁位置的访问违规（dynarmic `FastmemCallback` 断言），推测是 JIT 读页表时页表的按需提交失败。可能的解法：提交失败时给该 64 KiB 映射共享只读零页。
+- GPU 路径把 guest 地址直接交给显卡驱动，驱动读到提交失败的页也会崩溃。
 
 ## 开源准备
 

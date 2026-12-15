@@ -39,6 +39,7 @@ extern "C" {
     fn a2w_dyn_space_unmap(s: *mut RawSpace, addr: u64, size: u64) -> i32;
     fn a2w_dyn_space_protect(s: *mut RawSpace, addr: u64, size: u64, prot: u32) -> i32;
     fn a2w_dyn_space_is_mapped(s: *mut RawSpace, addr: u64, size: u64) -> i32;
+    fn a2w_dyn_space_commit(s: *mut RawSpace, addr: u64, size: u64) -> i32;
     fn a2w_dyn_space_read(s: *mut RawSpace, addr: u64, buf: *mut c_void, len: usize) -> i32;
     fn a2w_dyn_space_write(s: *mut RawSpace, addr: u64, buf: *const c_void, len: usize) -> i32;
     fn a2w_dyn_space_invalidate_cache(s: *mut RawSpace, addr: u64, size: u64);
@@ -152,6 +153,15 @@ impl DynarmicSpace {
 
     pub fn is_mapped(&self, addr: u64, size: u64) -> bool {
         unsafe { a2w_dyn_space_is_mapped(self.raw, addr, size) != 0 }
+    }
+
+    /// Commits the host memory behind a mapped range before it is written through
+    /// `host_base` directly. Fails when the host is out of memory.
+    pub fn commit(&self, addr: u64, size: u64) -> Result<()> {
+        if unsafe { a2w_dyn_space_commit(self.raw, addr, size) } != 0 {
+            return err(format!("out of host memory committing {addr:#x} ({size} bytes)"));
+        }
+        Ok(())
     }
 
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
