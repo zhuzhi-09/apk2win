@@ -19,6 +19,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -200,11 +202,24 @@ static DWORD WinProt(u32 prot) {
 /** MEM_COMMIT with a short retry: under commit pressure Windows refuses commits while the
  *  pagefile is still growing or other processes are releasing memory, so a refusal is often
  *  transient (Linux stalls in reclaim in the same situation). Gives up after about 2 s. */
+// After a commit was refused through all its retries, the host is out of memory for a while:
+// later commits try once and fail fast, until one succeeds or none was refused for 2 s.
+// Otherwise a large guest write (say a read() into a buffer of many lazy pages) waited 2 s
+// per page and looked hung.
+static std::atomic<u64> g_commit_refused_until{0};
+
 static bool CommitHostMemory(void* p, size_t len, DWORD prot) {
     static std::atomic<int> warned{0};
+    const bool fail_fast = GetTickCount64() < g_commit_refused_until.load(std::memory_order_relaxed);
     for (int i = 0;; i++) {
         if (VirtualAlloc(p, len, MEM_COMMIT, prot)) {
+            if (i > 0 || fail_fast) g_commit_refused_until.store(0, std::memory_order_relaxed);
             return true;
+        }
+        if (fail_fast) {
+            // Still refused: the pressure goes on, so does failing fast.
+            g_commit_refused_until.store(GetTickCount64() + 2000, std::memory_order_relaxed);
+            return false;
         }
         if (i == 0 && warned.fetch_add(1) < 8) {
             MEMORYSTATUSEX ms{};
@@ -219,6 +234,7 @@ static bool CommitHostMemory(void* p, size_t len, DWORD prot) {
         if (i >= 50) {
             std::fprintf(stderr, "[a2w] host commit still refused after retries: out of memory\n");
             std::fflush(stderr);
+            g_commit_refused_until.store(GetTickCount64() + 2000, std::memory_order_relaxed);
             return false;
         }
         Sleep(40);
@@ -927,6 +943,33 @@ template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expect
     return ok;
 }
 
+// WKERNEL_PERF: how many compiled blocks repeat within a thread (cache evictions), within
+// a process and across processes. Printed every 50000 compiled blocks.
+extern "C" void (*a2w_compile_hook)(void* callbacks, std::uint64_t location);
+static void CompileHook(void* cbp, std::uint64_t loc) {
+    static std::mutex mu;
+    static std::unordered_map<const void*, std::unordered_set<u64>> per_space;
+    static std::unordered_set<u64> global;
+    static std::unordered_map<const void*, std::unordered_set<u64>> per_core;
+    static u64 total = 0, uniq_space = 0, uniq_core = 0;
+    const void* sp = static_cast<Callbacks*>(static_cast<Dynarmic::A64::UserCallbacks*>(cbp))->cpu->space;
+    std::lock_guard<std::mutex> g(mu);
+    total++;
+    if (per_space[sp].insert(loc).second) uniq_space++;
+    if (per_core[cbp].insert(loc).second) uniq_core++;
+    global.insert(loc);
+    if (total % 50000 == 0) {
+        std::fprintf(stderr, "[a2w] compiled blocks: %llu total, %llu unique per thread (%zu), %llu unique per process, %llu unique overall (%zu processes)\n",
+                     (unsigned long long)total, (unsigned long long)uniq_core, per_core.size(), (unsigned long long)uniq_space, (unsigned long long)global.size(), per_space.size());
+    }
+}
+struct CompileHookInit {
+    CompileHookInit() {
+        const char* v = std::getenv("WKERNEL_PERF");
+        if (v && v[0] == '1') a2w_compile_hook = CompileHook;
+    }
+} g_compile_hook_init;
+
 // Guest instructions this host thread has read for translation (WKERNEL_PERF).
 static thread_local u64 t_code_reads = 0;
 extern "C" u64 a2w_thread_code_reads() { return t_code_reads; }
@@ -1082,7 +1125,6 @@ Cpu* CreateCoreUnsafe(Space* space, u64 code_cache_bytes) {
     c->space = space;
     c->processor_id = id;
 
-    if (code_cache_bytes < 4 * 1024 * 1024) code_cache_bytes = 4 * 1024 * 1024;
 
     Dynarmic::A64::UserConfig conf;
     conf.callbacks = &c->cb;
@@ -1136,7 +1178,44 @@ Cpu* CreateCoreUnsafe(Space* space, u64 code_cache_bytes) {
     return c;
 }
 
+// Budget for the JIT code committed by all code caches together (dynarmic
+// perf-jit-commit-budget.patch): a quarter of the per-process or job commit limit when the
+// host runs under one, else 1 GiB (the Launcher3 -> Settings run commits ~0.5 GiB of code).
+// A2W_JIT_COMMIT_MIB overrides; 0 means no budget.
+extern "C" std::atomic<size_t> a2w_jit_commit_limit;
+static void SetJitCommitBudget() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        u64 budget = 1024ull << 20;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        if (QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &li, sizeof li, nullptr)) {
+            u64 limit = 0;
+            if (li.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) limit = li.ProcessMemoryLimit;
+            if ((li.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY) &&
+                (limit == 0 || li.JobMemoryLimit < limit)) {
+                limit = li.JobMemoryLimit;
+            }
+            if (limit != 0) budget = std::min<u64>(budget, limit / 4);
+        }
+        if (const char* v = std::getenv("A2W_JIT_COMMIT_MIB")) budget = std::strtoull(v, nullptr, 10) << 20;
+        a2w_jit_commit_limit.store(static_cast<size_t>(budget));
+    });
+}
+
 Cpu* CreateCore(Space* space, u64 code_cache_bytes) {
+    SetJitCommitBudget();
+    // The cache is reserved up front but committed as it fills (block_of_code.cpp), so a big
+    // reservation costs address space, not memory. A small one fills up and dynarmic then
+    // throws every block away and compiles them again: with 8-16 MiB that was most of the
+    // compile work during app start (each block compiled ~3-5 times by the same thread).
+    // 64 MiB: no thread came near it in the Launcher3 -> Settings run; A2W_CODE_CACHE_MIB
+    // overrides.
+    static const u64 min_cache = [] {
+        u64 mib = 64;
+        if (const char* v = std::getenv("A2W_CODE_CACHE_MIB")) mib = std::strtoull(v, nullptr, 10);
+        return std::max<u64>(mib, 4) * 1024 * 1024;
+    }();
+    if (code_cache_bytes < min_cache) code_cache_bytes = min_cache;
     u64 size = code_cache_bytes;
     int floor_retries = 0;
     for (;;) {

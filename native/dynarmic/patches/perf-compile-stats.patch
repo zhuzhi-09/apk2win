@@ -9,7 +9,7 @@ diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x
  #include <cstring>
  #include <memory>
  #include <mutex>
-@@ -28,6 +29,13 @@ namespace Dynarmic::A64 {
+@@ -28,6 +29,17 @@ namespace Dynarmic::A64 {
  
  using namespace Backend::X64;
  
@@ -18,12 +18,16 @@ diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x
 +static thread_local u64 t_compile_ns = 0;
 +static thread_local u64 t_compile_blocks = 0;
 +static thread_local u64 t_phase_ns[3] = {};  // translate, optimization passes, emit
++}  // namespace Dynarmic::A64
++// apk2win: called after each compiled block when set (the shim counts repeats with WKERNEL_PERF).
++extern "C" void (*a2w_compile_hook)(void* callbacks, std::uint64_t location) = nullptr;
++namespace Dynarmic::A64 {
 +static u64 PhaseNow() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 +
  static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*LookupBlock)(void* lookup_block_arg), void* arg, const A64::UserConfig& conf) {
      return RunCodeCallbacks{
          std::make_unique<ArgCallback>(LookupBlock, reinterpret_cast<u64>(arg)),
-@@ -288,8 +296,17 @@ private:
+@@ -288,8 +300,17 @@ private:
  
          // JIT Compile
          const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -41,7 +45,7 @@ diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::A64CallbackConfigPass(ir_block, conf);
          Optimization::NamingPass(ir_block);
-@@ -306,7 +323,11 @@ private:
+@@ -306,7 +327,12 @@ private:
          }
          Optimization::IdentityRemovalPass(ir_block);
          Optimization::VerificationPass(ir_block);
@@ -49,12 +53,13 @@ diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x
 +        u64 ph2 = PhaseNow();
 +        t_phase_ns[1] += ph2 - ph1;
 +        auto entry = emitter.Emit(ir_block).entrypoint;
++        if (a2w_compile_hook) a2w_compile_hook(conf.callbacks, current_location.Value());
 +        t_phase_ns[2] += PhaseNow() - ph2;
 +        return entry;
      }
  
      void PerformRequestedCacheInvalidation(HaltReason hr) {
-@@ -466,3 +487,12 @@ std::vector<std::string> Jit::Disassemble() const {
+@@ -466,3 +492,12 @@ std::vector<std::string> Jit::Disassemble() const {
  }
  
  }  // namespace Dynarmic::A64

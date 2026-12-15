@@ -1,0 +1,59 @@
+diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
+--- a/src/dynarmic/backend/x64/block_of_code.cpp
++++ b/src/dynarmic/backend/x64/block_of_code.cpp
+@@ -12,6 +12,55 @@
+ #    include <sys/mman.h>
+ #endif
+ 
++#ifdef _WIN32
++// apk2win: one budget for the JIT code committed by every BlockOfCode in the process. Each
++// guest thread has its own code cache; without a cap they can take the commit that the rest
++// of the host needs (a refused Rust allocation aborts the host). Past the budget a commit is
++// refused like a host refusal: TryEnsureMemoryCommitted fails and the Jit evacuates its own
++// cache and reuses what it already has committed. Set by the shim (0 = no budget).
++#    include <atomic>
++#    include <mutex>
++#    include <unordered_map>
++extern "C" std::atomic<size_t> a2w_jit_commit_limit{0};
++extern "C" std::atomic<size_t> a2w_jit_committed{0};
++static std::mutex a2w_jit_commit_mu;
++static std::unordered_map<void*, size_t> a2w_jit_commit_by_base;
++
++// Commits here always start at the base of a code cache (top_) and grow it, so the extra
++// commit is the new size minus what that base had.
++static LPVOID A2wCodeVirtualAlloc(LPVOID p, SIZE_T size, DWORD type, DWORD prot) {
++    if (!(type & MEM_COMMIT) || p == nullptr) {
++        return ::VirtualAlloc(p, size, type, prot);
++    }
++    std::lock_guard<std::mutex> lock{a2w_jit_commit_mu};
++    size_t& have = a2w_jit_commit_by_base[p];
++    const size_t extra = size > have ? size - have : 0;
++    const size_t limit = a2w_jit_commit_limit.load(std::memory_order_relaxed);
++    if (extra != 0 && limit != 0 && a2w_jit_committed.load(std::memory_order_relaxed) + extra > limit) {
++        return nullptr;
++    }
++    LPVOID r = ::VirtualAlloc(p, size, type, prot);
++    if (r != nullptr && extra != 0) {
++        have = size;
++        a2w_jit_committed.fetch_add(extra, std::memory_order_relaxed);
++    }
++    return r;
++}
++
++static BOOL A2wCodeVirtualFree(LPVOID p, SIZE_T size, DWORD type) {
++    if (type == MEM_RELEASE) {
++        std::lock_guard<std::mutex> lock{a2w_jit_commit_mu};
++        if (auto it = a2w_jit_commit_by_base.find(p); it != a2w_jit_commit_by_base.end()) {
++            a2w_jit_committed.fetch_sub(it->second, std::memory_order_relaxed);
++            a2w_jit_commit_by_base.erase(it);
++        }
++    }
++    return ::VirtualFree(p, size, type);
++}
++#    define VirtualAlloc A2wCodeVirtualAlloc
++#    define VirtualFree A2wCodeVirtualFree
++#endif
++
+ #ifdef __APPLE__
+ #    include <errno.h>
+ #    include <fmt/format.h>
