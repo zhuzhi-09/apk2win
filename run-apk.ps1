@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [string]$Apk,
     [string]$Activity = '',
@@ -11,7 +11,11 @@ param(
     [switch]$Trace,
     [switch]$Software,
     # Cold-start the Android runtime instead of restoring the zygote snapshot.
-    [switch]$NoSnapshot
+    [switch]$NoSnapshot,
+    # Mode 2: servicemanager + a resident system process hosting the system services, and
+    # the app as its own process using them over binder (each ART process restored from
+    # the zygote snapshot through /dev/wkzygote unless -NoSnapshot).
+    [switch]$Resident
 )
 
 $ErrorActionPreference = 'Continue'
@@ -161,7 +165,17 @@ $snapshot = $null
 if (-not $NoSnapshot -and -not $Trace) {
     $snapshot = Get-ZygoteSnapshot
 }
-if ($snapshot) {
+if ($Resident) {
+    if ($snapshot) {
+        $argList += @('--zygote', $snapshot)
+        $launch = '/dev/wkzygote'
+    } else {
+        $launch = $appProcess -join ' '
+    }
+    $sysArgs = Format-Args @('--system', '--size', $Size, '--density', "$Density")
+    $appArgs = Format-Args ($hostArgs + '--remote')
+    $argList += @('/system/bin/sh', '-c', "/system/bin/servicemanager & $launch $sysArgs & $launch $appArgs")
+} elseif ($snapshot) {
     $argList = @('--rootfs', 'android-rootfs', '--cwd', '/', '--restore', $snapshot, '--') + $hostArgs
 } else {
     $argList += $appProcess + $hostArgs

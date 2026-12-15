@@ -328,8 +328,10 @@ fn stat_resolved(
                     | "wkfb"
             ) {
                 Ok((0o020666, 0, fnv1a_64(guest_path), 1, 1700000000, 0))
+            } else if name == "wkzygote" {
+                Ok((0o100755, 0, fnv1a_64("/dev/wkzygote"), 1, 1700000000, 0))
             } else if name == "wkargs" {
-                let n = t.proc.kernel.restore_args.lock().unwrap().join("\n").len() as u64;
+                let n = t.proc.kernel.restore_args.lock().unwrap().get(&t.proc.pid).map(|v| v.join("\n")).unwrap_or_default().len() as u64;
                 Ok((0o100444, n, fnv1a_64("/dev/wkargs"), 1, 1700000000, 0))
             } else if name == "__properties__" {
                 Ok((
@@ -453,7 +455,7 @@ fn open_resolved(t: &GuestThread, resolved: ResolvedKind, flags: u32) -> Result<
             }),
             "wkargs" => Ok(OpenFd::VirtualFile(VirtualFileState {
                 guest_path,
-                data: t.proc.kernel.restore_args.lock().unwrap().join("\n").into_bytes(),
+                data: t.proc.kernel.restore_args.lock().unwrap().get(&t.proc.pid).map(|v| v.join("\n")).unwrap_or_default().into_bytes(),
                 pos: 0,
                 is_dir: false,
                 dir_entries: None,
@@ -597,7 +599,11 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
         }
     }
 
-    let out = handle_inner(t, resume_pc, nr, a);
+    let out = if t.proc.pid_ns().is_some() {
+        handle_in_ns(t, resume_pc, nr, a)
+    } else {
+        handle_inner(t, resume_pc, nr, a)
+    };
     if t.proc.kernel.trace {
         if let SyscallOutcome::Continue(ret) = out {
             if (ret < 0 && !matches!(nr, 56 | 57 | 98))
@@ -621,6 +627,38 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
         }
     }
     out
+}
+
+/// A syscall from a process in a pid namespace (see `PidNs`): translate the pids/tids it
+/// names into global ids, run it, and translate ids it returns back.
+fn handle_in_ns(t: &mut GuestThread, resume_pc: u64, nr: u64, mut a: [u64; 6]) -> SyscallOutcome {
+    let idx: &[usize] = match nr {
+        129 | 130 | 155 | 156 | 157 | 260 | 261 | 118..=125 => &[0], // kill, tkill, getpgid, getsid, wait4, prlimit, sched_*
+        131 | 154 => &[0, 1],                                       // tgkill, setpgid
+        30 | 31 | 140 | 141 => {
+            // ioprio_set/get, setpriority/getpriority(which, who): only per-process/thread "who"
+            if a[0] as i32 == if nr >= 140 { 0 } else { 1 } { &[1] } else { &[] }
+        }
+        _ => &[],
+    };
+    for &i in idx {
+        let v = a[i] as i32;
+        if v > 0 {
+            match t.proc.id_in(v) {
+                Some(g) => a[i] = g as u64,
+                None => return SyscallOutcome::Continue(-3), // ESRCH
+            }
+        }
+    }
+    let out = handle_inner(t, resume_pc, nr, a);
+    match out {
+        SyscallOutcome::Continue(r)
+            if r > 0 && matches!(nr, 172 | 173 | 178 | 96 | 155 | 156 | 220 | 260) =>
+        {
+            SyscallOutcome::Continue(t.proc.id_out(r as i32) as i64)
+        }
+        other => other,
+    }
 }
 
 fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> SyscallOutcome {
@@ -2800,7 +2838,54 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
         // getpid(172) / getppid(173) / getuid..getegid(174..177) / gettid(178)
         172 => SyscallOutcome::Continue(t.proc.pid as i64),
         173 => SyscallOutcome::Continue(t.proc.ppid as i64),
-        174 | 175 | 176 | 177 => SyscallOutcome::Continue(0),
+        // getuid / geteuid / getgid / getegid
+        174 => SyscallOutcome::Continue(t.proc.cred.lock().unwrap().uid[0] as i64),
+        175 => SyscallOutcome::Continue(t.proc.cred.lock().unwrap().uid[1] as i64),
+        176 => SyscallOutcome::Continue(t.proc.cred.lock().unwrap().gid[0] as i64),
+        177 => SyscallOutcome::Continue(t.proc.cred.lock().unwrap().gid[1] as i64),
+        // setregid(143) setgid(144) setreuid(145) setuid(146) setresuid(147) setresgid(149)
+        143..=147 | 149 => {
+            let mut c = t.proc.cred.lock().unwrap();
+            let is_uid = matches!(nr, 145 | 146 | 147);
+            let privileged = c.uid[1] == 0;
+            let cur = if is_uid { c.uid } else { c.gid };
+            let arg = |v: u64| if v as u32 == u32::MAX { None } else { Some(v as u32) };
+            let (r, e, s) = match nr {
+                144 | 146 => {
+                    let v = a[0] as u32;
+                    if privileged { (Some(v), Some(v), Some(v)) } else { (None, Some(v), None) }
+                }
+                143 | 145 => (arg(a[0]), arg(a[1]), None),
+                _ => (arg(a[0]), arg(a[1]), arg(a[2])),
+            };
+            if !privileged {
+                for v in [r, e, s].into_iter().flatten() {
+                    if !cur.contains(&v) {
+                        return SyscallOutcome::Continue(-1); // EPERM
+                    }
+                }
+            }
+            let mut new = cur;
+            if let Some(v) = r { new[0] = v; }
+            if let Some(v) = e { new[1] = v; }
+            if let Some(v) = s { new[2] = v; }
+            if is_uid { c.uid = new; } else { c.gid = new; }
+            SyscallOutcome::Continue(0)
+        }
+        // getresuid(148) / getresgid(150)
+        148 | 150 => {
+            let c = *t.proc.cred.lock().unwrap();
+            let v = if nr == 148 { c.uid } else { c.gid };
+            for (i, x) in v.iter().enumerate() {
+                if t.cpu.write_u32(a[i], *x).is_err() {
+                    return SyscallOutcome::Continue(-14);
+                }
+            }
+            SyscallOutcome::Continue(0)
+        }
+        // setfsuid / setfsgid: report the effective id
+        151 => SyscallOutcome::Continue(t.proc.cred.lock().unwrap().uid[1] as i64),
+        152 => SyscallOutcome::Continue(t.proc.cred.lock().unwrap().gid[1] as i64),
         178 => SyscallOutcome::Continue(t.tid as i64),
 
         // sysinfo
@@ -3253,6 +3338,29 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 return SyscallOutcome::Continue(-14);
             };
             trace_log(t, format!("execve({path:?}, {argv:?})"));
+            if path == "/dev/wkzygote" {
+                // Mode 2: become a copy of the zygote snapshot; argv[1..] is what the
+                // restored process reads from /dev/wkargs.
+                let Some(snap) = t.proc.kernel.zygote_snap.lock().unwrap().clone() else {
+                    return SyscallOutcome::Continue(-2);
+                };
+                if t.proc.live_threads.load(Ordering::Acquire) > 1 {
+                    return SyscallOutcome::Continue(-16); // EBUSY: only from a single thread
+                }
+                t.proc
+                    .kernel
+                    .restore_args
+                    .lock()
+                    .unwrap()
+                    .insert(t.proc.pid, argv.into_iter().skip(1).collect());
+                return match super::snapshot::exec_restore(t, &snap) {
+                    Ok(()) => SyscallOutcome::Execed,
+                    Err(e) => {
+                        eprintln!("[wkernel] /dev/wkzygote restore failed: {e}");
+                        SyscallOutcome::Continue(-8) // ENOEXEC
+                    }
+                };
+            }
             match t.exec_program(path, argv, env) {
                 Ok(()) => SyscallOutcome::Execed,
                 Err(e) => SyscallOutcome::Continue(e),
@@ -4476,7 +4584,8 @@ fn binder_transaction(t: &mut GuestThread, b: &Arc<BinderState>, tid: i32, is_re
         data,
         offsets,
     };
-    if let Err(br) = b.transact(tid, 0, is_reply, txn, &fd_map) {
+    let euid = t.proc.cred.lock().unwrap().uid[1];
+    if let Err(br) = b.transact(tid, euid, is_reply, txn, &fd_map) {
         trace_log(
             t,
             format!(

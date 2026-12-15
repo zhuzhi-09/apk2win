@@ -781,6 +781,13 @@ public final class WkHost {
         } else {
             FakeServices.setDisplay(w, h, dpi);
         }
+        try {
+            // Like system_server: AID_SYSTEM.
+            android.system.Os.setgid(1000);
+            android.system.Os.setuid(1000);
+        } catch (android.system.ErrnoException e) {
+            fail("system (setuid)", e);
+        }
         FakeServices.publish();
         Looper.loop();
     }

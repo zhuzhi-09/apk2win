@@ -1175,6 +1175,47 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    这样 servicemanager、system_server 自己发起的权限检查就会按真实策略判断。
 4. **严格模式第二层（wkernel 内核侧强制）**：按 `file_contexts` 给文件打标签，在 open、binder、socket 等系统调用里查策略。工作量很大，看需要再定。
 
+## M3.47 wkernel：模式二打通（常驻系统服务进程 + 应用进程，都从 zygote 快照派生）
+
+采用方案 B：假服务变成真正的 AIDL 服务，放进一个常驻的系统服务进程，应用通过 binder 调用。
+
+1. **假服务改为生成的 Stub 子类**（两种模式共用）：
+   - `tools/fwclasses/FwClasses.java`：用 gradle 缓存里的 dex2jar，把 rootfs 的 `framework.jar` 转成 class jar（`.cache/fwclasses/framework-classes.jar`），作为编译类路径，这样隐藏的 `IFoo.Stub` 可以被继承。`build-wkhost.ps1` 在 framework.jar 变化时自动重转。
+   - `tools/wkhost/gen/GenStubs.java`：用 ASM 读接口方法，为 26 个服务加 `IWindowSession`、`IContentProvider`（基类 `ContentProviderNative`）生成 `com.wkernel.host.gen.S_*`，每个方法都转给 `FakeServices.call(...)`。
+   - 去掉了 `java.lang.reflect.Proxy`：服务对象现在是真正的 `Binder`，有真正的 `onTransact`。应用拿到的是 `Stub`/`BinderProxy`，不再有 `$Proxy` 特征。
+   - wkhost 编译时 framework 类排在 `android.jar` 前面（与运行时的 API 30 一致）。
+2. **WkHost 新增两种参数**：
+   - `--system`：系统服务进程。以 uid 1000 运行，把 26 个服务和一个控制服务 `wkhost` 注册到真 servicemanager，然后进入 `Looper.loop()`。
+   - `--remote`：应用进程。
+     - 先初始化 `AppOpsManager`（它的静态初始化会去取 package 服务），再清掉 `ServiceManager.sCache` 和框架里缓存的服务单例（`ActivityThread.sPackageManager/sPermissionManager`、`WindowManagerGlobal`、`IActivityManagerSingleton`、`IActivityTaskManagerSingleton`）；
+     - 等系统进程发布 `wkhost`；
+     - `registerPackage`/`setConfig` 通过 `wkhost` 发给系统进程。系统进程为每个包分配 uid（10000 起），应用随即 `setgid`/`setuid` 切换过去。
+   - 窗口在 `addToDisplayAsUser` 时拿到真正的 InputChannel 对（服务端那一头留在系统进程，暂未使用）。
+3. **内核**：
+   - `socketpair(AF_UNIX)`：支持 STREAM、DGRAM、SEQPACKET，以及 read/write、`sendto/recvfrom/sendmsg/recvmsg`（暂不传 SCM_RIGHTS）、poll、非阻塞、`getsockopt(SO_TYPE…)`。这种 fd 拒绝快照。
+   - 有真 servicemanager 时，内核仍直接应答 `getService/checkService("SurfaceFlinger")`（`KERNEL_SERVICES`）。
+   - **pid 命名空间**（`process.rs` 的 `PidNs`）：从快照恢复的进程继续看到快照里的 pid/tid（bionic 和 ART 都缓存了这些 id），内核内部用全局 id。
+     - 翻译的范围：getpid/getppid/gettid/set_tid_address/clone/wait4 的返回值；kill/tkill/tgkill/wait4/prlimit/sched_*/setpriority/ioprio/pgid 系列的参数；`/proc/<pid>` 路径；CLONE_*_SETTID 写入的值。
+     - 命名空间外的 id 读出来是 0。binder 的 `sender_pid` 暂时报全局 pid。
+   - **`--zygote <snap>` 与 `execve("/dev/wkzygote", argv)`**：调用进程原地变成快照里的进程，类似 exec，全局 pid 不变。快照里的其他线程用新的全局 tid 启动，binder 线程状态按 tid 映射迁移过去。`argv[1..]` 按 pid 存放，由 `/dev/wkargs` 读出。有 `--zygote` 时，内核时钟从快照时刻开始走，单调时钟不会倒退。
+   - **uid/gid**：每个进程一份（real/effective/saved）。实现了 `get*id`、`setuid/setgid/setreuid/setregid/setresuid/setresgid/getresuid/getresgid`，fork 时继承。binder 的 `sender_euid` 报调用方的真实 euid。
+4. **`run-apk.ps1 -Resident`**：组合成 `sh -c "servicemanager & /dev/wkzygote --system … & /dev/wkzygote <apk> --remote …"`；加 `-NoSnapshot` 时改用 app_process 冷启动。
+
+实测（Activity Manager）：
+- 模式二从快照启动：两个 ART 进程各用约 0.27 s 恢复，系统服务在 0.97 s 发布完，应用首帧 6.3–7.0 s（无头模式）。
+- 截图正确：列表里的应用来自系统进程的 `getInstalledPackages`。
+- 系统进程看到的调用方 uid 是 10000；唯一一条 uid 0 的调用发生在 setuid 之前。
+- 模式二冷启动首帧 11.6 s。
+- 回归：
+  - 模式一快照恢复首帧 5.35–5.51 s，与改动前持平；
+  - BinderTest OK；单元测试 9 passed；uname、id、ps 正常。
+
+已知问题和后续：
+- 模式二的输入仍是 WkHost 自己直接注入，没有经过 InputChannel。
+- 模式二目前只跑一个应用，还没做：从系统进程拉起其他应用进程、Launcher3、任务切换。
+- binder `sender_pid` 还没按命名空间翻译。
+- 文件权限还不按 uid 检查。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

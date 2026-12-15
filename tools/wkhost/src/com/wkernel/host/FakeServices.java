@@ -54,7 +54,12 @@ public final class FakeServices {
                 try {
                     d.writeInterfaceToken(CONTROL);
                     d.writeParcelable(cfg, 0);
-                    controlCall(CTL_SET_CONFIG, d);
+                    android.os.Parcel r = android.os.Parcel.obtain();
+                    try {
+                        controlCall(CTL_SET_CONFIG, d, r);
+                    } finally {
+                        r.recycle();
+                    }
                 } finally {
                     d.recycle();
                 }
@@ -74,22 +79,52 @@ public final class FakeServices {
         }
     }
 
+    /**
+     * Records the running package. In mode 2 it is registered with the system process,
+     * which assigns the app its own uid; the process then drops root and switches to it.
+     */
     public static void registerPackage(PackageInfo pi, ApplicationInfo ai, ActivityInfo activeAct) {
         sPackageInfo = pi;
         sAppInfo = ai;
         sDefaultActivity = activeAct;
         if (sRemote) {
             android.os.Parcel d = android.os.Parcel.obtain();
+            android.os.Parcel r = android.os.Parcel.obtain();
             try {
                 d.writeInterfaceToken(CONTROL);
                 d.writeParcelable(pi, 0);
                 d.writeParcelable(ai, 0);
                 d.writeParcelable(activeAct, 0);
-                controlCall(CTL_REGISTER_PACKAGE, d);
+                controlCall(CTL_REGISTER_PACKAGE, d, r);
+                int uid = r.readInt();
+                android.system.Os.setgid(uid);
+                android.system.Os.setuid(uid);
+                ai.uid = uid;
+                if (pi.applicationInfo != null) pi.applicationInfo.uid = uid;
+                if (activeAct != null && activeAct.applicationInfo != null) {
+                    activeAct.applicationInfo.uid = uid;
+                }
+                System.err.println("[wkhost] running as uid " + android.os.Process.myUid());
+            } catch (android.system.ErrnoException e) {
+                throw new IllegalStateException(e);
             } finally {
                 d.recycle();
+                r.recycle();
             }
         }
+    }
+
+    /** System process: package name -> uid of the apps registered so far. */
+    private static final Map<String, Integer> UIDS = new HashMap<String, Integer>();
+    private static final int FIRST_APPLICATION_UID = 10000;
+
+    private static synchronized int uidFor(String pkg) {
+        Integer u = UIDS.get(pkg);
+        if (u == null) {
+            u = FIRST_APPLICATION_UID + UIDS.size();
+            UIDS.put(pkg, u);
+        }
+        return u;
     }
 
     // ---- Mode 2: the fake services live in one resident system process -------------------
@@ -162,6 +197,13 @@ public final class FakeServices {
         } catch (ClassNotFoundException ignored) {
         }
         sCacheMap().clear();
+        // Framework singletons that cached a service before the snapshot was taken.
+        clearStatic("android.app.ActivityThread", "sPackageManager");
+        clearStatic("android.app.ActivityThread", "sPermissionManager");
+        clearStatic("android.view.WindowManagerGlobal", "sWindowManagerService");
+        clearStatic("android.view.WindowManagerGlobal", "sWindowSession");
+        clearSingleton("android.app.ActivityManager", "IActivityManagerSingleton");
+        clearSingleton("android.app.ActivityTaskManager", "IActivityTaskManagerSingleton");
         long t0 = android.os.SystemClock.uptimeMillis();
         while (android.os.ServiceManager.checkService(CONTROL) == null) {
             if (android.os.SystemClock.uptimeMillis() - t0 > 30000) {
@@ -171,6 +213,29 @@ public final class FakeServices {
         }
         System.err.println("[wkhost] remote services ready after "
                 + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
+    }
+
+    private static void clearStatic(String cls, String field) {
+        try {
+            Field f = Class.forName(cls).getDeclaredField(field);
+            f.setAccessible(true);
+            f.set(null, null);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn: cannot reset " + cls + "." + field + ": " + t);
+        }
+    }
+
+    private static void clearSingleton(String cls, String field) {
+        try {
+            Field f = Class.forName(cls).getDeclaredField(field);
+            f.setAccessible(true);
+            Object singleton = f.get(null);
+            Field inst = Class.forName("android.util.Singleton").getDeclaredField("mInstance");
+            inst.setAccessible(true);
+            inst.set(singleton, null);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn: cannot reset " + cls + "." + field + ": " + t);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -189,16 +254,13 @@ public final class FakeServices {
         }
     }
 
-    private static void controlCall(int code, android.os.Parcel d) {
-        android.os.Parcel r = android.os.Parcel.obtain();
+    private static void controlCall(int code, android.os.Parcel d, android.os.Parcel r) {
         try {
             IBinder b = android.os.ServiceManager.getService(CONTROL);
             b.transact(code, d, r, 0);
             r.readException();
         } catch (android.os.RemoteException e) {
             throw new IllegalStateException(e);
-        } finally {
-            r.recycle();
         }
     }
 
@@ -217,8 +279,13 @@ public final class FakeServices {
                 ApplicationInfo ai = d.readParcelable(cl);
                 ActivityInfo act = d.readParcelable(cl);
                 registerPackage(pi, ai, act);
-                System.err.println("[wkhost] system: registered " + (ai == null ? null : ai.packageName)
+                int uid = uidFor(ai.packageName);
+                ai.uid = uid;
+                System.err.println("[wkhost] system: registered " + ai.packageName + " as uid " + uid
                         + " (caller uid " + Binder.getCallingUid() + " pid " + Binder.getCallingPid() + ")");
+                r.writeNoException();
+                r.writeInt(uid);
+                return true;
             } else {
                 setConfig((Configuration) d.readParcelable(cl));
             }
@@ -311,7 +378,8 @@ public final class FakeServices {
     public static Object call(Object self, String descriptor, String name, Object[] args, Class<?> rt) {
         String sig = descriptor + "." + name;
         if (LOGGED.add(sig)) {
-            System.err.println("[wkhost] svc " + sig);
+            int cu = Binder.getCallingUid();
+            System.err.println("[wkhost] svc " + sig + (cu == android.os.Process.myUid() ? "" : " (from uid " + cu + ")"));
         }
         try {
             Object handled = dispatchSpecific(descriptor, name, args);

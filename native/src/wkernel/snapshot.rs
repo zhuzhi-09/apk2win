@@ -27,7 +27,7 @@ use super::fd::{
     TimerFdState, VirtualFileState,
 };
 use super::process::{
-    FrozenThread, GuestSigAction, GuestThread, SharedProc, ThreadControl, Vma, VmaTable,
+    FrozenThread, GuestSigAction, GuestThread, PidNs, SharedProc, ThreadControl, Vma, VmaTable,
     VmState, CODE_CACHE_BYTES, WORKER_CODE_CACHE_BYTES,
 };
 use super::binder::ProcSnapshot;
@@ -741,6 +741,22 @@ pub fn peek_uptime(path: &std::path::Path) -> Result<Duration, String> {
 /// that took the snapshot on its own host thread, and returns that one for the caller to
 /// run.
 pub fn restore(kernel: Arc<Kernel>, path: &std::path::Path) -> Result<GuestThread, String> {
+    restore_impl(kernel, path, None).map(|t| t.expect("new process"))
+}
+
+/// `execve("/dev/wkzygote", argv)`: replace the calling (single-threaded) process with the
+/// snapshot, like an exec. The process keeps its global pid; it gets a pid namespace in
+/// which it, and its threads, keep the ids recorded in the snapshot.
+pub fn exec_restore(t: &mut GuestThread, path: &std::path::Path) -> Result<(), String> {
+    let kernel = t.proc.kernel.clone();
+    restore_impl(kernel, path, Some(t)).map(|_| ())
+}
+
+fn restore_impl(
+    kernel: Arc<Kernel>,
+    path: &std::path::Path,
+    into: Option<&mut GuestThread>,
+) -> Result<Option<GuestThread>, String> {
     let started = Instant::now();
     let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut r = R {
@@ -753,10 +769,13 @@ pub fn restore(kernel: Arc<Kernel>, path: &std::path::Path) -> Result<GuestThrea
     }
     let next_pid = r.u64()? as i32;
     let _uptime = r.u64()?;
-    kernel.next_pid.store(next_pid, Ordering::Relaxed);
+    if into.is_none() {
+        kernel.next_pid.store(next_pid, Ordering::Relaxed);
+    }
 
     let pid = r.i32()?;
     let ppid = r.i32()?;
+    let binder_pid = into.as_ref().map(|t| t.proc.pid).unwrap_or(pid);
     let pgid = r.i32()?;
     let cwd = r.str()?;
     let exe = r.str()?;
@@ -1079,7 +1098,7 @@ pub fn restore(kernel: Arc<Kernel>, path: &std::path::Path) -> Result<GuestThrea
                         loopers.push((r.i32()?, r.u32()?));
                     }
                     let dev = kernel.binder_device(&path);
-                    let b = BinderState::open(dev, path, pid);
+                    let b = BinderState::open(dev, path, binder_pid);
                     b.restore(
                         &ProcSnapshot {
                             mmap,
@@ -1166,6 +1185,98 @@ pub fn restore(kernel: Arc<Kernel>, path: &std::path::Path) -> Result<GuestThrea
         c.load_context(&th.ctx);
     }
 
+    if let Some(t) = into {
+        let proc = t.proc.clone();
+        let ns = PidNs::new(next_pid);
+        ns.map(pid, proc.pid);
+        let mut globals = Vec::with_capacity(frozen.len());
+        for (i, th) in frozen.iter().enumerate() {
+            let g = if i == 0 { t.tid } else { kernel.alloc_pid() };
+            ns.map(th.tid, g);
+            globals.push(g);
+        }
+        let tid_map: HashMap<i32, i32> =
+            frozen.iter().map(|th| th.tid).zip(globals.iter().copied()).collect();
+        let mut seen = std::collections::HashSet::new();
+        for e in fdt.entries() {
+            if let OpenFd::Binder(b) = &*e.1.fd.lock().unwrap() {
+                if seen.insert(Arc::as_ptr(b) as usize) {
+                    b.remap_tids(&tid_map);
+                }
+            }
+        }
+        let mut cores_it = cores.into_iter();
+        let main_core = cores_it.next().expect("one core");
+        let tctrl = proc.threads.lock().unwrap().get(&t.tid).cloned();
+        if let Some(tc) = &tctrl {
+            tc.lock().unwrap().preempter = None;
+        }
+        *proc.vm.lock().unwrap() = vm;
+        t.cpu = main_core;
+        if let Some(tc) = &tctrl {
+            let mut g = tc.lock().unwrap();
+            g.preempter = t.cpu.preempter();
+            g.last_pc = frozen[0].ctx.pc;
+            g.pending_signals = frozen[0].pending_signals.iter().copied().collect();
+        }
+        let old_fds = std::mem::replace(&mut *proc.fds.lock().unwrap(), fdt);
+        drop(old_fds);
+        *proc.sigactions.lock().unwrap() = sigactions;
+        *proc.cwd.lock().unwrap() = cwd;
+        *proc.exe.lock().unwrap() = exe.clone();
+        *proc.comm.lock().unwrap() = comm.clone();
+        *proc.cmdline.lock().unwrap() = cmdline.clone();
+        proc.umask.store(umask, Ordering::Relaxed);
+        *proc.ns.lock().unwrap() = Some(ns);
+        t.clear_child_tid = frozen[0].clear_child_tid;
+        t.sigmask = frozen[0].sigmask;
+        t.sigaltstack = frozen[0].sigaltstack;
+
+        for ((th, g), c) in frozen.iter().zip(globals.iter()).skip(1).zip(cores_it) {
+            proc.threads.lock().unwrap().insert(
+                *g,
+                Arc::new(Mutex::new(ThreadControl {
+                    pending_signals: th.pending_signals.iter().copied().collect(),
+                    preempter: c.preempter(),
+                    last_pc: th.ctx.pc,
+                    ..Default::default()
+                })),
+            );
+            proc.live_threads.fetch_add(1, Ordering::AcqRel);
+            let gt = GuestThread {
+                proc: proc.clone(),
+                tid: *g,
+                cpu: c,
+                clear_child_tid: th.clear_child_tid,
+                sigmask: th.sigmask,
+                sigaltstack: th.sigaltstack,
+                unimpl_warned: Default::default(),
+            };
+            let tid = *g;
+            std::thread::Builder::new()
+                .name(format!("wkernel-tid-{tid}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let mut t = gt;
+                    let _ = t.run_loop();
+                })
+                .map_err(|e| format!("spawn thread {tid}: {e}"))?;
+        }
+        proc.refresh_proc_snapshots();
+        kernel.update_proc_exec(proc.pid, comm, cmdline, exe);
+        proc.signal_vfork_done();
+        if std::env::var_os("WKERNEL_SNAPSHOT_LOG").is_some() {
+            eprintln!(
+                "[snapshot] pid {} became zygote pid {pid}: {} threads, {} MiB, {nfiles} files in {} ms",
+                proc.pid,
+                proc.live_threads.load(Ordering::Relaxed),
+                mem_pages * PAGE as u64 / (1024 * 1024),
+                started.elapsed().as_millis()
+            );
+        }
+        return Ok(None);
+    }
+
     let maps_snapshot = Arc::new(Mutex::new(vm.vmas.format_maps()));
     let fd_snapshot = Arc::new(Mutex::new(fdt.snapshot()));
     let mut threads = HashMap::new();
@@ -1205,6 +1316,8 @@ pub fn restore(kernel: Arc<Kernel>, path: &std::path::Path) -> Result<GuestThrea
         freeze: AtomicBool::new(false),
         frozen: Mutex::new(Vec::new()),
         frozen_cv: Condvar::new(),
+        ns: Mutex::new(None),
+        cred: Mutex::new(Default::default()),
     });
     kernel.register_proc(
         pid,
@@ -1251,5 +1364,5 @@ pub fn restore(kernel: Arc<Kernel>, path: &std::path::Path) -> Result<GuestThrea
             started.elapsed().as_millis()
         );
     }
-    main.ok_or_else(|| "snapshot has no threads".to_string())
+    main.map(Some).ok_or_else(|| "snapshot has no threads".to_string())
 }

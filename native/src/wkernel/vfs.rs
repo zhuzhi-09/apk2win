@@ -460,7 +460,7 @@ impl Vfs {
         let target_pid = if pid_part == "self" || pid_part == "thread-self" {
             cur_pid
         } else {
-            pid_part.parse::<i32>().ok()?
+            kernel.pid_from_view(cur_pid, pid_part.parse::<i32>().ok()?)?
         };
         let procs = kernel.procs.lock().unwrap();
         let rec = procs.get(&target_pid)?;

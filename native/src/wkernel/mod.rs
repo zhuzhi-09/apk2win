@@ -171,7 +171,10 @@ pub struct Kernel {
     pub proc_cv: Condvar,
     /// Arguments handed to a process restored from a snapshot, read back by the guest
     /// from `/dev/wkargs` (one per line).
-    pub restore_args: Mutex<Vec<String>>,
+    pub restore_args: Mutex<HashMap<i32, Vec<String>>>,
+    /// `--zygote <file>`: snapshot that `execve("/dev/wkzygote", ...)` restores into the
+    /// calling process (mode 2: every app/system process starts from it).
+    pub zygote_snap: Mutex<Option<PathBuf>>,
     /// One binder driver instance per device node, shared by all processes.
     pub binder_devs: Mutex<HashMap<String, Arc<binder::BinderDevice>>>,
 }
@@ -199,7 +202,8 @@ impl Kernel {
             next_pid: AtomicI32::new(100),
             procs: Mutex::new(HashMap::new()),
             proc_cv: Condvar::new(),
-            restore_args: Mutex::new(Vec::new()),
+            restore_args: Mutex::new(HashMap::new()),
+            zygote_snap: Mutex::new(None),
             binder_devs: Mutex::new(HashMap::new()),
         }))
     }
@@ -211,6 +215,21 @@ impl Kernel {
             .entry(path.to_string())
             .or_insert_with(|| binder::BinderDevice::new(path))
             .clone()
+    }
+
+    /// Global pid for a pid named by process `viewer` (which may live in a pid namespace).
+    pub fn pid_from_view(&self, viewer: i32, pid: i32) -> Option<i32> {
+        let proc = self
+            .procs
+            .lock()
+            .unwrap()
+            .get(&viewer)
+            .and_then(|r| r.live_proc.as_ref())
+            .and_then(|w| w.upgrade());
+        match proc {
+            Some(p) => p.id_in(pid),
+            None => Some(pid),
+        }
     }
 
     pub fn alloc_pid(&self) -> i32 {
@@ -295,6 +314,8 @@ pub struct CliConfig {
     /// `--restore <file>`: resume a process saved by `prctl(PRCTL_WK_SNAPSHOT)`;
     /// `cmd` then becomes the argument list it reads from `/dev/wkargs`.
     pub restore: Option<PathBuf>,
+    /// `--zygote <file>`: see `Kernel::zygote_snap`.
+    pub zygote: Option<PathBuf>,
 }
 
 /// Environment that Android's `init` provides to every process on a device.
@@ -529,7 +550,18 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
         return run_restored(cfg, &snap);
     }
     let android_env = android_init_env(&cfg.rootfs);
-    let kernel = match Kernel::new(cfg.rootfs, cfg.trace) {
+    // Processes restored from the zygote snapshot must not see CLOCK_MONOTONIC go back.
+    let uptime = match &cfg.zygote {
+        Some(z) => match snapshot::peek_uptime(z) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("wkernel: {e}");
+                return 1;
+            }
+        },
+        None => std::time::Duration::ZERO,
+    };
+    let kernel = match Kernel::new_with_uptime(cfg.rootfs, cfg.trace, uptime) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("wkernel: {e}");
@@ -540,6 +572,7 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
     if process::sample_pc_on() || process::pc_dump_on() {
         let _ = PROC_KERNEL.set(kernel.clone());
     }
+    *kernel.zygote_snap.lock().unwrap() = cfg.zygote.clone();
     let pid = kernel.alloc_pid();
     let mut fds = FdTable::new();
     fds.insert_at(0, FdEntry::new(OpenFd::console_in(), false));
@@ -618,7 +651,6 @@ fn run_restored(cfg: CliConfig, snap: &std::path::Path) -> i32 {
     if process::sample_pc_on() || process::pc_dump_on() {
         let _ = PROC_KERNEL.set(kernel.clone());
     }
-    *kernel.restore_args.lock().unwrap() = cfg.cmd;
     let mut thread = match snapshot::restore(kernel.clone(), snap) {
         Ok(t) => t,
         Err(e) => {
@@ -627,6 +659,7 @@ fn run_restored(cfg: CliConfig, snap: &std::path::Path) -> i32 {
         }
     };
     let pid = thread.proc.pid;
+    kernel.restore_args.lock().unwrap().insert(pid, cfg.cmd);
     let exit_code = thread.run_loop();
     kernel.mark_exited(pid, exit_code);
     exit_code

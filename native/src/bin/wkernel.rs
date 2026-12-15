@@ -30,6 +30,7 @@ fn main() {
     let mut env: Vec<String> = Vec::new();
     let mut cmd: Vec<String> = Vec::new();
     let mut restore: Option<PathBuf> = None;
+    let mut zygote: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -54,8 +55,14 @@ fn main() {
                     restore = Some(PathBuf::from(p));
                 }
             }
+            "--zygote" => {
+                if let Some(p) = args.next() {
+                    zygote = Some(PathBuf::from(p));
+                }
+            }
             "--help" | "-h" => {
-                println!("Usage: wkernel [--rootfs <dir>] [--cwd <dir>] [--env KEY=VAL]... [--trace] [--restore <snapshot>] [command [args...]]");
+                println!("Usage: wkernel [--rootfs <dir>] [--cwd <dir>] [--env KEY=VAL]... [--trace] [--restore <snapshot>] [--zygote <snapshot>] [command [args...]]");
+                println!("  --zygote: guest execve(\"/dev/wkzygote\", argv) replaces the calling process with the snapshot");
                 return;
             }
             "--" => {
@@ -78,6 +85,7 @@ fn main() {
         cmd,
         trace,
         restore,
+        zygote,
     });
     std::process::exit(code);
 }

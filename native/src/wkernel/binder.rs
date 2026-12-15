@@ -1029,6 +1029,19 @@ impl BinderState {
     }
 }
 
+impl BinderState {
+    /// After an in-place snapshot restore the threads run under new (global) tids: move the
+    /// per-thread state (looper registration) recorded under the snapshot tids.
+    pub fn remap_tids(&self, map: &std::collections::HashMap<i32, i32>) {
+        self.with(|p| {
+            let old = std::mem::take(&mut p.threads);
+            for (t, th) in old {
+                p.threads.insert(*map.get(&t).unwrap_or(&t), th);
+            }
+        });
+    }
+}
+
 pub struct ProcSnapshot {
     pub mmap: Option<(u64, u64)>,
     pub bufs: Vec<(u64, u64)>,

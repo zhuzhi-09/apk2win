@@ -457,6 +457,61 @@ pub struct ProcInit {
     pub fds: FdTable,
 }
 
+/// A pid namespace. A process restored from a snapshot keeps seeing the pids/tids recorded
+/// in the snapshot (bionic and ART cache them), while wkernel uses fresh global ids. Ids
+/// crossing the syscall boundary are translated; an id from outside the namespace reads as 0.
+pub struct PidNs {
+    inner: Mutex<NsMaps>,
+}
+
+struct NsMaps {
+    to_global: HashMap<i32, i32>,
+    to_local: HashMap<i32, i32>,
+    next_local: i32,
+}
+
+impl PidNs {
+    pub fn new(next_local: i32) -> Arc<Self> {
+        Arc::new(PidNs {
+            inner: Mutex::new(NsMaps {
+                to_global: HashMap::new(),
+                to_local: HashMap::new(),
+                next_local,
+            }),
+        })
+    }
+
+    pub fn map(&self, local: i32, global: i32) {
+        let mut g = self.inner.lock().unwrap();
+        g.to_global.insert(local, global);
+        g.to_local.insert(global, local);
+        if local >= g.next_local {
+            g.next_local = local + 1;
+        }
+    }
+
+    /// Give a new global id a local id in this namespace.
+    pub fn add(&self, global: i32) -> i32 {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(&l) = g.to_local.get(&global) {
+            return l;
+        }
+        let l = g.next_local;
+        g.next_local += 1;
+        g.to_global.insert(l, global);
+        g.to_local.insert(global, l);
+        l
+    }
+
+    pub fn local(&self, global: i32) -> Option<i32> {
+        self.inner.lock().unwrap().to_local.get(&global).copied()
+    }
+
+    pub fn global(&self, local: i32) -> Option<i32> {
+        self.inner.lock().unwrap().to_global.get(&local).copied()
+    }
+}
+
 pub struct SharedProc {
     pub kernel: Arc<Kernel>,
     pub pid: i32,
@@ -484,6 +539,17 @@ pub struct SharedProc {
     pub freeze: AtomicBool,
     pub frozen: Mutex<Vec<FrozenThread>>,
     pub frozen_cv: Condvar,
+    /// Pid namespace (set for processes restored from a snapshot and their children).
+    pub ns: Mutex<Option<Arc<PidNs>>>,
+    /// Credentials: [real, effective, saved] uid and gid. Per process (bionic only changes
+    /// them while single-threaded, as zygote does).
+    pub cred: Mutex<Cred>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Cred {
+    pub uid: [u32; 3],
+    pub gid: [u32; 3],
 }
 
 /// A guest thread parked for a snapshot. `ctx.pc` points either at the next instruction
@@ -503,6 +569,36 @@ unsafe impl Send for SharedProc {}
 unsafe impl Sync for SharedProc {}
 
 impl SharedProc {
+    pub fn pid_ns(&self) -> Option<Arc<PidNs>> {
+        self.ns.lock().unwrap().clone()
+    }
+
+    /// A global pid/tid as this process sees it (0 when outside its namespace).
+    pub fn id_out(&self, global: i32) -> i32 {
+        match self.pid_ns() {
+            Some(ns) => ns.local(global).unwrap_or(0),
+            None => global,
+        }
+    }
+
+    /// A positive pid/tid named by this process, as a global id.
+    pub fn id_in(&self, local: i32) -> Option<i32> {
+        if local <= 0 {
+            return Some(local);
+        }
+        match self.pid_ns() {
+            Some(ns) => ns.global(local),
+            None => Some(local),
+        }
+    }
+
+    /// Enter a freshly allocated global id into this process's namespace.
+    pub fn ns_register(&self, global: i32) {
+        if let Some(ns) = self.pid_ns() {
+            ns.add(global);
+        }
+    }
+
     /// True when blocking syscalls must give up: the process is exiting or being frozen.
     pub fn stop_requested(&self) -> bool {
         self.exited.load(Ordering::Acquire) || self.freeze.load(Ordering::Acquire)
@@ -695,6 +791,8 @@ impl GuestThread {
             freeze: AtomicBool::new(false),
             frozen: Mutex::new(Vec::new()),
             frozen_cv: Condvar::new(),
+            ns: Mutex::new(None),
+            cred: Mutex::new(Cred::default()),
         });
 
         init.kernel.register_proc(
@@ -827,11 +925,13 @@ impl GuestThread {
         child_cpu.load_context(&child_ctx);
         let child_preempter = child_cpu.preempter();
 
+        self.proc.ns_register(child_tid);
+        let local_tid = self.proc.id_out(child_tid);
         if (flags & CLONE_PARENT_SETTID) != 0 && parent_tid_ptr != 0 {
-            let _ = self.cpu.write_u32(parent_tid_ptr, child_tid as u32);
+            let _ = self.cpu.write_u32(parent_tid_ptr, local_tid as u32);
         }
         if (flags & CLONE_CHILD_SETTID) != 0 && child_tid_ptr != 0 {
-            let _ = self.cpu.write_u32(child_tid_ptr, child_tid as u32);
+            let _ = self.cpu.write_u32(child_tid_ptr, local_tid as u32);
         }
 
         self.proc.threads.lock().unwrap().insert(
@@ -928,6 +1028,8 @@ impl GuestThread {
         };
 
         let child_pid = self.proc.kernel.alloc_pid();
+        self.proc.ns_register(child_pid);
+        let local_child_pid = self.proc.id_out(child_pid);
         let mut child_ctx = self.cpu.save_context();
         child_ctx.x[0] = 0;
         child_ctx.pc = resume_pc;
@@ -940,10 +1042,10 @@ impl GuestThread {
         child_cpu.load_context(&child_ctx);
 
         if (flags & CLONE_PARENT_SETTID) != 0 && parent_tid_ptr != 0 {
-            let _ = self.cpu.write_u32(parent_tid_ptr, child_pid as u32);
+            let _ = self.cpu.write_u32(parent_tid_ptr, local_child_pid as u32);
         }
         if (flags & CLONE_CHILD_SETTID) != 0 && child_tid_ptr != 0 {
-            let _ = child_space.write_u32(child_tid_ptr, child_pid as u32);
+            let _ = child_space.write_u32(child_tid_ptr, local_child_pid as u32);
         }
 
         let is_vfork = (flags & CLONE_VFORK) != 0;
@@ -1004,6 +1106,8 @@ impl GuestThread {
             freeze: AtomicBool::new(false),
             frozen: Mutex::new(Vec::new()),
             frozen_cv: Condvar::new(),
+            ns: Mutex::new(self.proc.pid_ns()),
+            cred: Mutex::new(*self.proc.cred.lock().unwrap()),
         });
 
         self.proc.kernel.register_proc(
