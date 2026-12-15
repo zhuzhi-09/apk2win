@@ -1041,6 +1041,29 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
      - `Activity Manager - v5.3.4.apk`：`EnumWindows` 检出可见窗口 `cls=WkernelGpuWindowClass`、`title='wkernel - Android GPU'`（`556x938`），`gpu frame #1..#6` 全通过，发送 `WM_CLOSE` 干净退出（`VM exiting with result code 0`）。
    - 全部 6 项回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）、`WkgpuDemo` 无头（`120 frames in 96 ms (1250.0 FPS)`，`GPU DEMO OK`）、`.\run-apk.ps1 -Software` 软光栅回退（`[demo] Taps: 1`，`frame #1..#9`）。
 
+## M3.43 wkernel：真多核（共享地址空间 + 每线程一个 dynarmic 核）
+
+结果：去掉了全局单核 `Gil`。每个客体线程有自己的 `DynarmicCpu`，共享一个 16 GiB 地址空间（`DynarmicSpace`）和一个 `Dynarmic::ExclusiveMonitor(128)`，客体线程真正并行执行。无头 GPU 跑 `com.wkernel.demo`，稳定后每帧从 M3.42b 的 `total=285..817 ms` 降到 4–24 ms。
+
+改动：
+- `native/dynarmic/shim.cpp`：拆成引用计数的共享 `Space`（`SRWLOCK mem_lock`、`ExclusiveMonitor`、核登记表）和每线程 `Cpu`。一个核做了 `IC IVAU`、`Unmap`、`Protect`、`WriteHost`，就把要失效的范围排进其它核的 `inv_ranges` 并 `HaltExecution(kHaltInvalidate)`，那个核在 `a2w_dyn_run` 里处理掉。新增 `a2w_dyn_clone_core`、`a2w_dyn_space_*`。
+- `native/src/dynarmic_cpu.rs`：`DynarmicSpace`（`Clone + Send + Sync`）、`DynarmicCpu::{clone_core, space_handle}`。新单测 `multicore_exclusive_atomics`：两个核各做 10000 次 `LDAXR/STXR`，结果 20000。
+- `native/src/wkernel/process.rs`：删掉 `Gil`、`preempter_slot`、`GuestThread::ctx`。`SharedProc.vm` 改成 `Mutex<VmState>`，`GuestThread.cpu` 是这个线程自己的核。
+- `native/src/wkernel/syscall.rs`：所有访问客体内存的地方都改用 `t.cpu` 或 `vm.space`。futex 的 WAIT 和 CMP_REQUEUE 都在持有 `t.proc.futexes` 锁时读 `uaddr` 并比较、入队，避免多核下丢唤醒。`brk`、`mmap`、`munmap`、`mremap`、`mprotect`、`madvise` 只在局部作用域持有 `vm` 锁，调用 `refresh_proc_snapshots()` 之前已经释放。给别的线程发信号时，在 `tctrl` 锁内调用它的 `preempter` 叫醒它。
+- `elf.rs`、`mod.rs`、`gpu.rs` 跟着改成新接口。
+
+验证（2026-12-15，`G:\apk2win`）：
+- `.\native\build.ps1 test --lib --no-default-features --features dynarmic`：`9 passed; 0 failed`，包括 `multicore_exclusive_atomics`。
+- 无头 GPU `com.wkernel.demo` + AutoTap `"270,510,1500"`，带落盘连跑 3 次、不带落盘跑 1 次，都打出 `[demo] Taps: 1`、`gpu frame #1..#10`，`res=0`。首帧约 540 ms，之后 `#7..#10` 为 4–50 ms。截图确认 "Wkernel Demo"、"TAP ME"、"Taps: 1" 都在。
+- `Activity Manager - v5.3.4.apk` 无头 GPU：`gpu frame #1..#10` 都 `res=0`，每帧 23–612 ms，落盘正常。
+- 回归：`/bin/sh -c "uname -a; echo ok"` 退出码 0；`Am help` 退出码 0；`WkfbPoll` 打出 `POLL TEST OK`；`WkgpuDemo` 无头 `120 frames in 92 ms (1304.3 FPS)`、`GPU DEMO OK`；`.\run-apk.ps1 -Software` 打出 `Taps: 1`，`frame #1..#10` 每帧 5–141 ms。
+- 没测：真窗口 `WkernelGpuWindowClass` + `WM_CLOSE` 退出。
+
+注意：
+- 每个客体线程有自己的 JIT 代码缓存，每多一个线程宿主内存多占约 25–30 MiB。跑 Activity Manager 时系统可用内存降到约 600 MB，内存紧的机器上线程多的应用可能不够，下一步可以考虑缩小 `WORKER_CODE_CACHE_BYTES` 或让核按需扩容。
+- stderr 每建一个核打一行 `[a2w] core N MiB: commit used -XXXX MiB (avail ...)`，"used" 是负数，计算有问题，只影响这行日志。
+- `run-apk.ps1` 结束时退出码 124 是脚本的超时，demo 自己不会退出，不是错误。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

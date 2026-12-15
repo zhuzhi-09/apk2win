@@ -1,13 +1,8 @@
 // A C API over dynarmic's A64 JIT for the Rust side (src/dynarmic_cpu.rs).
 //
-// Guest memory is one 16 GiB host reservation: guest address A lives at host base + A. Pages are
-// committed when the runtime maps them, and dynarmic's page table points at them (absolute
-// offsets), so loads and stores are inlined in the JIT code. Accesses to unmapped pages, or that
-// cross into one, fall back to the callbacks below, which record an error and halt.
-//
-// `svc` does not run host code inside the JIT: CallSVC records the immediate and halts, a2w_dyn_run
-// returns, and Rust handles the trap and resumes. Trap handlers can therefore call guest code again
-// (nested runs) without re-entering the JIT.
+// Multiple guest cores (`Cpu`) can execute concurrently against one shared 16 GiB
+// guest address space (`Space`) backed by shared page tables, fastmem arena, and
+// a shared `Dynarmic::ExclusiveMonitor`.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -15,11 +10,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <dynarmic/interface/A64/a64.h>
@@ -33,18 +33,22 @@ using u64 = std::uint64_t;
 
 namespace {
 
-// 16 GiB: room above 4 GiB for big reservations (the Dart VM's 4 GiB-aligned compressed heap).
+// 16 GiB: room above 4 GiB for big reservations.
 constexpr u64 kSpaceBits = 34;
 constexpr u64 kSpace = 1ull << kSpaceBits;
 constexpr u64 kPageBits = 12;
 constexpr u64 kPage = 1ull << kPageBits;
 constexpr u64 kPages = kSpace >> kPageBits;
+constexpr size_t kMaxCores = 128;
 
 constexpr auto kHaltSvc = Dynarmic::HaltReason::UserDefined1;
 constexpr auto kHaltError = Dynarmic::HaltReason::UserDefined2;
-// Requested from another host thread (a2w_dyn_preempt) when a guest thread waits for its turn.
+// Requested from another host thread (a2w_dyn_preempt).
 constexpr auto kHaltPreempt = Dynarmic::HaltReason::UserDefined3;
+// Queued cross-core JIT cache invalidation.
+constexpr auto kHaltInvalidate = Dynarmic::HaltReason::UserDefined4;
 
+struct Space;
 struct Cpu;
 
 struct Callbacks final : Dynarmic::A64::UserCallbacks {
@@ -88,89 +92,66 @@ struct Callbacks final : Dynarmic::A64::UserCallbacks {
 };
 
 struct Cpu {
-    u8* base = nullptr;
-    // Per-page arrays, committed zero pages from VirtualAlloc: untouched parts cost no memory.
-    u8* mapped = nullptr;        // per page: 0 = unmapped, 1 = private VirtualAlloc, 2 = external shared
-    u8* protection = nullptr;    // per page: Linux PROT_READ/WRITE/EXEC bits
-    u8* code = nullptr;          // per page: 1 = translated code was read from it
-    u8** page_host = nullptr;    // per page: host backing pointer for that 4 KiB page
-    void** table = nullptr;      // dynarmic page table (absolute offsets)
+    Space* space = nullptr;
+    size_t processor_id = 0;
     u64 tpidr = 0;
     u64 tpidrro = 0;
     u32 svc = 0;
-    bool precise_faults = false;
     u64 fault_addr = 0;
     int fault_is_write = 0;
     int fault_is_mapped = 0;
     std::string error;
+
+    std::mutex inv_mu;
+    bool inv_all = false;
+    std::vector<std::pair<u64, u64>> inv_ranges;
+
     Callbacks cb{this};
-    Dynarmic::ExclusiveMonitor monitor{1};
     std::unique_ptr<Dynarmic::A64::Jit> jit;
 
-    bool IsMapped(u64 addr, u64 len) const {
-        if (len == 0) return true;
-        if (addr >= kSpace || len > kSpace - addr) return false;
-        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
-            if (!mapped[p]) return false;
+    void QueueInvalidate(u64 addr, u64 size) {
+        {
+            std::lock_guard<std::mutex> g(inv_mu);
+            if (!inv_all) {
+                inv_ranges.emplace_back(addr, size);
+            }
         }
-        return true;
+        jit->HaltExecution(kHaltInvalidate);
     }
 
-    bool Allows(u64 addr, u64 len, u8 prot) const {
-        if (!IsMapped(addr, len)) return false;
-        if (len == 0) return true;
-        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
-            if ((protection[p] & prot) != prot) return false;
+    void QueueClearCache() {
+        {
+            std::lock_guard<std::mutex> g(inv_mu);
+            inv_all = true;
+            inv_ranges.clear();
         }
-        return true;
+        jit->HaltExecution(kHaltInvalidate);
     }
 
-    void CopyFromGuest(u64 vaddr, void* dst, size_t len) const {
-        u8* out = static_cast<u8*>(dst);
-        while (len > 0) {
-            u64 page = vaddr >> kPageBits;
-            size_t off = static_cast<size_t>(vaddr & (kPage - 1));
-            size_t chunk = std::min(len, static_cast<size_t>(kPage - off));
-            DWORD old_prot = 0;
-            bool temporarily_unprotected = false;
-            if (mapped[page] == 1 && (protection[page] & 1) == 0) {
-                temporarily_unprotected = VirtualProtect(page_host[page], kPage, PAGE_READONLY, &old_prot) != 0;
-            }
-            std::memcpy(out, page_host[page] + off, chunk);
-            if (temporarily_unprotected) {
-                VirtualProtect(page_host[page], kPage, old_prot, &old_prot);
-            }
-            vaddr += chunk;
-            out += chunk;
-            len -= chunk;
+    void DrainInvalidations() {
+        bool do_all = false;
+        std::vector<std::pair<u64, u64>> ranges;
+        {
+            std::lock_guard<std::mutex> g(inv_mu);
+            do_all = inv_all;
+            inv_all = false;
+            ranges.swap(inv_ranges);
         }
-    }
-
-    void CopyToGuest(u64 vaddr, const void* src, size_t len) {
-        const u8* inp = static_cast<const u8*>(src);
-        while (len > 0) {
-            u64 page = vaddr >> kPageBits;
-            size_t off = static_cast<size_t>(vaddr & (kPage - 1));
-            size_t chunk = std::min(len, static_cast<size_t>(kPage - off));
-            DWORD old_prot = 0;
-            bool temporarily_unprotected = false;
-            if (mapped[page] == 1 && (protection[page] & 2) == 0) {
-                temporarily_unprotected = VirtualProtect(page_host[page], kPage, PAGE_READWRITE, &old_prot) != 0;
+        if (do_all) {
+            jit->ClearCache();
+        } else {
+            for (const auto& [addr, size] : ranges) {
+                if (size > 0) {
+                    jit->InvalidateCacheRange(addr, size);
+                }
             }
-            std::memcpy(page_host[page] + off, inp, chunk);
-            if (temporarily_unprotected) {
-                VirtualProtect(page_host[page], kPage, old_prot, &old_prot);
-            }
-            vaddr += chunk;
-            inp += chunk;
-            len -= chunk;
         }
     }
 
-    void RecordFault(u64 vaddr, size_t len, int is_write) {
+    void RecordFault(u64 vaddr, int is_write, int is_mapped) {
         fault_addr = vaddr;
         fault_is_write = is_write;
-        fault_is_mapped = IsMapped(vaddr, len) ? 1 : 0;
+        fault_is_mapped = is_mapped;
         jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
     }
 
@@ -180,17 +161,408 @@ struct Cpu {
     }
 };
 
+struct Space {
+    std::atomic<u32> refcount{1};
+    u8* base = nullptr;
+    // Per-page arrays, committed zero pages from VirtualAlloc: untouched parts cost no memory.
+    u8* mapped = nullptr;        // per page: 0 = unmapped, 1 = private VirtualAlloc, 2 = external shared
+    u8* protection = nullptr;    // per page: Linux PROT_READ/WRITE/EXEC bits
+    u8* code = nullptr;          // per page: 1 = translated code was read from it
+    u8** page_host = nullptr;    // per page: host backing pointer for that 4 KiB page
+    void** table = nullptr;      // dynarmic page table (absolute offsets)
+    bool precise_faults = false;
+
+    SRWLOCK mem_lock = SRWLOCK_INIT;
+    std::mutex cores_mu;
+    std::vector<Cpu*> cores;
+    std::array<bool, kMaxCores> proc_id_used{};
+    Dynarmic::ExclusiveMonitor monitor{kMaxCores};
+
+    static Space* Create(bool precise_faults) {
+        auto* s = new Space();
+        s->precise_faults = precise_faults;
+        s->base = static_cast<u8*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_READWRITE));
+        if (!s->base) {
+            delete s;
+            return nullptr;
+        }
+        auto zeroed = [](u64 bytes) {
+            return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        };
+        s->mapped = static_cast<u8*>(zeroed(kPages));
+        s->protection = static_cast<u8*>(zeroed(kPages));
+        s->code = static_cast<u8*>(zeroed(kPages));
+        s->page_host = static_cast<u8**>(zeroed(kPages * sizeof(u8*)));
+        s->table = static_cast<void**>(zeroed(kPages * sizeof(void*)));
+        if (!s->mapped || !s->protection || !s->code || !s->page_host || !s->table) {
+            s->Release();
+            return nullptr;
+        }
+        return s;
+    }
+
+    void AddRef() {
+        refcount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void Release() {
+        if (refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            for (void* p : {static_cast<void*>(base), static_cast<void*>(mapped),
+                            static_cast<void*>(protection), static_cast<void*>(code),
+                            static_cast<void*>(page_host), static_cast<void*>(table)}) {
+                if (p) VirtualFree(p, 0, MEM_RELEASE);
+            }
+            delete this;
+        }
+    }
+
+    size_t AllocateCoreId() {
+        std::lock_guard<std::mutex> g(cores_mu);
+        for (size_t i = 0; i < kMaxCores; i++) {
+            if (!proc_id_used[i]) {
+                proc_id_used[i] = true;
+                return i;
+            }
+        }
+        return SIZE_MAX;
+    }
+
+    void FreeCoreId(size_t id) {
+        std::lock_guard<std::mutex> g(cores_mu);
+        if (id < kMaxCores) {
+            monitor.ClearProcessor(id);
+            proc_id_used[id] = false;
+        }
+    }
+
+    void RegisterCore(Cpu* c) {
+        std::lock_guard<std::mutex> g(cores_mu);
+        cores.push_back(c);
+    }
+
+    void UnregisterCore(Cpu* c) {
+        std::lock_guard<std::mutex> g(cores_mu);
+        cores.erase(std::remove(cores.begin(), cores.end(), c), cores.end());
+    }
+
+    void BroadcastInvalidate(Cpu* current_core, u64 addr, u64 size) {
+        if (size == 0) return;
+        {
+            std::lock_guard<std::mutex> g(cores_mu);
+            for (Cpu* c : cores) {
+                if (c != current_core) {
+                    c->QueueInvalidate(addr, size);
+                }
+            }
+        }
+        if (current_core) {
+            current_core->jit->InvalidateCacheRange(addr, size);
+        }
+    }
+
+    void BroadcastClearCache(Cpu* current_core) {
+        {
+            std::lock_guard<std::mutex> g(cores_mu);
+            for (Cpu* c : cores) {
+                if (c != current_core) {
+                    c->QueueClearCache();
+                }
+            }
+        }
+        if (current_core) {
+            current_core->jit->ClearCache();
+        }
+    }
+
+    bool IsMappedLocked(u64 addr, u64 len) const {
+        if (len == 0) return true;
+        if (addr >= kSpace || len > kSpace - addr) return false;
+        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
+            if (!mapped[p]) return false;
+        }
+        return true;
+    }
+
+    bool AllowsLocked(u64 addr, u64 len, u8 prot) const {
+        if (!IsMappedLocked(addr, len)) return false;
+        if (len == 0) return true;
+        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
+            if ((protection[p] & prot) != prot) return false;
+        }
+        return true;
+    }
+
+    bool IsMapped(u64 addr, u64 len) {
+        AcquireSRWLockShared(&mem_lock);
+        bool ok = IsMappedLocked(addr, len);
+        ReleaseSRWLockShared(&mem_lock);
+        return ok;
+    }
+
+    int Map(u64 addr, u64 size) {
+        if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
+        AcquireSRWLockExclusive(&mem_lock);
+        if (!VirtualAlloc(base + addr, size, MEM_COMMIT, PAGE_READWRITE)) {
+            ReleaseSRWLockExclusive(&mem_lock);
+            return 2;
+        }
+        for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
+            mapped[p] = 1;
+            protection[p] = 7;
+            page_host[p] = base + (p << kPageBits);
+            table[p] = base;  // absolute offset: host = entry + vaddr
+        }
+        ReleaseSRWLockExclusive(&mem_lock);
+        return 0;
+    }
+
+    int MapExternal(Cpu* caller, u64 addr, u64 size, u8* host_ptr, u32 prot) {
+        if ((addr | size) & (kPage - 1) || size == 0 || !host_ptr || addr >= kSpace || size > kSpace - addr || (prot & ~7u)) {
+            return 1;
+        }
+        AcquireSRWLockExclusive(&mem_lock);
+        u64 start_p = addr >> kPageBits;
+        u64 end_p = (addr + size) >> kPageBits;
+        bool had_code = false;
+        for (u64 p = start_p; p < end_p; p++) {
+            if (mapped[p] == 1) {
+                VirtualFree(base + (p << kPageBits), kPage, MEM_DECOMMIT);
+            }
+            if (code[p]) {
+                had_code = true;
+                code[p] = 0;
+            }
+            u8* hp = host_ptr + ((p - start_p) << kPageBits);
+            mapped[p] = 2;
+            protection[p] = static_cast<u8>(prot);
+            page_host[p] = hp;
+            table[p] = ((prot & 3) == 3)
+                ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hp) - static_cast<uintptr_t>(p << kPageBits))
+                : nullptr;
+        }
+        ReleaseSRWLockExclusive(&mem_lock);
+        if (had_code) {
+            BroadcastInvalidate(caller, addr, size);
+        }
+        return 0;
+    }
+
+    int Unmap(Cpu* caller, u64 addr, u64 size) {
+        if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
+        AcquireSRWLockExclusive(&mem_lock);
+        if (!IsMappedLocked(addr, size)) {
+            ReleaseSRWLockExclusive(&mem_lock);
+            return 2;
+        }
+        for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
+            u8 prev = mapped[p];
+            mapped[p] = 0;
+            protection[p] = 0;
+            code[p] = 0;
+            page_host[p] = nullptr;
+            table[p] = nullptr;
+            if (prev == 1) {
+                VirtualFree(base + (p << kPageBits), kPage, MEM_DECOMMIT);
+            }
+        }
+        ReleaseSRWLockExclusive(&mem_lock);
+        BroadcastInvalidate(caller, addr, size);
+        return 0;
+    }
+
+    int Protect(Cpu* caller, u64 addr, u64 size, u32 prot) {
+        if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr || (prot & ~7u)) return 1;
+        AcquireSRWLockExclusive(&mem_lock);
+        if (!IsMappedLocked(addr, size)) {
+            ReleaseSRWLockExclusive(&mem_lock);
+            return 2;
+        }
+        const DWORD win_prot = (prot & 2) ? PAGE_READWRITE : ((prot & 1) ? PAGE_READONLY : PAGE_NOACCESS);
+        bool had_code = false;
+        const u64 end_p = (addr + size) >> kPageBits;
+        u64 run_start = 0;
+        bool in_run = false;
+        for (u64 p = addr >> kPageBits; p < end_p; p++) {
+            protection[p] = static_cast<u8>(prot);
+            table[p] = ((prot & 3) == 3)
+                ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(page_host[p]) - static_cast<uintptr_t>(p << kPageBits))
+                : nullptr;
+            if (code[p]) {
+                had_code = true;
+                code[p] = 0;
+            }
+            if (mapped[p] == 1) {
+                if (!in_run) {
+                    run_start = p;
+                    in_run = true;
+                }
+            } else if (in_run) {
+                DWORD old_prot = 0;
+                VirtualProtect(base + (run_start << kPageBits), (p - run_start) << kPageBits, win_prot, &old_prot);
+                in_run = false;
+            }
+        }
+        if (in_run) {
+            DWORD old_prot = 0;
+            VirtualProtect(base + (run_start << kPageBits), (end_p - run_start) << kPageBits, win_prot, &old_prot);
+        }
+        ReleaseSRWLockExclusive(&mem_lock);
+        if (had_code) {
+            BroadcastInvalidate(caller, addr, size);
+        }
+        return 0;
+    }
+
+    void CopyDirectLocked(u64 vaddr, void* dst, size_t len) const {
+        u8* out = static_cast<u8*>(dst);
+        while (len > 0) {
+            u64 page = vaddr >> kPageBits;
+            size_t off = static_cast<size_t>(vaddr & (kPage - 1));
+            size_t chunk = std::min(len, static_cast<size_t>(kPage - off));
+            std::memcpy(out, page_host[page] + off, chunk);
+            vaddr += chunk;
+            out += chunk;
+            len -= chunk;
+        }
+    }
+
+    void WriteDirectLocked(u64 vaddr, const void* src, size_t len) {
+        const u8* inp = static_cast<const u8*>(src);
+        while (len > 0) {
+            u64 page = vaddr >> kPageBits;
+            size_t off = static_cast<size_t>(vaddr & (kPage - 1));
+            size_t chunk = std::min(len, static_cast<size_t>(kPage - off));
+            std::memcpy(page_host[page] + off, inp, chunk);
+            vaddr += chunk;
+            inp += chunk;
+            len -= chunk;
+        }
+    }
+
+    int ReadHost(u64 addr, void* buf, size_t len) {
+        if (len == 0) return 0;
+        AcquireSRWLockShared(&mem_lock);
+        if (!IsMappedLocked(addr, len)) {
+            ReleaseSRWLockShared(&mem_lock);
+            return 1;
+        }
+        bool needs_unprotect = false;
+        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
+            if (mapped[p] == 1 && (protection[p] & 1) == 0) {
+                needs_unprotect = true;
+                break;
+            }
+        }
+        if (!needs_unprotect) {
+            CopyDirectLocked(addr, buf, len);
+            ReleaseSRWLockShared(&mem_lock);
+            return 0;
+        }
+        ReleaseSRWLockShared(&mem_lock);
+
+        AcquireSRWLockExclusive(&mem_lock);
+        if (!IsMappedLocked(addr, len)) {
+            ReleaseSRWLockExclusive(&mem_lock);
+            return 1;
+        }
+        u8* out = static_cast<u8*>(buf);
+        u64 cur = addr;
+        size_t rem = len;
+        while (rem > 0) {
+            u64 page = cur >> kPageBits;
+            size_t off = static_cast<size_t>(cur & (kPage - 1));
+            size_t chunk = std::min(rem, static_cast<size_t>(kPage - off));
+            DWORD old_prot = 0;
+            bool unprot = false;
+            if (mapped[page] == 1 && (protection[page] & 1) == 0) {
+                unprot = VirtualProtect(page_host[page], kPage, PAGE_READONLY, &old_prot) != 0;
+            }
+            std::memcpy(out, page_host[page] + off, chunk);
+            if (unprot) {
+                VirtualProtect(page_host[page], kPage, old_prot, &old_prot);
+            }
+            cur += chunk;
+            out += chunk;
+            rem -= chunk;
+        }
+        ReleaseSRWLockExclusive(&mem_lock);
+        return 0;
+    }
+
+    int WriteHost(Cpu* caller, u64 addr, const void* buf, size_t len) {
+        if (len == 0) return 0;
+        AcquireSRWLockShared(&mem_lock);
+        if (!IsMappedLocked(addr, len)) {
+            ReleaseSRWLockShared(&mem_lock);
+            return 1;
+        }
+        bool needs_unprotect = false;
+        bool had_code = false;
+        for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
+            if (mapped[p] == 1 && (protection[p] & 2) == 0) {
+                needs_unprotect = true;
+            }
+            if (code[p]) had_code = true;
+        }
+        if (!needs_unprotect) {
+            WriteDirectLocked(addr, buf, len);
+            ReleaseSRWLockShared(&mem_lock);
+            if (had_code) BroadcastInvalidate(caller, addr, len);
+            return 0;
+        }
+        ReleaseSRWLockShared(&mem_lock);
+
+        AcquireSRWLockExclusive(&mem_lock);
+        if (!IsMappedLocked(addr, len)) {
+            ReleaseSRWLockExclusive(&mem_lock);
+            return 1;
+        }
+        had_code = false;
+        const u8* inp = static_cast<const u8*>(buf);
+        u64 cur = addr;
+        size_t rem = len;
+        while (rem > 0) {
+            u64 page = cur >> kPageBits;
+            if (code[page]) had_code = true;
+            size_t off = static_cast<size_t>(cur & (kPage - 1));
+            size_t chunk = std::min(rem, static_cast<size_t>(kPage - off));
+            DWORD old_prot = 0;
+            bool unprot = false;
+            if (mapped[page] == 1 && (protection[page] & 2) == 0) {
+                unprot = VirtualProtect(page_host[page], kPage, PAGE_READWRITE, &old_prot) != 0;
+            }
+            std::memcpy(page_host[page] + off, inp, chunk);
+            if (unprot) {
+                VirtualProtect(page_host[page], kPage, old_prot, &old_prot);
+            }
+            cur += chunk;
+            inp += chunk;
+            rem -= chunk;
+        }
+        ReleaseSRWLockExclusive(&mem_lock);
+        if (had_code) BroadcastInvalidate(caller, addr, len);
+        return 0;
+    }
+};
+
 inline u64 Untag(const Cpu* c, u64 va) {
-    return c->precise_faults ? (va & 0x00ff'ffff'ffff'ffffull) : va;
+    return c->space->precise_faults ? (va & 0x00ff'ffff'ffff'ffffull) : va;
 }
 
 template<typename T> T Callbacks::Read(u64 vaddr) {
     u64 va = Untag(cpu, vaddr);
+    Space* sp = cpu->space;
     T v{};
-    if (cpu->Allows(va, sizeof(T), 1)) {
-        cpu->CopyFromGuest(va, &v, sizeof(T));
-    } else if (cpu->precise_faults) {
-        cpu->RecordFault(va, sizeof(T), 0);
+    AcquireSRWLockShared(&sp->mem_lock);
+    if (sp->AllowsLocked(va, sizeof(T), 1)) {
+        sp->CopyDirectLocked(va, &v, sizeof(T));
+        ReleaseSRWLockShared(&sp->mem_lock);
+        return v;
+    }
+    int is_mapped = sp->IsMappedLocked(va, sizeof(T)) ? 1 : 0;
+    ReleaseSRWLockShared(&sp->mem_lock);
+    if (sp->precise_faults) {
+        cpu->RecordFault(va, 0, is_mapped);
     } else {
         char msg[96];
         std::snprintf(msg, sizeof msg, "read from inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)va, sizeof(T));
@@ -201,10 +573,17 @@ template<typename T> T Callbacks::Read(u64 vaddr) {
 
 template<typename T> void Callbacks::Write(u64 vaddr, T value) {
     u64 va = Untag(cpu, vaddr);
-    if (cpu->Allows(va, sizeof(T), 2)) {
-        cpu->CopyToGuest(va, &value, sizeof(T));
-    } else if (cpu->precise_faults) {
-        cpu->RecordFault(va, sizeof(T), 1);
+    Space* sp = cpu->space;
+    AcquireSRWLockShared(&sp->mem_lock);
+    if (sp->AllowsLocked(va, sizeof(T), 2)) {
+        sp->WriteDirectLocked(va, &value, sizeof(T));
+        ReleaseSRWLockShared(&sp->mem_lock);
+        return;
+    }
+    int is_mapped = sp->IsMappedLocked(va, sizeof(T)) ? 1 : 0;
+    ReleaseSRWLockShared(&sp->mem_lock);
+    if (sp->precise_faults) {
+        cpu->RecordFault(va, 1, is_mapped);
     } else {
         char msg[96];
         std::snprintf(msg, sizeof msg, "write to inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)va, sizeof(T));
@@ -214,40 +593,68 @@ template<typename T> void Callbacks::Write(u64 vaddr, T value) {
 
 template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expected) {
     u64 va = Untag(cpu, vaddr);
-    if (!cpu->Allows(va, sizeof(T), 2)) {
-        Write(va, value);  // reports fault or error
+    Space* sp = cpu->space;
+    AcquireSRWLockShared(&sp->mem_lock);
+    if (!sp->AllowsLocked(va, sizeof(T), 2)) {
+        int is_mapped = sp->IsMappedLocked(va, sizeof(T)) ? 1 : 0;
+        ReleaseSRWLockShared(&sp->mem_lock);
+        if (sp->precise_faults) {
+            cpu->RecordFault(va, 1, is_mapped);
+        } else {
+            char msg[96];
+            std::snprintf(msg, sizeof msg, "write to inaccessible or unmapped memory %#llx (%zu bytes)", (unsigned long long)va, sizeof(T));
+            cpu->Fail(msg);
+        }
         return false;
     }
     u64 p0 = va >> kPageBits;
     u64 p1 = (va + sizeof(T) - 1) >> kPageBits;
     if (p0 != p1) {
-        // Cross-page exclusive fallback: check and write bytewise.
         T cur{};
-        cpu->CopyFromGuest(va, &cur, sizeof(T));
-        if (std::memcmp(&cur, &expected, sizeof(T)) != 0) return false;
-        cpu->CopyToGuest(va, &value, sizeof(T));
-        return true;
+        sp->CopyDirectLocked(va, &cur, sizeof(T));
+        bool ok = (std::memcmp(&cur, &expected, sizeof(T)) == 0);
+        if (ok) {
+            sp->WriteDirectLocked(va, &value, sizeof(T));
+        }
+        ReleaseSRWLockShared(&sp->mem_lock);
+        return ok;
     }
-    void* p = cpu->page_host[p0] + (va & (kPage - 1));
+    void* p = sp->page_host[p0] + (va & (kPage - 1));
+    bool ok = false;
     if constexpr (sizeof(T) == 1) {
-        return (u8)_InterlockedCompareExchange8((volatile char*)p, (char)value, (char)expected) == expected;
+        ok = (u8)_InterlockedCompareExchange8((volatile char*)p, (char)value, (char)expected) == expected;
     } else if constexpr (sizeof(T) == 2) {
-        return (u16)_InterlockedCompareExchange16((volatile short*)p, (short)value, (short)expected) == expected;
+        ok = (u16)_InterlockedCompareExchange16((volatile short*)p, (short)value, (short)expected) == expected;
     } else if constexpr (sizeof(T) == 4) {
-        return (u32)_InterlockedCompareExchange((volatile long*)p, (long)value, (long)expected) == expected;
+        ok = (u32)_InterlockedCompareExchange((volatile long*)p, (long)value, (long)expected) == expected;
     } else if constexpr (sizeof(T) == 8) {
-        return (u64)_InterlockedCompareExchange64((volatile long long*)p, (long long)value, (long long)expected) == expected;
+        ok = (u64)_InterlockedCompareExchange64((volatile long long*)p, (long long)value, (long long)expected) == expected;
     } else {
         long long cmp[2] = {(long long)expected[0], (long long)expected[1]};
-        return _InterlockedCompareExchange128((volatile long long*)p, (long long)value[1], (long long)value[0], cmp) != 0;
+        ok = _InterlockedCompareExchange128((volatile long long*)p, (long long)value[1], (long long)value[0], cmp) != 0;
     }
+    ReleaseSRWLockShared(&sp->mem_lock);
+    return ok;
 }
 
 std::optional<u32> Callbacks::MemoryReadCode(u64 vaddr) {
-    if (!cpu->Allows(vaddr, 4, 4)) return std::nullopt;  // raises NoExecuteFault
-    cpu->code[vaddr >> kPageBits] = 1;
-    u32 insn;
-    cpu->CopyFromGuest(vaddr, &insn, 4);
+    Space* sp = cpu->space;
+    AcquireSRWLockShared(&sp->mem_lock);
+    if (!sp->AllowsLocked(vaddr, 4, 4)) {
+        ReleaseSRWLockShared(&sp->mem_lock);
+        return std::nullopt;  // raises NoExecuteFault
+    }
+    u64 p = vaddr >> kPageBits;
+    sp->code[p] = 1;
+    if (sp->mapped[p] == 1 && (sp->protection[p] & 1) == 0) {
+        ReleaseSRWLockShared(&sp->mem_lock);
+        u32 insn = 0;
+        if (sp->ReadHost(vaddr, &insn, 4) != 0) return std::nullopt;
+        return insn;
+    }
+    u32 insn = 0;
+    sp->CopyDirectLocked(vaddr, &insn, 4);
+    ReleaseSRWLockShared(&sp->mem_lock);
     return insn;
 }
 
@@ -269,8 +676,11 @@ void Callbacks::ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) {
         e == E::WaitForInterrupt) {
         return;
     }
-    if (e == E::NoExecuteFault && cpu->precise_faults) {
-        cpu->RecordFault(pc, 4, 0);
+    if (e == E::NoExecuteFault && cpu->space->precise_faults) {
+        AcquireSRWLockShared(&cpu->space->mem_lock);
+        int is_mapped = cpu->space->IsMappedLocked(pc, 4) ? 1 : 0;
+        ReleaseSRWLockShared(&cpu->space->mem_lock);
+        cpu->RecordFault(pc, 0, is_mapped);
         return;
     }
     const char* what = "exception";
@@ -283,7 +693,7 @@ void Callbacks::ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) {
     default: break;
     }
     u32 insn = 0;
-    if (cpu->IsMapped(pc, 4)) cpu->CopyFromGuest(pc, &insn, 4);
+    if (cpu->space->IsMapped(pc, 4)) cpu->space->ReadHost(pc, &insn, 4);
     char msg[128];
     std::snprintf(msg, sizeof msg, "%s at pc %#llx (insn %08x)", what, (unsigned long long)pc, insn);
     cpu->Fail(msg);
@@ -293,12 +703,162 @@ void Callbacks::InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheO
     using Op = Dynarmic::A64::InstructionCacheOperation;
     switch (op) {
     case Op::InvalidateByVAToPoU:
-        cpu->jit->InvalidateCacheRange(value & ~63ull, 64);
+        cpu->space->BroadcastInvalidate(cpu, value & ~63ull, 64);
         break;
     case Op::InvalidateAllToPoU:
     case Op::InvalidateAllToPoUInnerSharable:
-        cpu->jit->ClearCache();
+        cpu->space->BroadcastClearCache(cpu);
         break;
+    }
+}
+
+// Dynarmic/Xbyak may throw (code cache exhaustion, bad_alloc). Nothing may unwind
+// across the C ABI into Rust, so every entry point that can throw is guarded.
+template<typename F, typename R>
+R Guard(const char* what, R fail, F&& fn) {
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[a2w] C++ exception in %s: %s\n", what, e.what());
+        std::fflush(stderr);
+    } catch (...) {
+        std::fprintf(stderr, "[a2w] C++ exception in %s: unknown\n", what);
+        std::fflush(stderr);
+    }
+    return fail;
+}
+
+// TEMP diagnostics: report where an unhandled exception came from.
+[[maybe_unused]] void PrintFrame(int i, void* addr) {
+    HMODULE mod = nullptr;
+    char path[MAX_PATH]{};
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCSTR>(addr), &mod);
+    if (mod) {
+        GetModuleFileNameA(mod, path, MAX_PATH);
+        const char* slash = std::strrchr(path, '\\');
+        const char* name = slash ? slash + 1 : path;
+        std::fprintf(stderr, "  #%d %s+0x%llx\n", i, name,
+                     (unsigned long long)((uintptr_t)addr - (uintptr_t)mod));
+    } else {
+        std::fprintf(stderr, "  #%d %p\n", i, addr);
+    }
+}
+
+LONG WINAPI A2wUnhandledFilter(EXCEPTION_POINTERS* ep) {
+    std::fprintf(stderr, "[a2w] unhandled exception code=%08lx address=%p\n",
+                 (unsigned long)ep->ExceptionRecord->ExceptionCode,
+                 ep->ExceptionRecord->ExceptionAddress);
+    if (ep->ExceptionRecord->NumberParameters > 0) {
+        std::fprintf(stderr, "  param0=%p\n",
+                     (void*)(uintptr_t)ep->ExceptionRecord->ExceptionInformation[0]);
+    }
+    void* frames[40];
+    USHORT n = CaptureStackBackTrace(0, 40, frames, nullptr);
+    for (USHORT i = 0; i < n; i++) PrintFrame(i, frames[i]);
+    std::fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void A2wTerminate() {
+    std::fprintf(stderr, "[a2w] std::terminate called\n");
+    std::fflush(stderr);
+    std::abort();
+}
+
+struct A2wCrashInit {
+    A2wCrashInit() {
+        SetUnhandledExceptionFilter(A2wUnhandledFilter);
+        std::set_terminate(A2wTerminate);
+    }
+} g_a2w_crash_init;
+
+Cpu* CreateCoreUnsafe(Space* space, u64 code_cache_bytes) {
+    if (!space) return nullptr;
+    size_t id = space->AllocateCoreId();
+    if (id == SIZE_MAX) return nullptr;
+
+    space->AddRef();
+    auto* c = new Cpu();
+    c->space = space;
+    c->processor_id = id;
+
+    if (code_cache_bytes < 4 * 1024 * 1024) code_cache_bytes = 4 * 1024 * 1024;
+
+    Dynarmic::A64::UserConfig conf;
+    conf.callbacks = &c->cb;
+    conf.global_monitor = &space->monitor;
+    conf.processor_id = id;
+    conf.tpidr_el0 = &c->tpidr;
+    conf.tpidrro_el0 = &c->tpidrro;
+    conf.page_table = space->table;
+    conf.page_table_address_space_bits = kSpaceBits;
+    conf.silently_mirror_page_table = false;
+    conf.absolute_offset_page_table = true;
+    conf.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
+    conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
+    conf.fastmem_pointer = reinterpret_cast<uintptr_t>(space->base);
+    conf.fastmem_address_space_bits = kSpaceBits;
+    conf.silently_mirror_fastmem = false;
+    conf.recompile_on_fastmem_failure = true;
+    conf.fastmem_exclusive_access = false;
+    conf.check_halt_on_memory_access = space->precise_faults;
+    conf.enable_cycle_counting = false;
+    conf.wall_clock_cntpct = true;
+    conf.code_cache_size = static_cast<size_t>(code_cache_bytes);
+    MEMORYSTATUSEX ms0{};
+    ms0.dwLength = sizeof ms0;
+    GlobalMemoryStatusEx(&ms0);
+    try {
+        c->jit = std::make_unique<Dynarmic::A64::Jit>(conf);
+    } catch (...) {
+        // Dynarmic/Xbyak commit the whole code cache up front; on a machine with a
+        // small commit limit that can fail. Undo the bookkeeping so the caller can
+        // retry with a smaller cache.
+        c->space = nullptr;
+        delete c;
+        space->FreeCoreId(id);
+        space->Release();
+        throw;
+    }
+    space->RegisterCore(c);
+    MEMORYSTATUSEX ms1{};
+    ms1.dwLength = sizeof ms1;
+    GlobalMemoryStatusEx(&ms1);
+    std::fprintf(stderr,
+                 "[a2w] core %llu MiB: commit used %lld MiB (avail %llu MiB)\n",
+                 (unsigned long long)(code_cache_bytes >> 20),
+                 (long long)(((__int64)ms0.ullTotalPageFile - (__int64)ms0.ullAvailPageFile) >> 20) * -1,
+                 (unsigned long long)(ms1.ullAvailPageFile >> 20));
+    std::fflush(stderr);
+    return c;
+}
+
+Cpu* CreateCore(Space* space, u64 code_cache_bytes) {
+    u64 size = code_cache_bytes;
+    for (;;) {
+        if (size < 4 * 1024 * 1024) size = 4 * 1024 * 1024;
+        try {
+            Cpu* c = CreateCoreUnsafe(space, size);
+            if (c && size != code_cache_bytes) {
+                std::fprintf(stderr,
+                             "[a2w] core created with a reduced %llu MiB code cache (commit pressure)\n",
+                             (unsigned long long)(size >> 20));
+                std::fflush(stderr);
+            }
+            return c;
+        } catch (const std::exception& e) {
+            if (size <= 4 * 1024 * 1024) {
+                std::fprintf(stderr, "[a2w] CreateCore failed at the 4 MiB floor: %s\n", e.what());
+                std::fflush(stderr);
+                return nullptr;
+            }
+            size /= 2;
+        } catch (...) {
+            std::fprintf(stderr, "[a2w] CreateCore failed with an unknown exception\n");
+            std::fflush(stderr);
+            return nullptr;
+        }
     }
 }
 
@@ -309,49 +869,10 @@ extern "C" {
 void a2w_dyn_free(Cpu* c);
 
 Cpu* a2w_dyn_new_with_cache(u64 code_cache_bytes, int precise_faults) {
-    auto* c = new Cpu();
-    c->precise_faults = (precise_faults != 0);
-    c->base = static_cast<u8*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_READWRITE));
-    if (!c->base) {
-        delete c;
-        return nullptr;
-    }
-    auto zeroed = [](u64 bytes) { return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); };
-    c->mapped = static_cast<u8*>(zeroed(kPages));
-    c->protection = static_cast<u8*>(zeroed(kPages));
-    c->code = static_cast<u8*>(zeroed(kPages));
-    c->page_host = static_cast<u8**>(zeroed(kPages * sizeof(u8*)));
-    c->table = static_cast<void**>(zeroed(kPages * sizeof(void*)));
-    if (!c->mapped || !c->protection || !c->code || !c->page_host || !c->table) {
-        a2w_dyn_free(c);
-        return nullptr;
-    }
-
-    if (code_cache_bytes < 4 * 1024 * 1024) code_cache_bytes = 4 * 1024 * 1024;
-
-    Dynarmic::A64::UserConfig conf;
-    conf.callbacks = &c->cb;
-    conf.global_monitor = &c->monitor;
-    conf.processor_id = 0;
-    conf.tpidr_el0 = &c->tpidr;
-    conf.tpidrro_el0 = &c->tpidrro;
-    conf.page_table = c->table;
-    conf.page_table_address_space_bits = kSpaceBits;
-    conf.silently_mirror_page_table = false;
-    conf.absolute_offset_page_table = true;
-    // Accesses that straddle a page go through the callbacks, which check both pages.
-    conf.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
-    conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
-    conf.fastmem_pointer = reinterpret_cast<uintptr_t>(c->base);
-    conf.fastmem_address_space_bits = kSpaceBits;
-    conf.silently_mirror_fastmem = false;
-    conf.recompile_on_fastmem_failure = true;
-    conf.fastmem_exclusive_access = false;
-    conf.check_halt_on_memory_access = c->precise_faults;
-    conf.enable_cycle_counting = false;
-    conf.wall_clock_cntpct = true;
-    conf.code_cache_size = static_cast<size_t>(code_cache_bytes);
-    c->jit = std::make_unique<Dynarmic::A64::Jit>(conf);
+    Space* s = Space::Create(precise_faults != 0);
+    if (!s) return nullptr;
+    Cpu* c = CreateCore(s, code_cache_bytes);
+    s->Release();  // initial ref transferred to Cpu; null out if CreateCore failed
     return c;
 }
 
@@ -359,153 +880,77 @@ Cpu* a2w_dyn_new() {
     return a2w_dyn_new_with_cache(64 * 1024 * 1024, 0);
 }
 
-u8* a2w_dyn_base(Cpu* c) {
-    return c->base;
+Cpu* a2w_dyn_clone_core(Cpu* parent, u64 code_cache_bytes) {
+    if (!parent) return nullptr;
+    return CreateCore(parent->space, code_cache_bytes);
 }
 
 void a2w_dyn_free(Cpu* c) {
     if (!c) return;
+    Space* s = c->space;
+    s->UnregisterCore(c);
     c->jit.reset();
-    for (void* p : {static_cast<void*>(c->base), static_cast<void*>(c->mapped), static_cast<void*>(c->protection),
-                    static_cast<void*>(c->code), static_cast<void*>(c->page_host), static_cast<void*>(c->table)}) {
-        if (p) VirtualFree(p, 0, MEM_RELEASE);
-    }
+    s->FreeCoreId(c->processor_id);
+    s->Release();
     delete c;
 }
 
-/// Commits [addr, addr+size) (page aligned). Returns 0 on success.
-int a2w_dyn_map(Cpu* c, u64 addr, u64 size) {
-    if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
-    if (!VirtualAlloc(c->base + addr, size, MEM_COMMIT, PAGE_READWRITE)) return 2;
-    for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
-        c->mapped[p] = 1;
-        c->protection[p] = 7;
-        c->page_host[p] = c->base + (p << kPageBits);
-        c->table[p] = c->base;  // absolute offset: host = entry + vaddr
-    }
-    return 0;
+Space* a2w_dyn_space_from_cpu(Cpu* c) {
+    if (!c) return nullptr;
+    c->space->AddRef();
+    return c->space;
 }
 
-/// Maps [addr, addr+size) directly to an external host memory buffer (e.g. memfd/ashmem).
+Space* a2w_dyn_space_clone(Space* s) {
+    if (!s) return nullptr;
+    s->AddRef();
+    return s;
+}
+
+void a2w_dyn_space_free(Space* s) {
+    if (s) s->Release();
+}
+
+Cpu* a2w_dyn_core_from_space(Space* s, u64 code_cache_bytes) {
+    return CreateCore(s, code_cache_bytes);
+}
+
+u8* a2w_dyn_space_base(Space* s) { return s->base; }
+int a2w_dyn_space_map(Space* s, u64 addr, u64 size) { return s->Map(addr, size); }
+int a2w_dyn_space_map_external(Space* s, u64 addr, u64 size, u8* host_ptr, u32 prot) {
+    return s->MapExternal(nullptr, addr, size, host_ptr, prot);
+}
+int a2w_dyn_space_unmap(Space* s, u64 addr, u64 size) { return s->Unmap(nullptr, addr, size); }
+int a2w_dyn_space_protect(Space* s, u64 addr, u64 size, u32 prot) { return s->Protect(nullptr, addr, size, prot); }
+int a2w_dyn_space_is_mapped(Space* s, u64 addr, u64 size) { return s->IsMapped(addr, size) ? 1 : 0; }
+int a2w_dyn_space_read(Space* s, u64 addr, void* buf, size_t len) { return s->ReadHost(addr, buf, len); }
+int a2w_dyn_space_write(Space* s, u64 addr, const void* buf, size_t len) { return s->WriteHost(nullptr, addr, buf, len); }
+void a2w_dyn_space_invalidate_cache(Space* s, u64 addr, u64 size) { s->BroadcastInvalidate(nullptr, addr, size); }
+
+u8* a2w_dyn_base(Cpu* c) { return c->space->base; }
+int a2w_dyn_map(Cpu* c, u64 addr, u64 size) { return c->space->Map(addr, size); }
 int a2w_dyn_map_external(Cpu* c, u64 addr, u64 size, u8* host_ptr, u32 prot) {
-    if ((addr | size) & (kPage - 1) || size == 0 || !host_ptr || addr >= kSpace || size > kSpace - addr || (prot & ~7u)) {
-        return 1;
-    }
-    u64 start_p = addr >> kPageBits;
-    u64 end_p = (addr + size) >> kPageBits;
-    bool had_code = false;
-    for (u64 p = start_p; p < end_p; p++) {
-        if (c->mapped[p] == 1) {
-            VirtualFree(c->base + (p << kPageBits), kPage, MEM_DECOMMIT);
-        }
-        if (c->code[p]) {
-            had_code = true;
-            c->code[p] = 0;
-        }
-        u8* hp = host_ptr + ((p - start_p) << kPageBits);
-        c->mapped[p] = 2;
-        c->protection[p] = static_cast<u8>(prot);
-        c->page_host[p] = hp;
-        c->table[p] = ((prot & 3) == 3)
-            ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hp) - static_cast<uintptr_t>(p << kPageBits))
-            : nullptr;
-    }
-    if (had_code) {
-        c->jit->InvalidateCacheRange(addr, size);
-    }
-    return 0;
+    return c->space->MapExternal(c, addr, size, host_ptr, prot);
 }
-
-/// Decommits [addr, addr+size) (page aligned). Returns 0 on success.
-int a2w_dyn_unmap(Cpu* c, u64 addr, u64 size) {
-    if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr) return 1;
-    if (!c->IsMapped(addr, size)) return 2;
-    for (u64 p = addr >> kPageBits; p < (addr + size) >> kPageBits; p++) {
-        if (c->mapped[p] == 1) {
-            VirtualFree(c->base + (p << kPageBits), kPage, MEM_DECOMMIT);
-        }
-        c->mapped[p] = 0;
-        c->protection[p] = 0;
-        c->code[p] = 0;
-        c->page_host[p] = nullptr;
-        c->table[p] = nullptr;
-    }
-    c->jit->InvalidateCacheRange(addr, size);
-    return 0;
-}
-
-/// Changes guest permissions for [addr, addr+size) (page aligned). Returns 0 on success.
-int a2w_dyn_protect(Cpu* c, u64 addr, u64 size, u32 prot) {
-    if ((addr | size) & (kPage - 1) || size == 0 || addr >= kSpace || size > kSpace - addr || (prot & ~7u)) return 1;
-    if (!c->IsMapped(addr, size)) return 2;
-    const DWORD win_prot = (prot & 2) ? PAGE_READWRITE : ((prot & 1) ? PAGE_READONLY : PAGE_NOACCESS);
-    bool had_code = false;
-    const u64 end_p = (addr + size) >> kPageBits;
-    u64 run_start = 0;
-    bool in_run = false;
-    for (u64 p = addr >> kPageBits; p < end_p; p++) {
-        c->protection[p] = static_cast<u8>(prot);
-        // Directly readable and writable pages retain the fast direct page-table path.
-        // Restricted pages use callbacks / fastmem faults so access checks stay exact.
-        c->table[p] = ((prot & 3) == 3)
-            ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(c->page_host[p]) - static_cast<uintptr_t>(p << kPageBits))
-            : nullptr;
-        if (c->code[p]) {
-            had_code = true;
-            c->code[p] = 0;
-        }
-        if (c->mapped[p] == 1) {
-            if (!in_run) {
-                run_start = p;
-                in_run = true;
-            }
-        } else if (in_run) {
-            DWORD old_prot = 0;
-            VirtualProtect(c->base + (run_start << kPageBits), (p - run_start) << kPageBits, win_prot, &old_prot);
-            in_run = false;
-        }
-    }
-    if (in_run) {
-        DWORD old_prot = 0;
-        VirtualProtect(c->base + (run_start << kPageBits), (end_p - run_start) << kPageBits, win_prot, &old_prot);
-    }
-    if (had_code) {
-        c->jit->InvalidateCacheRange(addr, size);
-    }
-    return 0;
-}
+int a2w_dyn_unmap(Cpu* c, u64 addr, u64 size) { return c->space->Unmap(c, addr, size); }
+int a2w_dyn_protect(Cpu* c, u64 addr, u64 size, u32 prot) { return c->space->Protect(c, addr, size, prot); }
 
 int a2w_dyn_read(Cpu* c, u64 addr, void* buf, size_t len) {
-    addr = Untag(c, addr);
-    if (!c->IsMapped(addr, len)) return 1;
-    c->CopyFromGuest(addr, buf, len);
-    return 0;
+    return c->space->ReadHost(Untag(c, addr), buf, len);
 }
 
 int a2w_dyn_write(Cpu* c, u64 addr, const void* buf, size_t len) {
-    addr = Untag(c, addr);
-    if (!c->IsMapped(addr, len)) return 1;
-    c->CopyToGuest(addr, buf, len);
-    if (len == 0) return 0;
-    // Host writes into pages that hold translated code (loader, relocations, stubs) drop the
-    // translations; pure data writes cost only this check.
-    for (u64 p = addr >> kPageBits; p <= (addr + len - 1) >> kPageBits; p++) {
-        if (c->code[p]) {
-            c->jit->InvalidateCacheRange(addr, len);
-            break;
-        }
-    }
-    return 0;
+    return c->space->WriteHost(c, Untag(c, addr), buf, len);
 }
 
 void a2w_dyn_invalidate_cache(Cpu* c, u64 addr, u64 size) {
-    if (size > 0) c->jit->InvalidateCacheRange(addr, size);
+    c->space->BroadcastInvalidate(c, addr, size);
 }
 
 u64 a2w_dyn_get_x(Cpu* c, u32 n) { return c->jit->GetRegister(n); }
 void a2w_dyn_set_x(Cpu* c, u32 n, u64 v) { c->jit->SetRegister(n, v); }
 void a2w_dyn_get_v(Cpu* c, u32 n, u64* out) {
-    auto v = c->jit->GetVector(n);
+    auto v = c->jit->GetVectors()[n];
     out[0] = v[0];
     out[1] = v[1];
 }
@@ -519,28 +964,40 @@ void a2w_dyn_set_tpidr(Cpu* c, u64 v) { c->tpidr = v; }
 
 /// Runs from the current PC. Returns 0 after an `svc`, 1 on an error, 2 on preempt, 3 on memory fault.
 int a2w_dyn_run(Cpu* c, u32* svc) {
-    for (;;) {
-        auto r = c->jit->Run();
-        if ((r & Dynarmic::HaltReason::MemoryAbort) != Dynarmic::HaltReason{}) {
-            c->jit->ClearHalt(Dynarmic::HaltReason::MemoryAbort);
-            return 3;
+    return Guard("a2w_dyn_run", 1, [&] {
+        // ClearHalt BEFORE DrainInvalidations so any concurrent QueueInvalidate after ClearHalt
+        // raises a fresh halt inside jit->Run().
+        c->jit->ClearHalt(kHaltInvalidate);
+        c->DrainInvalidations();
+        for (;;) {
+            auto r = c->jit->Run();
+            if ((r & kHaltInvalidate) != Dynarmic::HaltReason{}) {
+                c->jit->ClearHalt(kHaltInvalidate);
+                c->DrainInvalidations();
+            }
+            if ((r & Dynarmic::HaltReason::MemoryAbort) != Dynarmic::HaltReason{}) {
+                c->jit->ClearHalt(Dynarmic::HaltReason::MemoryAbort);
+                return 3;
+            }
+            if ((r & kHaltError) != Dynarmic::HaltReason{}) {
+                c->jit->ClearHalt(kHaltError | kHaltSvc);
+                return 1;
+            }
+            if ((r & kHaltSvc) != Dynarmic::HaltReason{}) {
+                c->jit->ClearHalt(kHaltSvc);
+                *svc = c->svc;
+                return 0;
+            }
+            if ((r & kHaltPreempt) != Dynarmic::HaltReason{}) {
+                c->jit->ClearHalt(kHaltPreempt);
+                return 2;
+            }
+            auto other = r & ~(kHaltInvalidate);
+            if (other != Dynarmic::HaltReason{}) {
+                c->jit->ClearHalt(other);
+            }
         }
-        if ((r & kHaltError) != Dynarmic::HaltReason{}) {
-            c->jit->ClearHalt(kHaltError | kHaltSvc);
-            return 1;
-        }
-        if ((r & kHaltSvc) != Dynarmic::HaltReason{}) {
-            c->jit->ClearHalt(kHaltSvc);
-            *svc = c->svc;
-            return 0;
-        }
-        if ((r & kHaltPreempt) != Dynarmic::HaltReason{}) {
-            c->jit->ClearHalt(kHaltPreempt);
-            return 2;
-        }
-        // Other halt reasons (cache invalidation) just resume.
-        c->jit->ClearHalt(r);
-    }
+    });
 }
 
 void a2w_dyn_get_fault(Cpu* c, u64* addr, int* is_write, int* is_mapped) {
@@ -562,8 +1019,6 @@ const char* a2w_dyn_take_error(Cpu* c) {
 /// call from any host thread. If the JIT is not running, the next a2w_dyn_run returns 2 at once.
 void a2w_dyn_preempt(Cpu* c) { c->jit->HaltExecution(kHaltPreempt); }
 
-/// Everything that makes up one guest thread's CPU state, so several guest threads can take
-/// turns on one JIT (and share its code cache).
 struct A2wContext {
     u64 x[31];
     u64 v[64];
@@ -600,9 +1055,7 @@ void a2w_dyn_load(Cpu* c, const A2wContext* in) {
     c->jit->SetPstate(in->pstate);
     c->jit->SetFpcr(in->fpcr);
     c->jit->SetFpsr(in->fpsr);
-    // A load-exclusive of the previous thread must not let this one's store-exclusive succeed.
     c->jit->ClearExclusiveState();
 }
 
 }  // extern "C"
-

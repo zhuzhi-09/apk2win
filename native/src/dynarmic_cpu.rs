@@ -12,10 +12,35 @@ struct Raw {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct RawSpace {
+    _private: [u8; 0],
+}
+
 extern "C" {
     fn a2w_dyn_new() -> *mut Raw;
     fn a2w_dyn_new_with_cache(code_cache_bytes: u64, precise_faults: i32) -> *mut Raw;
+    fn a2w_dyn_clone_core(parent: *mut Raw, code_cache_bytes: u64) -> *mut Raw;
     fn a2w_dyn_free(c: *mut Raw);
+    fn a2w_dyn_space_from_cpu(c: *mut Raw) -> *mut RawSpace;
+    fn a2w_dyn_space_clone(s: *mut RawSpace) -> *mut RawSpace;
+    fn a2w_dyn_space_free(s: *mut RawSpace);
+    fn a2w_dyn_core_from_space(s: *mut RawSpace, code_cache_bytes: u64) -> *mut Raw;
+    fn a2w_dyn_space_base(s: *mut RawSpace) -> *mut u8;
+    fn a2w_dyn_space_map(s: *mut RawSpace, addr: u64, size: u64) -> i32;
+    fn a2w_dyn_space_map_external(
+        s: *mut RawSpace,
+        addr: u64,
+        size: u64,
+        host_ptr: *mut u8,
+        prot: u32,
+    ) -> i32;
+    fn a2w_dyn_space_unmap(s: *mut RawSpace, addr: u64, size: u64) -> i32;
+    fn a2w_dyn_space_protect(s: *mut RawSpace, addr: u64, size: u64, prot: u32) -> i32;
+    fn a2w_dyn_space_is_mapped(s: *mut RawSpace, addr: u64, size: u64) -> i32;
+    fn a2w_dyn_space_read(s: *mut RawSpace, addr: u64, buf: *mut c_void, len: usize) -> i32;
+    fn a2w_dyn_space_write(s: *mut RawSpace, addr: u64, buf: *const c_void, len: usize) -> i32;
+    fn a2w_dyn_space_invalidate_cache(s: *mut RawSpace, addr: u64, size: u64);
     fn a2w_dyn_base(c: *mut Raw) -> *mut u8;
     fn a2w_dyn_map(c: *mut Raw, addr: u64, size: u64) -> i32;
     fn a2w_dyn_map_external(c: *mut Raw, addr: u64, size: u64, host_ptr: *mut u8, prot: u32) -> i32;
@@ -53,13 +78,140 @@ impl RawPtr {
     }
 }
 
+pub struct DynarmicSpace {
+    raw: *mut RawSpace,
+}
+
+unsafe impl Send for DynarmicSpace {}
+unsafe impl Sync for DynarmicSpace {}
+
+impl Clone for DynarmicSpace {
+    fn clone(&self) -> Self {
+        let raw = unsafe { a2w_dyn_space_clone(self.raw) };
+        DynarmicSpace { raw }
+    }
+}
+
+impl Drop for DynarmicSpace {
+    fn drop(&mut self) {
+        unsafe { a2w_dyn_space_free(self.raw) }
+    }
+}
+
+impl DynarmicSpace {
+    pub fn new_core(&self, code_cache_bytes: u64) -> Result<DynarmicCpu> {
+        let raw = unsafe { a2w_dyn_core_from_space(self.raw, code_cache_bytes) };
+        if raw.is_null() {
+            return err("dynarmic: core limit reached or out of memory");
+        }
+        Ok(DynarmicCpu { raw })
+    }
+
+    pub fn host_base(&self) -> Option<*mut u8> {
+        Some(unsafe { a2w_dyn_space_base(self.raw) })
+    }
+
+    pub fn map(&self, addr: u64, size: u64) -> Result<()> {
+        match unsafe { a2w_dyn_space_map(self.raw, addr, size) } {
+            0 => Ok(()),
+            1 => err(format!("map {addr:#x}+{size:#x}: outside the 16 GiB guest space or not page aligned")),
+            _ => err(format!("map {addr:#x}+{size:#x}: out of memory")),
+        }
+    }
+
+    pub fn map_external(&self, addr: u64, size: u64, host_ptr: *mut u8, prot: u32) -> Result<()> {
+        match unsafe { a2w_dyn_space_map_external(self.raw, addr, size, host_ptr, prot) } {
+            0 => Ok(()),
+            _ => err(format!("map_external {addr:#x}+{size:#x} prot={prot}: invalid range or pointer")),
+        }
+    }
+
+    pub fn unmap(&self, addr: u64, size: u64) -> Result<()> {
+        match unsafe { a2w_dyn_space_unmap(self.raw, addr, size) } {
+            0 => Ok(()),
+            1 => err(format!("unmap {addr:#x}+{size:#x}: outside the 16 GiB guest space or not page aligned")),
+            _ => err(format!("unmap {addr:#x}+{size:#x}: range is not fully mapped")),
+        }
+    }
+
+    pub fn protect(&self, addr: u64, size: u64, prot: u32) -> Result<()> {
+        match unsafe { a2w_dyn_space_protect(self.raw, addr, size, prot) } {
+            0 => Ok(()),
+            1 => err(format!("protect {addr:#x}+{size:#x}: invalid range or permissions")),
+            _ => err(format!("protect {addr:#x}+{size:#x}: range is not fully mapped")),
+        }
+    }
+
+    pub fn is_mapped(&self, addr: u64, size: u64) -> bool {
+        unsafe { a2w_dyn_space_is_mapped(self.raw, addr, size) != 0 }
+    }
+
+    pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+        if unsafe { a2w_dyn_space_read(self.raw, addr, buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return err(format!("read of unmapped memory {addr:#x} ({} bytes)", buf.len()));
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, addr: u64, data: &[u8]) -> Result<()> {
+        if unsafe { a2w_dyn_space_write(self.raw, addr, data.as_ptr().cast(), data.len()) } != 0 {
+            return err(format!("write to unmapped memory {addr:#x} ({} bytes)", data.len()));
+        }
+        Ok(())
+    }
+
+    pub fn read_u32(&self, addr: u64) -> Result<u32> {
+        let mut b = [0u8; 4];
+        self.read(addr, &mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    pub fn read_u64(&self, addr: u64) -> Result<u64> {
+        let mut b = [0u8; 8];
+        self.read(addr, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    pub fn write_u32(&self, addr: u64, v: u32) -> Result<()> {
+        self.write(addr, &v.to_le_bytes())
+    }
+
+    pub fn write_u64(&self, addr: u64, v: u64) -> Result<()> {
+        self.write(addr, &v.to_le_bytes())
+    }
+
+    pub fn read_vec(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        let mut b = vec![0u8; len];
+        self.read(addr, &mut b)?;
+        Ok(b)
+    }
+
+    pub fn read_string(&self, addr: u64) -> Result<String> {
+        let mut out = Vec::new();
+        for i in 0..4096u64 {
+            let mut b = [0u8; 1];
+            self.read(addr + i, &mut b)?;
+            if b[0] == 0 {
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+            out.push(b[0]);
+        }
+        err("unterminated string")
+    }
+
+    pub fn invalidate_cache(&self, addr: u64, size: u64) {
+        unsafe { a2w_dyn_space_invalidate_cache(self.raw, addr, size) }
+    }
+}
+
 pub struct DynarmicCpu {
     raw: *mut Raw,
 }
 
-// The JIT is only ever used by the thread holding the runtime lock.
+// Each OS thread owns its own DynarmicCpu instance; shared state lives inside Space.
 unsafe impl Send for DynarmicCpu {}
 
+#[derive(Debug)]
 pub enum RunStop {
     Svc {
         imm: u32,
@@ -89,6 +241,19 @@ impl DynarmicCpu {
             return err("dynarmic: could not reserve 16 GiB of address space for guest memory");
         }
         Ok(DynarmicCpu { raw })
+    }
+
+    pub fn clone_core(&self, code_cache_bytes: u64) -> Result<Self> {
+        let raw = unsafe { a2w_dyn_clone_core(self.raw, code_cache_bytes) };
+        if raw.is_null() {
+            return err("dynarmic: could not create peer core");
+        }
+        Ok(DynarmicCpu { raw })
+    }
+
+    pub fn space_handle(&self) -> DynarmicSpace {
+        let raw = unsafe { a2w_dyn_space_from_cpu(self.raw) };
+        DynarmicSpace { raw }
     }
 
     pub fn set_pc(&mut self, v: u64) {
@@ -298,5 +463,46 @@ mod tests {
         cpu.write(0x10000, &bytes).unwrap();
         let e = cpu.run(0x10000, 0x10008, &mut Count(vec![])).unwrap_err();
         assert!(e.0.contains("unmapped"), "{}", e.0);
+    }
+
+    #[test]
+    fn multicore_exclusive_atomics() {
+        let c0 = DynarmicCpu::new_for_wkernel(4 * 1024 * 1024).unwrap();
+        let c1 = c0.clone_core(4 * 1024 * 1024).unwrap();
+        let space = c0.space_handle();
+        space.map(0x10000, 0x1000).unwrap();
+        space.map(0x20000, 0x1000).unwrap();
+        space.write_u32(0x20000, 0).unwrap();
+
+        // loop: ldaxr w0, [x1]; add w0, w0, #1; stxr w3, w0, [x1]; cbnz w3, loop;
+        //       subs w2, w2, #1; b.ne loop; svc #2
+        let code: [u32; 7] = [
+            0x885f_fc20,
+            0x1100_0400,
+            0x8803_7c20,
+            0x35ff_ffa3,
+            0x7100_0442,
+            0x54ff_ff61,
+            0xd400_0041,
+        ];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        space.write(0x10000, &bytes).unwrap();
+        space.protect(0x10000, 0x1000, 5).unwrap();
+
+        let run_worker = |mut cpu: DynarmicCpu| {
+            cpu.set_x(1, 0x20000);
+            cpu.set_x(2, 10_000);
+            cpu.set_pc(0x10000);
+            match cpu.run_step().unwrap() {
+                RunStop::Svc { imm: 2, .. } => {}
+                other => panic!("unexpected stop: {other:?}"),
+            }
+        };
+
+        let t0 = std::thread::spawn(move || run_worker(c0));
+        let t1 = std::thread::spawn(move || run_worker(c1));
+        t0.join().unwrap();
+        t1.join().unwrap();
+        assert_eq!(space.read_u32(0x20000).unwrap(), 20_000);
     }
 }

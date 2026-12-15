@@ -621,7 +621,7 @@ fn flat(pairs: &[(i32, i32)]) -> Vec<i32> {
         .collect()
 }
 
-fn alloc_guest_string(t: &GuestThread, key: (u64, u32, u32), s: &[u8]) -> u64 {
+fn alloc_guest_string(t: &mut GuestThread, key: (u64, u32, u32), s: &[u8]) -> u64 {
     if let Some(&p) = t.proc.gpu.lock().unwrap().strings.get(&key) {
         return p;
     }
@@ -630,7 +630,7 @@ fn alloc_guest_string(t: &GuestThread, key: (u64, u32, u32), s: &[u8]) -> u64 {
         let mut g = t.proc.gpu.lock().unwrap();
         if g.arena_base == 0 {
             let cap = 256 * 1024u64;
-            let vm = unsafe { t.proc.vm() };
+            let mut vm = t.proc.vm.lock().unwrap();
             let Some(base) = vm.vmas.find_free(cap, MMAP_MIN_ADDR, MMAP_MAX_ADDR) else {
                 return 0;
             };
@@ -651,44 +651,46 @@ fn alloc_guest_string(t: &GuestThread, key: (u64, u32, u32), s: &[u8]) -> u64 {
         g.arena_off += need;
         p
     };
-    let cpu = unsafe { &mut *t.proc.vm().cpu };
-    if cpu.write(addr, s).is_err() || cpu.write(addr + s.len() as u64, &[0]).is_err() {
+    if t.cpu.write(addr, s).is_err() || t.cpu.write(addr + s.len() as u64, &[0]).is_err() {
         return 0;
     }
     t.proc.gpu.lock().unwrap().strings.insert(key, addr);
     addr
 }
 
-fn ensure_trampolines(t: &GuestThread) -> u64 {
+fn ensure_trampolines(t: &mut GuestThread) -> u64 {
     let existing = t.proc.gpu.lock().unwrap().trampoline_base;
     if existing != 0 {
         return existing;
     }
     let size = ((SIGS.len() as u64 * 12) + 0xfff) & !0xfff;
-    let vm = unsafe { t.proc.vm() };
-    let Some(base) = vm.vmas.find_free(size, MMAP_MIN_ADDR, MMAP_MAX_ADDR) else {
-        return 0;
+    let base = {
+        let mut vm = t.proc.vm.lock().unwrap();
+        let Some(base) = vm.vmas.find_free(size, MMAP_MIN_ADDR, MMAP_MAX_ADDR) else {
+            return 0;
+        };
+        if vm
+            .map_range_allow_overlap(base, size, 7, "[wkgpu:tramp]")
+            .is_err()
+        {
+            return 0;
+        }
+        let mut code = vec![0u8; SIGS.len() * 12];
+        let svc_insn: u32 = 0xD400_0001 | (GPU_SVC_IMM << 5);
+        let ret_insn: u32 = 0xD65F_03C0;
+        for i in 0..SIGS.len() {
+            let movz: u32 = 0x5280_0010 | (((i as u32) & 0xFFFF) << 5);
+            let off = i * 12;
+            code[off..off + 4].copy_from_slice(&movz.to_le_bytes());
+            code[off + 4..off + 8].copy_from_slice(&svc_insn.to_le_bytes());
+            code[off + 8..off + 12].copy_from_slice(&ret_insn.to_le_bytes());
+        }
+        if vm.space.write(base, &code).is_err() {
+            return 0;
+        }
+        let _ = vm.protect_range(base, size, 5);
+        base
     };
-    if vm
-        .map_range_allow_overlap(base, size, 7, "[wkgpu:tramp]")
-        .is_err()
-    {
-        return 0;
-    }
-    let mut code = vec![0u8; SIGS.len() * 12];
-    let svc_insn: u32 = 0xD400_0001 | (GPU_SVC_IMM << 5);
-    let ret_insn: u32 = 0xD65F_03C0;
-    for i in 0..SIGS.len() {
-        let movz: u32 = 0x5280_0010 | (((i as u32) & 0xFFFF) << 5);
-        let off = i * 12;
-        code[off..off + 4].copy_from_slice(&movz.to_le_bytes());
-        code[off + 4..off + 8].copy_from_slice(&svc_insn.to_le_bytes());
-        code[off + 8..off + 12].copy_from_slice(&ret_insn.to_le_bytes());
-    }
-    if vm.cpu.write(base, &code).is_err() {
-        return 0;
-    }
-    let _ = vm.protect_range(base, size, 5);
     t.proc.refresh_proc_snapshots();
     t.proc.gpu.lock().unwrap().trampoline_base = base;
     base
@@ -826,7 +828,7 @@ fn handle_swap(t: &GuestThread, dpy: u64, h: u64) -> u64 {
     unsafe { host!("eglSwapBuffers", fn(u64, u64) -> u32)(dpy, unwrap_surface(t, h)) as u64 }
 }
 
-fn get_string(t: &GuestThread, name: u32, index: Option<u32>) -> u64 {
+fn get_string(t: &mut GuestThread, name: u32, index: Option<u32>) -> u64 {
     if angle().is_none() {
         return 0;
     }
@@ -843,13 +845,13 @@ fn get_string(t: &GuestThread, name: u32, index: Option<u32>) -> u64 {
     alloc_guest_string(t, key, &s)
 }
 
-fn map_buffer(t: &GuestThread, target: u32, host: u64, len: u64, access: u32) -> u64 {
+fn map_buffer(t: &mut GuestThread, target: u32, host: u64, len: u64, access: u32) -> u64 {
     if host == 0 || len == 0 {
         return 0;
     }
     let aligned = (len + 0xfff) & !0xfff;
     let guest = {
-        let vm = unsafe { t.proc.vm() };
+        let mut vm = t.proc.vm.lock().unwrap();
         let Some(addr) = vm.vmas.find_free(aligned, MMAP_MIN_ADDR, MMAP_MAX_ADDR) else {
             return 0;
         };
@@ -861,7 +863,7 @@ fn map_buffer(t: &GuestThread, target: u32, host: u64, len: u64, access: u32) ->
         }
         if access & (0x4 | 0x8) == 0 {
             let data = unsafe { std::slice::from_raw_parts(host as *const u8, len as usize) };
-            let _ = vm.cpu.write(addr, data);
+            let _ = vm.space.write(addr, data);
         }
         addr
     };
@@ -879,9 +881,8 @@ fn map_buffer(t: &GuestThread, target: u32, host: u64, len: u64, access: u32) ->
     guest
 }
 
-fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
-    let cpu = unsafe { &*t.proc.vm().cpu };
-    let base = cpu.host_base();
+fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
+    let base = t.cpu.host_base();
     match name {
         "eglGetDisplay" | "eglGetPlatformDisplay" | "eglGetPlatformDisplayEXT" => {
             Some(ensure_display(t))
@@ -908,7 +909,7 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
             Some(alloc_guest_string(t, (dpy, qname, 0x10000), &s))
         }
         "eglChooseConfig" => {
-            let mut attrs = read_attribs(cpu, x[1]);
+            let mut attrs = read_attribs(&t.cpu, x[1]);
             attrs.retain(|&(k, _)| k != 0x3142 && k != 0x3147);
             let want_win = gpu_window_mode();
             for a in attrs.iter_mut() {
@@ -949,8 +950,7 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
             if attr == EGL_SURFACE_TYPE && ok != 0 && (v & (EGL_PBUFFER_BIT | EGL_WINDOW_BIT)) != 0 {
                 v |= EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
             }
-            let cpu_mut = unsafe { &mut *t.proc.vm().cpu };
-            let _ = cpu_mut.write_u32(out, v as u32);
+            let _ = t.cpu.write_u32(out, v as u32);
             Some(ok as u64)
         }
         "eglCreateWindowSurface"
@@ -996,7 +996,7 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
         }
         "eglCreatePbufferSurface" => {
             let (dpy, config) = (x[0], x[1]);
-            let attrs = read_attribs(cpu, x[2]);
+            let attrs = read_attribs(&t.cpu, x[2]);
             let mut w = 1;
             let mut h = 1;
             for &(k, v) in &attrs {
@@ -1076,7 +1076,7 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
             Some(if x[0] as u32 == EGL_DRAW { d } else { r })
         }
         "eglCreateContext" => {
-            let mut attrs = read_attribs(cpu, x[3]);
+            let mut attrs = read_attribs(&t.cpu, x[3]);
             attrs.retain(|&(k, _)| {
                 k == EGL_CONTEXT_CLIENT_VERSION || k == EGL_CONTEXT_MINOR_VERSION
             });
@@ -1116,7 +1116,7 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
             Some(EGL_TRUE)
         }
         "eglGetProcAddress" => {
-            let Ok(req) = cpu.read_string(x[0]) else { return Some(0) };
+            let Ok(req) = t.cpu.read_string(x[0]) else { return Some(0) };
             let Ok(idx) = SIGS.binary_search_by(|(n, _)| (*n).cmp(req.as_str())) else {
                 return Some(0);
             };
@@ -1155,19 +1155,21 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
             let target = x[0] as u32;
             let mapping = t.proc.gpu.lock().unwrap().maps.remove(&(t.tid, target));
             if let Some(m) = mapping {
-                let vm = unsafe { t.proc.vm() };
-                if (m.access & 2) != 0 && (m.access & 0x10) == 0 {
-                    if let Ok(data) = vm.cpu.read_vec(m.guest, m.len as usize) {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                data.as_ptr(),
-                                m.host as *mut u8,
-                                data.len(),
-                            );
+                {
+                    let mut vm = t.proc.vm.lock().unwrap();
+                    if (m.access & 2) != 0 && (m.access & 0x10) == 0 {
+                        if let Ok(data) = vm.space.read_vec(m.guest, m.len as usize) {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    data.as_ptr(),
+                                    m.host as *mut u8,
+                                    data.len(),
+                                );
+                            }
                         }
                     }
+                    let _ = vm.unmap_range(m.guest, m.aligned_len);
                 }
-                let _ = vm.unmap_range(m.guest, m.aligned_len);
                 t.proc.refresh_proc_snapshots();
             }
             Some(unsafe { host!("glUnmapBuffer", fn(u32) -> u8)(target) } as u64)
@@ -1177,7 +1179,7 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
             let mapping = t.proc.gpu.lock().unwrap().maps.get(&(t.tid, target)).copied();
             if let Some(m) = mapping {
                 let n = len.min(m.len.saturating_sub(offset));
-                if let Ok(data) = cpu.read_vec(m.guest + offset, n as usize) {
+                if let Ok(data) = t.cpu.read_vec(m.guest + offset, n as usize) {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             data.as_ptr(),
@@ -1196,7 +1198,7 @@ fn handle_special(t: &GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> {
 
 pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
     let (idx, x, d, sp, base) = {
-        let cpu = unsafe { &*t.proc.vm().cpu };
+        let cpu = &t.cpu;
         let mut xs = [0u64; 8];
         let mut ds = [0u64; 8];
         for i in 0..8 {
@@ -1237,7 +1239,7 @@ pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
     let (mut ni, mut nf, mut stack) = (0usize, 0usize, sp);
     let mut keep: Vec<Vec<u64>> = Vec::new();
     let offset = OFFSETS.iter().find(|o| o.0 == name);
-    let cpu = unsafe { &*t.proc.vm().cpu };
+    let cpu = &t.cpu;
 
     for (k, kind) in params.bytes().enumerate() {
         if k >= 16 {

@@ -1,14 +1,13 @@
 //! Guest process (`SharedProc`), guest threads (`GuestThread`), VMA tracking,
 //! `fork`/`vfork`/`execve`/`CLONE_THREAD`, POSIX signals (`rt_sigreturn`), and `svc` loop.
 
-use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::cpu::{Cpu, CpuContext, Preempter};
-use crate::dynarmic_cpu::{DynarmicCpu, RunStop};
-use crate::threads::{FutexWaiter, Gil};
+use crate::cpu::{Cpu, Preempter};
+use crate::dynarmic_cpu::{DynarmicCpu, DynarmicSpace, RunStop};
+use crate::threads::FutexWaiter;
 
 use super::elf;
 use super::fd::{FdTable, ShmMapping};
@@ -19,7 +18,8 @@ pub const MMAP_MIN_ADDR: u64 = 0x1_0000_0000;
 pub const MMAP_MAX_ADDR: u64 = 0x3_e000_0000;
 pub const BRK_MAX_ADDR: u64 = 0x0_4000_0000;
 pub const SIGRETURN_TRAMPOLINE: u64 = 0x3_f001_0000;
-pub const CODE_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+pub const CODE_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+pub const WORKER_CODE_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SA_RESTORER: u64 = 0x0400_0000;
@@ -217,7 +217,7 @@ impl VmaTable {
 }
 
 pub struct VmState {
-    pub cpu: Box<DynarmicCpu>,
+    pub space: DynarmicSpace,
     pub vmas: VmaTable,
     pub brk_base: u64,
     pub brk_cur: u64,
@@ -237,20 +237,20 @@ impl VmState {
         let end = addr.checked_add(size).ok_or_else(|| "overflow".to_string())?;
         let mut p = addr;
         while p < end {
-            while p < end && self.cpu.is_mapped(p, 0x1000) {
-                let _ = self.cpu.protect(p, 0x1000, 7);
+            while p < end && self.space.is_mapped(p, 0x1000) {
+                let _ = self.space.protect(p, 0x1000, 7);
                 p += 0x1000;
             }
             if p >= end {
                 break;
             }
             let run_start = p;
-            while p < end && !self.cpu.is_mapped(p, 0x1000) {
+            while p < end && !self.space.is_mapped(p, 0x1000) {
                 p += 0x1000;
             }
-            self.cpu.map(run_start, p - run_start).map_err(|e| e.0)?;
+            self.space.map(run_start, p - run_start).map_err(|e| e.0)?;
         }
-        self.cpu.protect(addr, size, prot).map_err(|e| e.0)?;
+        self.space.protect(addr, size, prot).map_err(|e| e.0)?;
         self.vmas
             .insert_replace(addr, end, prot, label.to_string(), None, 0, true);
         Ok(())
@@ -271,17 +271,17 @@ impl VmState {
         for (s, e) in slices {
             let mut p = s;
             while p < e {
-                while p < e && !self.cpu.is_mapped(p, 0x1000) {
+                while p < e && !self.space.is_mapped(p, 0x1000) {
                     p += 0x1000;
                 }
                 if p >= e {
                     break;
                 }
                 let run_start = p;
-                while p < e && self.cpu.is_mapped(p, 0x1000) {
+                while p < e && self.space.is_mapped(p, 0x1000) {
                     p += 0x1000;
                 }
-                self.cpu
+                self.space
                     .unmap(run_start, p - run_start)
                     .map_err(|e| e.0)?;
             }
@@ -305,7 +305,7 @@ impl VmState {
         }
         let end = addr.checked_add(size).ok_or_else(|| "overflow".to_string())?;
         let ptr = unsafe { shm.ptr.add(shm_off as usize) };
-        self.cpu
+        self.space
             .map_external(addr, size, ptr, prot)
             .map_err(|e| e.0)?;
         self.vmas
@@ -328,17 +328,17 @@ impl VmState {
         for (s, e) in slices {
             let mut p = s;
             while p < e {
-                while p < e && !self.cpu.is_mapped(p, 0x1000) {
+                while p < e && !self.space.is_mapped(p, 0x1000) {
                     p += 0x1000;
                 }
                 if p >= e {
                     break;
                 }
                 let run_start = p;
-                while p < e && self.cpu.is_mapped(p, 0x1000) {
+                while p < e && self.space.is_mapped(p, 0x1000) {
                     p += 0x1000;
                 }
-                self.cpu
+                self.space
                     .unmap(run_start, p - run_start)
                     .map_err(|e| e.0)?;
             }
@@ -366,35 +366,35 @@ impl VmState {
             if !committed {
                 let mut p = s;
                 while p < e {
-                    while p < e && self.cpu.is_mapped(p, 0x1000) {
+                    while p < e && self.space.is_mapped(p, 0x1000) {
                         p += 0x1000;
                     }
                     if p >= e {
                         break;
                     }
                     let run_start = p;
-                    while p < e && !self.cpu.is_mapped(p, 0x1000) {
+                    while p < e && !self.space.is_mapped(p, 0x1000) {
                         p += 0x1000;
                     }
-                    self.cpu
+                    self.space
                         .map(run_start, p - run_start)
                         .map_err(|e| e.0)?;
                 }
-                self.cpu.protect(s, e - s, prot).map_err(|e| e.0)?;
+                self.space.protect(s, e - s, prot).map_err(|e| e.0)?;
             } else {
                 let mut p = s;
                 while p < e {
-                    while p < e && !self.cpu.is_mapped(p, 0x1000) {
+                    while p < e && !self.space.is_mapped(p, 0x1000) {
                         p += 0x1000;
                     }
                     if p >= e {
                         break;
                     }
                     let run_start = p;
-                    while p < e && self.cpu.is_mapped(p, 0x1000) {
+                    while p < e && self.space.is_mapped(p, 0x1000) {
                         p += 0x1000;
                     }
-                    self.cpu
+                    self.space
                         .protect(run_start, p - run_start, prot)
                         .map_err(|e| e.0)?;
                 }
@@ -409,6 +409,8 @@ impl VmState {
 pub struct ThreadControl {
     pub pending_signals: VecDeque<i32>,
     pub active_waiter: Option<Arc<FutexWaiter>>,
+    pub preempter: Option<Preempter>,
+    pub last_pc: u64,
 }
 
 /// Set by `WKERNEL_SAMPLE_PC`: turns on the idle-spin detector in `run_loop`.
@@ -465,9 +467,7 @@ pub struct SharedProc {
     pub comm: Mutex<String>,
     pub cmdline: Mutex<Vec<String>>,
     pub umask: AtomicU32,
-    pub gil: Gil,
-    pub preempter_slot: Arc<Mutex<Option<Preempter>>>,
-    vm: UnsafeCell<VmState>,
+    pub vm: Mutex<VmState>,
     pub fds: Mutex<FdTable>,
     pub futexes: Mutex<HashMap<u64, Vec<Arc<FutexWaiter>>>>,
     pub sigactions: Mutex<HashMap<i32, GuestSigAction>>,
@@ -485,18 +485,11 @@ unsafe impl Send for SharedProc {}
 unsafe impl Sync for SharedProc {}
 
 impl SharedProc {
-    /// Safety: caller MUST currently hold `self.gil`.
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn vm(&self) -> &mut VmState {
-        debug_assert!(self.gil.held_by_me());
-        &mut *self.vm.get()
-    }
-
+    /// Refreshes `/proc/self/maps` and `/proc/self/fd` snapshots.
+    /// Caller MUST NOT hold `self.vm` or `self.fds`.
     pub fn refresh_proc_snapshots(&self) {
-        if self.gil.held_by_me() {
-            let maps = unsafe { self.vm().vmas.format_maps() };
-            *self.maps_snapshot.lock().unwrap() = maps;
-        }
+        let maps = self.vm.lock().unwrap().vmas.format_maps();
+        *self.maps_snapshot.lock().unwrap() = maps;
         let fds = self.fds.lock().unwrap().snapshot();
         *self.fd_snapshot.lock().unwrap() = fds;
     }
@@ -561,15 +554,21 @@ impl SharedProc {
             if let Some(w) = g.active_waiter.as_ref() {
                 w.wake();
             }
-        }
-        if let Some(p) = self.preempter_slot.lock().unwrap().as_ref() {
-            p();
+            if let Some(p) = g.preempter.as_ref() {
+                p();
+            }
         }
         self.kernel.fb.wake_all();
     }
 
     pub fn wake_all_blocked(&self) {
         self.futex_wake_all_queues();
+        let threads = self.threads.lock().unwrap();
+        for tc in threads.values() {
+            if let Some(p) = tc.lock().unwrap().preempter.as_ref() {
+                p();
+            }
+        }
         self.kernel.fb.wake_all();
     }
 }
@@ -577,7 +576,7 @@ impl SharedProc {
 pub struct GuestThread {
     pub proc: Arc<SharedProc>,
     pub tid: i32,
-    pub ctx: CpuContext,
+    pub cpu: DynarmicCpu,
     pub clear_child_tid: u64,
     pub sigmask: u64,
     pub sigaltstack: [u8; 24],
@@ -608,12 +607,11 @@ impl GuestThread {
     }
 
     pub fn spawn_initial(init: ProcInit) -> Result<Self, String> {
-        let cpu = Box::new(
-            DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES)
-                .map_err(|e| format!("dynarmic init: {e}"))?,
-        );
+        let mut cpu = DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES)
+            .map_err(|e| format!("dynarmic init: {e}"))?;
+        let space = cpu.space_handle();
         let mut vm = VmState {
-            cpu,
+            space,
             vmas: VmaTable::default(),
             brk_base: 0,
             brk_cur: 0,
@@ -632,19 +630,23 @@ impl GuestThread {
 
         vm.brk_base = img.brk_start;
         vm.brk_cur = img.brk_start;
-        vm.cpu.set_sp(img.sp);
-        vm.cpu.set_pc(img.entry_pc);
-        let ctx = vm.cpu.save_context();
-        let preempter = vm.cpu.preempter();
+        cpu.set_sp(img.sp);
+        cpu.set_pc(img.entry_pc);
+        let preempter = cpu.preempter();
 
         let maps_snapshot = Arc::new(Mutex::new(vm.vmas.format_maps()));
         let fd_snapshot = Arc::new(Mutex::new(init.fds.snapshot()));
 
         let mut threads = HashMap::new();
-        threads.insert(init.pid, Arc::new(Mutex::new(ThreadControl::default())));
+        threads.insert(
+            init.pid,
+            Arc::new(Mutex::new(ThreadControl {
+                preempter,
+                last_pc: img.entry_pc,
+                ..Default::default()
+            })),
+        );
 
-        let preempter_slot = Arc::new(Mutex::new(preempter));
-        let slot_clone = preempter_slot.clone();
         let proc = Arc::new(SharedProc {
             kernel: init.kernel.clone(),
             pid: init.pid,
@@ -655,9 +657,7 @@ impl GuestThread {
             comm: Mutex::new(img.comm.clone()),
             cmdline: Mutex::new(img.cmdline.clone()),
             umask: AtomicU32::new(0o022),
-            gil: Gil::default(),
-            preempter_slot,
-            vm: UnsafeCell::new(vm),
+            vm: Mutex::new(vm),
             fds: Mutex::new(init.fds),
             futexes: Mutex::new(HashMap::new()),
             sigactions: Mutex::new(HashMap::new()),
@@ -670,11 +670,6 @@ impl GuestThread {
             vfork_done: Mutex::new(None),
             gpu: Mutex::new(super::gpu::GpuState::default()),
         });
-        proc.gil.set_preempter(Some(Box::new(move || {
-            if let Some(p) = slot_clone.lock().unwrap().as_ref() {
-                p();
-            }
-        })));
 
         init.kernel.register_proc(
             proc.pid,
@@ -691,7 +686,7 @@ impl GuestThread {
         Ok(GuestThread {
             proc,
             tid: init.pid,
-            ctx,
+            cpu,
             clear_child_tid: 0,
             sigmask: 0,
             sigaltstack: [0; 24],
@@ -699,18 +694,13 @@ impl GuestThread {
         })
     }
 
-    /// Releases the process GIL around a blocking host operation, saving and restoring
-    /// this thread's CPU context across the unlock.
+    /// Kept for call-site clarity around blocking host syscalls; per-thread
+    /// `DynarmicCpu` cores run without any global interpreter lock.
     pub fn unlocked<F, R>(&mut self, f: F) -> R
     where
         F: FnOnce() -> R,
     {
-        self.ctx = unsafe { self.proc.vm().cpu.save_context() };
-        self.proc.gil.release();
-        let res = f();
-        self.proc.gil.acquire();
-        unsafe { self.proc.vm().cpu.load_context(&self.ctx) };
-        res
+        f()
     }
 
     pub fn exec_program(
@@ -719,12 +709,11 @@ impl GuestThread {
         argv: Vec<String>,
         env: Vec<String>,
     ) -> Result<(), i64> {
-        let new_cpu = Box::new(
-            DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES).map_err(|_| -12i64)?,
-        );
-        let new_preempter = new_cpu.preempter();
+        let mut new_cpu =
+            DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES).map_err(|_| -12i64)?;
+        let new_space = new_cpu.space_handle();
         let mut new_vm = VmState {
-            cpu: new_cpu,
+            space: new_space,
             vmas: VmaTable::default(),
             brk_base: 0,
             brk_cur: 0,
@@ -742,14 +731,24 @@ impl GuestThread {
             Ok(img) => {
                 new_vm.brk_base = img.brk_start;
                 new_vm.brk_cur = img.brk_start;
-                new_vm.cpu.set_sp(img.sp);
-                new_vm.cpu.set_pc(img.entry_pc);
-                self.ctx = new_vm.cpu.save_context();
+                new_cpu.set_sp(img.sp);
+                new_cpu.set_pc(img.entry_pc);
+                let new_preempter = new_cpu.preempter();
 
-                // Replace VM and update preempter under GIL.
-                let vm = unsafe { self.proc.vm() };
-                *vm = new_vm;
-                *self.proc.preempter_slot.lock().unwrap() = new_preempter;
+                let tctrl = self.proc.threads.lock().unwrap().get(&self.tid).cloned();
+                if let Some(ref tc) = tctrl {
+                    tc.lock().unwrap().preempter = None;
+                }
+                {
+                    let mut vm = self.proc.vm.lock().unwrap();
+                    *vm = new_vm;
+                }
+                self.cpu = new_cpu;
+                if let Some(ref tc) = tctrl {
+                    let mut g = tc.lock().unwrap();
+                    g.preempter = new_preempter;
+                    g.last_pc = img.entry_pc;
+                }
 
                 self.proc.fds.lock().unwrap().close_cloexec();
                 self.proc.sigactions.lock().unwrap().clear();
@@ -786,8 +785,11 @@ impl GuestThread {
         const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
         let child_tid = self.proc.kernel.alloc_pid();
-        let vm = unsafe { self.proc.vm() };
-        let mut child_ctx = vm.cpu.save_context();
+        let mut child_cpu = self
+            .cpu
+            .clone_core(WORKER_CODE_CACHE_BYTES)
+            .map_err(|_| -11i64)?;
+        let mut child_ctx = self.cpu.save_context();
         child_ctx.x[0] = 0;
         child_ctx.pc = resume_pc;
         if child_stack != 0 {
@@ -796,24 +798,30 @@ impl GuestThread {
         if (flags & CLONE_SETTLS) != 0 {
             child_ctx.tpidr = tls;
         }
+        child_cpu.load_context(&child_ctx);
+        let child_preempter = child_cpu.preempter();
+
         if (flags & CLONE_PARENT_SETTID) != 0 && parent_tid_ptr != 0 {
-            let _ = vm.cpu.write_u32(parent_tid_ptr, child_tid as u32);
+            let _ = self.cpu.write_u32(parent_tid_ptr, child_tid as u32);
         }
         if (flags & CLONE_CHILD_SETTID) != 0 && child_tid_ptr != 0 {
-            let _ = vm.cpu.write_u32(child_tid_ptr, child_tid as u32);
+            let _ = self.cpu.write_u32(child_tid_ptr, child_tid as u32);
         }
 
-        self.proc
-            .threads
-            .lock()
-            .unwrap()
-            .insert(child_tid, Arc::new(Mutex::new(ThreadControl::default())));
+        self.proc.threads.lock().unwrap().insert(
+            child_tid,
+            Arc::new(Mutex::new(ThreadControl {
+                preempter: child_preempter,
+                last_pc: resume_pc,
+                ..Default::default()
+            })),
+        );
         self.proc.live_threads.fetch_add(1, Ordering::AcqRel);
 
         let child = GuestThread {
             proc: self.proc.clone(),
             tid: child_tid,
-            ctx: child_ctx,
+            cpu: child_cpu,
             clear_child_tid: if (flags & CLONE_CHILD_CLEARTID) != 0 {
                 child_tid_ptr
             } else {
@@ -855,44 +863,46 @@ impl GuestThread {
         const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
         const CLONE_VFORK: u64 = 0x0000_4000;
 
-        let mut child_cpu = Box::new(
-            DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES).map_err(|_| -11i64)?,
-        );
+        let mut child_cpu = DynarmicCpu::new_for_wkernel(CODE_CACHE_BYTES).map_err(|_| -11i64)?;
+        let child_space = child_cpu.space_handle();
         let child_preempter = child_cpu.preempter();
 
-        let vm = unsafe { self.proc.vm() };
-        let mut buf = vec![0u8; 64 * 1024];
-        for vma in &vm.vmas.list {
-            if !vma.committed {
-                continue;
-            }
-            let size = vma.end - vma.start;
-            if let Some(ref shm) = vma.shm {
-                let ptr = unsafe { shm.ptr.add(vma.shm_off as usize) };
-                child_cpu
-                    .map_external(vma.start, size, ptr, vma.prot)
-                    .map_err(|_| -12i64)?;
-            } else {
-                child_cpu.map(vma.start, size).map_err(|_| -12i64)?;
-                let mut off = 0u64;
-                while off < size {
-                    let chunk = (size - off).min(buf.len() as u64) as usize;
-                    vm.cpu
-                        .read(vma.start + off, &mut buf[..chunk])
-                        .map_err(|_| -14i64)?;
-                    child_cpu
-                        .write(vma.start + off, &buf[..chunk])
-                        .map_err(|_| -14i64)?;
-                    off += chunk as u64;
+        let (child_vmas, child_brk_base, child_brk_cur) = {
+            let vm = self.proc.vm.lock().unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            for vma in &vm.vmas.list {
+                if !vma.committed {
+                    continue;
                 }
-                child_cpu
-                    .protect(vma.start, size, vma.prot)
-                    .map_err(|_| -12i64)?;
+                let size = vma.end - vma.start;
+                if let Some(ref shm) = vma.shm {
+                    let ptr = unsafe { shm.ptr.add(vma.shm_off as usize) };
+                    child_space
+                        .map_external(vma.start, size, ptr, vma.prot)
+                        .map_err(|_| -12i64)?;
+                } else {
+                    child_space.map(vma.start, size).map_err(|_| -12i64)?;
+                    let mut off = 0u64;
+                    while off < size {
+                        let chunk = (size - off).min(buf.len() as u64) as usize;
+                        vm.space
+                            .read(vma.start + off, &mut buf[..chunk])
+                            .map_err(|_| -14i64)?;
+                        child_space
+                            .write(vma.start + off, &buf[..chunk])
+                            .map_err(|_| -14i64)?;
+                        off += chunk as u64;
+                    }
+                    child_space
+                        .protect(vma.start, size, vma.prot)
+                        .map_err(|_| -12i64)?;
+                }
             }
-        }
+            (vm.vmas.clone(), vm.brk_base, vm.brk_cur)
+        };
 
         let child_pid = self.proc.kernel.alloc_pid();
-        let mut child_ctx = vm.cpu.save_context();
+        let mut child_ctx = self.cpu.save_context();
         child_ctx.x[0] = 0;
         child_ctx.pc = resume_pc;
         if child_stack != 0 {
@@ -904,10 +914,10 @@ impl GuestThread {
         child_cpu.load_context(&child_ctx);
 
         if (flags & CLONE_PARENT_SETTID) != 0 && parent_tid_ptr != 0 {
-            let _ = vm.cpu.write_u32(parent_tid_ptr, child_pid as u32);
+            let _ = self.cpu.write_u32(parent_tid_ptr, child_pid as u32);
         }
         if (flags & CLONE_CHILD_SETTID) != 0 && child_tid_ptr != 0 {
-            let _ = child_cpu.write_u32(child_tid_ptr, child_pid as u32);
+            let _ = child_space.write_u32(child_tid_ptr, child_pid as u32);
         }
 
         let is_vfork = (flags & CLONE_VFORK) != 0;
@@ -918,10 +928,10 @@ impl GuestThread {
         };
 
         let child_vm = VmState {
-            cpu: child_cpu,
-            vmas: vm.vmas.clone(),
-            brk_base: vm.brk_base,
-            brk_cur: vm.brk_cur,
+            space: child_space,
+            vmas: child_vmas,
+            brk_base: child_brk_base,
+            brk_cur: child_brk_cur,
         };
         let maps_snapshot = Arc::new(Mutex::new(child_vm.vmas.format_maps()));
         let child_fds = self.proc.fds.lock().unwrap().clone();
@@ -934,10 +944,15 @@ impl GuestThread {
         let pgid = self.proc.pgid.load(Ordering::Relaxed);
 
         let mut threads = HashMap::new();
-        threads.insert(child_pid, Arc::new(Mutex::new(ThreadControl::default())));
+        threads.insert(
+            child_pid,
+            Arc::new(Mutex::new(ThreadControl {
+                preempter: child_preempter,
+                last_pc: resume_pc,
+                ..Default::default()
+            })),
+        );
 
-        let child_preempter_slot = Arc::new(Mutex::new(child_preempter));
-        let child_slot_clone = child_preempter_slot.clone();
         let child_proc = Arc::new(SharedProc {
             kernel: self.proc.kernel.clone(),
             pid: child_pid,
@@ -948,9 +963,7 @@ impl GuestThread {
             comm: Mutex::new(comm.clone()),
             cmdline: Mutex::new(cmdline.clone()),
             umask: AtomicU32::new(self.proc.umask.load(Ordering::Relaxed)),
-            gil: Gil::default(),
-            preempter_slot: child_preempter_slot,
-            vm: UnsafeCell::new(child_vm),
+            vm: Mutex::new(child_vm),
             fds: Mutex::new(child_fds),
             futexes: Mutex::new(HashMap::new()),
             sigactions: Mutex::new(child_sigactions),
@@ -963,11 +976,6 @@ impl GuestThread {
             vfork_done: Mutex::new(vfork_done.clone()),
             gpu: Mutex::new(super::gpu::GpuState::default()),
         });
-        child_proc.gil.set_preempter(Some(Box::new(move || {
-            if let Some(p) = child_slot_clone.lock().unwrap().as_ref() {
-                p();
-            }
-        })));
 
         self.proc.kernel.register_proc(
             child_pid,
@@ -984,7 +992,7 @@ impl GuestThread {
         let child_thread = GuestThread {
             proc: child_proc.clone(),
             tid: child_pid,
-            ctx: child_ctx,
+            cpu: child_cpu,
             clear_child_tid: if (flags & CLONE_CHILD_CLEARTID) != 0 {
                 child_tid_ptr
             } else {
@@ -1032,10 +1040,7 @@ impl GuestThread {
             return act.handler == 1;
         }
 
-        let ctx = {
-            let cpu = unsafe { &mut *self.proc.vm().cpu };
-            cpu.save_context()
-        };
+        let ctx = self.cpu.save_context();
         if self.proc.kernel.trace && signo == 11 {
             eprintln!(
                 "[wkernel pid={} tid={}] deliver_signal(SIGSEGV, si_code={si_code}, addr={fault_addr:#x}) pc={} lr={} sp={:#x}",
@@ -1046,7 +1051,6 @@ impl GuestThread {
                 ctx.sp
             );
         }
-        let cpu = unsafe { &mut *self.proc.vm().cpu };
 
         const FRAME_SIZE: u64 = 4688; // 128 (siginfo_t) + 4560 (ucontext_t)
         let alt_sp = u64::from_le_bytes(self.sigaltstack[0..8].try_into().unwrap());
@@ -1096,7 +1100,7 @@ impl GuestThread {
         }
         // End record (magic=0, size=0) already zeroed at fp + 528.
 
-        if cpu.write(frame_sp, &frame).is_err() {
+        if self.cpu.write(frame_sp, &frame).is_err() {
             return false;
         }
 
@@ -1114,8 +1118,7 @@ impl GuestThread {
         next_ctx.x[30] = lr;
         next_ctx.sp = frame_sp;
         next_ctx.pc = act.handler;
-        cpu.load_context(&next_ctx);
-        self.ctx = next_ctx;
+        self.cpu.load_context(&next_ctx);
 
         self.sigmask |= act.mask;
         if (act.flags & SA_NODEFER) == 0 && (1..=64).contains(&signo) {
@@ -1125,14 +1128,13 @@ impl GuestThread {
     }
 
     pub fn sigreturn(&mut self) -> Result<(), i64> {
-        let cpu = unsafe { &mut *self.proc.vm().cpu };
-        let frame_sp = cpu.sp();
+        let frame_sp = self.cpu.sp();
         let uc_addr = frame_sp + 128;
-        let buf = cpu.read_vec(uc_addr, 4560).map_err(|_| -14i64)?;
+        let buf = self.cpu.read_vec(uc_addr, 4560).map_err(|_| -14i64)?;
 
         self.sigmask = u64::from_le_bytes(buf[40..48].try_into().unwrap());
         let mc = 176usize;
-        let mut next = cpu.save_context();
+        let mut next = self.cpu.save_context();
         for i in 0..31 {
             let off = mc + 8 + i * 8;
             next.x[i] = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
@@ -1151,8 +1153,7 @@ impl GuestThread {
                 next.v[i] = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
             }
         }
-        cpu.load_context(&next);
-        self.ctx = next;
+        self.cpu.load_context(&next);
         Ok(())
     }
 
@@ -1176,9 +1177,6 @@ impl GuestThread {
     }
 
     pub fn run_loop(&mut self) -> i32 {
-        self.proc.gil.acquire();
-        unsafe { self.proc.vm().cpu.load_context(&self.ctx) };
-
         let exit_code = loop {
             if self.proc.exited.load(Ordering::Acquire) {
                 break self.proc.exit_code.load(Ordering::Acquire);
@@ -1186,15 +1184,13 @@ impl GuestThread {
 
             if let Some(sig) = self.take_pending_signal() {
                 if !self.deliver_signal(sig, -6, 0) && sig != 17 && sig != 28 {
-                    // Unhandled non-CHLD/WINCH signal: ignore benign ones or exit?
-                    // Default for SIGTERM/SIGKILL/SIGABRT terminates; SIGUSR1/2 if default ignored? No, wait:
                     if matches!(sig, 2 | 3 | 4 | 6 | 7 | 8 | 9 | 11 | 15) {
                         break 128 + sig;
                     }
                 }
             }
 
-            let step = unsafe { self.proc.vm().cpu.run_step() };
+            let step = self.cpu.run_step();
             match step {
                 Ok(RunStop::Svc {
                     imm,
@@ -1203,9 +1199,8 @@ impl GuestThread {
                 }) => {
                     if imm == super::gpu::GPU_SVC_IMM {
                         let ret = super::gpu::handle_hypercall(self);
-                        let cpu = unsafe { &mut *self.proc.vm().cpu };
-                        cpu.set_x(0, ret);
-                        cpu.set_pc(resume_pc);
+                        self.cpu.set_x(0, ret);
+                        self.cpu.set_pc(resume_pc);
                         continue;
                     }
                     if imm != 0 {
@@ -1215,30 +1210,27 @@ impl GuestThread {
                         );
                         break 127;
                     }
-                    // Debug aid: `WKERNEL_SAMPLE_PC=1` turns on the idle-spin detector
-                    // below, which needs to know when this thread last entered a syscall.
                     if sample_pc_on() {
                         LAST_SYSCALL_MS.store(now_millis(), Ordering::Relaxed);
                     }
                     match syscall::handle(self, resume_pc) {
                         SyscallOutcome::Continue(ret) => {
-                            let cpu = unsafe { &mut *self.proc.vm().cpu };
-                            cpu.set_x(0, ret as u64);
-                            cpu.set_pc(resume_pc);
+                            self.cpu.set_x(0, ret as u64);
+                            self.cpu.set_pc(resume_pc);
                         }
                         SyscallOutcome::Execed | SyscallOutcome::SignalReturned => {
                             // CPU registers/PC already updated.
                         }
                         SyscallOutcome::ExitThread(code) => {
                             if self.clear_child_tid != 0 {
-                                let _ = unsafe { self.proc.vm().cpu.write_u32(self.clear_child_tid, 0) };
+                                let _ = self.cpu.write_u32(self.clear_child_tid, 0);
                                 self.proc.futex_wake(self.clear_child_tid, 1, u32::MAX);
                             }
                             break code;
                         }
                         SyscallOutcome::ExitGroup(code) => {
                             if self.clear_child_tid != 0 {
-                                let _ = unsafe { self.proc.vm().cpu.write_u32(self.clear_child_tid, 0) };
+                                let _ = self.cpu.write_u32(self.clear_child_tid, 0);
                                 self.proc.futex_wake(self.clear_child_tid, 1, u32::MAX);
                             }
                             self.proc.exit_code.store(code, Ordering::Release);
@@ -1249,11 +1241,10 @@ impl GuestThread {
                     }
                 }
                 Ok(RunStop::Preempted) => {
-                    self.ctx = unsafe { self.proc.vm().cpu.save_context() };
-                    self.proc.gil.release();
-                    std::thread::yield_now();
-                    self.proc.gil.acquire();
-                    unsafe { self.proc.vm().cpu.load_context(&self.ctx) };
+                    let cur_pc = self.cpu.pc();
+                    if let Some(tc) = self.proc.threads.lock().unwrap().get(&self.tid).cloned() {
+                        tc.lock().unwrap().last_pc = cur_pc;
+                    }
                     if sample_pc_on() {
                         static LAST_REPORT: std::sync::atomic::AtomicU64 =
                             std::sync::atomic::AtomicU64::new(0);
@@ -1263,10 +1254,7 @@ impl GuestThread {
                             && now.saturating_sub(LAST_REPORT.load(Ordering::Relaxed)) > 2000
                         {
                             LAST_REPORT.store(now, Ordering::Relaxed);
-                            let bt = {
-                                let cpu = unsafe { &*self.proc.vm().cpu };
-                                syscall::guest_backtrace(cpu, cpu.pc())
-                            };
+                            let bt = syscall::guest_backtrace(&self.cpu, cur_pc);
                             for (what, addr) in bt.iter().take(12) {
                                 eprintln!(
                                     "[spin pid={} tid={}] {what} {addr:#x} {}",
@@ -1284,11 +1272,11 @@ impl GuestThread {
                     is_mapped,
                 }) => {
                     let in_vma = is_mapped
-                        || unsafe { self.proc.vm().vmas.is_any_mapped(addr, addr + 1) };
+                        || self.proc.vm.lock().unwrap().vmas.is_any_mapped(addr, addr + 1);
                     let si_code = if in_vma { 2 } else { 1 }; // SEGV_ACCERR : SEGV_MAPERR
                     if !self.deliver_signal(11, si_code, addr) {
-                        let pc = unsafe { self.proc.vm().cpu.pc() };
-                        let sp = unsafe { self.proc.vm().cpu.sp() };
+                        let pc = self.cpu.pc();
+                        let sp = self.cpu.sp();
                         let comm = self.proc.comm.lock().unwrap().clone();
                         eprintln!(
                             "[wkernel pid={} tid={} ({})] SIGSEGV at pc={:#x} addr={:#x} sp={:#x}",
@@ -1301,8 +1289,8 @@ impl GuestThread {
                     }
                 }
                 Err(e) => {
-                    let pc = unsafe { self.proc.vm().cpu.pc() };
-                    let sp = unsafe { self.proc.vm().cpu.sp() };
+                    let pc = self.cpu.pc();
+                    let sp = self.cpu.sp();
                     let comm = self.proc.comm.lock().unwrap().clone();
                     eprintln!(
                         "[wkernel pid={} tid={} ({})] cpu fault at pc={:#x} sp={:#x}: {}",
@@ -1316,12 +1304,14 @@ impl GuestThread {
             }
         };
 
-        self.proc.threads.lock().unwrap().remove(&self.tid);
+        // Clear preempter and unregister BEFORE GuestThread::cpu is dropped.
+        if let Some(tc) = self.proc.threads.lock().unwrap().remove(&self.tid) {
+            tc.lock().unwrap().preempter = None;
+        }
         let remaining = self.proc.live_threads.fetch_sub(1, Ordering::AcqRel) - 1;
         if remaining == 0 {
             self.proc.signal_vfork_done();
         }
-        self.proc.gil.release();
         exit_code
     }
 }

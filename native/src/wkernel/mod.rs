@@ -352,19 +352,17 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
                                         .filter(|t| tids.contains(&t.0))
                                         .map(|t| (t.0, t.4))
                                         .collect();
-                                    p.gil.acquire();
-                                    use crate::cpu::Cpu as _;
-                                    let vm = unsafe { p.vm() };
+                                    let space = p.vm.lock().unwrap().space.clone();
                                     for (tid, tpidr) in rows {
                                         let mut s = format!("[art] tid={tid} tpidr={tpidr:#x}");
-                                        match vm.cpu.read_u64(tpidr + 0x38) {
+                                        match space.read_u64(tpidr + 0x38) {
                                             Ok(t) => {
                                                 s.push_str(&format!(" thread={t:#x}"));
                                                 if t != 0 {
-                                                    if let Ok(d) = vm.cpu.read_u32(t + 0x14) {
+                                                    if let Ok(d) = space.read_u32(t + 0x14) {
                                                         s.push_str(&format!(
                                                             " daemon={d} jni_env={:#x}",
-                                                            vm.cpu.read_u64(t + 0x20)
+                                                            space.read_u64(t + 0x20)
                                                                 .unwrap_or(0)
                                                         ));
                                                     }
@@ -374,7 +372,6 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
                                         }
                                         eprintln!("{s}");
                                     }
-                                    p.gil.release();
                                 }
                             }
                             if std::env::var_os("WKERNEL_SIGQUIT").is_some()
@@ -455,12 +452,14 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
                     .collect()
             };
             for (pid, p, maps_snapshot) in targets {
-                p.gil.acquire();
                 let pc = {
-                    use crate::cpu::Cpu as _;
-                    unsafe { p.vm() }.cpu.pc()
+                    let threads = p.threads.lock().unwrap();
+                    threads
+                        .get(&pid)
+                        .or_else(|| threads.values().next())
+                        .map(|tc| tc.lock().unwrap().last_pc)
+                        .unwrap_or(0)
                 };
-                p.gil.release();
                 let maps = maps_snapshot.lock().unwrap().clone();
                 let mut where_ = String::from("?");
                 for line in maps.lines() {

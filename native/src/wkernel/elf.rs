@@ -2,7 +2,7 @@
 
 use goblin::elf::{program_header::PT_INTERP, program_header::PT_LOAD, Elf};
 
-use crate::cpu::Cpu;
+use crate::dynarmic_cpu::DynarmicSpace;
 
 use super::process::{VmState, SIGRETURN_TRAMPOLINE};
 use super::vfs::{ResolvedKind, Vfs};
@@ -140,7 +140,7 @@ fn map_elf_bytes(
             if fend > bytes.len() {
                 return Err(format!("{label}: truncated PT_LOAD"));
             }
-            vm.cpu
+            vm.space
                 .write(bias + ph.p_vaddr, &bytes[fstart..fend])
                 .map_err(|e| format!("{label}: write segment: {e}"))?;
         }
@@ -289,14 +289,14 @@ pub fn load_program(
     vm.map_range_allow_overlap(SIGRETURN_TRAMPOLINE, 0x1000, 7, "[sigreturn]")
         .map_err(|_| -12)?;
     let tramp: [u8; 8] = [0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
-    vm.cpu
+    vm.space
         .write(SIGRETURN_TRAMPOLINE, &tramp)
         .map_err(|_| -14)?;
     vm.protect_range(SIGRETURN_TRAMPOLINE, 0x1000, 5)
         .map_err(|_| -12)?;
 
     let sp = write_initial_stack(
-        vm.cpu.as_mut(),
+        &vm.space,
         STACK_TOP,
         &cur_argv,
         env,
@@ -325,7 +325,7 @@ pub fn load_program(
 }
 
 fn write_initial_stack(
-    cpu: &mut dyn Cpu,
+    cpu: &DynarmicSpace,
     stack_top: u64,
     argv: &[String],
     env: &[String],
