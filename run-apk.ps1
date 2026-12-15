@@ -9,7 +9,9 @@ param(
     [int]$Density = 240,
     [int]$TimeoutSec = 0,
     [switch]$Trace,
-    [switch]$Software
+    [switch]$Software,
+    # Cold-start the Android runtime instead of restoring the zygote snapshot.
+    [switch]$NoSnapshot
 )
 
 $ErrorActionPreference = 'Continue'
@@ -91,14 +93,78 @@ $argList = @(
     '--env', 'ANDROID_TZDATA_ROOT=/apex/com.android.tzdata'
 )
 if ($Trace) { $argList += '--trace' }
-$argList += @('/system/bin/app_process64', '/system/bin', 'com.wkernel.host.WkHost', $guestApk, '--size', $Size, '--density', "$Density")
+$hostArgs = @($guestApk, '--size', $Size, '--density', "$Density")
 if ($Software) {
-    $argList += '--software'
+    $hostArgs += '--software'
 } else {
-    $argList += '--gpu'
+    $hostArgs += '--gpu'
 }
 if ($Activity) {
-    $argList += @('--activity', $Activity)
+    $hostArgs += @('--activity', $Activity)
+}
+$appProcess = @('/system/bin/app_process64', '/system/bin', 'com.wkernel.host.WkHost')
+
+function Format-Args([string[]]$list) {
+    ($list | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
+}
+
+# Zygote snapshot: the app-independent part of start-up (ART boot, framework class
+# preloading, fake system services) is done once and saved by wkernel; every later run
+# restores that process and only does the app-specific part. The snapshot is rebuilt
+# whenever wkernel, WkHost or the framework it was made from changes.
+function Get-ZygoteSnapshot {
+    $dir = Join-Path $root '.cache\zygote'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $snap = Join-Path $dir "zygote-$Size-$Density.snap"
+    $keyFile = "$snap.key"
+    $inputs = @(
+        $exe,
+        (Join-Path $root 'android-rootfs\data\local\tmp\wkhost.jar'),
+        (Join-Path $root 'android-rootfs\data\local\tmp\wkhost-bootstubs.jar'),
+        (Join-Path $root 'android-rootfs\system\framework\framework.jar'),
+        (Join-Path $root 'android-rootfs\system\etc\preloaded-classes')
+    )
+    $key = ($inputs | ForEach-Object {
+        $i = Get-Item -LiteralPath $_ -ErrorAction SilentlyContinue
+        if ($i) { "$($i.Name):$($i.Length):$($i.LastWriteTimeUtc.Ticks)" } else { "$_:missing" }
+    }) -join '|'
+    $key += "|$bcp"
+    if ((Test-Path -LiteralPath $snap) -and (Test-Path -LiteralPath $keyFile) -and
+        ((Get-Content -LiteralPath $keyFile -Raw).Trim() -eq $key)) {
+        return $snap
+    }
+    Write-Host "[run-apk] building zygote snapshot $([System.IO.Path]::GetFileName($snap)) (one-time)..."
+    Remove-Item -LiteralPath $snap, $keyFile -ErrorAction SilentlyContinue
+    $saveArgs = $argList + $appProcess + @('--zygote', '--size', $Size, '--density', "$Density")
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = Format-Args $saveArgs
+    $psi.WorkingDirectory = $root
+    $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['WKERNEL_ZYGOTE_SAVE'] = $snap
+    $p = [System.Diagnostics.Process]::Start($psi)
+    if (-not $p.WaitForExit(600 * 1000)) {
+        try { $p.Kill() } catch {}
+        $p.WaitForExit()
+    }
+    if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $snap)) {
+        Set-Content -LiteralPath $keyFile -Value $key -Encoding utf8
+        return $snap
+    }
+    Write-Host "[run-apk] zygote snapshot failed (exit $($p.ExitCode)); cold-starting instead"
+    return $null
+}
+
+$snapshot = $null
+if (-not $NoSnapshot -and -not $Trace) {
+    $snapshot = Get-ZygoteSnapshot
+}
+if ($snapshot) {
+    $argList = @('--rootfs', 'android-rootfs', '--cwd', '/', '--restore', $snapshot, '--') + $hostArgs
+} else {
+    $argList += $appProcess + $hostArgs
 }
 
 $prevHeadless = $env:WKERNEL_FB_HEADLESS
@@ -136,10 +202,8 @@ try {
     if ($TimeoutSec -gt 0) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exe
-        $escaped = $argList | ForEach-Object {
-            if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
-        }
-        $psi.Arguments = ($escaped -join ' ')
+        $psi.Arguments = Format-Args $argList
+        if ($env:RUNAPK_DEBUG) { Write-Host "[run-apk] $exe $($psi.Arguments)" }
         $psi.WorkingDirectory = $root
         $psi.UseShellExecute = $false
         $p = [System.Diagnostics.Process]::Start($psi)

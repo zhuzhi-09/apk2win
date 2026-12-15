@@ -73,6 +73,13 @@ public final class FakeServices {
     }
 
     @SuppressWarnings("unchecked")
+    /** Display size and density reported by the fake services from now on. */
+    public static void setDisplay(int w, int h, int dpi) {
+        sW = w;
+        sH = h;
+        sDpi = dpi;
+    }
+
     public static void install(int w, int h, int dpi) throws Exception {
         sW = w;
         sH = h;

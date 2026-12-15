@@ -1083,6 +1083,41 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - `.\native\build.ps1 test --lib --no-default-features --features dynarmic`：`9 passed; 0 failed`；`Am help` 退出码 0。
 
 剩下的大头（约 1.4 GB）是 ART 自己：boot image、oat 文件和 Java 堆，不是多核造成的。
+## M3.45 wkernel：zygote 快照，启动到首帧从 10.1 s 降到 5.4 s
+
+做法和 Android 的 zygote、twoyi 的快速启动同一思路：与应用无关的那段启动只做一次，存成快照，之后每次直接恢复。
+
+1. **保存**（`native/src/wkernel/snapshot.rs`，`prctl(0x57534E50 'WSNP')`）：
+   - 设了 `WKERNEL_ZYGOTE_SAVE=<文件>` 时，guest 调这个 prctl，wkernel 先冻结其他所有线程，再把整个进程写盘后退出（退出码 0）。没设时返回 `-EINVAL`，guest 照常运行。
+   - 写盘内容：内存只存非零页；memfd/ashmem 的共享映射按对象去重；打开的文件按类型分别序列化（宿主文件记路径、访问模式和偏移；管道、eventfd、timerfd、epoll、binder 的状态都存），共享关系也保留；另外存每个线程的寄存器、信号掩码和 sigaltstack，以及 sigaction、brk 和单调时钟读数。
+   - 拒绝保存的情况：进程不止一个，GPU 已初始化，或 `/dev/wkfb` 已打开。
+2. **冻结**（`process.rs`、`syscall.rs`）：
+   - `SharedProc.freeze` 置位后，其他线程会在系统调用边界停下（`park_frozen`）。被打断的阻塞调用（futex、sigtimedwait、rt_sigsuspend、binder 读，以及走 `make_interrupt_check` 的管道、poll、nanosleep 等）会返回 `-EINTR`。
+   - 主循环看到冻结中的 `-EINTR` 时不写 x0，而是把 PC 退回 `svc`，所以恢复后线程会原样重发这个调用。这和 CRIU 的系统调用重启是同一种做法。
+3. **恢复**（`wkernel --restore <文件> -- 参数...`）：
+   - 在新内核里按原 pid/tid 重建进程，单调时钟从快照时刻接着走（`Kernel::new_with_uptime`）。
+   - 发起快照的线程从 prctl 返回 1，并从新增的 `/dev/wkargs`（每行一个参数）读取这次的参数。
+   - 其余线程各自起一个宿主线程，重新发出原来的阻塞调用。
+4. **WkHost**：
+   - 新增 `--zygote [--size WxH] [--density dpi]` 模式：先做 Looper、FakeServices、`ActivityThread.systemMain`、系统 Context 这些通用初始化，再预加载 `/system/etc/preloaded-classes`（12108 个类成功，17 个失败）以及 `ZygoteInit.preloadResources/preloadTextResources`，最后请求快照。
+   - 恢复后跳过已做的初始化。如果显示参数和快照不一致，会用 `FakeServices.setDisplay` 改过来并打警告；但 DisplayInfo 可能已被缓存，所以快照按尺寸和 dpi 分文件存。
+5. **run-apk.ps1**：
+   - 默认使用 `.cache/zygote/zygote-<Size>-<Density>.snap`。快照不存在，或 `.key` 记录的 wkernel.exe、wkhost.jar、bootstubs、framework.jar、preloaded-classes（大小和 mtime）以及 BOOTCLASSPATH 有变化，就先自动建一次（约 10 s）。建快照失败时自动退回冷启动。
+   - `-NoSnapshot` 强制冷启动；`-Trace` 也走冷启动。`RUNAPK_DEBUG=1` 打印实际命令行。
+
+实测（Activity Manager APK，headless GPU，计时含 PowerShell 启动）：
+- 首帧：冷启动 3 次为 10.21 / 10.20 / 10.01 s；快照恢复连跑 10 次全部画满 10 帧，首帧在 5.37–5.68 s 之间。
+- 快照：保存约 0.8–0.9 s，文件 245 MiB（12 个线程、26 个 fd）；恢复约 0.21 s。
+- 恢复后的进程工作集 654 MB，冷启动是 1514 MB，因为只有非零页被写回；私有提交量两者都约 1.66 GB。
+- 截图与冷启动一致。
+- Breezy Weather、DevCheck、LibChecker 在冷启动下就在同一步失败，属于兼容性问题，与快照无关；用快照时只是早失败 3–5 s。
+- 回归：单元测试 9 passed；`uname -a` 和 `Am help` 退出码 0；`WkfbPoll`（需 `WKERNEL_FB_AUTOTAP=100,50,1000`）`POLL TEST OK`；`WkgpuDemo` `GPU DEMO OK`。
+
+已知限制和后续：
+- 快照不含 dynarmic 已翻译的代码，恢复后框架代码要重新翻译。首帧前那 ~3 s 应用阶段主要就是这部分，翻译缓存落盘是下一步。
+- WkHost 的 `-AutoTap` 在 GPU 和软件两种模式下都没有产生 touch 日志，冷启动也一样，属于原有问题。
+- 冷启动时出现过一次卡在 ART 启动后、WkHost 无任何输出的情况（40 s 无进展），之后 5 次未复现，原因未查。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

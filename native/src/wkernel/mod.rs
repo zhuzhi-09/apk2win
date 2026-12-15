@@ -10,6 +10,7 @@ pub mod fd;
 pub mod gpu;
 pub mod process;
 pub mod props;
+pub mod snapshot;
 pub mod syscall;
 pub mod vfs;
 
@@ -167,20 +168,35 @@ pub struct Kernel {
     pub next_pid: AtomicI32,
     pub procs: Mutex<HashMap<i32, ProcRecord>>,
     pub proc_cv: Condvar,
+    /// Arguments handed to a process restored from a snapshot, read back by the guest
+    /// from `/dev/wkargs` (one per line).
+    pub restore_args: Mutex<Vec<String>>,
 }
 
 impl Kernel {
     pub fn new(rootfs: PathBuf, trace: bool) -> Result<Arc<Self>, String> {
+        Self::new_with_uptime(rootfs, trace, std::time::Duration::ZERO)
+    }
+
+    /// Like `new`, but `CLOCK_MONOTONIC` starts at `uptime` instead of 0, so a process
+    /// restored from a snapshot never sees its clock go backwards.
+    pub fn new_with_uptime(
+        rootfs: PathBuf,
+        trace: bool,
+        uptime: std::time::Duration,
+    ) -> Result<Arc<Self>, String> {
         let vfs = Vfs::new(rootfs)?;
+        let now = Instant::now();
         Ok(Arc::new(Kernel {
             vfs,
             fb: fb::FbState::new(),
             prop_area: props::build_default_prop_area(),
-            boot_time: Instant::now(),
+            boot_time: now.checked_sub(uptime).unwrap_or(now),
             trace,
             next_pid: AtomicI32::new(100),
             procs: Mutex::new(HashMap::new()),
             proc_cv: Condvar::new(),
+            restore_args: Mutex::new(Vec::new()),
         }))
     }
 
@@ -258,6 +274,9 @@ pub struct CliConfig {
     pub env: Vec<String>,
     pub cmd: Vec<String>,
     pub trace: bool,
+    /// `--restore <file>`: resume a process saved by `prctl(PRCTL_WK_SNAPSHOT)`;
+    /// `cmd` then becomes the argument list it reads from `/dev/wkargs`.
+    pub restore: Option<PathBuf>,
 }
 
 /// Environment that Android's `init` provides to every process on a device.
@@ -488,6 +507,9 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
             }
         });
     }
+    if let Some(snap) = cfg.restore.clone() {
+        return run_restored(cfg, &snap);
+    }
     let android_env = android_init_env(&cfg.rootfs);
     let kernel = match Kernel::new(cfg.rootfs, cfg.trace) {
         Ok(k) => k,
@@ -556,6 +578,38 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
             eprintln!("[wkernel] final maps of pid {pid} (exit {exit_code}):\n{maps}");
         }
     }
+    kernel.mark_exited(pid, exit_code);
+    exit_code
+}
+
+fn run_restored(cfg: CliConfig, snap: &std::path::Path) -> i32 {
+    let uptime = match snapshot::peek_uptime(snap) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("wkernel: {e}");
+            return 1;
+        }
+    };
+    let kernel = match Kernel::new_with_uptime(cfg.rootfs, cfg.trace, uptime) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("wkernel: {e}");
+            return 1;
+        }
+    };
+    if process::sample_pc_on() || process::pc_dump_on() {
+        let _ = PROC_KERNEL.set(kernel.clone());
+    }
+    *kernel.restore_args.lock().unwrap() = cfg.cmd;
+    let mut thread = match snapshot::restore(kernel.clone(), snap) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("wkernel: restore {} failed: {e}", snap.display());
+            return 1;
+        }
+    };
+    let pid = thread.proc.pid;
+    let exit_code = thread.run_loop();
     kernel.mark_exited(pid, exit_code);
     exit_code
 }

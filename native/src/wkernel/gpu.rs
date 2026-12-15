@@ -432,6 +432,13 @@ impl Default for GpuState {
     }
 }
 
+impl GpuState {
+    /// No EGL display, arena or surface has been set up yet (nothing host-side to save).
+    pub fn is_idle(&self) -> bool {
+        self.display == 0 && self.arena_base == 0 && self.surfaces.is_empty() && self.win_hwnd == 0
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

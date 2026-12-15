@@ -327,6 +327,8 @@ impl Drop for PipeWriteEnd {
 
 pub struct HostFileState {
     pub file: File,
+    /// `O_ACCMODE` bits the file was opened with (0 = read, 1 = write, 2 = both).
+    pub access: u32,
     pub host_path: PathBuf,
     pub guest_path: String,
     pub is_dir: bool,
@@ -840,6 +842,7 @@ impl OpenFd {
                 .map_err(io_to_errno)?;
             return Ok(OpenFd::HostFile(HostFileState {
                 file,
+                access: 0,
                 host_path,
                 guest_path,
                 is_dir: true,
@@ -880,6 +883,7 @@ impl OpenFd {
         let file = opts.open(&host_path).map_err(io_to_errno)?;
         Ok(OpenFd::HostFile(HostFileState {
             file,
+            access: acc,
             host_path,
             guest_path,
             is_dir: false,
@@ -1348,6 +1352,10 @@ impl FdTable {
         }
         self.map.insert(candidate, entry);
         candidate
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (i32, &FdEntry)> {
+        self.map.iter().map(|(&n, e)| (n, e))
     }
 
     pub fn get(&self, num: i32) -> Option<&FdEntry> {

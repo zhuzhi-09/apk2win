@@ -479,12 +479,35 @@ pub struct SharedProc {
     pub fd_snapshot: Arc<Mutex<Vec<(i32, String)>>>,
     pub vfork_done: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
     pub gpu: Mutex<super::gpu::GpuState>,
+    /// Set while a zygote snapshot is being taken: every other guest thread parks at a
+    /// syscall boundary (see `GuestThread::park_frozen`) so its state can be saved.
+    pub freeze: AtomicBool,
+    pub frozen: Mutex<Vec<FrozenThread>>,
+    pub frozen_cv: Condvar,
+}
+
+/// A guest thread parked for a snapshot. `ctx.pc` points either at the next instruction
+/// or, for a blocking syscall cut short by the freeze, back at its `svc` so that the
+/// restored thread simply issues the syscall again.
+#[derive(Clone)]
+pub struct FrozenThread {
+    pub tid: i32,
+    pub ctx: crate::cpu::CpuContext,
+    pub clear_child_tid: u64,
+    pub sigmask: u64,
+    pub sigaltstack: [u8; 24],
+    pub pending_signals: Vec<i32>,
 }
 
 unsafe impl Send for SharedProc {}
 unsafe impl Sync for SharedProc {}
 
 impl SharedProc {
+    /// True when blocking syscalls must give up: the process is exiting or being frozen.
+    pub fn stop_requested(&self) -> bool {
+        self.exited.load(Ordering::Acquire) || self.freeze.load(Ordering::Acquire)
+    }
+
     /// Refreshes `/proc/self/maps` and `/proc/self/fd` snapshots.
     /// Caller MUST NOT hold `self.vm` or `self.fds`.
     pub fn refresh_proc_snapshots(&self) {
@@ -590,7 +613,7 @@ impl GuestThread {
         let sigmask = self.sigmask;
         let tctrl = proc.threads.lock().unwrap().get(&tid).cloned();
         move || {
-            if proc.exited.load(Ordering::Acquire) {
+            if proc.stop_requested() {
                 return true;
             }
             if let Some(ref tc) = tctrl {
@@ -669,6 +692,9 @@ impl GuestThread {
             fd_snapshot: fd_snapshot.clone(),
             vfork_done: Mutex::new(None),
             gpu: Mutex::new(super::gpu::GpuState::default()),
+            freeze: AtomicBool::new(false),
+            frozen: Mutex::new(Vec::new()),
+            frozen_cv: Condvar::new(),
         });
 
         init.kernel.register_proc(
@@ -975,6 +1001,9 @@ impl GuestThread {
             fd_snapshot: fd_snapshot.clone(),
             vfork_done: Mutex::new(vfork_done.clone()),
             gpu: Mutex::new(super::gpu::GpuState::default()),
+            freeze: AtomicBool::new(false),
+            frozen: Mutex::new(Vec::new()),
+            frozen_cv: Condvar::new(),
         });
 
         self.proc.kernel.register_proc(
@@ -1176,10 +1205,47 @@ impl GuestThread {
         picked
     }
 
+    /// Parks this thread for a snapshot: publishes its state in `proc.frozen` and waits
+    /// until the freeze is lifted (snapshot failed) or the process exits (snapshot saved).
+    fn park_frozen(&mut self) {
+        let pending: Vec<i32> = self
+            .proc
+            .threads
+            .lock()
+            .unwrap()
+            .get(&self.tid)
+            .map(|tc| tc.lock().unwrap().pending_signals.iter().copied().collect())
+            .unwrap_or_default();
+        let me = FrozenThread {
+            tid: self.tid,
+            ctx: self.cpu.save_context(),
+            clear_child_tid: self.clear_child_tid,
+            sigmask: self.sigmask,
+            sigaltstack: self.sigaltstack,
+            pending_signals: pending,
+        };
+        let mut g = self.proc.frozen.lock().unwrap();
+        g.push(me);
+        self.proc.frozen_cv.notify_all();
+        while self.proc.freeze.load(Ordering::Acquire) && !self.proc.exited.load(Ordering::Acquire) {
+            g = self
+                .proc
+                .frozen_cv
+                .wait_timeout(g, std::time::Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+        g.retain(|f| f.tid != self.tid);
+    }
+
     pub fn run_loop(&mut self) -> i32 {
         let exit_code = loop {
             if self.proc.exited.load(Ordering::Acquire) {
                 break self.proc.exit_code.load(Ordering::Acquire);
+            }
+            if self.proc.freeze.load(Ordering::Acquire) {
+                self.park_frozen();
+                continue;
             }
 
             if let Some(sig) = self.take_pending_signal() {
@@ -1214,6 +1280,12 @@ impl GuestThread {
                         LAST_SYSCALL_MS.store(now_millis(), Ordering::Relaxed);
                     }
                     match syscall::handle(self, resume_pc) {
+                        SyscallOutcome::Continue(-4) if self.proc.freeze.load(Ordering::Acquire) => {
+                            // A blocking syscall gave up because of a snapshot freeze: leave
+                            // x0 (its first argument) alone and rewind to the `svc`, so the
+                            // thread re-issues the call once it is resumed or restored.
+                            self.cpu.set_pc(svc_pc);
+                        }
                         SyscallOutcome::Continue(ret) => {
                             self.cpu.set_x(0, ret as u64);
                             self.cpu.set_pc(resume_pc);

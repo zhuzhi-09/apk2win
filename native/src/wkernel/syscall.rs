@@ -326,6 +326,9 @@ fn stat_resolved(
                     | "wkfb"
             ) {
                 Ok((0o020666, 0, fnv1a_64(guest_path), 1, 1700000000, 0))
+            } else if name == "wkargs" {
+                let n = t.proc.kernel.restore_args.lock().unwrap().join("\n").len() as u64;
+                Ok((0o100444, n, fnv1a_64("/dev/wkargs"), 1, 1700000000, 0))
             } else if name == "__properties__" {
                 Ok((
                     0o100444,
@@ -444,6 +447,14 @@ fn open_resolved(t: &GuestThread, resolved: ResolvedKind, flags: u32) -> Result<
                 state: t.proc.kernel.fb.clone(),
                 nonblock: (flags & 0o4000) != 0,
             }),
+            "wkargs" => Ok(OpenFd::VirtualFile(VirtualFileState {
+                guest_path,
+                data: t.proc.kernel.restore_args.lock().unwrap().join("\n").into_bytes(),
+                pos: 0,
+                is_dir: false,
+                dir_entries: None,
+                dir_pos: 0,
+            })),
             "__properties__" => Ok(OpenFd::VirtualFile(VirtualFileState {
                 guest_path,
                 data: t.proc.kernel.prop_area.clone(),
@@ -2274,7 +2285,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                         }
                     }
 
-                    if t.proc.exited.load(Ordering::Acquire) {
+                    if t.proc.stop_requested() {
                         return SyscallOutcome::Continue(-4);
                     }
                     let sigmask = t.sigmask;
@@ -2477,7 +2488,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     }
                     return SyscallOutcome::Continue(-4);
                 }
-                if t.proc.exited.load(Ordering::Acquire) {
+                if t.proc.stop_requested() {
                     t.sigmask = saved_mask;
                     return SyscallOutcome::Continue(-4);
                 }
@@ -2596,7 +2607,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     }
                 }
 
-                if t.proc.exited.load(Ordering::Acquire) {
+                if t.proc.stop_requested() {
                     return SyscallOutcome::Continue(-4);
                 }
                 if let Some(dl) = deadline {
@@ -2713,6 +2724,9 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
         // prctl
         167 => {
             let opt = a[0];
+            if opt == super::snapshot::PRCTL_WK_SNAPSHOT {
+                return super::snapshot::handle_prctl(t, resume_pc);
+            }
             if opt == 55 || opt == 56 {
                 // PR_SET_TAGGED_ADDR_CTRL / PR_GET_TAGGED_ADDR_CTRL -> EINVAL
                 return SyscallOutcome::Continue(-22);
@@ -4199,7 +4213,7 @@ fn handle_binder_ioctl(
                 let b_wait = b.clone();
                 t.unlocked(|| {
                     let mut ticks = 0u32;
-                    while !proc.exited.load(Ordering::Acquire) {
+                    while !proc.stop_requested() {
                         let has_data = b_wait
                             .pending
                             .lock()
@@ -4222,7 +4236,7 @@ fn handle_binder_ioctl(
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 });
-                if t.proc.exited.load(Ordering::Acquire) {
+                if t.proc.stop_requested() {
                     return SyscallOutcome::Continue(-4); // EINTR
                 }
                 if let Err(err) =

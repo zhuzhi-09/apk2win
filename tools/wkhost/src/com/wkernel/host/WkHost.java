@@ -64,9 +64,22 @@ public final class WkHost {
     private static HardwareRenderer sHwRenderer;
     private static RenderNode sRootNode;
 
+    /** Set when this process was restored from a zygote snapshot (see {@link #zygote}). */
+    private static boolean sPreinit = false;
+    private static Object sAt;
+    private static Instrumentation sInstr;
+    private static Context sSysCtx;
+
+    /** {@code prctl} option ('WSNP') that asks wkernel to snapshot this process. */
+    private static final int PR_WK_SNAPSHOT = 0x57534E50;
+
     public static void main(String[] args) {
+        if (args.length >= 1 && "--zygote".equals(args[0])) {
+            args = zygote(args);
+        }
         if (args.length < 1) {
             System.err.println("Usage: WkHost <apkPath> [--activity <cls>] [--size WxH] [--density dpi] [--gpu|--software]");
+            System.err.println("       WkHost --zygote [--size WxH] [--density dpi]");
             System.exit(1);
         }
 
@@ -98,35 +111,11 @@ public final class WkHost {
         final int width = w;
         final int height = h;
 
-        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
-            @Override
-            public void uncaughtException(Thread t, Throwable e) {
-                System.err.println("[wkhost] uncaught on " + t.getName() + ": " + e);
-                e.printStackTrace(System.err);
-                System.exit(1);
-            }
-        });
-
-        try {
-            Looper.prepareMainLooper();
-        } catch (Throwable t) {
-            fail("0 (Looper.prepareMainLooper)", t);
+        if (!sPreinit) {
+            commonInit(width, height, dpi);
         }
 
         try {
-            FakeServices.install(width, height, dpi);
-        } catch (Throwable t) {
-            fail("1 (FakeServices.install)", t);
-        }
-
-        try {
-            try {
-                Class<?> trCls = Class.forName("android.view.ThreadedRenderer");
-                Method disableM = trCls.getDeclaredMethod("disable", boolean.class);
-                disableM.setAccessible(true);
-                disableM.invoke(null, Boolean.TRUE);
-            } catch (Throwable ignored) {}
-
             long ssStart = SystemClock.uptimeMillis();
             Class<?> ssCls = Class.forName("android.view.SurfaceSession");
             Object ss = ssCls.getConstructor().newInstance();
@@ -136,27 +125,13 @@ public final class WkHost {
             fail("2 (SurfaceSession self-test)", t);
         }
 
-        Object at = null;
-        Instrumentation instr = null;
+        Object at = sAt;
+        Instrumentation instr = sInstr;
+        Context sysCtx = sSysCtx;
         PackageInfo pi = null;
         ApplicationInfo ai = null;
         ActivityInfo actInfo = null;
         try {
-            System.err.println("[wkhost] 3a systemMain");
-            Class<?> atCls = Class.forName("android.app.ActivityThread");
-            Method sysMainM = atCls.getDeclaredMethod("systemMain");
-            sysMainM.setAccessible(true);
-            at = sysMainM.invoke(null);
-
-            Method getInstrM = atCls.getDeclaredMethod("getInstrumentation");
-            getInstrM.setAccessible(true);
-            instr = (Instrumentation) getInstrM.invoke(at);
-
-            System.err.println("[wkhost] 3b getSystemContext");
-            Method getSysCtxM = atCls.getDeclaredMethod("getSystemContext");
-            getSysCtxM.setAccessible(true);
-            Context sysCtx = (Context) getSysCtxM.invoke(at);
-
             System.err.println("[wkhost] 3c getPackageArchiveInfo " + apkPath);
             pi = sysCtx.getPackageManager().getPackageArchiveInfo(
                     apkPath,
@@ -713,6 +688,184 @@ public final class WkHost {
             } catch (Throwable ignored) {}
         }
         return false;
+    }
+
+    /**
+     * App-independent start-up: main looper, fake system services, the system
+     * {@code ActivityThread} and its context. Runs once per process, either here or in
+     * the zygote before the snapshot.
+     */
+    private static void commonInit(int width, int height, int dpi) {
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                System.err.println("[wkhost] uncaught on " + t.getName() + ": " + e);
+                e.printStackTrace(System.err);
+                System.exit(1);
+            }
+        });
+
+        try {
+            Looper.prepareMainLooper();
+        } catch (Throwable t) {
+            fail("0 (Looper.prepareMainLooper)", t);
+        }
+
+        try {
+            FakeServices.install(width, height, dpi);
+        } catch (Throwable t) {
+            fail("1 (FakeServices.install)", t);
+        }
+
+        try {
+            Class<?> trCls = Class.forName("android.view.ThreadedRenderer");
+            Method disableM = trCls.getDeclaredMethod("disable", boolean.class);
+            disableM.setAccessible(true);
+            disableM.invoke(null, Boolean.TRUE);
+        } catch (Throwable ignored) {}
+
+        try {
+            System.err.println("[wkhost] 3a systemMain");
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Method sysMainM = atCls.getDeclaredMethod("systemMain");
+            sysMainM.setAccessible(true);
+            sAt = sysMainM.invoke(null);
+
+            Method getInstrM = atCls.getDeclaredMethod("getInstrumentation");
+            getInstrM.setAccessible(true);
+            sInstr = (Instrumentation) getInstrM.invoke(sAt);
+
+            System.err.println("[wkhost] 3b getSystemContext");
+            Method getSysCtxM = atCls.getDeclaredMethod("getSystemContext");
+            getSysCtxM.setAccessible(true);
+            sSysCtx = (Context) getSysCtxM.invoke(sAt);
+        } catch (Throwable t) {
+            fail("3 (ActivityThread)", t);
+        }
+    }
+
+    /**
+     * {@code WkHost --zygote [--size WxH] [--density dpi]}: do the app-independent part of
+     * start-up, warm the framework the way Android's zygote does, then ask wkernel to
+     * snapshot the process. The saving process ends inside that call; a process restored
+     * from the snapshot returns from it and continues with the arguments it was given.
+     */
+    private static String[] zygote(String[] args) {
+        int w = 540;
+        int h = 960;
+        int dpi = 240;
+        for (int i = 1; i < args.length; i++) {
+            if ("--size".equals(args[i]) && i + 1 < args.length) {
+                String[] parts = args[++i].toLowerCase().split("x");
+                if (parts.length == 2) {
+                    w = Integer.parseInt(parts[0]);
+                    h = Integer.parseInt(parts[1]);
+                }
+            } else if ("--density".equals(args[i]) && i + 1 < args.length) {
+                dpi = Integer.parseInt(args[++i]);
+            }
+        }
+        long t0 = SystemClock.uptimeMillis();
+        commonInit(w, h, dpi);
+        long t1 = SystemClock.uptimeMillis();
+        preload();
+        long t2 = SystemClock.uptimeMillis();
+        System.err.println("[wkhost] zygote: init " + (t1 - t0) + " ms, preload " + (t2 - t1) + " ms");
+        System.gc();
+        System.runFinalization();
+
+        int r;
+        try {
+            Method prctl = Class.forName("android.system.Os").getMethod(
+                    "prctl", int.class, long.class, long.class, long.class, long.class);
+            r = (Integer) prctl.invoke(null, PR_WK_SNAPSHOT, 0L, 0L, 0L, 0L);
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.err.println("[wkhost] zygote: snapshot failed: " + c);
+            System.exit(3);
+            return null;
+        }
+        if (r != 1) {
+            System.err.println("[wkhost] zygote: unexpected snapshot result " + r);
+            System.exit(3);
+        }
+
+        // Restored: the real arguments come from /dev/wkargs, one per line.
+        sPreinit = true;
+        String text;
+        try {
+            text = new String(readAll("/dev/wkargs"), "UTF-8");
+        } catch (IOException e) {
+            fail("restore (/dev/wkargs)", e);
+            return null;
+        }
+        String[] next = text.isEmpty() ? new String[0] : text.split("\n");
+        int nw = w;
+        int nh = h;
+        int ndpi = dpi;
+        for (int i = 1; i < next.length; i++) {
+            if ("--size".equals(next[i]) && i + 1 < next.length) {
+                String[] parts = next[i + 1].toLowerCase().split("x");
+                if (parts.length == 2) {
+                    nw = Integer.parseInt(parts[0]);
+                    nh = Integer.parseInt(parts[1]);
+                }
+            } else if ("--density".equals(next[i]) && i + 1 < next.length) {
+                ndpi = Integer.parseInt(next[i + 1]);
+            }
+        }
+        if (nw != w || nh != h || ndpi != dpi) {
+            System.err.println("[wkhost] warn: restored a " + w + "x" + h + "@" + dpi
+                    + " zygote for " + nw + "x" + nh + "@" + ndpi);
+            FakeServices.setDisplay(nw, nh, ndpi);
+        }
+        return next;
+    }
+
+    /** Class and resource preloading, as {@code ZygoteInit.preload} does on a device. */
+    private static void preload() {
+        int ok = 0;
+        int bad = 0;
+        try {
+            String list = new String(readAll("/system/etc/preloaded-classes"), "UTF-8");
+            for (String line : list.split("\n")) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#")) {
+                    continue;
+                }
+                try {
+                    Class.forName(line, true, null);
+                    ok++;
+                } catch (Throwable t) {
+                    bad++;
+                }
+            }
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn: preloaded-classes: " + t);
+        }
+        System.err.println("[wkhost] zygote: preloaded " + ok + " classes (" + bad + " failed)");
+        for (String m : new String[] { "preloadResources", "preloadTextResources" }) {
+            try {
+                Method pm = Class.forName("com.android.internal.os.ZygoteInit").getDeclaredMethod(m);
+                pm.setAccessible(true);
+                pm.invoke(null);
+            } catch (Throwable t) {
+                Throwable c = t.getCause() != null ? t.getCause() : t;
+                System.err.println("[wkhost] warn: " + m + ": " + c);
+            }
+        }
+    }
+
+    private static byte[] readAll(String path) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        try (FileInputStream in = new FileInputStream(path)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
     }
 
     private static void setHiddenField(Object target, String name, Object value) {

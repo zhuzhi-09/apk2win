@@ -29,6 +29,7 @@ fn main() {
     let mut trace = std::env::var("WKERNEL_TRACE").is_ok_and(|v| v == "1");
     let mut env: Vec<String> = Vec::new();
     let mut cmd: Vec<String> = Vec::new();
+    let mut restore: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -48,8 +49,13 @@ fn main() {
                 }
             }
             "--trace" => trace = true,
+            "--restore" => {
+                if let Some(p) = args.next() {
+                    restore = Some(PathBuf::from(p));
+                }
+            }
             "--help" | "-h" => {
-                println!("Usage: wkernel [--rootfs <dir>] [--cwd <dir>] [--env KEY=VAL]... [--trace] [command [args...]]");
+                println!("Usage: wkernel [--rootfs <dir>] [--cwd <dir>] [--env KEY=VAL]... [--trace] [--restore <snapshot>] [command [args...]]");
                 return;
             }
             "--" => {
@@ -71,6 +77,7 @@ fn main() {
         env,
         cmd,
         trace,
+        restore,
     });
     std::process::exit(code);
 }
