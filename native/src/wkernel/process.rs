@@ -446,6 +446,14 @@ pub(crate) fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+thread_local! {
+    /// The last memory fault of this guest thread, with a guest backtrace.
+    pub(crate) static LAST_FAULT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    /// WKERNEL_FAULTS: syscalls still to log after a fault (what the handler does).
+    pub(crate) static TRACE_AFTER_FAULT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub struct ProcInit {
     pub kernel: Arc<Kernel>,
     pub pid: i32,
@@ -1286,6 +1294,15 @@ impl GuestThread {
         next.sp = u64::from_le_bytes(buf[mc + 256..mc + 264].try_into().unwrap());
         next.pc = u64::from_le_bytes(buf[mc + 264..mc + 272].try_into().unwrap());
         next.pstate = u64::from_le_bytes(buf[mc + 272..mc + 280].try_into().unwrap()) as u32;
+        if std::env::var_os("WKERNEL_FAULTS").is_some() {
+            eprintln!(
+                "[wkernel pid={} tid={}] sigreturn to {} lr {}",
+                self.proc.pid,
+                self.tid,
+                syscall::vma_label(self, next.pc),
+                syscall::vma_label(self, next.x[30])
+            );
+        }
 
         let fp = mc + 288;
         let magic = u32::from_le_bytes(buf[fp..fp + 4].try_into().unwrap());
@@ -1461,6 +1478,42 @@ impl GuestThread {
                     let in_vma = is_mapped
                         || self.proc.vm.lock().unwrap().vmas.is_any_mapped(addr, addr + 1);
                     let si_code = if in_vma { 2 } else { 1 }; // SEGV_ACCERR : SEGV_MAPERR
+                    // Remember where; printed if the program then dies of it (ART handles
+                    // most of these itself: implicit null checks).
+                    let pc = self.cpu.pc();
+                    let bt = syscall::guest_backtrace(&self.cpu, pc)
+                        .into_iter()
+                        .take(16)
+                        .map(|(k, a)| format!("\n    {k} {}", syscall::vma_label(self, a)))
+                        .collect::<String>();
+                    let msg = format!("fault addr {addr:#x} at {}{bt}", syscall::vma_label(self, pc));
+                    static ALL_FAULTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *ALL_FAULTS.get_or_init(|| std::env::var_os("WKERNEL_FAULTS").is_some()) {
+                        let act = self.proc.sigactions.lock().unwrap().get(&11).cloned();
+                        let handler = act.as_ref().map_or(0, |a| a.handler);
+                        eprintln!(
+                            "[wkernel pid={} tid={}] {msg}\n    SIGSEGV handler {} flags {:#x} altstack {:02x?}",
+                            self.proc.pid,
+                            self.tid,
+                            syscall::vma_label(self, handler),
+                            act.as_ref().map_or(0, |a| a.flags),
+                            &self.sigaltstack[..]
+                        );
+                        TRACE_AFTER_FAULT.with(|c| c.set(60));
+                    }
+                    LAST_FAULT.with(|f| {
+                        let mut f = f.borrow_mut();
+                        // The same fault again right after the handler ran: bionic's crash
+                        // handler returned to let the default action kill the process.
+                        if f.as_deref() == Some(msg.as_str()) {
+                            let comm = self.proc.comm.lock().unwrap().clone();
+                            eprintln!(
+                                "[wkernel pid={} tid={} ({comm})] fatal SIGSEGV: {msg}",
+                                self.proc.pid, self.tid
+                            );
+                        }
+                        *f = Some(msg);
+                    });
                     if !self.deliver_signal(11, si_code, addr) {
                         let pc = self.cpu.pc();
                         let sp = self.cpu.sp();

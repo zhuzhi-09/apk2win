@@ -41,6 +41,8 @@ const WM_NCCREATE: u32 = 0x0081;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
 const IDC_ARROW: usize = 32512;
 const GWLP_USERDATA: i32 = -21;
 
@@ -388,7 +390,12 @@ const SPECIAL_HANDLED: &[&str] = &[
 thread_local! {
     static ES_MAJOR: Cell<u32> = const { Cell::new(2) };
     static CUR: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// This thread's current host (display, draw, read, context).
+    static HOST_CUR: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
 }
+
+/// Host thread that made the last GL call (under GL_LOCK).
+static LAST_GL_TID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 #[derive(Clone, Copy)]
 struct GpuSurface {
@@ -475,13 +482,13 @@ unsafe extern "system" fn gpu_wnd_proc(
             SetCapture(hwnd);
             fb.set_lbutton_down(true);
             let (x, y) = fb.scale_client_coords(hwnd, lparam);
-            fb.push_event(fb::EVT_DOWN, x, y, 0);
+            fb.push_window_event(hwnd as usize, fb::EVT_DOWN, x, y, 0);
             0
         }
         WM_MOUSEMOVE => {
             if fb.is_lbutton_down() {
                 let (x, y) = fb.scale_client_coords(hwnd, lparam);
-                fb.push_event(fb::EVT_MOVE, x, y, 0);
+                fb.push_window_event(hwnd as usize, fb::EVT_MOVE, x, y, 0);
             }
             0
         }
@@ -489,12 +496,25 @@ unsafe extern "system" fn gpu_wnd_proc(
             if fb.set_lbutton_down(false) {
                 ReleaseCapture();
                 let (x, y) = fb.scale_client_coords(hwnd, lparam);
-                fb.push_event(fb::EVT_UP, x, y, 0);
+                fb.push_window_event(hwnd as usize, fb::EVT_UP, x, y, 0);
+            }
+            0
+        }
+        WM_KEYDOWN | WM_KEYUP => {
+            // Esc / Backspace: BACK. Home: HOME.
+            let code = match wparam {
+                0x1B | 0x08 => 4,
+                0x24 => 3,
+                _ => 0,
+            };
+            if code != 0 {
+                let kind = if msg == WM_KEYDOWN { fb::EVT_KEY_DOWN } else { fb::EVT_KEY_UP };
+                fb.push_window_event(hwnd as usize, kind, 0, 0, code);
             }
             0
         }
         WM_CLOSE => {
-            fb.push_event(fb::EVT_CLOSE, 0, 0, 0);
+            fb.push_window_event(hwnd as usize, fb::EVT_CLOSE, 0, 0, 0);
             DestroyWindow(hwnd);
             0
         }
@@ -758,6 +778,9 @@ fn get_or_create_window(t: &GuestThread, w: i32, h: i32) -> usize {
         return existing;
     }
     let hwnd = create_gpu_window(t.proc.kernel.fb.clone(), w, h);
+    if hwnd != 0 {
+        t.proc.kernel.fb.set_window_owner(hwnd, t.proc.pid);
+    }
     let mut g = t.proc.gpu.lock().unwrap();
     g.win_hwnd = hwnd;
     g.win_size = (w, h);
@@ -825,7 +848,7 @@ fn dump_pbuffer_bmp(path: &PathBuf, w: i32, h: i32) {
 fn handle_swap(t: &GuestThread, dpy: u64, h: u64) -> u64 {
     let surf = t.proc.gpu.lock().unwrap().surfaces.get(&h).copied();
     if let Some(s) = surf {
-        if s.w >= 64 && s.h >= 64 {
+        if s.w >= 64 && s.h >= 64 && t.proc.kernel.fb.is_foreground(t.proc.pid) {
             t.proc.kernel.fb.start_autotap_if_needed();
             let dump_path = std::env::var_os("WKERNEL_GPU_DUMP")
                 .filter(|v| !v.is_empty())
@@ -974,6 +997,8 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
             let (dpy, config) = (x[0], x[1]);
             let (w, h) = gpu_target_size();
             t.proc.kernel.fb.set_dimensions(w as u32, h as u32);
+            // This process now shows the screen (input without a window goes to it).
+            t.proc.kernel.fb.set_foreground(t.proc.pid);
             if gpu_window_mode() {
                 let hwnd = get_or_create_window(t, w, h);
                 if hwnd != 0 {
@@ -1080,6 +1105,9 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
             let ok = unsafe { f(dpy, hd, hr, ctx) };
             if ok == 0 {
                 CUR.set((0, 0));
+                HOST_CUR.set((0, 0, 0, 0));
+            } else {
+                HOST_CUR.set((dpy, hd, hr, ctx));
             }
             if ctx != 0 {
                 let mut v = 2;
@@ -1280,7 +1308,30 @@ pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
         return 0;
     };
 
-    if t.proc.kernel.trace && std::env::var_os("APK2WIN_GL_TRACE").is_some() {
+    // Every guest process and thread drives the same ANGLE display (one D3D11 device and
+    // immediate context), which must not be used from two threads at once: HWUI's render
+    // and upload threads and libwkgfx's image context run GL concurrently.
+    static GL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _gl = GL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // ANGLE's D3D11 backend keeps one device state cache for all contexts and only
+    // resynchronizes it in eglMakeCurrent. When another thread (with its own current
+    // context) used the device since this one did, make this thread's context current
+    // again before going on.
+    // Unique per host thread (guest tids can repeat across pid namespaces).
+    let tid = HOST_CUR.with(|c| c as *const _ as i64);
+    if LAST_GL_TID.swap(tid, std::sync::atomic::Ordering::Relaxed) != tid && name != "eglMakeCurrent" {
+        let (dpy, draw, read, ctx) = HOST_CUR.get();
+        if ctx != 0 && angle().is_some() {
+            let f = host!("eglMakeCurrent", fn(u64, u64, u64, u64) -> u32);
+            unsafe {
+                f(dpy, 0, 0, 0);
+                f(dpy, draw, read, ctx);
+            }
+        }
+    }
+
+    static GL_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *GL_TRACE.get_or_init(|| std::env::var_os("APK2WIN_GL_TRACE").is_some()) {
         eprintln!("[wkgpu tid={}] {name}({:#x}, {:#x}, {:#x})", t.tid, x[0], x[1], x[2]);
     }
 

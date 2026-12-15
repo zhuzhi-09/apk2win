@@ -1339,6 +1339,62 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - TextureView/SurfaceTexture 消费端（`GL_TEXTURE_EXTERNAL_OES`）还没测。
 - 壁纸（Launcher3 背后现在是 WkHost 画的白底）。
 
+## M3.51 wkernel：输入（Launcher3 可上滑、点开应用、BACK 返回）
+
+**输入路由（`fb.rs`）**：
+- 事件队列里每条记录带目标进程：`(owner pid, record)`，0 表示谁先读到算谁的。
+- GPU 窗口（HWND）记录归属进程（`set_window_owner`），窗口来的鼠标和按键事件只给该进程（`push_window_event`）。
+- 没有窗口来源的事件（无头运行、脚本输入、wkfb 软件窗口）给"前台"进程。前台是一个栈：
+  - 进程在内核里创建屏幕窗口表面（`eglCreateWindowSurface` 主路径）时入栈到顶。
+  - 进程退出时（`Kernel::mark_exited` → `process_exited`）出栈，并给露出来的下一个进程发 `EVT_RESUME`(6)，WkHost 收到后重绘。
+- 读者身份：`syscall::handle` 入口把当前进程 pid 记进线程局部变量（`fb::set_current_process`）；`read`/`poll` 只看属于自己的记录。
+- 无头 dump 和脚本输入只针对前台进程的帧，所以模式二的截图就是"屏幕上"那个应用。
+- Win32 窗口按键：Esc/Backspace → BACK(4)，Home → HOME(3)，以 `EVT_KEY_DOWN/UP` 带 Android keycode 送出。
+- `WKERNEL_FB_AUTOTAP`（`run-apk -AutoTap`）扩展为脚本，用 `;` 分隔：
+  - `x,y,delay`：点击；
+  - `x1,y1,x2,y2,duration,delay`：滑动，每 16 ms 一个 MOVE；
+  - `key,<keycode>,delay`：按键。
+
+**WkHost**：
+- 按键事件 → `activity.dispatchKeyEvent`；按键抬起后（以及 300 ms 后再查一次）如果 Activity 已 finishing，就 `System.exit(0)`，相当于最后一个 Activity 结束、应用退出。
+- 每帧调用 `ViewTreeObserver.dispatchOnDraw()`。真的 ViewRootImpl 会做这一步，WkHost 自己画 decor 时漏了。Launcher3 的 All Apps 列表要等"下一次 draw"（`DEFER_UPDATES_NEXT_DRAW`）才放出来，之前一直是 0 项。
+- 假服务：
+  - `IActivityTaskManager.finishActivity` 返回 true：`Activity.finish()` 只有在它返回 true 时才置 `mFinished`。
+  - `onBackPressedOnTaskRoot` 回调 `requestFinish`：Android 11 根 Activity 按 BACK 时交给系统决定，这里的决定是让它结束。
+- 调试开关：
+  - `/data/local/tmp/wkhost.stacks`：文件内容为秒数 N，N 秒后打印所有 Java 线程栈和当前 View 树（含 RecyclerView 条目数）；用文件是因为快照子进程沿用快照里的环境变量。
+  - `/data/local/tmp/wkhost.npetest`：每个 WkHost 进程启动时测一次 ART 隐式空指针检查。
+  - `WkHost --npe-test`：单独跑这个测试。
+
+**内核修复**：
+- **`process_vm_readv/writev` 的 pid 按 PID 命名空间翻译**（加入 `handle_in_ns`）。这是个严重隐患：
+  - ART 的 SIGSEGV 处理程序（隐式空指针检查，即编译代码里的 NPE）用 `process_vm_readv(getpid())` 安全地读自己的内存，getpid() 是命名空间里的 pid（100）。
+  - 内核原先按全局 pid 解析，读到了别的进程（servicemanager），ART 于是认定"不是生成代码"，交给 bionic 崩溃处理（打印 Fatal signal 11 后卡死或 exit 1）。
+  - 模式一里全局 pid 碰巧也是 100，所以一直没暴露。模式二里任何一次编译代码中的 NPE 都会让进程崩溃，设置被 Launcher3 拉起后就死在这里。
+- **GL 串行化**：
+  - 所有 guest 进程和线程共用一个 ANGLE 显示（一个 D3D11 设备和 immediate context），不能多线程同时用。`handle_hypercall` 加全局锁。
+  - ANGLE D3D11 的状态缓存只在 `eglMakeCurrent` 时同步，所以换了线程（宿主线程标识）时，先把本线程的 context 解绑再重新绑定。
+  - 之前只有 RenderThread 用 GL，所以没暴露；现在 HWUI 上传线程和 wkgfx 私有 context 会并发，Launcher3 大量图标上传时会在 `glDrawArrays` 里崩溃。
+- 调试：
+  - `APK2WIN_GL_TRACE=1` 单独即可打印 GL 调用，不再需要 `--trace`。
+  - `WKERNEL_FAULTS=1` 打印每个 guest 内存错误：回溯、SIGSEGV 处理程序、altstack，以及之后 60 个 syscall 和 sigreturn 去向。
+  - 同一位置连续出错，或出错后以非零码退出时，会自动打印出错位置（`LAST_FAULT`）。
+
+**结果**（模式二，`-Resident -HomePackage com.android.launcher3`，全程脚本输入、无头截图）：
+- 上滑 → All Apps 显示 9 个应用和图标（图标是硬件 Bitmap）。
+- 点"设置" → `LauncherApps.startActivityAsUser` → 系统进程拉起设置进程（uid 10010），截图切到设置。
+- BACK → 设置 finish 并以 0 退出 → Launcher3 收到 RESUME 重绘，回到 All Apps。
+- 模式一：demo 点击计数 1、2 正常；Launcher3 上滑能打开 All Apps（列表为空，模式一只注册它自己）。
+- 回归：
+  - 模式一 Activity Manager 首帧 5.53–5.59 s（上一版 5.46–5.49 s，多出来的是 GL 锁开销）。
+  - 模式二默认桌面首帧 7.3 s。
+  - 单元测试 9 个通过，BinderTest OK。
+
+**还不支持**：
+- 应用内打开第二个 Activity（例如设置里点"显示"会请求 SubSettings）：系统进程回答"already running"，WkHost 一个进程只承载一个 Activity，需要进程内的 Activity 栈。
+- HOME 键回桌面（应用放到后台）。
+- 多点触控、滚轮、文字输入（IME）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

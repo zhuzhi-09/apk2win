@@ -276,6 +276,7 @@ impl Kernel {
     }
 
     pub fn mark_exited(&self, pid: i32, code: i32) {
+        self.fb.process_exited(pid);
         let devs: Vec<Arc<binder::BinderDevice>> =
             self.binder_devs.lock().unwrap().values().cloned().collect();
         for d in devs {

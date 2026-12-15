@@ -5,6 +5,9 @@
     [string]$Activity = '',
     [switch]$Headless,
     [string]$Dump = '',
+    # Scripted input (testing), ';'-separated steps, each after a delay in ms counted from
+    # the previous step (the first from the first frame): 'x,y,delay' taps,
+    # 'x1,y1,x2,y2,duration,delay' swipes, 'key,<android keycode>,delay' (4 = BACK).
     [string]$AutoTap = '',
     [string]$Size = '540x960',
     [int]$Density = 240,

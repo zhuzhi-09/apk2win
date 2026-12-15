@@ -26,6 +26,7 @@ import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.View;
@@ -55,9 +56,13 @@ public final class WkHost {
     private static final int EVT_DOWN = 0;
     private static final int EVT_MOVE = 1;
     private static final int EVT_UP = 2;
+    private static final int EVT_KEY_DOWN = 3;
     private static final int EVT_CLOSE = 4;
+    private static final int EVT_KEY_UP = 5;
+    private static final int EVT_RESUME = 6;
 
     private static volatile boolean sNeedsFrame = true;
+    private static volatile View sDecor;
     private static int sFrameNum = 0;
     private static boolean sUseGpu = false;
     private static SurfaceTexture sGpuTex;
@@ -75,8 +80,16 @@ public final class WkHost {
     private static final int PR_WK_SNAPSHOT = 0x57534E50;
 
     public static void main(String[] args) {
+        if (args.length >= 1 && "--npe-test".equals(args[0])) {
+            npeTest();
+            return;
+        }
         if (args.length >= 1 && "--zygote".equals(args[0])) {
             args = zygote(args);
+        }
+        startStackDumper();
+        if (new java.io.File("/data/local/tmp/wkhost.npetest").exists()) {
+            npeTest();
         }
         if (args.length >= 1 && "--system".equals(args[0])) {
             systemProcess(args);
@@ -306,6 +319,7 @@ public final class WkHost {
         try {
             System.err.println("[wkhost] 6a makeVisible");
             decor = activity.getWindow().getDecorView();
+            sDecor = decor;
             setHiddenField(activity, "mDecor", decor);
             Method makeVisM = Activity.class.getDeclaredMethod("makeVisible");
             makeVisM.setAccessible(true);
@@ -410,6 +424,7 @@ public final class WkHost {
                             } finally {
                                 sRootNode.endRecording();
                             }
+                            dispatchOnDraw(decor);
                             long t1 = SystemClock.uptimeMillis();
                             int syncRes = sHwRenderer.createRenderRequest()
                                     .setWaitForPresent(true)
@@ -500,9 +515,43 @@ public final class WkHost {
                         final int kind = (int) getU32(rec, 0);
                         final int x = (int) getU32(rec, 4);
                         final int y = (int) getU32(rec, 8);
+                        final int code = (int) getU32(rec, 12);
                         if (kind == EVT_CLOSE) {
                             System.exit(0);
                             return;
+                        }
+                        if (kind == EVT_RESUME) {
+                            // Back on screen (an app in front of us exited): draw again.
+                            System.out.println("[wkhost] on screen again");
+                            mainHandler.post(scheduleRedraw);
+                            continue;
+                        }
+                        if (kind == EVT_KEY_DOWN || kind == EVT_KEY_UP) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    long now = SystemClock.uptimeMillis();
+                                    int act = kind == EVT_KEY_DOWN ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
+                                    KeyEvent ev = new KeyEvent(now, now, act, code, 0, 0, -1, 0,
+                                            KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD);
+                                    System.out.println("[wkhost] key action=" + act + " code=" + code);
+                                    activity.dispatchKeyEvent(ev);
+                                    if (act == KeyEvent.ACTION_UP) {
+                                        // The finish request may come back over binder: look
+                                        // again shortly.
+                                        exitIfFinished(activity);
+                                        mainHandler.postDelayed(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                exitIfFinished(activity);
+                                            }
+                                        }, 300);
+                                    }
+                                    mainHandler.removeCallbacks(scheduleRedraw);
+                                    mainHandler.post(scheduleRedraw);
+                                }
+                            });
+                            continue;
                         }
                         final int action;
                         if (kind == EVT_DOWN) {
@@ -904,6 +953,127 @@ public final class WkHost {
                         findActivity(path, Intent.CATEGORY_HOME));
             } catch (Throwable t) {
                 System.err.println("[wkhost] system: skip " + path + ": " + t);
+            }
+        }
+    }
+
+    /**
+     * Debugging: if /data/local/tmp/wkhost.stacks holds a number of seconds, print every
+     * thread's stack after that long (a file, because zygote-snapshot children keep the
+     * environment of the snapshot).
+     */
+    private static void startStackDumper() {
+        final long delayMs;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                new java.io.FileReader("/data/local/tmp/wkhost.stacks"))) {
+            delayMs = (long) (Double.parseDouble(r.readLine().trim()) * 1000);
+        } catch (Throwable t) {
+            return;
+        }
+        Thread th = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(delayMs);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                StringBuilder sb = new StringBuilder("[wkhost] stacks of pid " + android.os.Process.myPid() + "\n");
+                for (java.util.Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
+                    sb.append("  thread \"").append(e.getKey().getName()).append("\" ").append(e.getKey().getState()).append('\n');
+                    for (StackTraceElement el : e.getValue()) {
+                        sb.append("    at ").append(el).append('\n');
+                    }
+                }
+                final View root = sDecor;
+                if (root != null) {
+                    final StringBuilder vb = new StringBuilder("[wkhost] views of pid " + android.os.Process.myPid() + "\n");
+                    final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+                    root.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            dumpViews(root, "  ", vb);
+                            done.countDown();
+                        }
+                    });
+                    try {
+                        done.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {}
+                    sb.append(vb);
+                }
+                System.err.print(sb);
+            }
+        }, "wkhost-stacks");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    /**
+     * An implicit null check in AOT-compiled framework code: a SIGSEGV that ART's fault
+     * handler turns into NullPointerException.
+     */
+    private static void npeTest() {
+        try {
+            new android.graphics.Rect().set((android.graphics.Rect) null);
+            System.out.println("[npe-test] no exception?");
+        } catch (NullPointerException e) {
+            System.out.println("[npe-test] pid " + android.os.Process.myPid() + " caught: " + e);
+        }
+    }
+
+    /**
+     * Like an app whose last activity finished: leave, and the screen goes back to whoever
+     * showed it before (the home app). The home activity itself never finishes.
+     */
+    private static void exitIfFinished(Activity activity) {
+        if (activity.isFinishing()) {
+            System.out.println("[wkhost] activity finished, exiting");
+            System.exit(0);
+        }
+    }
+
+    private static Method sDispatchOnDraw;
+
+    /**
+     * ViewRootImpl tells ViewTreeObserver.OnDrawListeners about every frame it draws;
+     * WkHost draws the decor itself, so it has to as well (Launcher3, for one, holds back
+     * its app list until the next draw).
+     */
+    private static void dispatchOnDraw(View decor) {
+        try {
+            if (sDispatchOnDraw == null) {
+                sDispatchOnDraw = ViewTreeObserver.class.getDeclaredMethod("dispatchOnDraw");
+                sDispatchOnDraw.setAccessible(true);
+            }
+            sDispatchOnDraw.invoke(decor.getViewTreeObserver());
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn dispatchOnDraw: " + t);
+        }
+    }
+
+    private static void dumpViews(View v, String indent, StringBuilder out) {
+        if (v.getVisibility() == View.GONE) return;
+        out.append(indent).append(v.getClass().getName())
+                .append(v.getVisibility() == View.VISIBLE ? "" : " INVISIBLE")
+                .append(" [").append(v.getLeft()).append(',').append(v.getTop()).append(' ')
+                .append(v.getWidth()).append('x').append(v.getHeight()).append(']');
+        if (v.getAlpha() != 1f) out.append(" alpha=").append(v.getAlpha());
+        if (v.getTranslationY() != 0f) out.append(" ty=").append(v.getTranslationY());
+        if (v instanceof android.widget.TextView) {
+            CharSequence t = ((android.widget.TextView) v).getText();
+            if (t != null && t.length() > 0) out.append(" \"").append(t).append('"');
+        }
+        try {
+            Object adapter = v.getClass().getMethod("getAdapter").invoke(v);
+            if (adapter != null) {
+                out.append(" items=").append(adapter.getClass().getMethod("getItemCount").invoke(adapter));
+            }
+        } catch (Throwable ignored) {}
+        out.append('\n');
+        if (v instanceof android.view.ViewGroup && indent.length() < 60) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                dumpViews(g.getChildAt(i), indent + "  ", out);
             }
         }
     }

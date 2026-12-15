@@ -529,6 +529,25 @@ fn open_resolved(t: &GuestThread, resolved: ResolvedKind, flags: u32) -> Result<
 }
 
 pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
+    super::fb::set_current_process(t.proc.pid);
+    if super::process::TRACE_AFTER_FAULT.with(|c| {
+        let n = c.get();
+        if n > 0 {
+            c.set(n - 1);
+        }
+        n > 0
+    }) {
+        eprintln!(
+            "[wkernel pid={} tid={}] after fault: nr={} ({:#x}, {:#x}, {:#x}) at {}",
+            t.proc.pid,
+            t.tid,
+            t.cpu.x(8),
+            t.cpu.x(0),
+            t.cpu.x(1),
+            t.cpu.x(2),
+            vma_label(t, resume_pc)
+        );
+    }
     let (nr, a) = (
         t.cpu.x(8),
         [
@@ -633,7 +652,10 @@ pub fn handle(t: &mut GuestThread, resume_pc: u64) -> SyscallOutcome {
 /// names into global ids, run it, and translate ids it returns back.
 fn handle_in_ns(t: &mut GuestThread, resume_pc: u64, nr: u64, mut a: [u64; 6]) -> SyscallOutcome {
     let idx: &[usize] = match nr {
-        129 | 130 | 155 | 156 | 157 | 260 | 261 | 118..=125 => &[0], // kill, tkill, getpgid, getsid, wait4, prlimit, sched_*
+        // kill, tkill, getpgid, getsid, wait4, prlimit, sched_*, process_vm_readv/writev
+        // (ART's fault handler reads its own memory with the latter: getpid() is a
+        // namespace pid)
+        129 | 130 | 155 | 156 | 157 | 260 | 261 | 270 | 271 | 118..=125 => &[0],
         131 | 154 => &[0, 1],                                       // tgkill, setpgid
         30 | 31 | 140 | 141 => {
             // ioprio_set/get, setpriority/getpriority(which, who): only per-process/thread "who"
@@ -2245,6 +2267,11 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     .join(" <- ");
                 trace_log(t, format!("exit_group({}) backtrace: {bt}", a[0] as i32));
             }
+            if a[0] as i32 != 0 {
+                // Leaving with an error right after a fault (a crash handler that exits):
+                // say where the fault was.
+                report_fatal_fault(t, t.tid, 11);
+            }
             SyscallOutcome::ExitGroup(a[0] as i32)
         }
 
@@ -2512,6 +2539,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             if tgid != t.proc.pid {
                 return SyscallOutcome::Continue(-3);
             }
+            report_fatal_fault(t, tid, sig);
             dispatch_thread_signal(t, tid, sig, resume_pc)
         }
 
@@ -3599,6 +3627,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             if tgid != t.proc.pid {
                 return SyscallOutcome::Continue(-3);
             }
+            report_fatal_fault(t, tid, sig);
             dispatch_thread_signal(t, tid, sig, resume_pc)
         }
 
@@ -4607,6 +4636,18 @@ fn sock_end(e: &FdEntry) -> Option<(crate::wkernel::fd::SockRef, bool)> {
     match &*e.fd.lock().unwrap() {
         OpenFd::SockPair(end, nb) => Some((end.share(), *nb)),
         _ => None,
+    }
+}
+
+/// A thread re-raising SIGSEGV/SIGBUS at itself (bionic's crash handler does that once
+/// it has logged "Fatal signal"): print where the fault really was.
+fn report_fatal_fault(t: &GuestThread, tid: i32, sig: i32) {
+    if tid != t.tid || !(sig == 11 || sig == 7) {
+        return;
+    }
+    if let Some(f) = super::process::LAST_FAULT.with(|f| f.borrow_mut().take()) {
+        let comm = t.proc.comm.lock().unwrap().clone();
+        eprintln!("[wkernel pid={} tid={} ({comm})] fatal signal {sig}: {f}", t.proc.pid, t.tid);
     }
 }
 

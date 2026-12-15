@@ -792,6 +792,24 @@ public final class FakeServices {
             if ("getConfiguration".equals(method)) {
                 return getConfig();
             }
+            if ("finishActivity".equals(method)) {
+                // Activity.finish() only marks itself finishing when this says yes.
+                return Boolean.TRUE;
+            }
+            if ("onBackPressedOnTaskRoot".equals(method)) {
+                // BACK on the root activity: Android would move the task behind; here the app
+                // finishes (its process then exits and the screen goes back to the home app).
+                if (args != null && args.length > 1 && args[1] != null) {
+                    try {
+                        Method m = args[1].getClass().getMethod("requestFinish");
+                        m.setAccessible(true);
+                        m.invoke(args[1]);
+                    } catch (Throwable t) {
+                        System.err.println("[wkhost] warn requestFinish: " + t);
+                    }
+                }
+                return null;
+            }
             if ("checkPermission".equals(method)) {
                 return Integer.valueOf(0);
             }
@@ -823,6 +841,8 @@ public final class FakeServices {
                     ActivityInfo a = findActivity(k.pi, k.launcher);
                     if (a != null) out.add(resolveInfo(a));
                 }
+                System.err.println("[wkhost] launcher activities"
+                        + (only == null ? "" : " of " + only) + ": " + out.size());
                 return makeParceledListSlice(out);
             }
             if ("resolveActivity".equals(method) && args != null && args[1] instanceof ComponentName) {

@@ -1,6 +1,6 @@
 //! `/dev/wkfb`: zero-virtualization framebuffer & input device backed by a native Win32 window.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -23,12 +23,27 @@ const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
 const HALFTONE: i32 = 4;
 
+thread_local! {
+    static CURRENT_PROCESS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Record which process the calling (guest) thread belongs to; input reads use it.
+pub fn set_current_process(pid: i32) {
+    CURRENT_PROCESS.with(|c| c.set(pid));
+}
+
+fn current_process() -> i32 {
+    CURRENT_PROCESS.with(|c| c.get())
+}
+
 pub const EVT_DOWN: u32 = 0;
 pub const EVT_MOVE: u32 = 1;
 pub const EVT_UP: u32 = 2;
 pub const EVT_KEY_DOWN: u32 = 3;
 pub const EVT_CLOSE: u32 = 4;
 pub const EVT_KEY_UP: u32 = 5;
+/// The reader's window is on screen again (the one in front of it went away): redraw.
+pub const EVT_RESUME: u32 = 6;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -212,18 +227,47 @@ fn encode_event(kind: u32, x: i32, y: i32, code: u32) -> [u8; 16] {
     rec
 }
 
-fn parse_autotap(raw: &str) -> Vec<(i32, i32, u64)> {
+/// One scripted input step of `WKERNEL_FB_AUTOTAP` (testing), run `delay_ms` after the
+/// previous one: `x,y,delay` taps; `x1,y1,x2,y2,duration,delay` swipes;
+/// `key,<android keycode>,delay` presses a key (4 = BACK).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AutoInput {
+    Swipe { x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: u64, delay_ms: u64 },
+    Key { code: u32, delay_ms: u64 },
+}
+
+fn parse_autotap(raw: &str) -> Vec<AutoInput> {
     let mut out = Vec::new();
     for entry in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
-        if parts.len() == 3 {
-            if let (Ok(x), Ok(y), Ok(ms)) = (
-                parts[0].parse::<i32>(),
-                parts[1].parse::<i32>(),
-                parts[2].parse::<u64>(),
-            ) {
-                out.push((x, y, ms));
+        if parts.len() == 3 && parts[0].eq_ignore_ascii_case("key") {
+            if let (Ok(code), Ok(delay_ms)) = (parts[1].parse::<u32>(), parts[2].parse::<u64>()) {
+                out.push(AutoInput::Key { code, delay_ms });
             }
+            continue;
+        }
+        let n: Vec<i64> = parts.iter().filter_map(|p| p.parse::<i64>().ok()).collect();
+        if n.len() != parts.len() {
+            continue;
+        }
+        match n[..] {
+            [x, y, d] => out.push(AutoInput::Swipe {
+                x1: x as i32,
+                y1: y as i32,
+                x2: x as i32,
+                y2: y as i32,
+                duration_ms: 30,
+                delay_ms: d as u64,
+            }),
+            [x1, y1, x2, y2, dur, d] => out.push(AutoInput::Swipe {
+                x1: x1 as i32,
+                y1: y1 as i32,
+                x2: x2 as i32,
+                y2: y2 as i32,
+                duration_ms: dur as u64,
+                delay_ms: d as u64,
+            }),
+            _ => {}
         }
     }
     out
@@ -281,11 +325,17 @@ struct FbInner {
 
 pub struct FbState {
     inner: Mutex<FbInner>,
-    events: Mutex<VecDeque<[u8; 16]>>,
+    /// Input records with the pid of the process they are for (0: whoever reads first).
+    events: Mutex<VecDeque<(i32, [u8; 16])>>,
     events_cv: Condvar,
+    /// Which process owns each GPU window (HWND).
+    window_owners: Mutex<HashMap<usize, i32>>,
+    /// Processes showing a screen window, most recent last: input without a window of its
+    /// own (headless runs, scripted input) goes to the last one.
+    foreground: Mutex<Vec<i32>>,
     headless: bool,
     dump_path: Option<PathBuf>,
-    autotap: Vec<(i32, i32, u64)>,
+    autotap: Vec<AutoInput>,
     /// `WKERNEL_FB_TRACE=1`: log every frame and every queued input record.
     trace: bool,
 }
@@ -315,6 +365,8 @@ impl FbState {
             }),
             events: Mutex::new(VecDeque::new()),
             events_cv: Condvar::new(),
+            window_owners: Mutex::new(HashMap::new()),
+            foreground: Mutex::new(Vec::new()),
             headless,
             dump_path,
             autotap,
@@ -351,24 +403,97 @@ impl FbState {
             g.autotap_started = true;
         }
         let fb = self.clone();
-        let taps = self.autotap.clone();
+        let steps = self.autotap.clone();
         std::thread::spawn(move || {
-            for (x, y, delay_ms) in taps {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                fb.push_event(EVT_DOWN, x, y, 0);
-                std::thread::sleep(Duration::from_millis(30));
-                fb.push_event(EVT_UP, x, y, 0);
+            for step in steps {
+                match step {
+                    AutoInput::Key { code, delay_ms } => {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        fb.push_event(EVT_KEY_DOWN, 0, 0, code);
+                        std::thread::sleep(Duration::from_millis(30));
+                        fb.push_event(EVT_KEY_UP, 0, 0, code);
+                    }
+                    AutoInput::Swipe { x1, y1, x2, y2, duration_ms, delay_ms } => {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        fb.push_event(EVT_DOWN, x1, y1, 0);
+                        let steps = (duration_ms / 16).max(1);
+                        if x1 != x2 || y1 != y2 {
+                            for i in 1..=steps {
+                                std::thread::sleep(Duration::from_millis(16));
+                                let x = x1 + ((x2 - x1) as i64 * i as i64 / steps as i64) as i32;
+                                let y = y1 + ((y2 - y1) as i64 * i as i64 / steps as i64) as i32;
+                                fb.push_event(EVT_MOVE, x, y, 0);
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(duration_ms));
+                        }
+                        fb.push_event(EVT_UP, x2, y2, 0);
+                    }
+                }
             }
         });
     }
 
+    /// Queue an input record for the foreground process.
     pub fn push_event(&self, kind: u32, x: i32, y: i32, code: u32) {
+        let owner = self.foreground.lock().unwrap().last().copied().unwrap_or(0);
+        self.push_event_to(owner, kind, x, y, code);
+    }
+
+    /// Queue an input record from a GPU window, for the process that owns it.
+    pub fn push_window_event(&self, hwnd: usize, kind: u32, x: i32, y: i32, code: u32) {
+        let owner = self.window_owners.lock().unwrap().get(&hwnd).copied();
+        match owner {
+            Some(pid) => self.push_event_to(pid, kind, x, y, code),
+            None => self.push_event(kind, x, y, code),
+        }
+    }
+
+    fn push_event_to(&self, owner: i32, kind: u32, x: i32, y: i32, code: u32) {
         if self.trace {
-            eprintln!("[wkfb] event kind={kind} x={x} y={y} code={code}");
+            eprintln!("[wkfb] event kind={kind} x={x} y={y} code={code} for pid {owner}");
         }
         let mut q = self.events.lock().unwrap();
-        q.push_back(encode_event(kind, x, y, code));
+        q.push_back((owner, encode_event(kind, x, y, code)));
         self.events_cv.notify_all();
+    }
+
+    pub(crate) fn set_window_owner(&self, hwnd: usize, pid: i32) {
+        self.window_owners.lock().unwrap().insert(hwnd, pid);
+    }
+
+    /// `pid` now shows a screen window: it gets input that has no window of its own.
+    pub(crate) fn set_foreground(&self, pid: i32) {
+        let mut f = self.foreground.lock().unwrap();
+        f.retain(|&p| p != pid);
+        f.push(pid);
+    }
+
+    /// Whether `pid`'s frames are the ones on screen (or nobody has claimed it).
+    pub(crate) fn is_foreground(&self, pid: i32) -> bool {
+        self.foreground.lock().unwrap().last().is_none_or(|&p| p == pid)
+    }
+
+    pub(crate) fn process_exited(&self, pid: i32) {
+        let uncovered = {
+            let mut f = self.foreground.lock().unwrap();
+            let was_top = f.last() == Some(&pid);
+            f.retain(|&p| p != pid);
+            if was_top { f.last().copied() } else { None }
+        };
+        self.window_owners.lock().unwrap().retain(|_, p| *p != pid);
+        {
+            let mut q = self.events.lock().unwrap();
+            q.retain(|(owner, _)| *owner != pid);
+        }
+        if let Some(next) = uncovered {
+            self.push_event_to(next, EVT_RESUME, 0, 0, 0);
+        }
+        self.events_cv.notify_all();
+    }
+
+    fn readable_by(owner: i32, reader: i32) -> bool {
+        owner == 0 || reader == 0 || owner == reader
     }
 
     pub fn wake_all(&self) {
@@ -376,7 +501,8 @@ impl FbState {
     }
 
     pub fn has_events(&self) -> bool {
-        !self.events.lock().unwrap().is_empty()
+        let reader = current_process();
+        self.events.lock().unwrap().iter().any(|(o, _)| Self::readable_by(*o, reader))
     }
 
     pub fn read(&self, nonblock: bool, buf: &mut [u8]) -> Result<usize, i64> {
@@ -392,8 +518,9 @@ impl FbState {
         if buf.len() < 16 {
             return Err(-22);
         }
+        let reader = current_process();
         let mut q = self.events.lock().unwrap();
-        while q.is_empty() {
+        while !q.iter().any(|(o, _)| Self::readable_by(*o, reader)) {
             if nonblock {
                 return Err(-11);
             }
@@ -408,12 +535,15 @@ impl FbState {
         }
         let max_recs = buf.len() / 16;
         let mut written = 0usize;
-        for _ in 0..max_recs {
-            let Some(rec) = q.pop_front() else {
-                break;
-            };
-            buf[written..written + 16].copy_from_slice(&rec);
-            written += 16;
+        let mut i = 0;
+        while i < q.len() && written / 16 < max_recs {
+            if Self::readable_by(q[i].0, reader) {
+                let (_, rec) = q.remove(i).unwrap();
+                buf[written..written + 16].copy_from_slice(&rec);
+                written += 16;
+            } else {
+                i += 1;
+            }
         }
         Ok(written)
     }
