@@ -518,6 +518,10 @@ unsafe extern "system" fn gpu_wnd_proc(
             DestroyWindow(hwnd);
             0
         }
+        fb::WM_WK_DESTROY => {
+            DestroyWindow(hwnd);
+            0
+        }
         WM_DESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Arc::from_raw(ptr));

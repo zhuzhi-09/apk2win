@@ -41,6 +41,10 @@ pub const EVT_MOVE: u32 = 1;
 pub const EVT_UP: u32 = 2;
 pub const EVT_KEY_DOWN: u32 = 3;
 pub const EVT_CLOSE: u32 = 4;
+
+/// Posted to a GPU window whose process exited: its window thread destroys it (without
+/// sending EVT_CLOSE back, the process is gone already). WM_APP + 1.
+pub(crate) const WM_WK_DESTROY: u32 = 0x8001;
 pub const EVT_KEY_UP: u32 = 5;
 /// The reader's window is on screen again (the one in front of it went away): redraw.
 pub const EVT_RESUME: u32 = 6;
@@ -170,6 +174,7 @@ extern "system" {
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn PostQuitMessage(exit_code: i32);
     fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn InvalidateRect(hwnd: *mut c_void, rect: *const Rect, erase: i32) -> i32;
     fn BeginPaint(hwnd: *mut c_void, ps: *mut PaintStruct) -> *mut c_void;
     fn EndPaint(hwnd: *mut c_void, ps: *const PaintStruct) -> i32;
@@ -482,7 +487,17 @@ impl FbState {
             f.retain(|&p| p != pid);
             if was_top { f.last().copied() } else { None }
         };
-        self.window_owners.lock().unwrap().retain(|_, p| *p != pid);
+        // Its GPU windows go with it. Left on screen they would show its last frame, and
+        // a click on one (no owner any more) would reach whatever process is in front.
+        let windows: Vec<usize> = {
+            let mut owners = self.window_owners.lock().unwrap();
+            let mine = owners.iter().filter(|(_, p)| **p == pid).map(|(h, _)| *h).collect();
+            owners.retain(|_, p| *p != pid);
+            mine
+        };
+        for hwnd in windows {
+            unsafe { PostMessageW(hwnd as *mut c_void, WM_WK_DESTROY, 0, 0) };
+        }
         {
             let mut q = self.events.lock().unwrap();
             q.retain(|(owner, _)| *owner != pid);
