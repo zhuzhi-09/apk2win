@@ -22,8 +22,11 @@
     [switch]$Resident,
     # Mode 2 home screen package. Launcher3 (com.android.launcher3) still needs hardware
     # bitmaps, so the default is wkernel's own minimal launcher.
-    [string]$HomePackage = 'com.wkernel.launcher'
+    [string]$HomePackage = 'com.wkernel.launcher',
+    # Window frame cap: 60 (default, presents on every vsync), 30, or 0 (uncapped, may tear).
+    [string]$Fps = ''
 )
+if ($Fps) { $env:WKERNEL_FPS = $Fps }
 
 $ErrorActionPreference = 'Continue'
 $root = $PSScriptRoot
@@ -93,7 +96,7 @@ if ($Apk -and -not $Apk.StartsWith('/')) {
     $guestApk = "/data/app/$pkg/base.apk"
 }
 
-$bcp = '/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/core-icu4j.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/framework-atb-backward-compatibility.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar:/apex/com.android.os.statsd/javalib/framework-statsd.jar:/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar:/data/local/tmp/wkhost-bootstubs.jar'
+$bcp = '/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/core-icu4j.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/framework-atb-backward-compatibility.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar:/apex/com.android.os.statsd/javalib/framework-statsd.jar:/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar:/apex/com.android.wifi/javalib/framework-wifi.jar:/data/local/tmp/wkhost-bootstubs.jar'
 
 $argList = @(
     '--rootfs', 'android-rootfs',
@@ -143,6 +146,7 @@ function Get-ZygoteSnapshot {
         (Join-Path $root 'android-rootfs\data\local\tmp\wkhost.jar'),
         (Join-Path $root 'android-rootfs\data\local\tmp\wkhost-bootstubs.jar'),
         (Join-Path $root 'android-rootfs\system\framework\framework.jar'),
+        (Join-Path $root 'android-rootfs\apex\com.android.wifi\javalib\framework-wifi.jar'),
         (Join-Path $root 'android-rootfs\system\etc\preloaded-classes'),
         (Join-Path $root 'android-rootfs\system\lib64\libwkgfx.so'),
         (Join-Path $root 'android-rootfs\linkerconfig\ld.config.txt')

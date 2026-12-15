@@ -387,6 +387,7 @@ public final class FakeServices {
     private static final String[][] SERVICES = new String[][] {
         {"window", "android.view.IWindowManager"},
         {"display", "android.hardware.display.IDisplayManager"},
+        {"color_display", "android.hardware.display.IColorDisplayManager"},
         {"package", "android.content.pm.IPackageManager"},
         {"permissionmgr", "android.permission.IPermissionManager"},
         {"appops", "com.android.internal.app.IAppOpsService"},
@@ -448,6 +449,16 @@ public final class FakeServices {
         {"print", "android.print.IPrintManager"},
         {"country_detector", "android.location.ICountryDetector"},
         {"ethernet", "android.net.IEthernetManager"},
+        // framework-wifi.jar (Wi-Fi APEX): WifiManager; Wi-Fi is reported as off.
+        {"wifi", "android.net.wifi.IWifiManager"},
+        // Asked for by Settings pages (Display, Connected devices, Network).
+        {"usb", "android.hardware.usb.IUsbManager"},
+        {"vrmanager", "android.service.vr.IVrManager"},
+        {"dreams", "android.service.dreams.IDreamManager"},
+        {"network_score", "android.net.INetworkScoreService"},
+        {"media_router", "android.media.IMediaRouterService"},
+        {"telecom", "com.android.internal.telecom.ITelecomService"},
+        {"slice", "android.app.slice.ISliceManager"},
         {"app_prediction", "android.app.prediction.IPredictionManager"},
     };
 
@@ -685,7 +696,32 @@ public final class FakeServices {
         } catch (Exception e) {
             throw FakeServices.<RuntimeException>sneaky(e);
         }
+        answerResultReceivers(args);
         return defaultReturn(rt);
+    }
+
+    /**
+     * An unhandled call that got a com.android.internal.os.IResultReceiver (content capture,
+     * autofill, ...) is answered with an empty result: SyncResultReceiver callers otherwise
+     * block 5 s and then throw.
+     */
+    private static void answerResultReceivers(Object[] args) {
+        if (args == null) return;
+        for (Object a : args) {
+            if (a instanceof com.android.internal.os.IResultReceiver) {
+                try {
+                    ((com.android.internal.os.IResultReceiver) a).send(0, null);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** New instance of a class whose no-argument constructor is hidden. */
+    private static Object newHidden(String cls) throws Exception {
+        java.lang.reflect.Constructor<?> c = Class.forName(cls).getDeclaredConstructor();
+        c.setAccessible(true);
+        return c.newInstance();
     }
 
     @SuppressWarnings("unchecked")
@@ -696,6 +732,27 @@ public final class FakeServices {
     private static final Object UNHANDLED = new Object();
 
     private static Object dispatchSpecific(String desc, String method, Object[] args) throws Exception {
+        if ("android.app.INotificationManager".equals(desc)
+                && ("getNotificationPolicy".equals(method) || "getConsolidatedNotificationPolicy".equals(method))) {
+            return new android.app.NotificationManager.Policy(0, 0, 0); // nothing bypasses DND
+        }
+        if ("android.app.usage.IStorageStatsManager".equals(desc)) {
+            // Empty per-package/uid/user stats (callers dereference them).
+            if (method.startsWith("queryStatsFor")) return newHidden("android.app.usage.StorageStats");
+            if ("queryExternalStatsForUser".equals(method)) return newHidden("android.app.usage.ExternalStorageStats");
+        }
+        if ("android.net.wifi.IWifiManager".equals(desc)) {
+            // No Wi-Fi hardware: radio off, hotspot off, an empty (disconnected) connection.
+            if ("getWifiEnabledState".equals(method)) return Integer.valueOf(1); // WIFI_STATE_DISABLED
+            if ("getWifiApEnabledState".equals(method)) return Integer.valueOf(11); // WIFI_AP_STATE_DISABLED
+            if ("getConnectionInfo".equals(method)) {
+                java.lang.reflect.Constructor<?> c =
+                        Class.forName("android.net.wifi.WifiInfo").getDeclaredConstructor();
+                c.setAccessible(true);
+                return c.newInstance();
+            }
+            return UNHANDLED;
+        }
         if ("android.view.IWindowManager".equals(desc)) {
             if ("openSession".equals(method)) {
                 Class<?> wsClass = Class.forName("android.view.IWindowSession");

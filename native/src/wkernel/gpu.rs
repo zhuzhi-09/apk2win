@@ -872,6 +872,18 @@ fn dump_pbuffer_bmp(path: &PathBuf, w: i32, h: i32) {
     fb::write_bmp(path, w as u32, h as u32, &bgra);
 }
 
+/// Swap interval for window surfaces: WKERNEL_FPS=60 (default, every vsync), 30 (every
+/// second vsync) or 0 (no vsync, uncapped; may tear).
+fn window_swap_interval() -> i32 {
+    static INTERVAL: OnceLock<i32> = OnceLock::new();
+    *INTERVAL.get_or_init(|| match std::env::var("WKERNEL_FPS").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") => 0,
+        Some("30") => 2,
+        Some("20") => 3,
+        _ => 1,
+    })
+}
+
 fn handle_swap(t: &GuestThread, dpy: u64, h: u64) -> u64 {
     let surf = t.proc.gpu.lock().unwrap().surfaces.get(&h).copied();
     if let Some(s) = surf {
@@ -885,6 +897,13 @@ fn handle_swap(t: &GuestThread, dpy: u64, h: u64) -> u64 {
             }
         }
         if s.is_hwnd {
+            // Present on vsync (no tearing; also the frame cap). Set at every swap: the guest
+            // may have asked for another interval, and it binds to the current surface.
+            let interval = window_swap_interval();
+            if let Some(sym) = angle().map(|a| a.sym("eglSwapInterval")).filter(|&p| p != 0) {
+                let f: unsafe extern "system" fn(u64, i32) -> u32 = unsafe { std::mem::transmute(sym) };
+                unsafe { f(dpy, interval) };
+            }
             return unsafe { host!("eglSwapBuffers", fn(u64, u64) -> u32)(dpy, s.host) } as u64;
         }
         let finish = host!("glFinish", fn() -> ());

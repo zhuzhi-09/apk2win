@@ -1372,6 +1372,16 @@ public final class WkHost {
             fail("1 (FakeServices.install)", t);
         }
 
+        // What ActivityThread.main does before attach: hands the telephony and statsd mainline
+        // modules their service managers (SubscriptionManager etc. NPE without it).
+        try {
+            Method m = Class.forName("android.app.ActivityThread").getDeclaredMethod("initializeMainlineModules");
+            m.setAccessible(true);
+            m.invoke(null);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn: initializeMainlineModules: " + t);
+        }
+
         try {
             Class<?> trCls = Class.forName("android.view.ThreadedRenderer");
             Method disableM = trCls.getDeclaredMethod("disable", boolean.class);

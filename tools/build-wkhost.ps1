@@ -54,6 +54,18 @@ if (-not (Test-Path -LiteralPath $fwClasses) -or (Get-Item $fwClasses).LastWrite
     & $java -Xmx3g -cp "$fwToolCls;$toolCp" FwClasses $fwJar $fwClasses
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+# The Wi-Fi APEX's framework jar (IWifiManager, WifiManager, ...), for the fake "wifi" service.
+$wifiJar = Join-Path $root 'android-rootfs\apex\com.android.wifi\javalib\framework-wifi.jar'
+$wifiClasses = Join-Path $fwDir 'framework-wifi-classes.jar'
+if (-not (Test-Path -LiteralPath $wifiClasses) -or (Get-Item $wifiClasses).LastWriteTime -lt (Get-Item $wifiJar).LastWriteTime) {
+    $fwToolCls = Join-Path $fwDir 'cls'
+    & $javac -d $fwToolCls -cp $toolCp (Join-Path $root 'tools\fwclasses\FwClasses.java')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host "dex2jar framework-wifi.jar..."
+    & $java -Xmx2g -cp "$fwToolCls;$toolCp" FwClasses $wifiJar $wifiClasses
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+$fwCp = "$fwClasses;$wifiClasses"
 $genToolCls = Join-Path $fwDir 'gencls'
 & $javac -d $genToolCls -cp $toolCp (Join-Path $root 'tools\wkhost\gen\GenStubs.java')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -63,13 +75,13 @@ $fakeSrc = Get-Content -Raw (Join-Path $root 'tools\wkhost\src\com\wkernel\host\
 $stubPairs = @([regex]::Matches($fakeSrc, '\{"[a-z_.]+", "([A-Za-z.]+)"\}') | ForEach-Object { $_.Groups[1].Value + '=' + $_.Groups[1].Value + '$Stub' } | Select-Object -Unique)
 $stubPairs += 'android.view.IWindowSession=android.view.IWindowSession$Stub'
 $stubPairs += 'android.content.IContentProvider=android.content.ContentProviderNative'
-& $java -cp "$genToolCls;$toolCp" GenStubs $fwClasses $genSrc @stubPairs | Out-Null
+& $java -cp "$genToolCls;$toolCp" GenStubs $fwCp $genSrc @stubPairs | Out-Null
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 1. Build wkhost.jar
 $hostSrcs = @(Get-ChildItem (Join-Path $root 'tools\wkhost\src'), $genSrc -Recurse -Filter '*.java' | ForEach-Object { $_.FullName })
 Write-Host "javac wkhost ($($hostSrcs.Count) files)..."
-& $javac --release 8 -nowarn -cp "$fwClasses;$androidJar" -d $hostCls @hostSrcs
+& $javac --release 8 -nowarn -cp "$fwCp;$androidJar" -d $hostCls @hostSrcs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $hostClassesJar = Join-Path $cacheRoot 'wkhost-classes.jar'
@@ -79,7 +91,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $hostJarDstDir = Join-Path $root 'android-rootfs\data\local\tmp'
 New-Item -ItemType Directory -Force -Path $hostJarDstDir | Out-Null
 $hostJarDst = Join-Path $hostJarDstDir 'wkhost.jar'
-& $d8 --lib $androidJar --classpath $fwClasses --min-api 30 --output $hostJarDst $hostClassesJar
+& $d8 --lib $androidJar --classpath $fwClasses --classpath $wifiClasses --min-api 30 --output $hostJarDst $hostClassesJar
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "wkhost.jar -> $hostJarDst ($((Get-Item $hostJarDst).Length) bytes)"
 

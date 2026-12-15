@@ -301,6 +301,7 @@ def main():
         "com.android.conscrypt",
         "com.android.os.statsd",
         "com.android.resolv",
+        "com.android.wifi",  # framework-wifi.jar (WifiManager); on the boot classpath
     )
     if os.path.isdir(apex_dir):
         for fname in sorted(os.listdir(apex_dir)):

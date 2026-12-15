@@ -1730,3 +1730,41 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。
 - 去掉仓库里写死的个人 JDK 路径：`apk2win.ps1` 先看 JAVA_HOME，不是 21+ 时到 `%USERPROFILE%\.jdks` 里找。
+
+## M3.59 设置子页面崩溃；窗口按垂直同步呈现（2026-12-16）
+
+用户在常驻模式下点进设置的子页面时多处崩溃，终端日志给出了三类原因。逐个修复后，又用无窗口直接启动的方式检查了 19 个子页面，又补了几处。
+
+**rootfs 缺 Wi-Fi 模块**
+- 网络和互联网、关于手机：`ClassNotFoundException: android.net.wifi.WifiManager`。当初提取 rootfs 时没有带 `com.android.wifi` APEX。
+- 从本机已有的系统镜像 `D:\DevTools\dl\sysimg30\arm64-v8a-30_r02.zip` 取出 `framework-wifi.jar`，放到 `/apex/com.android.wifi/javalib/`，并加入 BOOTCLASSPATH（`run-apk.ps1`，也计入快照键）。`tools/extract-android-rootfs.py` 现在也会提取该 APEX。
+  - 提取时不必解压出 3 GB 的 system.img：先解压成 NTFS 稀疏文件，实际只占约 1.4 GB。
+- 删掉 bootstubs 里的 `WifiFrameworkInitializer` 桩，改用真类。
+- 新增假 `wifi` 服务（`IWifiManager`）：报告 Wi-Fi 关闭、热点关闭；`getConnectionInfo` 返回空的 `WifiInfo`。
+- `GenStubs` 的类路径改成可以接受多个 jar（用 `;` 分隔），`build-wkhost.ps1` 会把 `framework-wifi.jar` 转成 class 文件，一起参与生成和编译。
+
+**TetheringManager 桩缺方法**
+- 连接的设备页：`NoSuchMethodError isTetheringSupported`。
+- 桩补全为 `ConnectivityManager` 用到的全部方法，统一报告不支持网络共享。
+- 没有改用真的 `framework-tethering.jar`：它的构造函数会起线程轮询服务，每次调用最多阻塞 10 秒。
+
+**缺少的系统服务和初始化**
+- 新增假服务：`color_display`（夜间模式）、`usb`、`vrmanager`、`dreams`、`network_score`、`media_router`、`telecom`、`slice`。
+- `WkHost` 在安装假服务后调用 `ActivityThread.initializeMainlineModules()`，与 `ActivityThread.main` 一致。否则 `SubscriptionManager` 拿不到 `TelephonyServiceManager`，会空指针。
+- 免打扰策略查询返回空 `Policy`（声音页）。
+- `IStorageStatsManager` 返回空 `StorageStats`（应用列表的后台加载线程）。
+- 通用规则：没有专门处理的调用，如果带 `IResultReceiver` 参数，就回一个空结果。否则内容捕获之类的同步调用每次要等 5 秒才超时（隐私页卡 30 秒）。
+
+**结果**
+- 无窗口逐个启动以下子页面，全部出首帧、无崩溃：显示、网络、关于手机、连接的设备、Wi-Fi、应用列表、通知、电池、存储、声音、安全、位置、账号、无障碍、系统、隐私、日期时间、语言和输入法、蓝牙。
+- 剩下缺的只有原生服务（SurfaceFlinger、audio、sensorservice），都不致命。
+
+**窗口按垂直同步呈现**
+- 用户反馈画面有撕裂。窗口表面现在每次 swap 前设置交换间隔：
+  - 默认 `WKERNEL_FPS=60`，即间隔 1：等垂直同步，不撕裂，帧率上限为屏幕刷新率。
+  - `30` 和 `20` 分别等 2 个、3 个垂直同步。
+  - `0` 恢复不等待，可能撕裂。
+- `run-apk.ps1 -Fps 30` 可以直接设置。
+- 实测（窗口模式，设置页连续滑动）：60 和 0 都是每 2 秒 90–108 帧，说明应用本身没跑到 60，帧率限制没有生效的机会；30 时稳定在每 2 秒 57–65 帧。
+
+回归测试全部通过：单元测试、demo、acttest、常驻模式下的设置页。

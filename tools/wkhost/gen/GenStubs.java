@@ -42,13 +42,19 @@ public class GenStubs {
         final List<String> concrete = new ArrayList<>();
     }
 
-    static ZipFile jar;
+    /** Class jars searched in order (a[0] is a ';'-separated list). */
+    static final List<ZipFile> jars = new ArrayList<>();
     static final Map<String, C> cache = new HashMap<>();
 
     static C load(String internal) throws Exception {
         C c = cache.get(internal);
         if (c != null) return c;
-        ZipEntry e = jar.getEntry(internal + ".class");
+        ZipFile jar = null;
+        ZipEntry e = null;
+        for (ZipFile j : jars) {
+            e = j.getEntry(internal + ".class");
+            if (e != null) { jar = j; break; }
+        }
         if (e == null) return null;
         final C nc = new C();
         try (InputStream in = jar.getInputStream(e)) {
@@ -128,7 +134,7 @@ public class GenStubs {
     }
 
     public static void main(String[] a) throws Exception {
-        jar = new ZipFile(a[0]);
+        for (String p : a[0].split(";")) jars.add(new ZipFile(p));
         Path out = Paths.get(a[1], "com", "wkernel", "host", "gen");
         Files.createDirectories(out);
         for (int i = 2; i < a.length; i++) {
