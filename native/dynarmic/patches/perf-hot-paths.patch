@@ -1,0 +1,110 @@
+diff --git a/src/dynarmic/backend/x64/exclusive_monitor.cpp b/src/dynarmic/backend/x64/exclusive_monitor.cpp
+--- a/src/dynarmic/backend/x64/exclusive_monitor.cpp
++++ b/src/dynarmic/backend/x64/exclusive_monitor.cpp
+@@ -35,9 +35,9 @@ bool ExclusiveMonitor::CheckAndClear(size_t processor_id, VAddr address) {
+         return false;
+     }
+ 
+-    for (VAddr& other_address : exclusive_addresses) {
+-        if (other_address == masked_address) {
+-            other_address = INVALID_EXCLUSIVE_ADDRESS;
++    for (size_t i = 0; i < scan_limit; i++) {
++        if (exclusive_addresses[i] == masked_address) {
++            exclusive_addresses[i] = INVALID_EXCLUSIVE_ADDRESS;
+         }
+     }
+     return true;
+diff --git a/src/dynarmic/backend/x64/reg_alloc.cpp b/src/dynarmic/backend/x64/reg_alloc.cpp
+--- a/src/dynarmic/backend/x64/reg_alloc.cpp
++++ b/src/dynarmic/backend/x64/reg_alloc.cpp
+@@ -6,6 +6,7 @@
+ #include "dynarmic/backend/x64/reg_alloc.h"
+ 
+ #include <algorithm>
++#include <bit>
+ #include <numeric>
+ #include <utility>
+ 
+@@ -503,9 +504,17 @@ void RegAlloc::ReleaseStackSpace(size_t stack_space) {
+     code.add(code.rsp, static_cast<u32>(stack_space));
+ }
+ 
++static_assert(NonSpillHostLocCount + SpillCount <= 128, "scope_touched holds 128 entries");
++
+ void RegAlloc::EndOfAllocScope() {
+-    for (auto& iter : hostloc_info) {
+-        iter.ReleaseAll();
++    for (size_t word = 0; word < scope_touched.size(); word++) {
++        u64 bits = scope_touched[word];
++        while (bits) {
++            const size_t bit = static_cast<size_t>(std::countr_zero(bits));
++            bits &= bits - 1;
++            hostloc_info[word * 64 + bit].ReleaseAll();
++        }
++        scope_touched[word] = 0;
+     }
+ }
+ 
+@@ -540,7 +549,7 @@ HostLoc RegAlloc::SelectARegister(const std::vector<HostLoc>& desired_locations)
+ }
+ 
+ std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
+-    for (size_t i = 0; i < hostloc_info.size(); i++) {
++    for (size_t i = 0; i < live_count; i++) {
+         if (hostloc_info[i].ContainsValue(value)) {
+             return static_cast<HostLoc>(i);
+         }
+@@ -667,7 +676,12 @@ HostLoc RegAlloc::FindFreeSpill() const {
+ 
+ HostLocInfo& RegAlloc::LocInfo(HostLoc loc) {
+     ASSERT(loc != HostLoc::RSP && loc != HostLoc::R15);
+-    return hostloc_info[static_cast<size_t>(loc)];
++    const size_t index = static_cast<size_t>(loc);
++    if (index >= live_count) {
++        live_count = index + 1;
++    }
++    scope_touched[index / 64] |= u64(1) << (index % 64);
++    return hostloc_info[index];
+ }
+ 
+ const HostLocInfo& RegAlloc::LocInfo(HostLoc loc) const {
+diff --git a/src/dynarmic/backend/x64/reg_alloc.h b/src/dynarmic/backend/x64/reg_alloc.h
+--- a/src/dynarmic/backend/x64/reg_alloc.h
++++ b/src/dynarmic/backend/x64/reg_alloc.h
+@@ -174,6 +174,13 @@ private:
+     HostLoc FindFreeSpill() const;
+ 
+     std::vector<HostLocInfo> hostloc_info;
++    /// apk2win: hostloc_info entries at or past this index were never handed out by
++    /// LocInfo() and are still empty, so the per-instruction scans can stop here.
++    size_t live_count = NonSpillHostLocCount;
++    /// apk2win: entries handed out by LocInfo() since the last EndOfAllocScope. Only those
++    /// can have references, locks or scratch state to release; the others are already in
++    /// the state ReleaseAll would leave them in.
++    std::array<u64, 2> scope_touched{};
+     HostLocInfo& LocInfo(HostLoc loc);
+     const HostLocInfo& LocInfo(HostLoc loc) const;
+ 
+diff --git a/src/dynarmic/interface/exclusive_monitor.h b/src/dynarmic/interface/exclusive_monitor.h
+--- a/src/dynarmic/interface/exclusive_monitor.h
++++ b/src/dynarmic/interface/exclusive_monitor.h
+@@ -37,6 +37,9 @@ public:
+ 
+         Lock();
+         exclusive_addresses[processor_id] = masked_address;
++        if (processor_id >= scan_limit) {
++            scan_limit = processor_id + 1;
++        }
+         const T value = op();
+         std::memcpy(exclusive_values[processor_id].data(), &value, sizeof(T));
+         Unlock();
+@@ -83,6 +86,9 @@ private:
+     SpinLock lock;
+     std::vector<VAddr> exclusive_addresses;
+     std::vector<Vector> exclusive_values;
++    /// apk2win: one past the highest processor id that ever marked an address; only
++    /// those can hold a reservation, so CheckAndClear need not scan the rest.
++    size_t scan_limit = 0;
+ };
+ 
+ }  // namespace Dynarmic

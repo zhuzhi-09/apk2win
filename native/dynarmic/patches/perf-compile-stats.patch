@@ -1,0 +1,69 @@
+diff --git a/src/dynarmic/backend/x64/a64_interface.cpp b/src/dynarmic/backend/x64/a64_interface.cpp
+--- a/src/dynarmic/backend/x64/a64_interface.cpp
++++ b/src/dynarmic/backend/x64/a64_interface.cpp
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <chrono>
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+@@ -28,6 +29,13 @@ namespace Dynarmic::A64 {
+ 
+ using namespace Backend::X64;
+ 
++// apk2win: per-thread block compile time (each guest thread runs its own Jit on its own
++// host thread), read by the shim for frame-time profiling.
++static thread_local u64 t_compile_ns = 0;
++static thread_local u64 t_compile_blocks = 0;
++static thread_local u64 t_phase_ns[3] = {};  // translate, optimization passes, emit
++static u64 PhaseNow() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
++
+ static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*LookupBlock)(void* lookup_block_arg), void* arg, const A64::UserConfig& conf) {
+     return RunCodeCallbacks{
+         std::make_unique<ArgCallback>(LookupBlock, reinterpret_cast<u64>(arg)),
+@@ -288,8 +296,17 @@ private:
+ 
+         // JIT Compile
+         const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
++        const auto compile_start = std::chrono::steady_clock::now();
++        SCOPE_EXIT {
++            t_compile_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - compile_start).count());
++            t_compile_blocks++;
++        };
++        u64 ph0 = PhaseNow();
+         IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code,
+                                             {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
++        u64 ph1 = PhaseNow();
++        t_phase_ns[0] += ph1 - ph0;
+         Optimization::PolyfillPass(ir_block, polyfill_options);
+         Optimization::A64CallbackConfigPass(ir_block, conf);
+         Optimization::NamingPass(ir_block);
+@@ -306,7 +323,11 @@ private:
+         }
+         Optimization::IdentityRemovalPass(ir_block);
+         Optimization::VerificationPass(ir_block);
+-        return emitter.Emit(ir_block).entrypoint;
++        u64 ph2 = PhaseNow();
++        t_phase_ns[1] += ph2 - ph1;
++        auto entry = emitter.Emit(ir_block).entrypoint;
++        t_phase_ns[2] += PhaseNow() - ph2;
++        return entry;
+     }
+ 
+     void PerformRequestedCacheInvalidation(HaltReason hr) {
+@@ -466,3 +487,12 @@ std::vector<std::string> Jit::Disassemble() const {
+ }
+ 
+ }  // namespace Dynarmic::A64
++
++extern "C" void dynarmic_a64_thread_compile_stats(std::uint64_t* ns, std::uint64_t* blocks) {
++    *ns = Dynarmic::A64::t_compile_ns;
++    *blocks = Dynarmic::A64::t_compile_blocks;
++}
++
++extern "C" void dynarmic_a64_thread_phase_stats(std::uint64_t* out3) {
++    for (int i = 0; i < 3; i++) out3[i] = Dynarmic::A64::t_phase_ns[i];
++}

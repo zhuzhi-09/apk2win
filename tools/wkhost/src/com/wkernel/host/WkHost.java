@@ -276,6 +276,7 @@ public final class WkHost {
                     "makeApplication", boolean.class, Instrumentation.class);
             makeAppM.setAccessible(true);
             app = (Application) makeAppM.invoke(loadedApk, Boolean.FALSE, instr);
+            setupShaderDiskCache(app);
 
             if (pi.providers != null && pi.providers.length > 0) {
                 for (ProviderInfo pInfo : pi.providers) {
@@ -1788,6 +1789,24 @@ public final class WkHost {
         new File(base, "cache").mkdirs();
         new File(base, "files").mkdirs();
         new File(base, "shared_prefs").mkdirs();
+    }
+
+    /**
+     * What ActivityThread.setupGraphicsSupport does in handleBindApplication: give HWUI a
+     * disk cache under the app's code_cache dir. Skia then keeps the shader programs it
+     * built (SkSL compiled to GLSL and linked) across launches, so a later start skips
+     * running the SkSL compiler on the render thread, which is slow cold code here.
+     */
+    private static void setupShaderDiskCache(Context ctx) {
+        try {
+            java.io.File dir = ctx.getCodeCacheDir();
+            if (dir == null) return;
+            Method m = HardwareRenderer.class.getDeclaredMethod("setupDiskCache", java.io.File.class);
+            m.setAccessible(true);
+            m.invoke(null, dir);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] shader disk cache: " + t);
+        }
     }
 
     /**

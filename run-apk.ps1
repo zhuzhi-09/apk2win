@@ -27,7 +27,7 @@
 
 $ErrorActionPreference = 'Continue'
 $root = $PSScriptRoot
-$exe = Join-Path $root 'native\target\release\wkernel.exe'
+$exe = if ($env:WKERNEL_EXE) { $env:WKERNEL_EXE } else { Join-Path $root 'native\target\release\wkernel.exe' }
 if (-not (Test-Path -LiteralPath $exe)) {
     & (Join-Path $root 'native\build.ps1') --bin wkernel --no-default-features --features dynarmic
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

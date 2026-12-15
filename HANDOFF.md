@@ -1626,6 +1626,41 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 **回归**：demo 点击 1、2；acttest 全部正常；模式二 Launcher3 → 设置 → BACK 退出（0）。
 
+## M3.57 冷启动卡顿：查清是 dynarmic 编译，三处提速
+
+**测量**（`WKERNEL_PERF=1`）：
+- 渲染线程每次 swap 打印一行 `[wkperf pid tid] frame N`：距上次 swap 的墙钟时间、线程 CPU 时间、dynarmic 编译耗时和块数、GL 调用耗时、调用次数、等锁时间、最慢的调用。
+- 还会打印 `phases` 一行：编译时间拆成 translate、优化 pass、emit 三段，以及翻译读取的 guest 指令数。
+- 编译计时在 dynarmic 里，按线程统计（`perf-compile-stats.patch`，`dynarmic_a64_thread_compile_stats` / `_phase_stats`）。
+- 指令计数在 shim 的 `MemoryReadCode` 里（`a2w_thread_code_reads`）。
+- Rust 侧接口是 `dynarmic_cpu::thread_compile_stats` / `thread_phase_stats`。
+- `run-apk.ps1` 可用环境变量 `WKERNEL_EXE` 指定 exe。用途：另一个 wkernel 正在运行、占用了 `wkernel.exe` 时，拿新编的 exe 测试（必须放在 `native\target\release` 下，ANGLE 的 dll 从 exe 所在目录找）。
+
+**结论**：冷启动卡的几乎全是 dynarmic 把 ARM 代码编译成 x86。
+- 设置页 RenderThread 的头几帧每帧编译约 1 万个块，200–400 ms；GL 调用只有 1–3 ms，ANGLE 编译着色器也不是瓶颈。
+- 块平均约 5.3 条 guest 指令，编译一个块约 25–35 µs，其中 emit 约占 70%。
+- 外部采样（挂起线程取 RIP）显示：真正在跑的 CPU 时间里，guest 代码只占 16%；寄存器分配占约 13%，全局独占监视器占 6%。
+
+**提速**：
+- `perf-hot-paths.patch`（dynarmic）：
+  - `RegAlloc` 的 `ValueLocation` / `EndOfAllocScope` 原来每次都扫 96 个位置（32 个寄存器加 64 个 spill 槽）。现在只扫用到过的：`live_count` 记录用过的 spill 上限，`scope_touched` 位图记录本条 IR 指令碰过的位置。
+  - `ExclusiveMonitor::CheckAndClear` 原来每次成功的独占写都扫满 128 个核的保留地址。现在只扫到做过 `ReadAndMark` 的最大核号（`scan_limit`）。ART 大量使用 CAS，所以这一条对稳态也有帮助。
+- WkHost 补上 `ActivityThread.setupGraphicsSupport` 做的 `HardwareRenderer.setupDiskCache(codeCacheDir)`（`setupShaderDiskCache`）。
+  - 原来 Skia 每次启动都要在 RenderThread 上重跑 SkSL 编译器生成着色器，这是大量第一次执行的代码，dynarmic 得全部现场编译。
+  - 现在着色器程序存到 `/data/data/<pkg>/code_cache/com.android.skia.shaders_cache`，第二次启动起直接读取。
+
+**结果**（设置页，模式二，命中着色器缓存）：
+- 首帧 1083 → 593 ms。
+- 第 2–4 帧 226/293/424 → 204/48/13 ms。
+- 滚动开始后两帧各 200 多 ms 的编译尖峰消失。
+- 桌面首屏 1105 → 约 600 ms。
+- 第一次启动某个 app 仍要编译一次着色器。
+
+**剩下的方向**：
+- 每个 guest 线程有自己的 Jit 和代码缓存，同一进程里不同线程、不同进程之间都会重复编译同样的代码。共享或持久化代码缓存是下一步的大头，但改动大。
+
+**回归**：dynarmic_cpu 单元测试 4 个通过；demo 点击 1、2；acttest 全部正常；模式二 Launcher3 → 设置 → BACK 退出（0）。4 个 dynarmic 补丁在全新检出上能按顺序应用。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

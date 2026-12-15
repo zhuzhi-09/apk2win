@@ -18,6 +18,9 @@ struct RawSpace {
 }
 
 extern "C" {
+    fn dynarmic_a64_thread_compile_stats(ns: *mut u64, blocks: *mut u64);
+    fn dynarmic_a64_thread_phase_stats(out: *mut u64);
+    fn a2w_thread_code_reads() -> u64;
     fn a2w_host_call_begin();
     fn a2w_host_call_end() -> i32;
     #[cfg(test)]
@@ -260,6 +263,22 @@ pub fn with_host_call<R>(f: impl FnOnce() -> R) -> (R, bool) {
     let r = f();
     let oom = unsafe { a2w_host_call_end() } != 0;
     (r, oom)
+}
+
+/// Time this host thread has spent compiling guest blocks (its own dynarmic Jit), in
+/// nanoseconds, and how many blocks it compiled.
+pub fn thread_compile_stats() -> (u64, u64) {
+    let (mut ns, mut blocks) = (0u64, 0u64);
+    unsafe { dynarmic_a64_thread_compile_stats(&mut ns, &mut blocks) };
+    (ns, blocks)
+}
+
+/// This thread's compile time split into (translate, optimization passes, emit) ns, and
+/// the guest instructions it read for translation.
+pub fn thread_phase_stats() -> [u64; 4] {
+    let mut o = [0u64; 3];
+    unsafe { dynarmic_a64_thread_phase_stats(o.as_mut_ptr()) };
+    [o[0], o[1], o[2], unsafe { a2w_thread_code_reads() }]
 }
 
 impl DynarmicCpu {

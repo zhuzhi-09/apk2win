@@ -927,7 +927,12 @@ template<typename T> bool Callbacks::WriteExclusive(u64 vaddr, T value, T expect
     return ok;
 }
 
+// Guest instructions this host thread has read for translation (WKERNEL_PERF).
+static thread_local u64 t_code_reads = 0;
+extern "C" u64 a2w_thread_code_reads() { return t_code_reads; }
+
 std::optional<u32> Callbacks::MemoryReadCode(u64 vaddr) {
+    t_code_reads++;
     Space* sp = cpu->space;
     AcquireSRWLockShared(&sp->mem_lock);
     if (!sp->AllowsLocked(vaddr, 4, 4)) {

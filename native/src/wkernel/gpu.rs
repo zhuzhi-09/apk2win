@@ -1312,7 +1312,109 @@ fn handle_special(t: &mut GuestThread, name: &str, x: &[u64; 8]) -> Option<u64> 
     }
 }
 
+// ---- frame-time profiling (WKERNEL_PERF=1) ----------------------------------------------
+// At every swap a rendering thread reports where the time since its previous swap went:
+// GL driver calls (and waiting for GL_LOCK), dynarmic block compilation, and the rest
+// (running guest code, waiting).
+
+fn perf_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WKERNEL_PERF").is_ok_and(|v| v == "1"))
+}
+
+#[derive(Clone, Copy, Default)]
+struct FramePerf {
+    gl_ns: u64,
+    lock_ns: u64,
+    calls: u64,
+    slowest_ns: u64,
+    slowest: &'static str,
+}
+
+thread_local! {
+    static PERF: Cell<FramePerf> = const { Cell::new(FramePerf { gl_ns: 0, lock_ns: 0, calls: 0, slowest_ns: 0, slowest: "" }) };
+    /// At this thread's previous swap: (wall clock, thread CPU ns, compile ns, compile blocks).
+    static PERF_MARK: Cell<Option<(std::time::Instant, u64, u64, u64)>> = const { Cell::new(None) };
+    static PERF_FRAME: Cell<u64> = const { Cell::new(0) };
+}
+
+fn thread_cpu_ns() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetThreadTimes(t: *mut c_void, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) };
+    (k + u) * 100
+}
+
+fn perf_frame_done(t: &GuestThread) {
+    let now = std::time::Instant::now();
+    let cpu = thread_cpu_ns();
+    let (cns, cblocks) = crate::dynarmic_cpu::thread_compile_stats();
+    let f = PERF.replace(FramePerf::default());
+    let n = PERF_FRAME.get() + 1;
+    PERF_FRAME.set(n);
+    thread_local! { static PH: Cell<[u64; 4]> = const { Cell::new([0; 4]) }; }
+    let ph = crate::dynarmic_cpu::thread_phase_stats();
+    let ph0 = PH.replace(ph);
+    if ph[3] > ph0[3] {
+        eprintln!(
+            "[wkperf tid={}] phases: translate {:.0} passes {:.0} emit {:.0} ms, {} guest insns",
+            t.tid,
+            (ph[0] - ph0[0]) as f64 / 1e6,
+            (ph[1] - ph0[1]) as f64 / 1e6,
+            (ph[2] - ph0[2]) as f64 / 1e6,
+            ph[3] - ph0[3]
+        );
+    }
+    if let Some((t0, cpu0, cns0, cb0)) = PERF_MARK.replace(Some((now, cpu, cns, cblocks))) {
+        let wall = now.duration_since(t0).as_secs_f64() * 1000.0;
+        let ms = |ns: u64| ns as f64 / 1e6;
+        // Only frames worth looking at: the first few and the slow ones.
+        if n <= 12 || wall >= 30.0 {
+            eprintln!(
+                "[wkperf pid={} tid={}] frame {n}: {wall:.0} ms wall, {:.0} cpu | compile {:.0} ms ({} blocks) | gl {:.0} ms ({} calls, lock wait {:.0}, slowest {} {:.0})",
+                t.proc.pid,
+                t.tid,
+                ms(cpu.saturating_sub(cpu0)),
+                ms(cns - cns0),
+                cblocks - cb0,
+                ms(f.gl_ns),
+                f.calls,
+                ms(f.lock_ns),
+                f.slowest,
+                ms(f.slowest_ns),
+            );
+        }
+    }
+}
+
 pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
+    if !perf_on() {
+        return hypercall(t);
+    }
+    let start = std::time::Instant::now();
+    let name = SIGS.get(t.cpu.x(16) as usize).map(|s| s.0).unwrap_or("?");
+    let swap = name.starts_with("eglSwapBuffers");
+    let r = hypercall(t);
+    let ns = start.elapsed().as_nanos() as u64;
+    let mut f = PERF.get();
+    f.gl_ns += ns;
+    f.calls += 1;
+    if ns > f.slowest_ns {
+        f.slowest_ns = ns;
+        f.slowest = name;
+    }
+    PERF.set(f);
+    if swap {
+        perf_frame_done(t);
+    }
+    r
+}
+
+fn hypercall(t: &mut GuestThread) -> u64 {
     let (idx, x, d, sp) = {
         let cpu = &t.cpu;
         let mut xs = [0u64; 8];
@@ -1333,7 +1435,13 @@ pub fn handle_hypercall(t: &mut GuestThread) -> u64 {
     // immediate context), which must not be used from two threads at once: HWUI's render
     // and upload threads and libwkgfx's image context run GL concurrently.
     static GL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock_start = perf_on().then(std::time::Instant::now);
     let _gl = GL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t0) = lock_start {
+        let mut f = PERF.get();
+        f.lock_ns += t0.elapsed().as_nanos() as u64;
+        PERF.set(f);
+    }
     // ANGLE's D3D11 backend keeps one device state cache for all contexts and only
     // resynchronizes it in eglMakeCurrent. When another thread (with its own current
     // context) used the device since this one did, make this thread's context current
