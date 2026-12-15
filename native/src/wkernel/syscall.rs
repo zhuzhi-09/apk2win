@@ -12,7 +12,7 @@ use crate::threads::FutexWaiter;
 
 use super::fd::{
     wait_poll_interruptible, BinderState, EpollEntry, EpollState, EventFdState, FdEntry,
-    MemfdState, OpenFd, PipeState, TimerFdState, VirtualFileState, ASHMEM_GET_NAME,
+    MemfdState, OpenFd, PipeState, SockPairState, TimerFdState, VirtualFileState, ASHMEM_GET_NAME,
     ASHMEM_GET_SIZE, ASHMEM_PIN, ASHMEM_SET_NAME, ASHMEM_SET_SIZE, ASHMEM_UNPIN,
     BINDER_ENABLE_ONEWAY_SPAM_DETECTION,
     BINDER_SET_CONTEXT_MGR, BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT,
@@ -392,6 +392,7 @@ fn stat_open_fd(fd_entry: &FdEntry) -> (u32, u64, u64, u32, i64, i64) {
         | OpenFd::Binder(_) => (0o020666, 0, fnv1a_64(g.guest_path()), 1, 1700000000, 0),
         OpenFd::PipeRead(_, _) | OpenFd::PipeWrite(_, _) => (0o010600, 0, 9999, 1, 1700000000, 0),
         OpenFd::UnixSocket { .. } => (0o140777, 0, 8888, 1, 1700000000, 0),
+        OpenFd::SockPair(..) => (0o140777, 0, 8889, 1, 1700000000, 0),
         OpenFd::EventFd(_) | OpenFd::TimerFd(_) | OpenFd::Epoll(_) => {
             (0o100600, 0, fnv1a_64(g.guest_path()), 1, 1700000000, 0)
         }
@@ -908,6 +909,9 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                                 OpenFd::Wkfb { nonblock, .. } => {
                                     if *nonblock { O_NONBLOCK } else { 0 }
                                 }
+                                OpenFd::SockPair(_, nb) => {
+                                    0o2 | if *nb { O_NONBLOCK } else { 0 }
+                                }
                                 _ => 0,
                             };
                             SyscallOutcome::Continue(fl as i64)
@@ -930,6 +934,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                                 OpenFd::EventFd(ev) => ev.inner.lock().unwrap().nonblock = nb,
                                 OpenFd::TimerFd(tm) => tm.inner.lock().unwrap().nonblock = nb,
                                 OpenFd::Wkfb { nonblock, .. } => *nonblock = nb,
+                                OpenFd::SockPair(_, b) => *b = nb,
                                 _ => {}
                             }
                             SyscallOutcome::Continue(0)
@@ -2835,8 +2840,182 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 SyscallOutcome::Continue(-97) // EAFNOSUPPORT
             }
         }
-        // socketpair -> EAFNOSUPPORT
-        199 => SyscallOutcome::Continue(-97),
+        // socketpair(domain, type, protocol, sv[2]): AF_UNIX only.
+        199 => {
+            let (domain, ty, sv) = (a[0] as i32, a[1] as u32, a[3]);
+            if domain != 1 {
+                return SyscallOutcome::Continue(-97); // EAFNOSUPPORT
+            }
+            let base = ty & 0xf;
+            if !matches!(base, 1 | 2 | 5) {
+                return SyscallOutcome::Continue(-94); // ESOCKTNOSUPPORT
+            }
+            let cloexec = (ty & 0o2000000) != 0;
+            let nonblock = (ty & O_NONBLOCK) != 0;
+            let (e0, e1) = SockPairState::new_pair(base == 1);
+            let (fd0, fd1) = {
+                let mut fds = t.proc.fds.lock().unwrap();
+                let fd0 = fds.alloc(0, FdEntry::new(OpenFd::SockPair(e0, nonblock), cloexec));
+                let fd1 = fds.alloc(0, FdEntry::new(OpenFd::SockPair(e1, nonblock), cloexec));
+                (fd0, fd1)
+            };
+            let mut out = [0u8; 8];
+            out[..4].copy_from_slice(&fd0.to_le_bytes());
+            out[4..].copy_from_slice(&fd1.to_le_bytes());
+            if t.cpu.write(sv, &out).is_err() {
+                let mut fds = t.proc.fds.lock().unwrap();
+                fds.remove(fd0);
+                fds.remove(fd1);
+                return SyscallOutcome::Continue(-14);
+            }
+            t.proc.refresh_proc_snapshots();
+            SyscallOutcome::Continue(0)
+        }
+        // sendto(fd, buf, len, flags, addr, addrlen) / sendmsg(fd, msg, flags)
+        206 | 211 => {
+            let fd = a[0] as i32;
+            let Some(e) = t.proc.fds.lock().unwrap().get(fd).cloned() else {
+                return SyscallOutcome::Continue(-9);
+            };
+            let Some((end, nb)) = sock_end(&e) else {
+                // Not a socketpair (e.g. the logd socket): plain write semantics.
+                if nr == 206 {
+                    let Ok(data) = t.cpu.read_vec(a[1], (a[2] as usize).min(1 << 20)) else {
+                        return SyscallOutcome::Continue(-14);
+                    };
+                    return match e.fd.lock().unwrap().write(&data) {
+                        Ok(n) => SyscallOutcome::Continue(n as i64),
+                        Err(err) => SyscallOutcome::Continue(err),
+                    };
+                }
+                return SyscallOutcome::Continue(-88); // ENOTSOCK
+            };
+            let (data, flags) = if nr == 206 {
+                let Ok(d) = t.cpu.read_vec(a[1], (a[2] as usize).min(4 << 20)) else {
+                    return SyscallOutcome::Continue(-14);
+                };
+                (d, a[3] as u32)
+            } else {
+                let Ok(hdr) = t.cpu.read_vec(a[1], 56) else {
+                    return SyscallOutcome::Continue(-14);
+                };
+                let iov = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                let iovlen = u64::from_le_bytes(hdr[24..32].try_into().unwrap()).min(1024);
+                let controllen = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+                if controllen != 0 {
+                    trace_log(t, format!("sendmsg({fd}) ignores {controllen} bytes of control data"));
+                }
+                let mut d = Vec::new();
+                for i in 0..iovlen {
+                    let Ok(v) = t.cpu.read_vec(iov + i * 16, 16) else {
+                        return SyscallOutcome::Continue(-14);
+                    };
+                    let base = u64::from_le_bytes(v[..8].try_into().unwrap());
+                    let len = u64::from_le_bytes(v[8..].try_into().unwrap()) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let Ok(chunk) = t.cpu.read_vec(base, len.min(4 << 20)) else {
+                        return SyscallOutcome::Continue(-14);
+                    };
+                    d.extend_from_slice(&chunk);
+                }
+                (d, a[2] as u32)
+            };
+            let nonblock = nb || (flags & 0x40) != 0; // MSG_DONTWAIT
+            let check = t.make_interrupt_check();
+            match t.unlocked(|| end.send(nonblock, &data, &check)) {
+                Ok(n) => SyscallOutcome::Continue(n as i64),
+                Err(err) => SyscallOutcome::Continue(err),
+            }
+        }
+        // recvfrom(fd, buf, len, flags, addr, addrlen) / recvmsg(fd, msg, flags)
+        207 | 212 => {
+            let fd = a[0] as i32;
+            let Some(e) = t.proc.fds.lock().unwrap().get(fd).cloned() else {
+                return SyscallOutcome::Continue(-9);
+            };
+            let Some((end, nb)) = sock_end(&e) else {
+                return SyscallOutcome::Continue(-11); // EAGAIN: other sockets never get data
+            };
+            // Destination: one buffer, or the iovec list of a msghdr.
+            let (segs, flags): (Vec<(u64, usize)>, u32) = if nr == 207 {
+                (vec![(a[1], a[2] as usize)], a[3] as u32)
+            } else {
+                let Ok(hdr) = t.cpu.read_vec(a[1], 56) else {
+                    return SyscallOutcome::Continue(-14);
+                };
+                let iov = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                let iovlen = u64::from_le_bytes(hdr[24..32].try_into().unwrap()).min(1024);
+                let mut v = Vec::new();
+                for i in 0..iovlen {
+                    let Ok(raw) = t.cpu.read_vec(iov + i * 16, 16) else {
+                        return SyscallOutcome::Continue(-14);
+                    };
+                    v.push((
+                        u64::from_le_bytes(raw[..8].try_into().unwrap()),
+                        u64::from_le_bytes(raw[8..].try_into().unwrap()) as usize,
+                    ));
+                }
+                (v, a[2] as u32)
+            };
+            let total: usize = segs.iter().map(|s| s.1).sum::<usize>().min(4 << 20);
+            let mut buf = vec![0u8; total];
+            let nonblock = nb || (flags & 0x40) != 0; // MSG_DONTWAIT
+            let peek = (flags & 0x2) != 0; // MSG_PEEK
+            let check = t.make_interrupt_check();
+            let n = match t.unlocked(|| end.recv(nonblock, peek, &mut buf, &check)) {
+                Ok(n) => n,
+                Err(err) => return SyscallOutcome::Continue(err),
+            };
+            let mut off = 0usize;
+            for (base, len) in segs {
+                if off >= n {
+                    break;
+                }
+                let k = len.min(n - off);
+                if t.cpu.write(base, &buf[off..off + k]).is_err() {
+                    return SyscallOutcome::Continue(-14);
+                }
+                off += k;
+            }
+            if nr == 212 {
+                // No address, no control data, no flags.
+                let _ = t.cpu.write(a[1] + 8, &0u32.to_le_bytes());
+                let _ = t.cpu.write(a[1] + 40, &0u64.to_le_bytes());
+                let _ = t.cpu.write(a[1] + 48, &0u32.to_le_bytes());
+            } else if a[5] != 0 {
+                let _ = t.cpu.write(a[5], &0u32.to_le_bytes());
+            }
+            SyscallOutcome::Continue(n as i64)
+        }
+        // setsockopt: accepted and ignored (buffer sizes etc.)
+        208 => SyscallOutcome::Continue(0),
+        // getsockopt(fd, level, name, val, len)
+        209 => {
+            let (fd, level, name, val, lenp) = (a[0] as i32, a[1] as i32, a[2] as i32, a[3], a[4]);
+            let Some(e) = t.proc.fds.lock().unwrap().get(fd).cloned() else {
+                return SyscallOutcome::Continue(-9);
+            };
+            let v: i32 = match (level, name) {
+                (1, 3) => match &*e.fd.lock().unwrap() {
+                    // SO_TYPE
+                    OpenFd::SockPair(end, _) => {
+                        if end.st.inner.lock().unwrap().stream { 1 } else { 5 }
+                    }
+                    _ => 2,
+                },
+                (1, 4) => 0,               // SO_ERROR
+                (1, 7) | (1, 8) => 212992, // SO_SNDBUF / SO_RCVBUF
+                _ => 0,
+            };
+            if t.cpu.write(val, &v.to_le_bytes()).is_err() || t.cpu.write(lenp, &4u32.to_le_bytes()).is_err() {
+                return SyscallOutcome::Continue(-14);
+            }
+            SyscallOutcome::Continue(0)
+        }
+        // shutdown: accepted (peers notice close instead)
+        210 => SyscallOutcome::Continue(0),
         // connect(fd, sockaddr, addrlen)
         203 => {
             let (fd, addr_ptr, addrlen) = (a[0] as i32, a[1], (a[2] as usize).min(256));
@@ -4208,6 +4387,22 @@ fn binder_transaction(t: &mut GuestThread, b: &Arc<BinderState>, tid: i32, is_re
             }
         }
     } else {
+        // Services wkernel itself implements (SurfaceFlinger) are answered by the kernel even
+        // when a real servicemanager is running: intercept IServiceManager.getService (1) /
+        // checkService (2) for those names before they reach it.
+        if handle == 0 && (code == 1 || code == 2) && (flags & TF_ONE_WAY) == 0 {
+            if let Some(svc) = extract_binder_service_name(&data) {
+                if KERNEL_SERVICES.contains(&svc.as_str()) {
+                    b.push_cmd(tid, BR_TRANSACTION_COMPLETE);
+                    let (rdata, roff, _) = build_svcmgr_reply(b, Some(&svc));
+                    trace_log(t, format!("servicemanager lookup {svc:?} -> kernel service"));
+                    if !queue_binder_reply(t, b, tid, &rdata, &roff) {
+                        b.push_cmd(tid, BR_FAILED_REPLY);
+                    }
+                    return;
+                }
+            }
+        }
         match b.resolve(handle) {
             Ok((_, pid)) => pid,
             Err(binder::Route::Stub(name)) => {
@@ -4293,6 +4488,17 @@ fn binder_transaction(t: &mut GuestThread, b: &Arc<BinderState>, tid: i32, is_re
         b.push_cmd(tid, br);
     }
 }
+
+/// The socketpair endpoint behind an fd, for blocking I/O outside the fd lock.
+fn sock_end(e: &FdEntry) -> Option<(crate::wkernel::fd::SockRef, bool)> {
+    match &*e.fd.lock().unwrap() {
+        OpenFd::SockPair(end, nb) => Some((end.share(), *nb)),
+        _ => None,
+    }
+}
+
+/// Binder services implemented inside wkernel; always answered by the kernel.
+const KERNEL_SERVICES: &[&str] = &["SurfaceFlinger"];
 
 /// A transaction on a stub handle (single-app mode, no real service behind it).
 #[allow(clippy::too_many_arguments)]

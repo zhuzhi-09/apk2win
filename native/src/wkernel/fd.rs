@@ -325,6 +325,180 @@ impl Drop for PipeWriteEnd {
     }
 }
 
+/// One `socketpair(AF_UNIX, ...)`: two connected endpoints, each with its own receive
+/// queue. Messages keep their boundaries; a `SOCK_STREAM` read may span several of them.
+pub struct SockPairInner {
+    /// `q[i]`: data waiting to be read by endpoint `i`.
+    pub q: [VecDeque<Vec<u8>>; 2],
+    pub open: [bool; 2],
+    pub stream: bool,
+}
+
+pub struct SockPairState {
+    pub inner: Mutex<SockPairInner>,
+    pub cv: Condvar,
+}
+
+/// Receive queue limit per endpoint; writes beyond it return EAGAIN / block.
+const SOCKPAIR_LIMIT: usize = 256 * 1024;
+
+impl SockPairState {
+    pub fn new_pair(stream: bool) -> (SockEnd, SockEnd) {
+        let st = Arc::new(SockPairState {
+            inner: Mutex::new(SockPairInner {
+                q: [VecDeque::new(), VecDeque::new()],
+                open: [true, true],
+                stream,
+            }),
+            cv: Condvar::new(),
+        });
+        (SockEnd { st: st.clone(), side: 0 }, SockEnd { st, side: 1 })
+    }
+}
+
+pub struct SockEnd {
+    pub st: Arc<SockPairState>,
+    pub side: usize,
+}
+
+impl SockEnd {
+    pub fn recv(
+        &self,
+        nonblock: bool,
+        peek: bool,
+        buf: &mut [u8],
+        should_wake: &dyn Fn() -> bool,
+    ) -> Result<usize, i64> {
+        let me = self.side;
+        let mut g = self.st.inner.lock().unwrap();
+        while g.q[me].is_empty() {
+            if !g.open[1 - me] {
+                return Ok(0);
+            }
+            if nonblock {
+                return Err(-11);
+            }
+            if should_wake() {
+                return Err(-4);
+            }
+            let (ng, _) = self.st.cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
+            g = ng;
+        }
+        let stream = g.stream;
+        let mut n = 0usize;
+        if stream {
+            let mut i = 0usize;
+            while n < buf.len() && i < g.q[me].len() {
+                let m = &g.q[me][i];
+                let k = (buf.len() - n).min(m.len());
+                buf[n..n + k].copy_from_slice(&m[..k]);
+                n += k;
+                i += 1;
+            }
+            if !peek {
+                let mut left = n;
+                while left > 0 {
+                    let front = g.q[me].front_mut().unwrap();
+                    if front.len() <= left {
+                        left -= front.len();
+                        g.q[me].pop_front();
+                    } else {
+                        front.drain(..left);
+                        left = 0;
+                    }
+                }
+            }
+        } else {
+            let m = if peek { g.q[me].front().cloned().unwrap() } else { g.q[me].pop_front().unwrap() };
+            n = buf.len().min(m.len());
+            buf[..n].copy_from_slice(&m[..n]);
+        }
+        self.st.cv.notify_all();
+        Ok(n)
+    }
+
+    pub fn send(&self, nonblock: bool, data: &[u8], should_wake: &dyn Fn() -> bool) -> Result<usize, i64> {
+        let peer = 1 - self.side;
+        let mut g = self.st.inner.lock().unwrap();
+        loop {
+            if !g.open[peer] {
+                return Err(-32); // EPIPE
+            }
+            let queued: usize = g.q[peer].iter().map(|m| m.len()).sum();
+            if queued + data.len() <= SOCKPAIR_LIMIT || queued == 0 {
+                break;
+            }
+            if nonblock {
+                return Err(-11);
+            }
+            if should_wake() {
+                return Err(-4);
+            }
+            let (ng, _) = self.st.cv.wait_timeout(g, Duration::from_millis(20)).unwrap();
+            g = ng;
+        }
+        if !(g.stream && data.is_empty()) {
+            g.q[peer].push_back(data.to_vec());
+        }
+        self.st.cv.notify_all();
+        Ok(data.len())
+    }
+
+    pub fn poll(&self, events: i16) -> i16 {
+        let g = self.st.inner.lock().unwrap();
+        let mut rev = 0i16;
+        let peer_open = g.open[1 - self.side];
+        if !g.q[self.side].is_empty() && (events & POLLIN) != 0 {
+            rev |= POLLIN;
+        }
+        if !peer_open {
+            rev |= POLLHUP;
+            if (events & POLLIN) != 0 {
+                rev |= POLLIN;
+            }
+        } else if (events & POLLOUT) != 0 {
+            let queued: usize = g.q[1 - self.side].iter().map(|m| m.len()).sum();
+            if queued < SOCKPAIR_LIMIT {
+                rev |= POLLOUT;
+            }
+        }
+        rev
+    }
+}
+
+impl SockEnd {
+    /// A handle to the same endpoint for blocking I/O outside the fd lock. Wrapped so that
+    /// dropping it does not close the endpoint.
+    pub fn share(&self) -> SockRef {
+        SockRef(std::mem::ManuallyDrop::new(SockEnd { st: self.st.clone(), side: self.side }))
+    }
+}
+
+/// See [`SockEnd::share`].
+pub struct SockRef(std::mem::ManuallyDrop<SockEnd>);
+impl std::ops::Deref for SockRef {
+    type Target = SockEnd;
+    fn deref(&self) -> &SockEnd {
+        &self.0
+    }
+}
+impl Drop for SockRef {
+    fn drop(&mut self) {
+        // Release the Arc without running SockEnd::drop.
+        let st = unsafe { std::ptr::read(&self.0.st) };
+        drop(st);
+    }
+}
+
+impl Drop for SockEnd {
+    fn drop(&mut self) {
+        let mut g = self.st.inner.lock().unwrap();
+        g.open[self.side] = false;
+        g.q[self.side].clear();
+        self.st.cv.notify_all();
+    }
+}
+
 pub struct HostFileState {
     pub file: File,
     /// `O_ACCMODE` bits the file was opened with (0 = read, 1 = write, 2 = both).
@@ -713,6 +887,8 @@ pub enum OpenFd {
         connected_logd: bool,
         trace: bool,
     },
+    /// One end of a `socketpair(AF_UNIX, ...)`.
+    SockPair(SockEnd, bool), // nonblock
     EventFd(Arc<EventFdState>),
     TimerFd(Arc<TimerFdState>),
     Epoll(Arc<Mutex<EpollState>>),
@@ -832,6 +1008,7 @@ impl OpenFd {
             OpenFd::PipeRead(_, _) | OpenFd::PipeWrite(_, _) => "pipe:[0]",
             OpenFd::UnixSocket { connected_logd: true, .. } => "/dev/socket/logdw",
             OpenFd::UnixSocket { connected_logd: false, .. } => "socket:[unix]",
+            OpenFd::SockPair(..) => "socket:[pair]",
             OpenFd::EventFd(_) => "anon_inode:[eventfd]",
             OpenFd::TimerFd(_) => "anon_inode:[timerfd]",
             OpenFd::Epoll(_) => "anon_inode:[eventpoll]",
@@ -918,6 +1095,7 @@ impl OpenFd {
             OpenFd::PipeRead(end, nonblock) => end.0.read_pipe(*nonblock, buf),
             OpenFd::PipeWrite(_, _) => Err(-9), // EBADF
             OpenFd::UnixSocket { .. } => Err(-11), // EAGAIN
+            OpenFd::SockPair(end, nb) => end.recv(*nb, false, buf, &|| false),
             OpenFd::EventFd(ev) => ev.read(buf),
             OpenFd::TimerFd(tm) => tm.read(buf),
             OpenFd::Wkfb { state, nonblock } => state.read(*nonblock, buf),
@@ -936,6 +1114,7 @@ impl OpenFd {
     ) -> Result<usize, i64> {
         enum DetachedRead {
             Pipe(Arc<PipeState>, bool),
+            Sock(SockRef, bool),
             EventFd(Arc<EventFdState>),
             TimerFd(Arc<TimerFdState>),
             Console(bool, bool), // (is_console, icrnl)
@@ -945,6 +1124,7 @@ impl OpenFd {
             let g = fd_arc.lock().unwrap();
             match &*g {
                 OpenFd::PipeRead(end, nb) => Some(DetachedRead::Pipe(end.0.clone(), *nb)),
+                OpenFd::SockPair(end, nb) => Some(DetachedRead::Sock(end.share(), *nb)),
                 OpenFd::EventFd(ev) => Some(DetachedRead::EventFd(ev.clone())),
                 OpenFd::TimerFd(tm) => Some(DetachedRead::TimerFd(tm.clone())),
                 OpenFd::Wkfb { state, nonblock } => {
@@ -960,6 +1140,7 @@ impl OpenFd {
             Some(DetachedRead::Pipe(state, nb)) => {
                 state.read_pipe_interruptible(nb, buf, should_wake)
             }
+            Some(DetachedRead::Sock(end, nb)) => end.recv(nb, false, buf, should_wake),
             Some(DetachedRead::EventFd(ev)) => ev.read_interruptible(buf, should_wake),
             Some(DetachedRead::TimerFd(tm)) => tm.read_interruptible(buf, should_wake),
             Some(DetachedRead::Wkfb(state, nb)) => state.read_interruptible(nb, buf, should_wake),
@@ -1020,6 +1201,7 @@ impl OpenFd {
     ) -> Result<usize, i64> {
         enum DetachedWrite {
             Pipe(Arc<PipeState>),
+            Sock(SockRef, bool),
             EventFd(Arc<EventFdState>),
             Wkfb(Arc<FbState>),
         }
@@ -1027,6 +1209,7 @@ impl OpenFd {
             let g = fd_arc.lock().unwrap();
             match &*g {
                 OpenFd::PipeWrite(end, _) => Some(DetachedWrite::Pipe(end.0.clone())),
+                OpenFd::SockPair(end, nb) => Some(DetachedWrite::Sock(end.share(), *nb)),
                 OpenFd::EventFd(ev) => Some(DetachedWrite::EventFd(ev.clone())),
                 OpenFd::Wkfb { state, .. } => Some(DetachedWrite::Wkfb(state.clone())),
                 _ => None,
@@ -1034,6 +1217,7 @@ impl OpenFd {
         };
         match detached {
             Some(DetachedWrite::Pipe(state)) => state.write_pipe(data),
+            Some(DetachedWrite::Sock(end, nb)) => end.send(nb, data, should_wake),
             Some(DetachedWrite::EventFd(ev)) => ev.write_interruptible(data, should_wake),
             Some(DetachedWrite::Wkfb(state)) => state.write(data),
             None => fd_arc.lock().unwrap().write(data),
@@ -1082,6 +1266,7 @@ impl OpenFd {
             OpenFd::DevNull | OpenFd::DevZero | OpenFd::DevUrandom => Ok(data.len()),
             OpenFd::PipeRead(_, _) => Err(-9),
             OpenFd::PipeWrite(end, _nonblock) => end.0.write_pipe(data),
+            OpenFd::SockPair(end, nb) => end.send(*nb, data, &|| false),
             OpenFd::UnixSocket {
                 connected_logd,
                 trace,
@@ -1191,6 +1376,7 @@ impl OpenFd {
                     rev |= POLLOUT;
                 }
             }
+            OpenFd::SockPair(end, _) => rev |= end.poll(events),
             OpenFd::EventFd(ev) => {
                 let g = ev.inner.lock().unwrap();
                 if g.count > 0 && (events & POLLIN) != 0 {

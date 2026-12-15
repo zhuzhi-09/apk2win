@@ -77,6 +77,10 @@ public final class WkHost {
         if (args.length >= 1 && "--zygote".equals(args[0])) {
             args = zygote(args);
         }
+        if (args.length >= 1 && "--system".equals(args[0])) {
+            systemProcess(args);
+            return;
+        }
         if (args.length < 1) {
             System.err.println("Usage: WkHost <apkPath> [--activity <cls>] [--size WxH] [--density dpi] [--gpu|--software]");
             System.err.println("       WkHost --zygote [--size WxH] [--density dpi]");
@@ -88,6 +92,7 @@ public final class WkHost {
         int w = 540;
         int h = 960;
         int dpi = 240;
+        boolean remote = false;
 
         for (int i = 1; i < args.length; i++) {
             String arg = args[i];
@@ -105,6 +110,8 @@ public final class WkHost {
                 sUseGpu = true;
             } else if ("--software".equals(arg)) {
                 sUseGpu = false;
+            } else if ("--remote".equals(arg)) {
+                remote = true;
             }
         }
 
@@ -113,6 +120,9 @@ public final class WkHost {
 
         if (!sPreinit) {
             commonInit(width, height, dpi);
+        }
+        if (remote) {
+            FakeServices.useRemote();
         }
 
         try {
@@ -293,7 +303,9 @@ public final class WkHost {
             try {
                 Field inFeat = lp.getClass().getField("inputFeatures");
                 int cur = inFeat.getInt(lp);
-                inFeat.setInt(lp, cur | 0x2); // INPUT_FEATURE_NO_INPUT_CHANNEL
+                if (!FakeServices.sRemote) {
+                    inFeat.setInt(lp, cur | 0x2); // INPUT_FEATURE_NO_INPUT_CHANNEL
+                }
             } catch (Throwable ignored) {}
             activity.getWindow().setAttributes(lp);
         } catch (Throwable t) {
@@ -742,6 +754,35 @@ public final class WkHost {
         } catch (Throwable t) {
             fail("3 (ActivityThread)", t);
         }
+    }
+
+    /**
+     * {@code WkHost --system [--size WxH] [--density dpi]}: the resident system process of
+     * mode 2. Hosts the fake system services and registers them with the real servicemanager;
+     * app processes started with {@code --remote} reach them over binder.
+     */
+    private static void systemProcess(String[] args) {
+        int w = 540;
+        int h = 960;
+        int dpi = 240;
+        for (int i = 1; i < args.length; i++) {
+            if ("--size".equals(args[i]) && i + 1 < args.length) {
+                String[] parts = args[++i].toLowerCase().split("x");
+                if (parts.length == 2) {
+                    w = Integer.parseInt(parts[0]);
+                    h = Integer.parseInt(parts[1]);
+                }
+            } else if ("--density".equals(args[i]) && i + 1 < args.length) {
+                dpi = Integer.parseInt(args[++i]);
+            }
+        }
+        if (!sPreinit) {
+            commonInit(w, h, dpi);
+        } else {
+            FakeServices.setDisplay(w, h, dpi);
+        }
+        FakeServices.publish();
+        Looper.loop();
     }
 
     /**

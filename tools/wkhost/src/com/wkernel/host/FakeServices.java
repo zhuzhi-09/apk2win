@@ -49,6 +49,16 @@ public final class FakeServices {
     public static void setConfig(Configuration cfg) {
         if (cfg != null) {
             sConfig = cfg;
+            if (sRemote) {
+                android.os.Parcel d = android.os.Parcel.obtain();
+                try {
+                    d.writeInterfaceToken(CONTROL);
+                    d.writeParcelable(cfg, 0);
+                    controlCall(CTL_SET_CONFIG, d);
+                } finally {
+                    d.recycle();
+                }
+            }
         }
     }
 
@@ -68,6 +78,153 @@ public final class FakeServices {
         sPackageInfo = pi;
         sAppInfo = ai;
         sDefaultActivity = activeAct;
+        if (sRemote) {
+            android.os.Parcel d = android.os.Parcel.obtain();
+            try {
+                d.writeInterfaceToken(CONTROL);
+                d.writeParcelable(pi, 0);
+                d.writeParcelable(ai, 0);
+                d.writeParcelable(activeAct, 0);
+                controlCall(CTL_REGISTER_PACKAGE, d);
+            } finally {
+                d.recycle();
+            }
+        }
+    }
+
+    // ---- Mode 2: the fake services live in one resident system process -------------------
+
+    /** Service name / interface token of the control binder the system process publishes. */
+    static final String CONTROL = "wkhost";
+    static final int CTL_REGISTER_PACKAGE = IBinder.FIRST_CALL_TRANSACTION;
+    static final int CTL_SET_CONFIG = IBinder.FIRST_CALL_TRANSACTION + 1;
+
+    /** Server ends of the input channels handed to windows (kept open). */
+    static final List<android.view.InputChannel> SERVER_CHANNELS =
+            Collections.synchronizedList(new ArrayList<android.view.InputChannel>());
+
+    /** True in an app process that uses the services of the system process. */
+    static volatile boolean sRemote;
+
+    private static final String[][] SERVICES = new String[][] {
+        {"window", "android.view.IWindowManager"},
+        {"display", "android.hardware.display.IDisplayManager"},
+        {"package", "android.content.pm.IPackageManager"},
+        {"permissionmgr", "android.permission.IPermissionManager"},
+        {"appops", "com.android.internal.app.IAppOpsService"},
+        {"user", "android.os.IUserManager"},
+        {"activity", "android.app.IActivityManager"},
+        {"activity_task", "android.app.IActivityTaskManager"},
+        {"input_method", "com.android.internal.view.IInputMethodManager"},
+        {"input", "android.hardware.input.IInputManager"},
+        {"uimode", "android.app.IUiModeManager"},
+        {"power", "android.os.IPowerManager"},
+        {"accessibility", "android.view.accessibility.IAccessibilityManager"},
+        {"connectivity", "android.net.IConnectivityManager"},
+        {"audio", "android.media.IAudioService"},
+        {"clipboard", "android.content.IClipboard"},
+        {"notification", "android.app.INotificationManager"},
+        {"autofill", "android.view.autofill.IAutoFillManager"},
+        {"content_capture", "android.view.contentcapture.IContentCaptureManager"},
+        {"statusbar", "com.android.internal.statusbar.IStatusBarService"},
+        {"graphicsstats", "android.view.IGraphicsStats"},
+        {"textservices", "com.android.internal.textservice.ITextServicesManager"},
+        {"uri_grants", "android.app.IUriGrantsManager"},
+        {"vibrator", "android.os.IVibratorService"},
+        {"overlay", "android.content.om.IOverlayManager"},
+        {"mount", "android.os.storage.IStorageManager"},
+    };
+
+    /** System process: register every fake service, plus the control binder, with servicemanager. */
+    public static void publish() {
+        Map<String, IBinder> cache = sCacheMap();
+        int n = 0;
+        for (String[] s : SERVICES) {
+            IBinder b = cache.get(s[0]);
+            if (b == null) continue;
+            android.os.ServiceManager.addService(s[0], b);
+            n++;
+        }
+        android.os.ServiceManager.addService(CONTROL, new Control());
+        System.err.println("[wkhost] system: published " + n + " services + " + CONTROL);
+    }
+
+    /**
+     * App process in mode 2: forget the in-process fakes (a process restored from the zygote
+     * snapshot has them in ServiceManager.sCache) and wait for the system process.
+     */
+    public static void useRemote() {
+        sRemote = true;
+        // BinderProxy.transact calls into AppOpsManager, whose static initializer itself asks
+        // for the package service: initialise it while the in-process fakes still answer.
+        try {
+            Class.forName("android.app.AppOpsManager");
+        } catch (ClassNotFoundException ignored) {
+        }
+        sCacheMap().clear();
+        long t0 = android.os.SystemClock.uptimeMillis();
+        while (android.os.ServiceManager.checkService(CONTROL) == null) {
+            if (android.os.SystemClock.uptimeMillis() - t0 > 30000) {
+                throw new IllegalStateException("system process did not publish " + CONTROL);
+            }
+            android.os.SystemClock.sleep(20);
+        }
+        System.err.println("[wkhost] remote services ready after "
+                + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, IBinder> sCacheMap() {
+        try {
+            Field cacheField = Class.forName("android.os.ServiceManager").getDeclaredField("sCache");
+            cacheField.setAccessible(true);
+            Map<String, IBinder> cache = (Map<String, IBinder>) cacheField.get(null);
+            if (cache == null) {
+                cache = new HashMap<String, IBinder>();
+                cacheField.set(null, cache);
+            }
+            return cache;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void controlCall(int code, android.os.Parcel d) {
+        android.os.Parcel r = android.os.Parcel.obtain();
+        try {
+            IBinder b = android.os.ServiceManager.getService(CONTROL);
+            b.transact(code, d, r, 0);
+            r.readException();
+        } catch (android.os.RemoteException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            r.recycle();
+        }
+    }
+
+    /** The system process side of {@link #controlCall}. */
+    private static final class Control extends Binder {
+        @Override
+        protected boolean onTransact(int code, android.os.Parcel d, android.os.Parcel r, int flags)
+                throws android.os.RemoteException {
+            if (code != CTL_REGISTER_PACKAGE && code != CTL_SET_CONFIG) {
+                return super.onTransact(code, d, r, flags);
+            }
+            d.enforceInterface(CONTROL);
+            ClassLoader cl = FakeServices.class.getClassLoader();
+            if (code == CTL_REGISTER_PACKAGE) {
+                PackageInfo pi = d.readParcelable(cl);
+                ApplicationInfo ai = d.readParcelable(cl);
+                ActivityInfo act = d.readParcelable(cl);
+                registerPackage(pi, ai, act);
+                System.err.println("[wkhost] system: registered " + (ai == null ? null : ai.packageName)
+                        + " (caller uid " + Binder.getCallingUid() + " pid " + Binder.getCallingPid() + ")");
+            } else {
+                setConfig((Configuration) d.readParcelable(cl));
+            }
+            r.writeNoException();
+            return true;
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -190,6 +347,17 @@ public final class FakeServices {
         } else if ("android.view.IWindowSession".equals(desc)) {
             if (method.startsWith("addToDisplay")) {
                 setRectArgs(args, true, false);
+                // A window that asked for an input channel gets a real one: across binder the
+                // Stub always returns the out-parameter, and an uninitialised channel makes
+                // ViewRootImpl's InputEventReceiver throw. We keep the server end.
+                for (Object a : args) {
+                    if (a instanceof android.view.InputChannel) {
+                        android.view.InputChannel[] pair =
+                                android.view.InputChannel.openInputChannelPair("wkwindow");
+                        pair[1].transferTo((android.view.InputChannel) a);
+                        SERVER_CHANNELS.add(pair[0]);
+                    }
+                }
                 return Integer.valueOf(0);
             }
             if ("relayout".equals(method)) {

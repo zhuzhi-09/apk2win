@@ -695,6 +695,10 @@ fn write_file<T: Write>(
             std::io::ErrorKind::Other,
             "/dev/wkfb cannot be snapshotted",
         )),
+        OpenFd::SockPair(..) => Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "socketpair cannot be snapshotted",
+        )),
     }
 }
 
