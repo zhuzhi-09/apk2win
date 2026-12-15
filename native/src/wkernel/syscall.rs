@@ -707,6 +707,36 @@ fn handle_in_ns(t: &mut GuestThread, resume_pc: u64, nr: u64, mut a: [u64; 6]) -
 
 fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> SyscallOutcome {
     match nr {
+        // The xattr family (setxattr 5 .. fremovexattr 16). The host filesystem keeps no
+        // extended attributes: get -> ENODATA, list -> empty, set/remove -> EOPNOTSUPP,
+        // as on a Linux filesystem without them. Path variants still report a missing path.
+        5..=16 => {
+            if matches!(nr, 7 | 10 | 13 | 16) {
+                if t.proc.fds.lock().unwrap().get(a[0] as i32).is_none() {
+                    return SyscallOutcome::Continue(-9);
+                }
+            } else {
+                let Ok(raw) = t.cpu.read_string(a[0]) else {
+                    return SyscallOutcome::Continue(-14);
+                };
+                let Ok(base) = dirfd_base(t, AT_FDCWD) else {
+                    return SyscallOutcome::Continue(-9);
+                };
+                let follow = matches!(nr, 5 | 8 | 11 | 14);
+                let resolved = match t.proc.kernel.vfs.resolve(&base, &raw, follow) {
+                    Ok(r) => r,
+                    Err(e) => return SyscallOutcome::Continue(e),
+                };
+                if let Err(e) = stat_resolved(t, &resolved) {
+                    return SyscallOutcome::Continue(e);
+                }
+            }
+            SyscallOutcome::Continue(match nr {
+                8..=10 => -61,  // ENODATA
+                11..=13 => 0,   // empty list
+                _ => -95,       // EOPNOTSUPP
+            })
+        }
         // getcwd(buf, size)
         17 => {
             let (buf, size) = (a[0], a[1] as usize);

@@ -5,6 +5,7 @@ build/
 .data/
 rootfs/
 linux-rootfs/
+ubuntu-rootfs/
 android-rootfs/
 samples/*/build/
 *.apk

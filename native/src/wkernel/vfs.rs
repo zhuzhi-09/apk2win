@@ -27,6 +27,11 @@ pub struct DirEntryItem {
     pub ino: u64,
 }
 
+/// `/proc/mounts` and `/proc/<pid>/mounts` (one static view: no real mounts exist).
+const MOUNTS: &[u8] = b"/dev/root / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\nsysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\ndevtmpfs /dev devtmpfs rw,nosuid,mode=755 0 0\ndevpts /dev/pts devpts rw,nosuid,noexec,relatime,mode=620 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n";
+/// `/proc/<pid>/mountinfo`, the same mounts (read by coreutils `df`).
+const MOUNTINFO: &[u8] = b"1 0 254:0 / / rw,relatime - ext4 /dev/root rw\n2 1 0:4 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n3 1 0:5 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n4 1 0:6 / /dev rw,nosuid - devtmpfs devtmpfs rw,mode=755\n5 4 0:7 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,mode=620\n6 1 0:8 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n";
+
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;
@@ -284,7 +289,7 @@ impl Vfs {
             if let Some(p) = target_pid {
                 let procs = kernel.procs.lock().unwrap();
                 if p == 1 || procs.contains_key(&p) {
-                    for name in ["maps", "cmdline", "comm", "exe", "stat", "status", "fd"] {
+                    for name in ["maps", "cmdline", "comm", "exe", "stat", "status", "fd", "mounts", "mountinfo"] {
                         let dt = if name == "exe" {
                             DT_LNK
                         } else if name == "fd" {
@@ -438,12 +443,7 @@ impl Vfs {
                 let secs = kernel.boot_time.elapsed().as_secs_f64();
                 return Some(format!("{secs:.2} {secs:.2}\n").into_bytes());
             }
-            "mounts" => {
-                return Some(
-                    b"/dev/root / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ndevtmpfs /dev devtmpfs rw,nosuid,mode=755 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n"
-                        .to_vec(),
-                );
-            }
+            "mounts" => return Some(MOUNTS.to_vec()),
             "filesystems" => {
                 return Some(b"nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\n\text4\n".to_vec());
             }
@@ -461,8 +461,13 @@ impl Vfs {
 
         let (pid_part, leaf) = rel.split_once('/')?;
         if pid_part == "1" && !kernel.procs.lock().unwrap().contains_key(&1) {
+            // Android's init on an Android rootfs; a plain distro shows a generic init.
+            let android = self.rootfs.join("system").join("bin").join("init").exists();
             return match leaf {
-                "cmdline" => Some(b"/system/bin/init\0second_stage\0".to_vec()),
+                "cmdline" if android => Some(b"/system/bin/init\0second_stage\0".to_vec()),
+                "cmdline" => Some(b"/sbin/init\0".to_vec()),
+                "mounts" => Some(MOUNTS.to_vec()),
+                "mountinfo" => Some(MOUNTINFO.to_vec()),
                 "comm" => Some(b"init\n".to_vec()),
                 "attr/current" => Some(b"u:r:init:s0\0".to_vec()),
                 "maps" => Some(Vec::new()),
@@ -496,6 +501,8 @@ impl Vfs {
             )
         };
         match leaf {
+            "mounts" => Some(MOUNTS.to_vec()),
+            "mountinfo" => Some(MOUNTINFO.to_vec()),
             "maps" => {
                 let s = maps_snap.lock().unwrap().clone();
                 Some(s.into_bytes())
