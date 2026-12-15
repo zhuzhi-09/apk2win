@@ -37,7 +37,7 @@ use super::Kernel;
 
 /// `prctl` option ('WSNP') a guest uses to ask for a snapshot.
 pub const PRCTL_WK_SNAPSHOT: u64 = 0x5753_4E50;
-const MAGIC: &[u8; 8] = b"WKSNAP01";
+const MAGIC: &[u8; 8] = b"WKSNAP03";
 const PAGE: usize = 0x1000;
 const END: u64 = u64::MAX;
 
@@ -360,6 +360,9 @@ fn write_snapshot<T: Write>(
     for a in &cmdline {
         w.str(a)?;
     }
+    let (arg_start, arg_end) = *p.arg_range.lock().unwrap();
+    w.u64(arg_start)?;
+    w.u64(arg_end)?;
     w.u32(p.umask.load(Ordering::Relaxed))?;
     let acts = p.sigactions.lock().unwrap().clone();
     w.u32(acts.len() as u32)?;
@@ -405,6 +408,8 @@ fn write_snapshot<T: Write>(
         w.u32(v.prot)?;
         w.str(&v.label)?;
         w.bool(v.committed)?;
+        w.u64(v.file_off)?;
+        w.bool(v.shared)?;
         match &v.shm {
             Some(sh) => {
                 w.u32(ids.shm[&(Arc::as_ptr(sh) as usize)])?;
@@ -785,6 +790,8 @@ fn restore_impl(
     for _ in 0..n {
         cmdline.push(r.str()?);
     }
+    let arg_start = r.u64()?;
+    let arg_end = r.u64()?;
     let umask = r.u32()?;
     let mut sigactions = HashMap::new();
     for _ in 0..r.u32()? {
@@ -834,6 +841,8 @@ fn restore_impl(
         let prot = r.u32()?;
         let label = r.str()?;
         let committed = r.bool()?;
+        let file_off = r.u64()?;
+        let shared = r.bool()?;
         let shm_id = r.u32()?;
         let shm_off = r.u64()?;
         let shm = if shm_id == u32::MAX {
@@ -864,6 +873,8 @@ fn restore_impl(
             shm,
             shm_off,
             committed,
+            file_off,
+            shared,
         });
     }
     let base = space.host_base().ok_or("no host base")?;
@@ -1226,6 +1237,7 @@ fn restore_impl(
         *proc.exe.lock().unwrap() = exe.clone();
         *proc.comm.lock().unwrap() = comm.clone();
         *proc.cmdline.lock().unwrap() = cmdline.clone();
+        *proc.arg_range.lock().unwrap() = (arg_start, arg_end);
         proc.umask.store(umask, Ordering::Relaxed);
         *proc.ns.lock().unwrap() = Some(ns);
         t.clear_child_tid = frozen[0].clear_child_tid;
@@ -1300,6 +1312,7 @@ fn restore_impl(
         exe: Mutex::new(exe.clone()),
         comm: Mutex::new(comm.clone()),
         cmdline: Mutex::new(cmdline.clone()),
+        arg_range: Mutex::new((arg_start, arg_end)),
         umask: AtomicU32::new(umask),
         vm: Mutex::new(vm),
         fds: Mutex::new(fdt),

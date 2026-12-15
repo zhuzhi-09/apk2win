@@ -42,11 +42,21 @@ pub struct Vma {
     pub shm: Option<Arc<ShmMapping>>,
     pub shm_off: u64,
     pub committed: bool,
+    /// File offset of `start` for a file mapping (the /proc/<pid>/maps offset column).
+    pub file_off: u64,
+    /// `true` for `MAP_SHARED` mappings (`s` in `/proc/<pid>/maps`), `false` for `MAP_PRIVATE` (`p`).
+    pub shared: bool,
 }
 
 #[derive(Clone, Default)]
 pub struct VmaTable {
     pub list: Vec<Vma>,
+}
+
+/// Whether a VMA label names a file ("[anon]", "[stack]", ... do not); anonymous
+/// mappings show offset 0 in /proc/<pid>/maps, as on Linux.
+pub fn is_file_label(label: &str) -> bool {
+    !label.is_empty() && !label.starts_with('[')
 }
 
 impl VmaTable {
@@ -94,6 +104,8 @@ impl VmaTable {
             shm,
             shm_off,
             committed,
+            file_off: 0,
+            shared: false,
         });
         self.list.sort_by_key(|v| v.start);
         self.coalesce();
@@ -110,8 +122,11 @@ impl VmaTable {
                     && last.prot == v.prot
                     && last.label == v.label
                     && last.committed == v.committed
+                    && last.shared == v.shared
                     && last.shm.is_none()
                     && v.shm.is_none()
+                    && (!is_file_label(&v.label)
+                        || v.file_off == last.file_off + (last.end - last.start))
                 {
                     last.end = v.end;
                     continue;
@@ -138,6 +153,8 @@ impl VmaTable {
                     shm: v.shm.clone(),
                     shm_off: v.shm_off,
                     committed: v.committed,
+                    file_off: v.file_off,
+                    shared: v.shared,
                 });
             }
             if v.end > end {
@@ -150,6 +167,8 @@ impl VmaTable {
                     shm: v.shm,
                     shm_off: v.shm_off + delta,
                     committed: v.committed,
+                    file_off: v.file_off + delta,
+                    shared: v.shared,
                 });
             }
         }
@@ -172,6 +191,8 @@ impl VmaTable {
                     shm: v.shm.clone(),
                     shm_off: v.shm_off,
                     committed: v.committed,
+                    file_off: v.file_off,
+                    shared: v.shared,
                 });
             }
             let mid_start = v.start.max(start);
@@ -184,6 +205,8 @@ impl VmaTable {
                 shm: v.shm.clone(),
                 shm_off: v.shm_off + (mid_start - v.start),
                 committed: v.committed || prot != 0,
+                file_off: v.file_off + (mid_start - v.start),
+                shared: v.shared,
             });
             if v.end > end {
                 next.push(Vma {
@@ -194,6 +217,85 @@ impl VmaTable {
                     shm: v.shm,
                     shm_off: v.shm_off + (end - v.start),
                     committed: v.committed,
+                    file_off: v.file_off + (end - v.start),
+                    shared: v.shared,
+                });
+            }
+        }
+        self.list = next;
+        self.coalesce();
+    }
+
+    /// Records that [start, end) maps a file from offset `off` (call right after mapping it).
+    pub fn set_file_off(&mut self, start: u64, end: u64, off: u64) {
+        for v in self.list.iter_mut() {
+            if v.start >= start && v.end <= end {
+                v.file_off = off + (v.start - start);
+            }
+        }
+    }
+
+    /// Marks [start, end) as shared (`MAP_SHARED`, `s` in `/proc/<pid>/maps`).
+    pub fn set_shared(&mut self, start: u64, end: u64, shared: bool) {
+        for v in self.list.iter_mut() {
+            if v.start >= start && v.end <= end {
+                v.shared = shared;
+            }
+        }
+    }
+
+    /// Names anonymous VMAs overlapping [start, end) (`prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME)`).
+    pub fn set_anon_name(&mut self, start: u64, end: u64, name: Option<&str>) {
+        if start >= end {
+            return;
+        }
+        let new_label = match name {
+            Some(n) if !n.is_empty() => format!("[anon:{n}]"),
+            _ => "[anon]".to_string(),
+        };
+        let mut next = Vec::with_capacity(self.list.len() + 2);
+        for v in self.list.drain(..) {
+            if v.end <= start || v.start >= end || is_file_label(&v.label) {
+                next.push(v);
+                continue;
+            }
+            if v.start < start {
+                next.push(Vma {
+                    start: v.start,
+                    end: start,
+                    prot: v.prot,
+                    label: v.label.clone(),
+                    shm: v.shm.clone(),
+                    shm_off: v.shm_off,
+                    committed: v.committed,
+                    file_off: v.file_off,
+                    shared: v.shared,
+                });
+            }
+            let mid_start = v.start.max(start);
+            let mid_end = v.end.min(end);
+            next.push(Vma {
+                start: mid_start,
+                end: mid_end,
+                prot: v.prot,
+                label: new_label.clone(),
+                shm: v.shm.clone(),
+                shm_off: v.shm_off + (mid_start - v.start),
+                committed: v.committed,
+                file_off: v.file_off + (mid_start - v.start),
+                shared: v.shared,
+            });
+            if v.end > end {
+                next.push(Vma {
+                    start: end,
+                    end: v.end,
+                    prot: v.prot,
+                    label: v.label,
+                    shm: v.shm,
+                    shm_off: v.shm_off + (end - v.start),
+                    committed: v.committed,
+                    file_off: v.file_off + (end - v.start),
+                    shared: v.shared,
                 });
             }
         }
@@ -202,15 +304,35 @@ impl VmaTable {
     }
 
     pub fn format_maps(&self) -> String {
+        fn fnv1a_64(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in s.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        }
         let mut out = String::new();
         for v in &self.list {
             let r = if (v.prot & 1) != 0 { 'r' } else { '-' };
             let w = if (v.prot & 2) != 0 { 'w' } else { '-' };
             let x = if (v.prot & 4) != 0 { 'x' } else { '-' };
-            out.push_str(&format!(
-                "{:08x}-{:08x} {}{}{}p 00000000 00:00 0          {}\n",
-                v.start, v.end, r, w, x, v.label
-            ));
+            let sp = if v.shared { 's' } else { 'p' };
+            let is_file = is_file_label(&v.label);
+            let off = if is_file { v.file_off } else { 0 };
+            let dev = if is_file { "00:01" } else { "00:00" };
+            let ino = if is_file { fnv1a_64(&v.label) } else { 0 };
+            if v.label == "[anon]" {
+                out.push_str(&format!(
+                    "{:08x}-{:08x} {}{}{}{} {:08x} {} {}\n",
+                    v.start, v.end, r, w, x, sp, off, dev, ino
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{:08x}-{:08x} {}{}{}{} {:08x} {} {}          {}\n",
+                    v.start, v.end, r, w, x, sp, off, dev, ino, v.label
+                ));
+            }
         }
         out
     }
@@ -529,6 +651,10 @@ pub struct SharedProc {
     pub exe: Mutex<String>,
     pub comm: Mutex<String>,
     pub cmdline: Mutex<Vec<String>>,
+    /// Guest stack address range `[arg_start, arg_end)` of the initial `argv` strings,
+    /// mirroring Linux `mm->arg_start..mm->arg_end` so `/proc/<pid>/cmdline` reflects
+    /// in-place updates such as Android's `Process.setArgV0`.
+    pub arg_range: Mutex<(u64, u64)>,
     pub umask: AtomicU32,
     pub vm: Mutex<VmState>,
     pub fds: Mutex<FdTable>,
@@ -783,6 +909,7 @@ impl GuestThread {
             exe: Mutex::new(img.resolved_exe.clone()),
             comm: Mutex::new(img.comm.clone()),
             cmdline: Mutex::new(img.cmdline.clone()),
+            arg_range: Mutex::new((img.arg_start, img.arg_end)),
             umask: AtomicU32::new(0o022),
             vm: Mutex::new(vm),
             fds: Mutex::new(init.fds),
@@ -887,6 +1014,7 @@ impl GuestThread {
                 *self.proc.exe.lock().unwrap() = img.resolved_exe.clone();
                 *self.proc.comm.lock().unwrap() = img.comm.clone();
                 *self.proc.cmdline.lock().unwrap() = img.cmdline.clone();
+                *self.proc.arg_range.lock().unwrap() = (img.arg_start, img.arg_end);
                 self.clear_child_tid = 0;
                 self.proc.refresh_proc_snapshots();
                 self.proc.kernel.update_proc_exec(
@@ -1109,6 +1237,7 @@ impl GuestThread {
             exe: Mutex::new(exe.clone()),
             comm: Mutex::new(comm.clone()),
             cmdline: Mutex::new(cmdline.clone()),
+            arg_range: Mutex::new(*self.proc.arg_range.lock().unwrap()),
             umask: AtomicU32::new(self.proc.umask.load(Ordering::Relaxed)),
             vm: Mutex::new(child_vm),
             fds: Mutex::new(child_fds),

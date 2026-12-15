@@ -165,6 +165,24 @@ fn read_str_array(cpu: &dyn Cpu, mut ptr_addr: u64, max: usize) -> Result<Vec<St
     Err(-7)
 }
 
+fn path_uid_gid(guest_path: &str) -> (u32, u32) {
+    if guest_path.starts_with("/data/app/") {
+        (1000, 1000) // system:system on Android
+    } else {
+        (0, 0)
+    }
+}
+
+fn resolved_uid_gid(resolved: &ResolvedKind) -> (u32, u32) {
+    match resolved {
+        ResolvedKind::Host { guest_path, .. }
+        | ResolvedKind::Symlink { guest_path, .. }
+        | ResolvedKind::Dev { guest_path, .. }
+        | ResolvedKind::Proc { guest_path, .. }
+        | ResolvedKind::Sys { guest_path, .. } => path_uid_gid(guest_path),
+    }
+}
+
 fn write_stat_buf(
     cpu: &mut dyn Cpu,
     addr: u64,
@@ -174,6 +192,8 @@ fn write_stat_buf(
     nlink: u32,
     mtime_sec: i64,
     mtime_nsec: i64,
+    uid: u32,
+    gid: u32,
 ) -> Result<(), i64> {
     let mut b = [0u8; 128];
     let put32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -182,8 +202,8 @@ fn write_stat_buf(
     put64(&mut b, 8, ino);
     put32(&mut b, 16, mode);
     put32(&mut b, 20, nlink);
-    put32(&mut b, 24, 0);
-    put32(&mut b, 28, 0);
+    put32(&mut b, 24, uid);
+    put32(&mut b, 28, gid);
     let rdev = if (mode & 0o170000) == 0o020000 {
         (10u64 << 8) | (ino & 0xff)
     } else {
@@ -211,6 +231,8 @@ fn write_statx_buf(
     nlink: u32,
     mtime_sec: i64,
     mtime_nsec: u32,
+    uid: u32,
+    gid: u32,
 ) -> Result<(), i64> {
     let mut b = [0u8; 256];
     let put16 = |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
@@ -219,8 +241,8 @@ fn write_statx_buf(
     put32(&mut b, 0, 0x07ff);
     put32(&mut b, 4, 4096);
     put32(&mut b, 16, nlink);
-    put32(&mut b, 20, 0);
-    put32(&mut b, 24, 0);
+    put32(&mut b, 20, uid);
+    put32(&mut b, 24, gid);
     put16(&mut b, 28, mode as u16);
     put64(&mut b, 32, ino);
     put64(&mut b, 40, size);
@@ -364,7 +386,7 @@ fn stat_resolved(
                 return Ok((0o040555, 4096, fnv1a_64(guest_path), 2, 1700000000, 0));
             }
             if let Ok(p) = rel.parse::<i32>() {
-                if t.proc.kernel.procs.lock().unwrap().contains_key(&p) {
+                if p == 1 || t.proc.kernel.procs.lock().unwrap().contains_key(&p) {
                     return Ok((0o040555, 4096, fnv1a_64(guest_path), 2, 1700000000, 0));
                 }
             }
@@ -1436,11 +1458,32 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             };
             let resolved = match t.proc.kernel.vfs.resolve(&base, &raw, true) {
                 Ok(r) => r,
-                Err(e) => return SyscallOutcome::Continue(e),
+                Err(e) => {
+                    trace_log(t, format!("faccessat({raw:?}) = {e}"));
+                    return SyscallOutcome::Continue(e);
+                }
             };
             match stat_resolved(t, &resolved) {
-                Ok(_) => SyscallOutcome::Continue(0),
-                Err(e) => SyscallOutcome::Continue(e),
+                Ok(_) => {
+                    if (a[2] & 2) != 0 {
+                        if let ResolvedKind::Host { guest_path, .. } = &resolved {
+                            if guest_path.starts_with("/data/app/")
+                                || guest_path.starts_with("/system/")
+                                || guest_path.starts_with("/apex/")
+                                || guest_path.starts_with("/vendor/")
+                            {
+                                trace_log(t, format!("faccessat({raw:?}, W_OK) = -13"));
+                                return SyscallOutcome::Continue(-13);
+                            }
+                        }
+                    }
+                    trace_log(t, format!("faccessat({raw:?}) = 0"));
+                    SyscallOutcome::Continue(0)
+                }
+                Err(e) => {
+                    trace_log(t, format!("faccessat({raw:?}) = {e}"));
+                    SyscallOutcome::Continue(e)
+                }
             }
         }
 
@@ -2040,6 +2083,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                                 t.proc.exe.lock().unwrap().clone()
                             } else if let Some(rec) = t.proc.kernel.procs.lock().unwrap().get(&tpid) {
                                 rec.exe.clone()
+                            } else if tpid == 1 {
+                                "/system/bin/init".to_string()
                             } else {
                                 return SyscallOutcome::Continue(-2);
                             }
@@ -2101,7 +2146,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     return SyscallOutcome::Continue(-9);
                 };
                 let (mode, size, ino, nlink, msec, mnsec) = stat_open_fd(&e);
-                return match write_stat_buf(&mut t.cpu, statbuf, mode, size, ino, nlink, msec, mnsec) {
+                let (uid, gid) = path_uid_gid(e.fd.lock().unwrap().guest_path());
+                return match write_stat_buf(&mut t.cpu, statbuf, mode, size, ino, nlink, msec, mnsec, uid, gid) {
                     Ok(()) => SyscallOutcome::Continue(0),
                     Err(err) => SyscallOutcome::Continue(err),
                 };
@@ -2119,7 +2165,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 Ok(v) => v,
                 Err(e) => return SyscallOutcome::Continue(e),
             };
-            match write_stat_buf(&mut t.cpu, statbuf, mode, size, ino, nlink, msec, mnsec) {
+            let (uid, gid) = resolved_uid_gid(&resolved);
+            match write_stat_buf(&mut t.cpu, statbuf, mode, size, ino, nlink, msec, mnsec, uid, gid) {
                 Ok(()) => SyscallOutcome::Continue(0),
                 Err(err) => SyscallOutcome::Continue(err),
             }
@@ -2132,7 +2179,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 return SyscallOutcome::Continue(-9);
             };
             let (mode, size, ino, nlink, msec, mnsec) = stat_open_fd(&e);
-            match write_stat_buf(&mut t.cpu, statbuf, mode, size, ino, nlink, msec, mnsec) {
+            let (uid, gid) = path_uid_gid(e.fd.lock().unwrap().guest_path());
+            match write_stat_buf(&mut t.cpu, statbuf, mode, size, ino, nlink, msec, mnsec, uid, gid) {
                 Ok(()) => SyscallOutcome::Continue(0),
                 Err(err) => SyscallOutcome::Continue(err),
             }
@@ -2271,6 +2319,17 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 // Leaving with an error right after a fault (a crash handler that exits):
                 // say where the fault was.
                 report_fatal_fault(t, t.tid, 11);
+                if std::env::var_os("WKERNEL_FAULTS").is_some() && !t.proc.kernel.trace {
+                    let bt = guest_backtrace(&t.cpu, resume_pc)
+                        .into_iter()
+                        .map(|(k, pc)| format!("{k}={}", vma_label(t, pc)))
+                        .collect::<Vec<_>>()
+                        .join(" <- ");
+                    eprintln!(
+                        "[wkernel pid={} tid={}] exit_group({}) at {} backtrace: {bt}",
+                        t.proc.pid, t.tid, a[0] as i32, vma_label(t, resume_pc)
+                    );
+                }
             }
             SyscallOutcome::ExitGroup(a[0] as i32)
         }
@@ -2821,9 +2880,35 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 // PR_SET_TAGGED_ADDR_CTRL / PR_GET_TAGGED_ADDR_CTRL -> EINVAL
                 return SyscallOutcome::Continue(-22);
             }
+            if opt == 0x5356_4d41 && a[1] == 0 {
+                // PR_SET_VMA / PR_SET_VMA_ANON_NAME
+                let start = page_down(a[2]);
+                let end = page_up(a[2].saturating_add(a[3]));
+                let name = if a[4] == 0 {
+                    None
+                } else {
+                    t.cpu.read_string(a[4]).ok()
+                };
+                if end > start {
+                    t.proc
+                        .vm
+                        .lock()
+                        .unwrap()
+                        .vmas
+                        .set_anon_name(start, end, name.as_deref());
+                    t.proc.refresh_proc_snapshots();
+                }
+                return SyscallOutcome::Continue(0);
+            }
             if opt == 15 {
                 if let Ok(name) = t.cpu.read_string(a[1]) {
-                    *t.proc.comm.lock().unwrap() = name.chars().take(15).collect();
+                    let short: String = name.chars().take(15).collect();
+                    *t.proc.comm.lock().unwrap() = short.clone();
+                    if t.tid == t.proc.pid {
+                        if let Some(rec) = t.proc.kernel.procs.lock().unwrap().get_mut(&t.proc.pid) {
+                            rec.comm = short;
+                        }
+                    }
                 }
             } else if opt == 16 {
                 let comm = t.proc.comm.lock().unwrap().clone();
@@ -3463,7 +3548,12 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 if let Some((shm, label)) = shm_info {
                     let res = {
                         let mut vm = t.proc.vm.lock().unwrap();
-                        vm.map_external_shm(addr, len, prot & 7, &label, shm, off)
+                        let r = vm.map_external_shm(addr, len, prot & 7, &label, shm, off);
+                        if r.is_ok() {
+                            vm.vmas.set_file_off(addr, addr + len, off);
+                            vm.vmas.set_shared(addr, addr + len, true);
+                        }
+                        r
                     };
                     if res.is_err() {
                         return SyscallOutcome::Continue(-12);
@@ -3542,6 +3632,12 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 let mut vm = t.proc.vm.lock().unwrap();
                 if vm.map_range_allow_overlap(addr, len, 7, &label).is_err() {
                     return SyscallOutcome::Continue(-12);
+                }
+                if !is_anon {
+                    vm.vmas.set_file_off(addr, addr + len, off);
+                }
+                if is_shared {
+                    vm.vmas.set_shared(addr, addr + len, true);
                 }
                 match fill {
                     Fill::Nothing => {}
@@ -3812,7 +3908,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     return SyscallOutcome::Continue(-9);
                 };
                 let (mode, size, ino, nlink, msec, mnsec) = stat_open_fd(&e);
-                return match write_statx_buf(&mut t.cpu, buf, mode, size, ino, nlink, msec, mnsec as u32) {
+                let (uid, gid) = path_uid_gid(e.fd.lock().unwrap().guest_path());
+                return match write_statx_buf(&mut t.cpu, buf, mode, size, ino, nlink, msec, mnsec as u32, uid, gid) {
                     Ok(()) => SyscallOutcome::Continue(0),
                     Err(err) => SyscallOutcome::Continue(err),
                 };
@@ -3829,7 +3926,8 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 Ok(v) => v,
                 Err(e) => return SyscallOutcome::Continue(e),
             };
-            match write_statx_buf(&mut t.cpu, buf, mode, size, ino, nlink, msec, mnsec as u32) {
+            let (uid, gid) = resolved_uid_gid(&resolved);
+            match write_statx_buf(&mut t.cpu, buf, mode, size, ino, nlink, msec, mnsec as u32, uid, gid) {
                 Ok(()) => SyscallOutcome::Continue(0),
                 Err(err) => SyscallOutcome::Continue(err),
             }

@@ -261,6 +261,9 @@ impl Vfs {
                 add(&mut entries, &mut seen, name.to_string(), dt);
             }
             let procs = kernel.procs.lock().unwrap();
+            if !procs.contains_key(&1) {
+                add(&mut entries, &mut seen, "1".to_string(), DT_DIR);
+            }
             for (&pid, rec) in procs.iter() {
                 if rec.exited.is_none() {
                     add(&mut entries, &mut seen, pid.to_string(), DT_DIR);
@@ -280,7 +283,7 @@ impl Vfs {
             };
             if let Some(p) = target_pid {
                 let procs = kernel.procs.lock().unwrap();
-                if procs.contains_key(&p) {
+                if p == 1 || procs.contains_key(&p) {
                     for name in ["maps", "cmdline", "comm", "exe", "stat", "status", "fd"] {
                         let dt = if name == "exe" {
                             DT_LNK
@@ -457,51 +460,112 @@ impl Vfs {
         }
 
         let (pid_part, leaf) = rel.split_once('/')?;
+        if pid_part == "1" && !kernel.procs.lock().unwrap().contains_key(&1) {
+            return match leaf {
+                "cmdline" => Some(b"/system/bin/init\0second_stage\0".to_vec()),
+                "comm" => Some(b"init\n".to_vec()),
+                "attr/current" => Some(b"u:r:init:s0\0".to_vec()),
+                "maps" => Some(Vec::new()),
+                "stat" => Some(
+                    b"1 (init) S 0 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+                        .to_vec(),
+                ),
+                "status" => Some(
+                    b"Name:\tinit\nState:\tS (sleeping)\nTgid:\t1\nPid:\t1\nPPid:\t0\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n"
+                        .to_vec(),
+                ),
+                _ => None,
+            };
+        }
         let target_pid = if pid_part == "self" || pid_part == "thread-self" {
             cur_pid
         } else {
             kernel.pid_from_view(cur_pid, pid_part.parse::<i32>().ok()?)?
         };
-        let procs = kernel.procs.lock().unwrap();
-        let rec = procs.get(&target_pid)?;
+        let (rec_pid, rec_ppid, rec_pgid, rec_comm, rec_cmdline, maps_snap, live) = {
+            let procs = kernel.procs.lock().unwrap();
+            let rec = procs.get(&target_pid)?;
+            (
+                rec.pid,
+                rec.ppid,
+                rec.pgid,
+                rec.comm.clone(),
+                rec.cmdline.clone(),
+                rec.maps_snapshot.clone(),
+                rec.live_proc.as_ref().and_then(|w| w.upgrade()),
+            )
+        };
         match leaf {
             "maps" => {
-                let s = rec.maps_snapshot.lock().unwrap().clone();
+                let s = maps_snap.lock().unwrap().clone();
                 Some(s.into_bytes())
             }
             "cmdline" => {
+                if let Some(p) = live {
+                    let (arg_start, arg_end) = *p.arg_range.lock().unwrap();
+                    if arg_start != 0 && arg_end > arg_start {
+                        let len = (arg_end - arg_start).min(64 * 1024) as usize;
+                        let space = p.vm.lock().unwrap().space.clone();
+                        if let Ok(mut b) = space.read_vec(arg_start, len) {
+                            while b.len() > 1 && b[b.len() - 1] == 0 && b[b.len() - 2] == 0 {
+                                b.pop();
+                            }
+                            if !b.is_empty() && b[0] != 0 {
+                                if *b.last().unwrap() != 0 {
+                                    b.push(0);
+                                }
+                                return Some(b);
+                            }
+                        }
+                    }
+                }
                 let mut b = Vec::new();
-                for arg in &rec.cmdline {
+                for arg in &rec_cmdline {
                     b.extend_from_slice(arg.as_bytes());
                     b.push(0);
                 }
                 Some(b)
             }
-            "comm" => Some(format!("{}\n", rec.comm).into_bytes()),
+            "comm" => Some(format!("{rec_comm}\n").into_bytes()),
             // SELinux context (`getcon`/`getpidcon`); see the selinuxfs in `read_sys_file`.
             "attr/current" => Some(
-                match rec.comm.as_str() {
+                match rec_comm.as_str() {
                     "servicemanager" => "u:r:servicemanager:s0\0",
                     _ => "u:r:su:s0\0",
                 }
                 .as_bytes()
                 .to_vec(),
             ),
-            "stat" => Some(
-                format!(
-                    "{} ({}) R {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0 18446744073709551615 4194304 4194304 16911368192 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                    rec.pid, rec.comm, rec.ppid, rec.pgid, rec.pgid
+            "stat" => {
+                let threads = live
+                    .as_ref()
+                    .map(|p| p.threads.lock().unwrap().len().max(1))
+                    .unwrap_or(1);
+                Some(
+                    format!(
+                        "{rec_pid} ({rec_comm}) R {rec_ppid} {rec_pgid} {rec_pgid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 100 0 0 18446744073709551615 4194304 4194304 16911368192 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+                    )
+                    .into_bytes(),
                 )
-                .into_bytes(),
-            ),
-            "status" => Some(
-                format!(
-                    "Name:\t{}\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n",
-                    rec.comm, rec.pid, rec.pid, rec.ppid
+            }
+            "status" => {
+                let (uid, gid, threads) = if let Some(p) = live {
+                    let c = *p.cred.lock().unwrap();
+                    let n = p.threads.lock().unwrap().len().max(1);
+                    (c.uid, c.gid, n)
+                } else {
+                    ([0, 0, 0], [0, 0, 0], 1)
+                };
+                Some(
+                    format!(
+                        "Name:\t{rec_comm}\nState:\tR (running)\nTgid:\t{rec_pid}\nPid:\t{rec_pid}\nPPid:\t{rec_ppid}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t{threads}\n",
+                        uid[0], uid[1], uid[2], uid[1],
+                        gid[0], gid[1], gid[2], gid[1],
+                    )
+                    .into_bytes(),
                 )
-                .into_bytes(),
-            ),
-        _ => None,
+            }
+            _ => None,
         }
     }
 

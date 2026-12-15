@@ -46,6 +46,8 @@ pub struct LoadedImage {
     pub resolved_exe: String,
     pub comm: String,
     pub cmdline: Vec<String>,
+    pub arg_start: u64,
+    pub arg_end: u64,
 }
 
 fn page_down(x: u64) -> u64 {
@@ -132,6 +134,7 @@ fn map_elf_bytes(
             // adjacent segments share a page boundary.
             vm.map_range_allow_overlap(seg_start, seg_end - seg_start, 7, label)
                 .map_err(|e| format!("{label}: map {seg_start:#x}..{seg_end:#x}: {e}"))?;
+            vm.vmas.set_file_off(seg_start, seg_end, page_down(ph.p_offset));
         }
 
         if ph.p_filesz > 0 {
@@ -295,7 +298,7 @@ pub fn load_program(
     vm.protect_range(SIGRETURN_TRAMPOLINE, 0x1000, 5)
         .map_err(|_| -12)?;
 
-    let sp = write_initial_stack(
+    let (sp, arg_start, arg_end) = write_initial_stack(
         &vm.space,
         STACK_TOP,
         &cur_argv,
@@ -321,6 +324,8 @@ pub fn load_program(
         resolved_exe,
         comm,
         cmdline: cur_argv,
+        arg_start,
+        arg_end,
     })
 }
 
@@ -332,7 +337,7 @@ fn write_initial_stack(
     execfn: &str,
     main_elf: &MappedElf,
     interp_base: u64,
-) -> Result<u64, crate::cpu::CpuError> {
+) -> Result<(u64, u64, u64), crate::cpu::CpuError> {
     let mut sp = stack_top - 64;
 
     // 16 bytes for AT_RANDOM
@@ -364,14 +369,18 @@ fn write_initial_stack(
         env_ptrs.push(sp);
     }
 
-    // argv strings
-    let mut argv_ptrs = Vec::with_capacity(argv.len());
-    for s in argv {
+    // argv strings: lay out argv[0] at the lowest address through argv[argc-1] at arg_end,
+    // matching Linux mm->arg_start..mm->arg_end so Android's Process.setArgV0 computes a
+    // positive arg block length and overwrites argv[0] in place.
+    let arg_end = sp;
+    let mut argv_ptrs = vec![0u64; argv.len()];
+    for (i, s) in argv.iter().enumerate().rev() {
         let b = [s.as_bytes(), &[0]].concat();
         sp -= b.len() as u64;
         cpu.write(sp, &b)?;
-        argv_ptrs.push(sp);
+        argv_ptrs[i] = sp;
     }
+    let arg_start = sp;
 
     let auxv: Vec<(u64, u64)> = vec![
         (AT_PHDR, main_elf.phdr_vaddr),
@@ -421,5 +430,5 @@ fn write_initial_stack(
         cur += 16;
     }
 
-    Ok(sp)
+    Ok((sp, arg_start, arg_end))
 }

@@ -144,7 +144,8 @@ function Get-ZygoteSnapshot {
         (Join-Path $root 'android-rootfs\data\local\tmp\wkhost-bootstubs.jar'),
         (Join-Path $root 'android-rootfs\system\framework\framework.jar'),
         (Join-Path $root 'android-rootfs\system\etc\preloaded-classes'),
-        (Join-Path $root 'android-rootfs\system\lib64\libwkgfx.so')
+        (Join-Path $root 'android-rootfs\system\lib64\libwkgfx.so'),
+        (Join-Path $root 'android-rootfs\linkerconfig\ld.config.txt')
     )
     $key = ($inputs | ForEach-Object {
         $i = Get-Item -LiteralPath $_ -ErrorAction SilentlyContinue

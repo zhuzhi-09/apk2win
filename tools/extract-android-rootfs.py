@@ -358,7 +358,12 @@ def main():
     ):
         symlinks["/system/bin/dalvikvm64"] = "/apex/com.android.art/bin/dalvikvm64"
 
-    # Non-isolated linkerconfig for wkernel (matches Android 11 APEX namespace names)
+    # Non-isolated linkerconfig for wkernel (matches Android 11 APEX namespace names).
+    # "system" is not exported: libnativeloader links an app's classloader namespace to the
+    # exported "system" namespace if there is one, else to "default". The process's libc,
+    # liblog, ... are loaded in "default"; linked to "system" (own search paths, nothing
+    # loaded, links are not followed transitively) an app native library pulled in a second
+    # libc and failed with "TLS symbol ... using IE access model".
     lc_dir = os.path.join(out_root, "linkerconfig")
     os.makedirs(lc_dir, exist_ok=True)
     search_paths = (
@@ -383,7 +388,7 @@ def main():
         else:
             ns_blocks.append(
                 f"namespace.{ns}.isolated = false\n"
-                f"namespace.{ns}.visible = true\n"
+                f"namespace.{ns}.visible = {'false' if ns == 'system' else 'true'}\n"
                 f"namespace.{ns}.links = default\n"
                 f"namespace.{ns}.link.default.allow_all_shared_libs = true\n"
                 f"namespace.{ns}.search.paths = {search_paths}\n"
