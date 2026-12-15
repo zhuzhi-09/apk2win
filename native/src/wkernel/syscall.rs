@@ -3539,6 +3539,9 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 } else if req_addr != 0
                     && (req_addr & 0xfff) == 0
                     && req_addr >= 0x10000
+                    // A hint past the guest space (Hermes asks for ~1.5 TiB) is only a hint:
+                    // Linux then picks another address, it does not fail.
+                    && req_addr.checked_add(len).is_some_and(|e| e <= MMAP_MAX_ADDR)
                     && !vm.vmas.is_any_mapped(req_addr, req_addr + len)
                 {
                     req_addr

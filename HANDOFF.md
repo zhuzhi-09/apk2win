@@ -1768,3 +1768,30 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 实测（窗口模式，设置页连续滑动）：60 和 0 都是每 2 秒 90–108 帧，说明应用本身没跑到 60，帧率限制没有生效的机会；30 时稳定在每 2 秒 57–65 帧。
 
 回归测试全部通过：单元测试、demo、acttest、常驻模式下的设置页。
+
+## M3.60 线程上限与客体地址空间：网易云音乐能进主界面（2026-12-16）
+
+用户要求装网易云音乐。它早已在 `/data/app/com.netease.cloudmusic`，但在 wkernel 上一进 MainActivity 就崩。查出三个对所有应用都适用的问题：
+
+- **每进程线程上限 128**：
+  - `shim.cpp` 的 `kMaxCores = 128`，第 129 个线程的 `clone` 静默返回 EAGAIN。网易云的 RenderThread 因此建不起来（`thread constructor failed: Try again`）。
+  - 改为 1024。用完时打印一次警告。
+  - 闲置的核编号不占内存；独占监视器只扫描到用过的最大编号。
+- **客体地址空间只有 16 GiB（34 位）**：
+  - mmap 窗口 `0x1_0000_0000..0x3_e000_0000`（11.5 GiB）被占满：网易云的原生分配器保留了约 9 GiB 的 `PROT_NONE` 地址，加上 bionic 的 2 GiB CFI shadow。之后 mmap 返回 ENOMEM，`pthread_create` 失败。真机给应用的是 39 位地址空间。
+  - 改为 37 位（128 GiB）：`shim.cpp kSpaceBits`、`cpu.rs GUEST_SPACE`、`process.rs MMAP_MAX_ADDR = 0x1f_e000_0000`。
+  - 客体空间、页表、各个位图都只保留不提交，所以内存成本不变。分配仍从低地址开始，只有原来会失败的部分会落到 16 GiB 以上。
+  - 初始栈和 sigreturn 页位于 16 GiB 附近，本来就记录为 VMA，`find_free` 会跳过它们。
+- **mmap 的地址提示**：
+  - Hermes（React Native）给的提示地址约 1.5 TiB，超出客体空间，原先直接返回 ENOMEM（`Failed to initialize the young gen`）。
+  - 现在提示不在窗口内时忽略它，另找地址，与 Linux 行为一致（`syscall.rs` 的一个条件）。
+
+结果：
+- 网易云音乐能进主界面并出首帧（偶尔 6 s，通常 0.2 s）。
+- 之后仍会随机崩溃：在 libart、libbilog 的后台线程里访问垃圾地址，每次的地址、线程都不同。
+- 去掉 JIT 提交预算、改回 8 MiB 代码缓存都不能稳定消除。
+- 应用带网易易盾加固壳，按约定不继续往壳的方向分析，留作遗留问题。
+
+`process.rs` 和 `syscall.rs` 里另一个会话有尚未提交的联网改动；本次提交只包含上面两处一行级的修改，它们的改动仍未提交。
+
+回归测试全部通过：单元测试、demo、acttest、常驻模式下的设置页。

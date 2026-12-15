@@ -15,7 +15,9 @@ use super::syscall::{self, SyscallOutcome};
 use super::Kernel;
 
 pub const MMAP_MIN_ADDR: u64 = 0x1_0000_0000;
-pub const MMAP_MAX_ADDR: u64 = 0x3_e000_0000;
+/// Top of the mmap search window (the guest space is 128 GiB, see shim.cpp kSpaceBits). The
+/// initial stack and the sigreturn page sit inside it near 16 GiB as ordinary VMAs.
+pub const MMAP_MAX_ADDR: u64 = 0x1f_e000_0000;
 pub const BRK_MAX_ADDR: u64 = 0x0_4000_0000;
 pub const SIGRETURN_TRAMPOLINE: u64 = 0x3_f001_0000;
 pub const CODE_CACHE_BYTES: u64 = 16 * 1024 * 1024;

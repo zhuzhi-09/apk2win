@@ -36,12 +36,20 @@ using u64 = std::uint64_t;
 namespace {
 
 // 16 GiB: room above 4 GiB for big reservations.
-constexpr u64 kSpaceBits = 34;
+// Guest virtual address space: 128 GiB. 16 GiB (34 bits) ran out: NetEase Cloud Music reserves
+// ~9 GiB of PROT_NONE address space for its allocators on top of bionic's 2 GiB CFI shadow (a
+// phone gives apps 512 GiB). Everything here is reserved, not committed, and only pages that are
+// touched cost memory.
+constexpr u64 kSpaceBits = 37;
 constexpr u64 kSpace = 1ull << kSpaceBits;
 constexpr u64 kPageBits = 12;
 constexpr u64 kPage = 1ull << kPageBits;
 constexpr u64 kPages = kSpace >> kPageBits;
-constexpr size_t kMaxCores = 128;
+// Guest threads per address space (one dynarmic core each). 128 was too few: NetEase Cloud
+// Music has more threads than that, and its RenderThread's clone failed with EAGAIN. A core's
+// code cache is reserved, not committed, so an idle id costs nothing; the exclusive monitor
+// scans only up to the highest id in use.
+constexpr size_t kMaxCores = 1024;
 
 constexpr auto kHaltSvc = Dynarmic::HaltReason::UserDefined1;
 constexpr auto kHaltError = Dynarmic::HaltReason::UserDefined2;
@@ -1118,7 +1126,15 @@ struct A2wCrashInit {
 Cpu* CreateCoreUnsafe(Space* space, u64 code_cache_bytes) {
     if (!space) return nullptr;
     size_t id = space->AllocateCoreId();
-    if (id == SIZE_MAX) return nullptr;
+    if (id == SIZE_MAX) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr, "[a2w] out of guest thread slots (%zu per process); clone fails with EAGAIN\n",
+                         kMaxCores);
+            std::fflush(stderr);
+        }
+        return nullptr;
+    }
 
     space->AddRef();
     auto* c = new Cpu();

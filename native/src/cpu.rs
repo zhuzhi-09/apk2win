@@ -76,7 +76,7 @@ impl Default for CpuContext {
 pub type Preempter = Box<dyn Fn() + Send + Sync>;
 
 /// The guest address space of the dynarmic backend (guest memory is one host mapping of it).
-pub const GUEST_SPACE: u64 = 1 << 34;
+pub const GUEST_SPACE: u64 = 1 << 37;
 
 pub trait Cpu {
     /// General purpose register x0..x30 (n = 31 reads as zero).
