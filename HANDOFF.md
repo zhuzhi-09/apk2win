@@ -1480,7 +1480,8 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 其他 token 交回原来的 callback。
 
 **isTaskRoot**：假 `IActivityTaskManager.getTaskForActivity(token, onlyRoot=true)` 只对栈底返回任务号，其余返回 -1（`WkHost.isRootToken`）。之前所有页面都自认为是任务根，BACK 走 `onBackPressedOnTaskRoot`。
-- 模式二这个调用走系统进程，系统进程不知道应用的栈，仍然都回答是根，行为和以前一样，BACK 最终都是 finish。
+- 模式二里应用进程拿到的是系统进程的 `IActivityTaskManager` binder 代理，系统进程看不到应用的栈。所以 `useRemote()` 之后用 Java 动态代理包一层（`FakeServices.wrapActivityTaskManager`，替换 `ActivityTaskManager.IActivityTaskManagerSingleton` 的实例）：`getTaskForActivity(token, onlyRoot=true)` 对非栈底的 token 本地回答 -1，其他调用原样转给系统进程。
+  - 实测（Launcher3 → Activity Test → Second → Task，连按三次 BACK）：Task、Second 的 BACK 直接 finish，不再询问系统进程；只有 Main（栈底）走 `getTaskForActivity` + `onBackPressedOnTaskRoot`，然后应用以 0 退出，回到桌面。
 
 **测试应用 `tools/acttest`**（`com.wkernel.acttest`，`build-wkhost.ps1` 一起打包到 `/data/app/com.wkernel.acttest/base.apk`）：
 - 界面全部用代码生成。顶部 200 px 是状态行，下面每个按钮 100 px，第 k 个按钮中心在 y = 150 + 100k（x = 270）。
@@ -1510,6 +1511,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 配置变化（旋转、深色模式切换）触发的自动 relaunch：没有配置变化源。
 - 进程被杀后的状态恢复。
 - 模式二里跨进程的 ForResult（结果要经系统进程转交）。
+- 系统进程的其他"关于某个 Activity"的问答（如 `isTopOfTask`、`getActivityDisplayId`）同样看不到应用的栈，按需再接到本地。
 - 浮动窗口的 `relayout` 仍回报全屏 frame。
 - HOME 键、多点触控、滚轮、IME。
 

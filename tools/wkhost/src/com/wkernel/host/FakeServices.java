@@ -19,7 +19,9 @@ import android.os.IInterface;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -468,6 +470,44 @@ public final class FakeServices {
         }
         System.err.println("[wkhost] remote services ready after "
                 + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
+        wrapActivityTaskManager();
+    }
+
+    /**
+     * The system process does not see this app's activity stack (it lives here in WkHost),
+     * so the questions about it are answered here and everything else goes to the system
+     * process: getTaskForActivity(token, onlyRoot) is what Activity.isTaskRoot() asks.
+     */
+    private static void wrapActivityTaskManager() {
+        try {
+            Class<?> atm = Class.forName("android.app.ActivityTaskManager");
+            final Object real = atm.getMethod("getService").invoke(null);
+            Class<?> itf = Class.forName("android.app.IActivityTaskManager");
+            Object wrapped = Proxy.newProxyInstance(itf.getClassLoader(), new Class<?>[] { itf },
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method m, Object[] a) throws Throwable {
+                            if ("getTaskForActivity".equals(m.getName()) && a != null && a.length > 1
+                                    && Boolean.TRUE.equals(a[1]) && a[0] instanceof IBinder
+                                    && !WkHost.isRootToken((IBinder) a[0])) {
+                                return Integer.valueOf(-1);
+                            }
+                            try {
+                                return m.invoke(real, a);
+                            } catch (java.lang.reflect.InvocationTargetException e) {
+                                throw e.getCause();
+                            }
+                        }
+                    });
+            Field f = atm.getDeclaredField("IActivityTaskManagerSingleton");
+            f.setAccessible(true);
+            Object singleton = f.get(null);
+            Field inst = Class.forName("android.util.Singleton").getDeclaredField("mInstance");
+            inst.setAccessible(true);
+            inst.set(singleton, wrapped);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn: cannot wrap IActivityTaskManager: " + t);
+        }
     }
 
     private static void clearStatic(String cls, String field) {
