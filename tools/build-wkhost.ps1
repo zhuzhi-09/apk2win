@@ -141,6 +141,7 @@ function Build-SmallApk([string]$name, [string]$pkg) {
 
 Build-SmallApk 'demoapp' 'com.wkernel.demo'
 Build-SmallApk 'wklauncher' 'com.wkernel.launcher'
+Build-SmallApk 'acttest' 'com.wkernel.acttest'
 
 # Guest graphics library (LD_PRELOAD).
 & (Join-Path $PSScriptRoot 'build-wkgfx.ps1')

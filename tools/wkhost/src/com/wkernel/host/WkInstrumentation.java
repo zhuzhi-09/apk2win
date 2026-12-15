@@ -78,13 +78,44 @@ final class WkInstrumentation extends Instrumentation {
         // A copy, like the one the target would get through binder.
         final Intent copy = new Intent(intent);
         copy.setComponent(new ComponentName(info.packageName, info.name));
+        WkHost.sPendingStarts.incrementAndGet();
         WkHost.sMainHandler.post(new Runnable() {
             @Override
             public void run() {
-                WkHost.startOwnActivity(info, copy, resultTo, resultWho, requestCode);
+                try {
+                    WkHost.startOwnActivity(info, copy, resultTo, resultWho, requestCode);
+                } finally {
+                    WkHost.sPendingStarts.decrementAndGet();
+                }
             }
         });
         return true;
+    }
+
+    /** startActivities: handled here only if every intent is one of the app's own. */
+    private static boolean startOwnAll(Context who, Intent[] intents, Activity target) {
+        if (intents == null || intents.length == 0 || WkHost.sMainHandler == null) return false;
+        for (Intent i : intents) {
+            if (ownActivity(who, i) == null) return false;
+        }
+        for (Intent i : intents) {
+            startOwn(who, i, target, null, -1);
+        }
+        return true;
+    }
+
+    @Override
+    public void execStartActivities(Context who, IBinder contextThread, IBinder token,
+            Activity target, Intent[] intents, Bundle options) {
+        if (startOwnAll(who, intents, target)) return;
+        super.execStartActivities(who, contextThread, token, target, intents, options);
+    }
+
+    @Override
+    public int execStartActivitiesAsUser(Context who, IBinder contextThread, IBinder token,
+            Activity target, Intent[] intents, Bundle options, int userId) {
+        if (startOwnAll(who, intents, target)) return 0; // START_SUCCESS
+        return super.execStartActivitiesAsUser(who, contextThread, token, target, intents, options, userId);
     }
 
     @Override

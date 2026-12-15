@@ -813,6 +813,14 @@ public final class FakeServices {
                 // Activity.finish() only marks itself finishing when this says yes.
                 return Boolean.TRUE;
             }
+            if ("getTaskForActivity".equals(method)) {
+                // Activity.isTaskRoot(): only the bottom of the app's activity stack is root.
+                boolean onlyRoot = args != null && args.length > 1 && Boolean.TRUE.equals(args[1]);
+                if (onlyRoot && args[0] instanceof IBinder && !WkHost.isRootToken((IBinder) args[0])) {
+                    return Integer.valueOf(-1);
+                }
+                return Integer.valueOf(1);
+            }
             if ("onBackPressedOnTaskRoot".equals(method)) {
                 // BACK on the root activity: Android would move the task behind; here the app
                 // finishes (its process then exits and the screen goes back to the home app).

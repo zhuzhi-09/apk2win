@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Test app for wkernel's in-process activity stack: results, launch modes and flags,
+     dialog / translucent activities, recreate. Every activity is built in code. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.wkernel.acttest">
+
+    <uses-sdk
+        android:minSdkVersion="21"
+        android:targetSdkVersion="30" />
+
+    <application
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".PickActivity" />
+        <activity android:name=".SecondActivity" />
+        <activity android:name=".TaskActivity" android:launchMode="singleTask" />
+        <activity android:name=".DialogActivity"
+            android:theme="@android:style/Theme.Material.Light.Dialog" />
+        <activity android:name=".TransActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
+</manifest>

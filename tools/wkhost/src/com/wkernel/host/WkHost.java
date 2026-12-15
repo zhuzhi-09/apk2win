@@ -12,24 +12,30 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.content.res.TypedArray;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.HardwareRenderer;
 import android.graphics.RecordingCanvas;
 import android.graphics.RenderNode;
 import android.graphics.SurfaceTexture;
 import android.os.Binder;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 
@@ -83,14 +89,41 @@ public final class WkHost {
     static final class ActivityRecord {
         Activity activity;
         View decor;
+        ActivityInfo info;
+        Intent intent;
+        IBinder token;
         /** Who gets the result (startActivityForResult), and for which request. */
         Activity resultTo;
         String resultWho;
         int requestCode = -1;
+        /** The window lets the one below show through (translucent or floating, e.g. a dialog). */
+        boolean translucent;
+        boolean floating;
+        boolean stopped;
+        boolean noHistory;
+        /** Where a floating window sits on the screen. */
+        int x;
+        int y;
+        /** State saved when it was last stopped. */
+        Bundle saved;
+        /** Results ({who, requestCode, resultCode, data}) handed over before it resumes. */
+        final ArrayList<Object[]> pendingResults = new ArrayList<Object[]>();
     }
+
+    /** Starts posted by WkInstrumentation that have not run yet. */
+    static final java.util.concurrent.atomic.AtomicInteger sPendingStarts =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     static ActivityRecord top() {
         return sStack.get(sStack.size() - 1);
+    }
+
+    /** Whether this activity token is the root (bottom) of the app's task; true if unknown. */
+    static boolean isRootToken(IBinder token) {
+        for (int i = 0; i < sStack.size(); i++) {
+            if (sStack.get(i).token == token) return i == 0;
+        }
+        return true;
     }
     private static Context sSysCtx;
 
@@ -264,7 +297,8 @@ public final class WkHost {
             Intent intent = new Intent(Intent.ACTION_MAIN);
             intent.addCategory(Intent.CATEGORY_LAUNCHER);
             intent.setComponent(new ComponentName(pi.packageName, clsName));
-            root = createActivity(actInfo, intent);
+            root = createActivity(actInfo, intent, null, null);
+            root.noHistory = (actInfo.flags & ActivityInfo.FLAG_NO_HISTORY) != 0;
         } catch (Throwable t) {
             fail("5 (Activity lifecycle)", t);
             return;
@@ -337,28 +371,37 @@ public final class WkHost {
 
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         sMainHandler = mainHandler;
+        installRelaunchHook();
         final Runnable renderTick = new Runnable() {
             @Override
             public void run() {
-                if (top().activity.isFinishing()) {
-                    finishTop();
+                reapFinished();
+                final int first = firstVisible();
+                boolean need = sNeedsFrame;
+                for (int i = first; i < sStack.size() && !need; i++) {
+                    need = sStack.get(i).decor.isLayoutRequested();
                 }
-                final View decor = top().decor;
-                if (sNeedsFrame || decor.isLayoutRequested()) {
+                if (need) {
                     sNeedsFrame = false;
                     try {
                         if (sUseGpu) {
                             long t0 = SystemClock.uptimeMillis();
-                            ensureMeasuredAndLaidOut(decor, width, height);
+                            for (int i = first; i < sStack.size(); i++) {
+                                layoutRecord(sStack.get(i), width, height);
+                            }
                             sRootNode.setPosition(0, 0, width, height);
                             RecordingCanvas rc = sRootNode.beginRecording(width, height);
                             try {
                                 rc.drawColor(Color.WHITE);
-                                decor.draw(rc);
+                                for (int i = first; i < sStack.size(); i++) {
+                                    drawRecord(rc, sStack.get(i));
+                                }
                             } finally {
                                 sRootNode.endRecording();
                             }
-                            dispatchOnDraw(decor);
+                            for (int i = first; i < sStack.size(); i++) {
+                                dispatchOnDraw(sStack.get(i).decor);
+                            }
                             long t1 = SystemClock.uptimeMillis();
                             int syncRes = sHwRenderer.createRenderRequest()
                                     .setWaitForPresent(true)
@@ -374,9 +417,13 @@ public final class WkHost {
                             }
                         } else {
                             long t0 = SystemClock.uptimeMillis();
-                            ensureMeasuredAndLaidOut(decor, width, height);
+                            for (int i = first; i < sStack.size(); i++) {
+                                layoutRecord(sStack.get(i), width, height);
+                            }
                             bmp.eraseColor(Color.WHITE);
-                            decor.draw(canvas);
+                            for (int i = first; i < sStack.size(); i++) {
+                                drawRecord(canvas, sStack.get(i));
+                            }
                             long t1 = SystemClock.uptimeMillis();
                             pixBuf.rewind();
                             bmp.copyPixelsToBuffer(pixBuf);
@@ -420,7 +467,8 @@ public final class WkHost {
      * Creates an activity of the app and takes it to resumed and visible, the way
      * ActivityThread.handleLaunchActivity + handleResumeActivity would.
      */
-    private static ActivityRecord createActivity(ActivityInfo actInfo, Intent intent) throws Exception {
+    private static ActivityRecord createActivity(ActivityInfo actInfo, Intent intent, Bundle saved,
+            Object lastNonConfig) throws Exception {
         Object at = sAt;
         Instrumentation instr = sInstr;
         Object loadedApk = sLoadedApk;
@@ -456,7 +504,7 @@ public final class WkHost {
         attachM.setAccessible(true);
         CharSequence label = actInfo.loadLabel(app.getPackageManager());
         invokeTypeDrivenAttach(attachM, activity, ctx, at, instr, token,
-                0, FakeServices.getConfig(), app, intent, actInfo, label);
+                0, FakeServices.getConfig(), app, intent, actInfo, label, lastNonConfig);
 
         Method setOuterM = ctxImplCls.getDeclaredMethod("setOuterContext", Context.class);
         setOuterM.setAccessible(true);
@@ -468,19 +516,21 @@ public final class WkHost {
         }
 
         System.err.println("[wkhost] 5c onCreate");
-        instr.callActivityOnCreate(activity, null);
+        instr.callActivityOnCreate(activity, saved);
 
         System.err.println("[wkhost] 5d start/resume");
 
         if (!invokeIfPresent(activity, "performStart", "wkhost")) {
             instr.callActivityOnStart(activity);
         }
+        if (saved != null) {
+            instr.callActivityOnRestoreInstanceState(activity, saved);
+        }
         try {
-            Method postCreateM = Instrumentation.class.getDeclaredMethod(
-                    "callActivityOnPostCreate", Activity.class, android.os.Bundle.class);
-            postCreateM.setAccessible(true);
-            postCreateM.invoke(instr, activity, null);
-        } catch (Throwable ignored) {}
+            instr.callActivityOnPostCreate(activity, saved);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn onPostCreate: " + t);
+        }
 
         if (!invokeIfPresent(activity, "performResume", Boolean.FALSE, "wkhost")) {
             instr.callActivityOnResume(activity);
@@ -520,70 +570,96 @@ public final class WkHost {
         ActivityRecord r = new ActivityRecord();
         r.activity = activity;
         r.decor = decor;
+        r.info = actInfo;
+        r.intent = intent;
+        r.token = token;
+        r.floating = activity.getWindow().isFloating();
+        TypedArray ta = activity.getTheme().obtainStyledAttributes(new int[] {
+                android.R.attr.windowIsFloating, android.R.attr.windowIsTranslucent });
+        r.translucent = r.floating || ta.getBoolean(1, false);
+        ta.recycle();
+        if (r.translucent) {
+            System.out.println("[wkhost] " + clsName + " is " + (r.floating ? "floating" : "translucent"));
+        }
         return r;
     }
 
-    /**
-     * startActivity for one of the app's own activities: it runs in this process, on top
-     * of the current one (which is paused, then stopped), like a standard launch in the
-     * same task.
-     */
-    static void startOwnActivity(ActivityInfo info, Intent intent, Activity resultTo,
-            String resultWho, int requestCode) {
-        ActivityRecord prev = top();
-        System.out.println("[wkhost] start activity " + intent.getComponent().flattenToShortString()
-                + (requestCode >= 0 ? " for result " + requestCode : ""));
-        invokeIfPresent(prev.activity, "performPause");
-        ActivityRecord r;
-        try {
-            r = createActivity(info, intent);
-        } catch (Throwable t) {
-            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null
-                    ? t.getCause() : t;
-            System.err.println("[wkhost] start activity failed: " + c);
-            c.printStackTrace(System.err);
-            if (resultTo != null && requestCode >= 0) {
-                deliverResult(resultTo, resultWho, requestCode, Activity.RESULT_CANCELED, null);
-            }
-            invokeIfPresent(prev.activity, "performResume", Boolean.FALSE, "wkhost");
-            return;
+    private static int indexOf(Activity a) {
+        for (int i = sStack.size() - 1; i >= 0; i--) {
+            if (sStack.get(i).activity == a) return i;
         }
-        r.resultTo = resultTo;
-        r.resultWho = resultWho;
-        r.requestCode = requestCode;
-        invokeIfPresent(prev.activity, "performStop", Boolean.FALSE, "wkhost");
-        sStack.add(r);
-        sDecor = r.decor;
-        sNeedsFrame = true;
+        return -1;
     }
 
-    /**
-     * The activity on top finished: destroy it, hand its result to whoever asked, and show
-     * the one below. With none left the app is done (the screen goes back to the home app).
-     */
-    private static void finishTop() {
-        ActivityRecord r = sStack.remove(sStack.size() - 1);
-        System.out.println("[wkhost] activity finished: " + r.activity.getComponentName().flattenToShortString());
+    private static String className(ActivityInfo info) {
+        String n = info.name;
+        return n.startsWith(".") ? info.packageName + n : n;
+    }
+
+    /** The topmost record of this activity class, or -1. */
+    private static int indexOf(ActivityInfo info) {
+        String n = className(info);
+        for (int i = sStack.size() - 1; i >= 0; i--) {
+            if (className(sStack.get(i).info).equals(n)) return i;
+        }
+        return -1;
+    }
+
+    /** The lowest record that can be seen: everything above it lets it show through. */
+    private static int firstVisible() {
+        int i = sStack.size() - 1;
+        while (i > 0 && sStack.get(i).translucent) i--;
+        return i;
+    }
+
+    private static void pause(ActivityRecord r) {
         if (r.activity.isResumed()) {
             invokeIfPresent(r.activity, "performPause");
         }
+    }
+
+    private static void stop(ActivityRecord r) {
+        if (r.stopped) return;
+        pause(r);
         invokeIfPresent(r.activity, "performStop", Boolean.FALSE, "wkhost");
+        r.stopped = true;
+        if (!r.activity.isFinishing()) {
+            // Since P the state is saved after onStop.
+            try {
+                Bundle b = new Bundle();
+                sInstr.callActivityOnSaveInstanceState(r.activity, b);
+                r.saved = b;
+            } catch (Throwable t) {
+                System.err.println("[wkhost] warn onSaveInstanceState: " + t);
+            }
+        }
+    }
+
+    private static void queueResult(Activity to, String who, int requestCode, int resultCode, Intent data) {
+        int i = indexOf(to);
+        if (i < 0) return;
+        sStack.get(i).pendingResults.add(new Object[] {
+                who, Integer.valueOf(requestCode), Integer.valueOf(resultCode), data });
+    }
+
+    /** Takes a record off the stack and destroys it; its result goes to whoever asked. */
+    private static void removeRecord(int idx) {
+        ActivityRecord r = sStack.remove(idx);
+        System.out.println("[wkhost] activity destroyed: " + r.activity.getComponentName().flattenToShortString());
+        stop(r);
         invokeIfPresent(r.activity, "performDestroy");
         try {
             r.activity.getWindowManager().removeViewImmediate(r.decor);
         } catch (Throwable t) {
             System.err.println("[wkhost] warn removeView: " + t);
         }
-        if (sStack.isEmpty()) {
-            System.out.println("[wkhost] last activity finished, exiting");
-            System.exit(0);
-        }
-        ActivityRecord prev = top();
-        if (r.resultTo == prev.activity && r.requestCode >= 0) {
+        if (r.resultTo != null && r.requestCode >= 0) {
             int code;
             Intent data;
             try {
-                code = getHiddenInt(r.activity, "mResultCode");
+                Field cf = Activity.class.getDeclaredField("mResultCode");
+                cf.setAccessible(true);
+                code = cf.getInt(r.activity);
                 Field f = Activity.class.getDeclaredField("mResultData");
                 f.setAccessible(true);
                 data = (Intent) f.get(r.activity);
@@ -591,18 +667,236 @@ public final class WkHost {
                 code = Activity.RESULT_CANCELED;
                 data = null;
             }
-            deliverResult(prev.activity, r.resultWho, r.requestCode, code, data);
+            queueResult(r.resultTo, r.resultWho, r.requestCode, code, data);
         }
-        invokeIfPresent(prev.activity, "performRestart", Boolean.TRUE, "wkhost");
-        invokeIfPresent(prev.activity, "performResume", Boolean.FALSE, "wkhost");
-        sDecor = prev.decor;
-        prev.decor.requestLayout();
-        prev.decor.invalidate();
+    }
+
+    /**
+     * Brings every record to the state the stack calls for, like the activity manager's
+     * visibility pass: hidden ones stopped, visible ones under the top started but paused,
+     * the top resumed (after it has had its pending results). With none left the app is
+     * done and the screen goes back to the home app.
+     */
+    private static void applyLifecycle() {
+        if (sStack.isEmpty()) {
+            System.out.println("[wkhost] last activity finished, exiting");
+            System.exit(0);
+        }
+        int topIdx = sStack.size() - 1;
+        int first = firstVisible();
+        for (int i = 0; i < first; i++) {
+            stop(sStack.get(i));
+        }
+        for (int i = first; i <= topIdx; i++) {
+            ActivityRecord r = sStack.get(i);
+            if (r.stopped) {
+                invokeIfPresent(r.activity, "performRestart", Boolean.TRUE, "wkhost");
+                r.stopped = false;
+                r.decor.requestLayout();
+                r.decor.invalidate();
+            }
+            if (i < topIdx) pause(r);
+        }
+        ActivityRecord t = sStack.get(topIdx);
+        if (!t.pendingResults.isEmpty()) {
+            pause(t);
+            for (Object[] res : t.pendingResults) {
+                deliverResult(t.activity, (String) res[0], (Integer) res[1], (Integer) res[2], (Intent) res[3]);
+            }
+            t.pendingResults.clear();
+        }
+        if (!t.activity.isResumed()) {
+            invokeIfPresent(t.activity, "performResume", Boolean.FALSE, "wkhost");
+        }
+        sDecor = t.decor;
         sNeedsFrame = true;
     }
 
-    private static void deliverResult(Activity to, String who, int requestCode, int resultCode, Intent data) {
+    /** Takes finished activities (anywhere on the stack) off it. */
+    private static void reapFinished() {
+        boolean changed = false;
+        for (int i = sStack.size() - 1; i >= 0; i--) {
+            if (!sStack.get(i).activity.isFinishing()) continue;
+            // "startActivity(next); finish();" - keep the process while next is on its way.
+            if (sStack.size() == 1 && sPendingStarts.get() > 0) continue;
+            System.out.println("[wkhost] activity finished: "
+                    + sStack.get(i).activity.getComponentName().flattenToShortString());
+            removeRecord(i);
+            changed = true;
+        }
+        if (changed) applyLifecycle();
+    }
+
+    /**
+     * startActivity for one of the app's own activities: it runs in this process, in the
+     * app's one task, following its launch mode and the intent's flags.
+     */
+    static void startOwnActivity(ActivityInfo info, Intent intent, Activity resultTo,
+            String resultWho, int requestCode) {
+        int flags = intent.getFlags();
+        System.out.println("[wkhost] start activity " + intent.getComponent().flattenToShortString()
+                + (requestCode >= 0 ? " for result " + requestCode : "")
+                + (flags != 0 ? " flags=0x" + Integer.toHexString(flags) : ""));
+        int ci = resultTo != null ? indexOf(resultTo) : -1;
+        if ((flags & Intent.FLAG_ACTIVITY_FORWARD_RESULT) != 0 && ci >= 0 && requestCode < 0) {
+            ActivityRecord caller = sStack.get(ci);
+            resultTo = caller.resultTo;
+            resultWho = caller.resultWho;
+            requestCode = caller.requestCode;
+            caller.resultTo = null;
+            caller.requestCode = -1;
+        }
+        int mode = info.launchMode;
+        boolean singleTop = mode == ActivityInfo.LAUNCH_SINGLE_TOP
+                || (flags & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0;
+        boolean singleTask = mode == ActivityInfo.LAUNCH_SINGLE_TASK
+                || mode == ActivityInfo.LAUNCH_SINGLE_INSTANCE;
+        ActivityRecord reuse = null;
+        if ((flags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0 && (flags & Intent.FLAG_ACTIVITY_CLEAR_TASK) != 0) {
+            while (!sStack.isEmpty()) removeRecord(sStack.size() - 1);
+        } else {
+            int idx = indexOf(info);
+            if (idx >= 0 && (singleTask || (flags & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0)) {
+                while (sStack.size() > idx + 1) removeRecord(sStack.size() - 1);
+                if (singleTask || singleTop) {
+                    reuse = sStack.get(idx);
+                } else {
+                    removeRecord(idx); // standard + CLEAR_TOP: a new instance replaces it
+                }
+            } else if (idx >= 0 && (flags & Intent.FLAG_ACTIVITY_REORDER_TO_FRONT) != 0) {
+                reuse = sStack.remove(idx);
+                sStack.add(reuse);
+            } else if (singleTop && idx >= 0 && idx == sStack.size() - 1) {
+                reuse = sStack.get(idx);
+            }
+        }
+        if (reuse != null) {
+            System.out.println("[wkhost] new intent for " + className(info));
+            if (resultTo != null && requestCode >= 0) {
+                queueResult(resultTo, resultWho, requestCode, Activity.RESULT_CANCELED, null);
+            }
+            pause(reuse);
+            try {
+                intent.setExtrasClassLoader(reuse.activity.getClassLoader());
+                sInstr.callActivityOnNewIntent(reuse.activity, intent);
+            } catch (Throwable t) {
+                System.err.println("[wkhost] warn onNewIntent: " + t);
+            }
+            applyLifecycle();
+            return;
+        }
+        ActivityRecord prev = sStack.isEmpty() ? null : top();
+        if (prev != null) pause(prev);
+        ActivityRecord r;
         try {
+            r = createActivity(info, intent, null, null);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null
+                    ? t.getCause() : t;
+            System.err.println("[wkhost] start activity failed: " + c);
+            c.printStackTrace(System.err);
+            if (resultTo != null && requestCode >= 0) {
+                queueResult(resultTo, resultWho, requestCode, Activity.RESULT_CANCELED, null);
+            }
+            applyLifecycle();
+            return;
+        }
+        r.resultTo = resultTo;
+        r.resultWho = resultWho;
+        r.requestCode = requestCode;
+        r.noHistory = (info.flags & ActivityInfo.FLAG_NO_HISTORY) != 0
+                || (flags & Intent.FLAG_ACTIVITY_NO_HISTORY) != 0;
+        sStack.add(r);
+        if (prev != null && prev.noHistory && !r.translucent) {
+            int pi = sStack.indexOf(prev);
+            if (pi >= 0) {
+                prev.activity.finish();
+                removeRecord(pi);
+            }
+        }
+        applyLifecycle();
+    }
+
+    /**
+     * Activity.recreate() and other relaunches reach ActivityThread's H as RELAUNCH_ACTIVITY;
+     * this process's activities are not in ActivityThread's table, so do them here: save
+     * the state, destroy, create a new instance from that state in the same place.
+     */
+    private static void installRelaunchHook() {
+        try {
+            Field hf = sAt.getClass().getDeclaredField("mH");
+            hf.setAccessible(true);
+            Handler h = (Handler) hf.get(sAt);
+            Field cf = Handler.class.getDeclaredField("mCallback");
+            cf.setAccessible(true);
+            final Handler.Callback prevCb = (Handler.Callback) cf.get(h);
+            cf.set(h, new Handler.Callback() {
+                @Override
+                public boolean handleMessage(android.os.Message msg) {
+                    if (msg.what == 160 /* H.RELAUNCH_ACTIVITY */ && msg.obj instanceof IBinder
+                            && relaunch((IBinder) msg.obj)) {
+                        return true;
+                    }
+                    return prevCb != null && prevCb.handleMessage(msg);
+                }
+            });
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn relaunch hook: " + t);
+        }
+    }
+
+    private static boolean relaunch(IBinder token) {
+        int idx = -1;
+        for (int i = 0; i < sStack.size(); i++) {
+            if (sStack.get(i).token == token) idx = i;
+        }
+        if (idx < 0) return false;
+        ActivityRecord old = sStack.get(idx);
+        System.out.println("[wkhost] relaunch " + className(old.info));
+        setHiddenField(old.activity, "mChangingConfigurations", Boolean.TRUE);
+        stop(old);
+        Bundle state = old.saved;
+        Object nonConfig = null;
+        try {
+            Method m = Activity.class.getDeclaredMethod("retainNonConfigurationInstances");
+            m.setAccessible(true);
+            nonConfig = m.invoke(old.activity);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn retainNonConfigurationInstances: " + t);
+        }
+        invokeIfPresent(old.activity, "performDestroy");
+        try {
+            old.activity.getWindowManager().removeViewImmediate(old.decor);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn removeView: " + t);
+        }
+        try {
+            ActivityRecord r = createActivity(old.info, old.intent, state, nonConfig);
+            r.resultTo = old.resultTo;
+            r.resultWho = old.resultWho;
+            r.requestCode = old.requestCode;
+            r.noHistory = old.noHistory;
+            r.pendingResults.addAll(old.pendingResults);
+            for (ActivityRecord o : sStack) {
+                if (o.resultTo == old.activity) o.resultTo = r.activity;
+            }
+            sStack.set(idx, r);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null
+                    ? t.getCause() : t;
+            System.err.println("[wkhost] relaunch failed: " + c);
+            c.printStackTrace(System.err);
+            sStack.remove(idx);
+        }
+        applyLifecycle();
+        return true;
+    }
+
+    private static void deliverResult(Activity to, String who, int requestCode, int resultCode, Intent data) {
+        System.out.println("[wkhost] result " + requestCode + " -> " + to.getComponentName().flattenToShortString()
+                + " code=" + resultCode);
+        try {
+            if (data != null) data.setExtrasClassLoader(to.getClassLoader());
             Method m = Activity.class.getDeclaredMethod("dispatchActivityResult",
                     String.class, int.class, int.class, Intent.class, String.class);
             m.setAccessible(true);
@@ -610,6 +904,69 @@ public final class WkHost {
         } catch (Throwable t) {
             System.err.println("[wkhost] warn activity result: " + t);
         }
+    }
+
+    /**
+     * Measures and lays out a record's window: full screen, or for a floating one (a dialog)
+     * its own size, placed by its gravity, the way the window manager would.
+     */
+    private static void layoutRecord(ActivityRecord r, int w, int h) {
+        if (!r.floating) {
+            ensureMeasuredAndLaidOut(r.decor, w, h);
+            r.x = 0;
+            r.y = 0;
+            return;
+        }
+        View d = r.decor;
+        WindowManager.LayoutParams lp = r.activity.getWindow().getAttributes();
+        if (d.getWidth() == 0 || d.isLayoutRequested()) {
+            int hSpec = rootSpec(lp.height, h);
+            int wSpec = rootSpec(lp.width, w);
+            if (lp.width == ViewGroup.LayoutParams.WRAP_CONTENT) {
+                // ViewRootImpl.measureHierarchy: try the preferred dialog width first.
+                int pref = 0;
+                int id = Resources.getSystem().getIdentifier("config_prefDialogWidth", "dimen", "android");
+                if (id != 0) pref = Resources.getSystem().getDimensionPixelSize(id);
+                if (pref > 0 && pref < w) {
+                    d.measure(View.MeasureSpec.makeMeasureSpec(pref, View.MeasureSpec.AT_MOST), hSpec);
+                    if ((d.getMeasuredWidthAndState() & View.MEASURED_STATE_TOO_SMALL) == 0) {
+                        wSpec = View.MeasureSpec.makeMeasureSpec(pref, View.MeasureSpec.AT_MOST);
+                    }
+                }
+            }
+            d.measure(wSpec, hSpec);
+            d.layout(0, 0, d.getMeasuredWidth(), d.getMeasuredHeight());
+        }
+        // Placed by its gravity (ViewRootImpl may have laid it out itself).
+        Rect out = new Rect();
+        Gravity.apply(lp.gravity, d.getWidth(), d.getHeight(), new Rect(0, 0, w, h), lp.x, lp.y, out);
+        if (out.left != r.x || out.top != r.y) {
+            r.x = out.left;
+            r.y = out.top;
+            System.out.println("[wkhost] floating window " + d.getWidth() + "x" + d.getHeight()
+                    + " at " + r.x + "," + r.y + " gravity=0x" + Integer.toHexString(lp.gravity));
+        }
+    }
+
+    private static int rootSpec(int dim, int max) {
+        if (dim == ViewGroup.LayoutParams.MATCH_PARENT) {
+            return View.MeasureSpec.makeMeasureSpec(max, View.MeasureSpec.EXACTLY);
+        }
+        if (dim == ViewGroup.LayoutParams.WRAP_CONTENT) {
+            return View.MeasureSpec.makeMeasureSpec(max, View.MeasureSpec.AT_MOST);
+        }
+        return View.MeasureSpec.makeMeasureSpec(Math.min(dim, max), View.MeasureSpec.EXACTLY);
+    }
+
+    private static void drawRecord(Canvas c, ActivityRecord r) {
+        WindowManager.LayoutParams lp = r.activity.getWindow().getAttributes();
+        if ((lp.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0 && lp.dimAmount > 0) {
+            c.drawColor(Color.argb((int) (Math.min(1f, lp.dimAmount) * 255), 0, 0, 0));
+        }
+        int s = c.save();
+        c.translate(r.x, r.y);
+        r.decor.draw(c);
+        c.restoreToCount(s);
     }
 
     private static void ensureMeasuredAndLaidOut(View decor, int w, int h) {
@@ -696,7 +1053,11 @@ public final class WkHost {
                                 if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
                                     System.out.println("[wkhost] touch action=" + action + " x=" + x + " y=" + y);
                                 }
-                                top().activity.dispatchTouchEvent(ev);
+                                // A floating window (dialog) sits at (x, y); a touch
+                                // outside it lands out of its bounds, as on a device.
+                                ActivityRecord t = top();
+                                ev.offsetLocation(-t.x, -t.y);
+                                t.activity.dispatchTouchEvent(ev);
                                 ev.recycle();
                                 mainHandler.removeCallbacks(scheduleRedraw);
                                 mainHandler.post(scheduleRedraw);
@@ -861,7 +1222,8 @@ public final class WkHost {
             Application app,
             Intent intent,
             ActivityInfo actInfo,
-            CharSequence label) throws Exception {
+            CharSequence label,
+            Object lastNonConfig) throws Exception {
         Class<?>[] pTypes = m.getParameterTypes();
         Object[] args = new Object[pTypes.length];
         boolean usedToken = false;
@@ -894,6 +1256,8 @@ public final class WkHost {
                 args[i] = cfg;
             } else if (pt == Boolean.TYPE || pt == Boolean.class) {
                 args[i] = Boolean.FALSE;
+            } else if ("android.app.Activity$NonConfigurationInstances".equals(pt.getName())) {
+                args[i] = lastNonConfig;
             }
         }
         return m.invoke(target, args);

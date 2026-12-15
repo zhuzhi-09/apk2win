@@ -1433,6 +1433,86 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - `startActivities`（多个 intent）没有拦截。
 - 不保存或恢复状态：不调用 `onSaveInstanceState`，旧 Activity 也不会被回收。
 
+（以上几项在 M3.53 里补上了，见下节。）
+
+## M3.53 wkernel：Activity 栈补全（结果回传、启动模式、对话框/透明叠层、状态保存与 recreate）
+
+**生命周期统一成一个"可见性"过程**（`WkHost.applyLifecycle`，类似 AMS 的 ensureActivitiesVisible）：
+- 从栈顶往下数，遇到第一个不透明的为止，这一段是"可见"的；更下面的都 `performStop`。
+- 可见但不是栈顶的：已停止的先 `performRestart`，再保持暂停；栈顶先交付挂起的结果，再 `performResume`。
+- 每个 `ActivityRecord` 记 `stopped`、`translucent`、`floating`、`noHistory`、`saved`（上次停止时保存的状态）、`pendingResults`，以及 `info/intent/token`。
+- 停止时（非 finishing）调 `callActivityOnSaveInstanceState`，和 Android P+ 一样在 onStop 之后。
+- 栈空时 `System.exit(0)`。
+
+**结束**：渲染循环每帧扫整个栈（不只栈顶）里 `isFinishing()` 的记录，逐个 `removeRecord`（stop → destroy → removeViewImmediate），然后跑一次 `applyLifecycle`。
+- 这样 "`startActivity(B); finish();`"（启动页常见）里的 A 也会被回收。
+- 如果栈里只剩一个，而且还有已 post 未执行的本进程启动（`sPendingStarts`），就先不回收，免得进程提前退出。
+- 结果：被移除的记录若有 `resultTo`，把 `mResultCode/mResultData` 挂到 `resultTo` 的 `pendingResults`，在它下次恢复前用 `dispatchActivityResult` 交付。
+  - 修了一个 bug：`mResultCode` 以前用 `getHiddenInt` 读，只查子类字段，读不到就当 `RESULT_CANCELED`；现在直接读 `Activity.mResultCode`。
+
+**启动模式和 flag**（`startOwnActivity`）：
+- `NEW_TASK|CLEAR_TASK`：清空栈后新建。
+- `singleTask/singleInstance`，或 `CLEAR_TOP`，且栈里已有同类：移除它上面的。
+  - 若是 singleTask 或 singleTop，交 `onNewIntent`；否则（标准模式 + CLEAR_TOP）连它也销毁，新建一个。
+- `REORDER_TO_FRONT`：已有实例移到栈顶并交 `onNewIntent`。
+- `singleTop`（launchMode 或 `FLAG_ACTIVITY_SINGLE_TOP`）且栈顶就是它：`onNewIntent`，先暂停再恢复。
+- 复用已有实例时，若请求的是 ForResult，回 `RESULT_CANCELED`。
+- `FORWARD_RESULT`：新页面接过调用者的 `resultTo/requestCode`。
+- `noHistory`（manifest 或 intent flag）：被不透明页面盖住时直接 finish 并移除。
+- `WkInstrumentation` 也拦截 `execStartActivities` / `execStartActivitiesAsUser`：全部 intent 都是本包时按顺序逐个启动。
+
+**对话框和透明 Activity**：
+- 创建时读主题的 `windowIsFloating` 和 `windowIsTranslucent`（以及 `Window.isFloating()`），这类页面下面那个保持暂停，不停止，并且照样绘制。
+- 渲染循环从第一个可见记录画到栈顶，`drawRecord`：有 `FLAG_DIM_BEHIND` 先画 `dimAmount` 的黑色遮罩，再平移到窗口位置画 decor。
+- 浮动窗口（对话框）的尺寸：
+  - 按 `lp.width/height` 测量（WRAP_CONTENT 先试 `config_prefDialogWidth`，同 `ViewRootImpl.measureHierarchy`）。
+  - 位置用 `Gravity.apply(lp.gravity, ...)`（gravity 0 即居中）。
+  - ViewRootImpl 有时已经自己布局过，所以位置每帧按当前尺寸重新计算。
+- 触摸事件先 `offsetLocation(-x, -y)` 再交给栈顶 Activity。点到对话框外面时坐标出界，Activity 自己判断 `closeOnTouchOutside` 并 finish，和真机一致。
+
+**recreate / 重建**：
+- `Activity.recreate()` 在 Android 11 会给 ActivityThread 的 H 发 `RELAUNCH_ACTIVITY`(160)。本进程的 Activity 不在 `mActivities` 表里，原来会被静默忽略。
+- 现在给 `ActivityThread.mH` 装了 `Handler.mCallback`（`installRelaunchHook`），截下属于本栈的 token，执行 `relaunch`：
+  1. 置 `mChangingConfigurations`，stop（保存状态），`retainNonConfigurationInstances()`；
+  2. destroy 旧实例；
+  3. 用保存的 Bundle 和 NonConfigurationInstances 新建（`onCreate(saved)`、`onRestoreInstanceState`、`onPostCreate(saved)`；attach 收到 `lastNonConfigurationInstances`，ViewModel 能保留）；
+  4. 替换栈中原位置，并把指向旧实例的 `resultTo` 改指新实例。
+- 其他 token 交回原来的 callback。
+
+**isTaskRoot**：假 `IActivityTaskManager.getTaskForActivity(token, onlyRoot=true)` 只对栈底返回任务号，其余返回 -1（`WkHost.isRootToken`）。之前所有页面都自认为是任务根，BACK 走 `onBackPressedOnTaskRoot`。
+- 模式二这个调用走系统进程，系统进程不知道应用的栈，仍然都回答是根，行为和以前一样，BACK 最终都是 finish。
+
+**测试应用 `tools/acttest`**（`com.wkernel.acttest`，`build-wkhost.ps1` 一起打包到 `/data/app/com.wkernel.acttest/base.apk`）：
+- 界面全部用代码生成。顶部 200 px 是状态行，下面每个按钮 100 px，第 k 个按钮中心在 y = 150 + 100k（x = 270）。
+- 主页按钮：
+  1. ForResult → Pick（点 1 返回 `RESULT_OK, v=42`）；
+  2. singleTop 启动自己；
+  3. 对话框；
+  4. 透明；
+  5. Second；
+  6. recreate。
+- Second：1 是 `CLEAR_TOP|SINGLE_TOP` 回主页，2 是 singleTask 的 Task。Task：1 是 Second。
+- 日志以 `[acttest]` 开头，状态行显示 created 次数、newIntent 次数、result、保存/恢复的内容。
+
+**结果**（全部无头脚本输入 + 截图验证）：
+- ForResult：`onActivityResult rc=7 code=-1 v=42`。
+- singleTop 自启动：`onNewIntent #1`，没有新建实例。
+- recreate：`Main onCreate #2 restored=saves=2 result=rc=7 ...`，结果在重建后保留。
+- 对话框：居中（540x417 at 0,271）、背后主页变暗可见；点 Close 或点对话框外面都会关闭，主页 `onResume`。主页只 pause 不 stop。
+- 透明页：底部橙色半透明面板，主页透出来。
+- Second → Task(singleTask) → Second#2 → 再启动 Task：Second#2 销毁，Task `onNewIntent #1`；BACK（非根，直接 finish，不再走 onBackPressedOnTaskRoot）回 Second；再 `CLEAR_TOP` 回主页 `onNewIntent`。
+- 回归：
+  - 模式二 Launcher3 → 设置 → 电池 → 省电模式 → ← → BACK → BACK 退出 → 回到桌面。All Apps 现在有 10 个应用，设置的位置是 (457,400)。
+  - demo 点击 1、2；Activity Manager 首帧 5.31–5.34 s。
+
+**还没做**：
+- 切换动画。
+- 配置变化（旋转、深色模式切换）触发的自动 relaunch：没有配置变化源。
+- 进程被杀后的状态恢复。
+- 模式二里跨进程的 ForResult（结果要经系统进程转交）。
+- 浮动窗口的 `relayout` 仍回报全屏 frame。
+- HOME 键、多点触控、滚轮、IME。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。
