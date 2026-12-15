@@ -4,6 +4,7 @@
 //! directly on Windows user space via `DynarmicCpu`: real dynamic linking (`ld-musl`), virtual
 //! symlinks, `/proc` & `/dev`, pipes, `fork`/`vfork`/`execve`/`wait4`, and Windows console TTY.
 
+pub mod binder;
 pub mod elf;
 pub mod fb;
 pub mod fd;
@@ -171,6 +172,8 @@ pub struct Kernel {
     /// Arguments handed to a process restored from a snapshot, read back by the guest
     /// from `/dev/wkargs` (one per line).
     pub restore_args: Mutex<Vec<String>>,
+    /// One binder driver instance per device node, shared by all processes.
+    pub binder_devs: Mutex<HashMap<String, Arc<binder::BinderDevice>>>,
 }
 
 impl Kernel {
@@ -197,7 +200,17 @@ impl Kernel {
             procs: Mutex::new(HashMap::new()),
             proc_cv: Condvar::new(),
             restore_args: Mutex::new(Vec::new()),
+            binder_devs: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub fn binder_device(&self, path: &str) -> Arc<binder::BinderDevice> {
+        self.binder_devs
+            .lock()
+            .unwrap()
+            .entry(path.to_string())
+            .or_insert_with(|| binder::BinderDevice::new(path))
+            .clone()
     }
 
     pub fn alloc_pid(&self) -> i32 {
@@ -244,6 +257,11 @@ impl Kernel {
     }
 
     pub fn mark_exited(&self, pid: i32, code: i32) {
+        let devs: Vec<Arc<binder::BinderDevice>> =
+            self.binder_devs.lock().unwrap().values().cloned().collect();
+        for d in devs {
+            d.process_exited(pid);
+        }
         let parent = {
             let mut procs = self.procs.lock().unwrap();
             let ppid = if let Some(rec) = procs.get_mut(&pid) {

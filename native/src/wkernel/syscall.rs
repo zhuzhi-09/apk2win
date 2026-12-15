@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,14 +13,15 @@ use crate::threads::FutexWaiter;
 use super::fd::{
     wait_poll_interruptible, BinderState, EpollEntry, EpollState, EventFdState, FdEntry,
     MemfdState, OpenFd, PipeState, TimerFdState, VirtualFileState, ASHMEM_GET_NAME,
-    ASHMEM_GET_SIZE, ASHMEM_PIN, ASHMEM_SET_NAME, ASHMEM_SET_SIZE, ASHMEM_UNPIN, BC_FREE_BUFFER,
-    BC_REPLY, BC_TRANSACTION, BC_TRANSACTION_SG, BINDER_ENABLE_ONEWAY_SPAM_DETECTION,
+    ASHMEM_GET_SIZE, ASHMEM_PIN, ASHMEM_SET_NAME, ASHMEM_SET_SIZE, ASHMEM_UNPIN,
+    BINDER_ENABLE_ONEWAY_SPAM_DETECTION,
     BINDER_SET_CONTEXT_MGR, BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT,
     BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_HANDLE, BINDER_VERSION, BINDER_WRITE_READ,
     BR_FAILED_REPLY, BR_REPLY, BR_TRANSACTION_COMPLETE, FIONBIO, FIONREAD, PING_TRANSACTION,
     POLLIN, POLLOUT, SHELL_COMMAND_TRANSACTION, TCGETS, TCSETS, TCSETSF, TCSETSW, TF_ONE_WAY,
     TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, TIOCSWINSZ,
 };
+use super::binder;
 use super::gpu;
 use super::process::{
     GuestSigAction, GuestThread, BRK_MAX_ADDR, MMAP_MAX_ADDR, MMAP_MIN_ADDR,
@@ -441,7 +443,8 @@ fn open_resolved(t: &GuestThread, resolved: ResolvedKind, flags: u32) -> Result<
                 true,
             ))))),
             "binder" | "vndbinder" | "hwbinder" => {
-                Ok(OpenFd::Binder(Arc::new(BinderState::new(guest_path))))
+                let dev = t.proc.kernel.binder_device(&guest_path);
+                Ok(OpenFd::Binder(Arc::new(BinderState::open(dev, guest_path, t.proc.pid))))
             }
             "wkfb" => Ok(OpenFd::Wkfb {
                 state: t.proc.kernel.fb.clone(),
@@ -964,7 +967,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 }
             };
             if let Some(b) = binder_opt {
-                return handle_binder_ioctl(t, &b, req, arg);
+                return handle_binder_ioctl(t, &b, &e.fd, fd, req, arg);
             }
             let mut g = e.fd.lock().unwrap();
             match (&mut *g, req) {
@@ -1286,8 +1289,24 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
         // statfs(43) / fstatfs(44)
         43 | 44 => {
             let buf_addr = a[1];
+            let target = if nr == 43 {
+                t.cpu.read_string(a[0]).unwrap_or_default()
+            } else {
+                t.proc
+                    .fds
+                    .lock()
+                    .unwrap()
+                    .get(a[0] as i32)
+                    .map(|e| e.fd.lock().unwrap().guest_path().to_string())
+                    .unwrap_or_default()
+            };
+            let magic: u64 = if target.starts_with("/sys/fs/selinux") {
+                0xf97c_ff8c // SELINUX_MAGIC
+            } else {
+                0xEF53
+            };
             let mut st = [0u8; 120];
-            st[0..8].copy_from_slice(&0xEF53u64.to_le_bytes());
+            st[0..8].copy_from_slice(&magic.to_le_bytes());
             st[8..16].copy_from_slice(&4096u64.to_le_bytes());
             st[16..24].copy_from_slice(&1_000_000u64.to_le_bytes());
             st[24..32].copy_from_slice(&500_000u64.to_le_bytes());
@@ -3189,7 +3208,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                         Fill::Bytes(buf)
                     }
                     OpenFd::Binder(b) => {
-                        b.set_mmap(addr, len);
+                        b.set_mmap(addr, len, t.cpu.space_handle());
                         Fill::Zero
                     }
                     _ => Fill::Nothing,
@@ -4009,39 +4028,11 @@ fn handle_shell_command(
     queue_binder_reply(t, b, tid, &0i32.to_le_bytes(), &[])
 }
 
-fn drain_binder_tid(
-    cpu: &mut dyn Cpu,
-    b: &BinderState,
-    tid: i32,
-    read_buffer: u64,
-    read_size: u64,
-    read_consumed: &mut u64,
-) -> Result<(), i64> {
-    let mut g = b.pending.lock().unwrap();
-    let Some(q) = g.get_mut(&tid) else {
-        return Ok(());
-    };
-    while q.len() >= 4 {
-        let cmd = u32::from_le_bytes([q[0], q[1], q[2], q[3]]);
-        let msg_len = 4 + (((cmd >> 16) & 0x3fff) as usize);
-        if q.len() < msg_len || *read_consumed + (msg_len as u64) > read_size {
-            break;
-        }
-        let mut msg = Vec::with_capacity(msg_len);
-        for _ in 0..msg_len {
-            msg.push(q.pop_front().unwrap());
-        }
-        if cpu.write(read_buffer + *read_consumed, &msg).is_err() {
-            return Err(-14);
-        }
-        *read_consumed += msg_len as u64;
-    }
-    Ok(())
-}
-
 fn handle_binder_ioctl(
     t: &mut GuestThread,
     b: &Arc<BinderState>,
+    file: &Arc<Mutex<OpenFd>>,
+    fd: i32,
     req: u64,
     arg: u64,
 ) -> SyscallOutcome {
@@ -4054,14 +4045,24 @@ fn handle_binder_ioctl(
         }
         BINDER_SET_MAX_THREADS => {
             if let Ok(v) = t.cpu.read_u32(arg) {
-                *b.max_threads.lock().unwrap() = v;
+                b.set_max_threads(v);
             }
             SyscallOutcome::Continue(0)
         }
-        BINDER_THREAD_EXIT
-        | BINDER_SET_CONTEXT_MGR
-        | BINDER_SET_CONTEXT_MGR_EXT
-        | BINDER_ENABLE_ONEWAY_SPAM_DETECTION => SyscallOutcome::Continue(0),
+        BINDER_SET_CONTEXT_MGR | BINDER_SET_CONTEXT_MGR_EXT => {
+            match b.become_context_manager() {
+                Ok(()) => {
+                    trace_log(t, format!("binder({}) pid {} is the context manager", b.path, t.proc.pid));
+                    SyscallOutcome::Continue(0)
+                }
+                Err(e) => SyscallOutcome::Continue(e),
+            }
+        }
+        BINDER_THREAD_EXIT => {
+            b.thread_exit(t.tid);
+            SyscallOutcome::Continue(0)
+        }
+        BINDER_ENABLE_ONEWAY_SPAM_DETECTION => SyscallOutcome::Continue(0),
         BINDER_WRITE_READ => {
             let Ok(bwr) = t.cpu.read_vec(arg, 48) else {
                 return SyscallOutcome::Continue(-14);
@@ -4074,9 +4075,8 @@ fn handle_binder_ioctl(
             let read_buffer = u64::from_le_bytes(bwr[40..48].try_into().unwrap());
             let tid = t.tid;
 
-            let orig_write_pending = write_size.saturating_sub(write_consumed);
-            if orig_write_pending > 0 {
-                let len = orig_write_pending.min(1024 * 1024) as usize;
+            if write_size > write_consumed {
+                let len = (write_size - write_consumed).min(1024 * 1024) as usize;
                 let Ok(wbuf) = t.cpu.read_vec(write_buffer + write_consumed, len) else {
                     return SyscallOutcome::Continue(-14);
                 };
@@ -4087,166 +4087,65 @@ fn handle_binder_ioctl(
                     if pos + 4 + payload_len > wbuf.len() {
                         break;
                     }
-                    if cmd == BC_FREE_BUFFER {
-                        pos += 4 + payload_len;
-                        continue;
-                    }
-                    if (cmd == BC_TRANSACTION || cmd == BC_TRANSACTION_SG) && payload_len >= 64 {
-                        let tx = &wbuf[pos + 4..pos + 4 + 64];
-                        let handle = u32::from_le_bytes(tx[0..4].try_into().unwrap());
-                        let code = u32::from_le_bytes(tx[16..20].try_into().unwrap());
-                        let flags = u32::from_le_bytes(tx[20..24].try_into().unwrap());
-                        let data_size = u64::from_le_bytes(tx[32..40].try_into().unwrap());
-                        let data_ptr = u64::from_le_bytes(tx[48..56].try_into().unwrap());
-                        let tx_data = if data_size > 0 {
-                            t.cpu.read_vec(data_ptr, (data_size as usize).min(64 * 1024))
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-
-                        b.push_cmd(tid, BR_TRANSACTION_COMPLETE);
-                        if (flags & TF_ONE_WAY) == 0 {
-                            if handle == 0 {
-                                if code == PING_TRANSACTION {
-                                    if !queue_binder_reply(t, b, tid, &[], &[]) {
-                                        b.push_cmd(tid, BR_FAILED_REPLY);
-                                    }
-                                } else {
-                                    let svc = extract_binder_service_name(&tx_data);
-                                    let (rdata, roff, assigned) =
-                                        build_svcmgr_reply(b, svc.as_deref());
-                                    trace_log(
-                                        t,
-                                        format!(
-                                            "servicemanager lookup {:?} -> {}",
-                                            svc.as_deref().unwrap_or(""),
-                                            assigned
-                                                .map(|h| format!("handle {h}"))
-                                                .unwrap_or_else(|| "null".to_string())
-                                        ),
-                                    );
-                                    if !queue_binder_reply(t, b, tid, &rdata, &roff) {
-                                        b.push_cmd(tid, BR_FAILED_REPLY);
-                                    }
-                                }
-                            } else if code == SHELL_COMMAND_TRANSACTION {
-                                let offsets_size =
-                                    u64::from_le_bytes(tx[40..48].try_into().unwrap());
-                                let offsets_ptr =
-                                    u64::from_le_bytes(tx[56..64].try_into().unwrap());
-                                let tx_offs = if offsets_size > 0 {
-                                    t.cpu.read_vec(
-                                        offsets_ptr,
-                                        (offsets_size as usize).min(64 * 1024),
-                                    )
-                                    .unwrap_or_default()
-                                } else {
-                                    Vec::new()
-                                };
-                                let svc = b.service_name(handle);
-                                if !handle_shell_command(
-                                    t,
-                                    b,
-                                    tid,
-                                    svc.as_deref(),
-                                    &tx_data,
-                                    &tx_offs,
-                                ) {
-                                    b.push_cmd(tid, BR_FAILED_REPLY);
-                                }
-                            } else if match b.service_name(handle).as_deref() {
-                                Some("SurfaceFlinger") => {
-                                    handle_surfaceflinger_transaction(t, b, tid, code)
-                                }
-                                Some("SurfaceFlinger:display_event") => {
-                                    handle_display_event_conn_transaction(t, b, tid, code)
-                                }
-                                _ => false,
-                            } {
-                            } else {
-                                trace_log(
-                                    t,
-                                    format!(
-                                        "binder({}) BC_TRANSACTION handle={handle} code={code} flags={flags:#x} -> BR_FAILED_REPLY",
-                                        b.path
-                                    ),
-                                );
-                                b.push_cmd(tid, BR_FAILED_REPLY);
-                            }
+                    let payload = &wbuf[pos + 4..pos + 4 + payload_len];
+                    match cmd {
+                        binder::BC_TRANSACTION
+                        | binder::BC_TRANSACTION_SG
+                        | binder::BC_REPLY
+                        | binder::BC_REPLY_SG
+                            if payload_len >= 64 =>
+                        {
+                            let is_reply = cmd == binder::BC_REPLY || cmd == binder::BC_REPLY_SG;
+                            binder_transaction(t, b, tid, is_reply, &payload[..64]);
                         }
-                    } else if cmd == BC_REPLY {
-                        b.push_cmd(tid, BR_TRANSACTION_COMPLETE);
+                        _ => b.simple_cmd(tid, cmd, payload),
                     }
                     pos += 4 + payload_len;
                 }
-                write_consumed = write_size;
-            }
-
-            if let Err(err) =
-                drain_binder_tid(&mut t.cpu, b, tid, read_buffer, read_size, &mut read_consumed)
-            {
-                return SyscallOutcome::Continue(err);
-            }
-
-            if orig_write_pending == 0 && read_consumed == 0 && read_size >= 4 {
-                // wkernel never delivers incoming binder transactions, so a pooled binder thread
-                // - anything other than the process main thread issuing a pure read - has nothing
-                // to wait for. Parking it here would keep that thread, which libbinder already
-                // attached to the JVM as a *non-daemon* thread, alive forever, and ART's
-                // DestroyJavaVM (ThreadList::WaitForOtherNonDaemonThreadsToExit) would wait on it
-                // for good. Fail the read the way a closed driver would: libbinder's
-                // IPCThreadState::joinThreadPool breaks out of its loop on -EBADF and the thread
-                // exits, so the VM can shut down.
-                if tid != t.proc.pid {
-                    trace_log(
-                        t,
-                        format!(
-                            "binder({}) pooled read tid={tid} -> EBADF (no incoming transactions)",
-                            b.path
-                        ),
-                    );
-                    return SyscallOutcome::Continue(-9);
+                write_consumed += pos as u64;
+                if t.cpu.write_u64(arg + 8, write_consumed).is_err() {
+                    return SyscallOutcome::Continue(-14);
                 }
-                trace_log(t, format!("binder({}) blocking read tid={tid}", b.path));
+            }
+
+            if read_size > read_consumed {
+                let check = t.make_interrupt_check();
                 let proc = t.proc.clone();
-                let b_wait = b.clone();
-                t.unlocked(|| {
-                    let mut ticks = 0u32;
-                    while !proc.stop_requested() {
-                        let has_data = b_wait
-                            .pending
-                            .lock()
-                            .unwrap()
-                            .get(&tid)
-                            .is_some_and(|q| !q.is_empty());
-                        if has_data {
-                            break;
-                        }
-                        if super::process::sample_pc_on() {
-                            ticks += 1;
-                            if ticks % 100 == 0 {
-                                eprintln!(
-                                    "[binder-wait pid={} tid={tid}] still blocked after {}s",
-                                    proc.pid,
-                                    ticks / 50
-                                );
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
+                let file = file.clone();
+                let interrupted = move || -> Option<i64> {
+                    // IPCThreadState::stopProcess() closes the driver fd to end the pool
+                    // threads (so that DestroyJavaVM does not wait for them forever).
+                    let still_open = proc
+                        .fds
+                        .lock()
+                        .unwrap()
+                        .get(fd)
+                        .is_some_and(|e| Arc::ptr_eq(&e.fd, &file));
+                    if !still_open {
+                        return Some(-9);
                     }
+                    if check() {
+                        return Some(-4);
+                    }
+                    None
+                };
+                let res = t.unlocked(|| {
+                    b.read(tid, read_size as usize, read_consumed as usize, &interrupted)
                 });
-                if t.proc.stop_requested() {
-                    return SyscallOutcome::Continue(-4); // EINTR
+                match res {
+                    Ok(bytes) => {
+                        if !bytes.is_empty()
+                            && t.cpu.write(read_buffer + read_consumed, &bytes).is_err()
+                        {
+                            return SyscallOutcome::Continue(-14);
+                        }
+                        read_consumed += bytes.len() as u64;
+                    }
+                    Err(e) => {
+                        trace_log(t, format!("binder({}) read tid={tid} -> {e}", b.path));
+                        return SyscallOutcome::Continue(e);
+                    }
                 }
-                if let Err(err) =
-                    drain_binder_tid(&mut t.cpu, b, tid, read_buffer, read_size, &mut read_consumed)
-                {
-                    return SyscallOutcome::Continue(err);
-                }
-                let _ = t.cpu.write_u64(arg + 8, write_consumed);
-                let _ = t.cpu.write_u64(arg + 32, read_consumed);
-                return SyscallOutcome::Continue(0);
             }
 
             if t.cpu.write_u64(arg + 8, write_consumed).is_err()
@@ -4260,6 +4159,201 @@ fn handle_binder_ioctl(
             trace_log(t, format!("binder({}) unknown ioctl {other:#x}", b.path));
             SyscallOutcome::Continue(-22)
         }
+    }
+}
+
+/// One `BC_TRANSACTION`/`BC_REPLY` (`tr` = `binder_transaction_data`): to another
+/// binder proc through the driver, or to a stub service answered right here.
+fn binder_transaction(t: &mut GuestThread, b: &Arc<BinderState>, tid: i32, is_reply: bool, tr: &[u8]) {
+    let handle = u32::from_le_bytes(tr[0..4].try_into().unwrap());
+    let code = u32::from_le_bytes(tr[16..20].try_into().unwrap());
+    let flags = u32::from_le_bytes(tr[20..24].try_into().unwrap());
+    let data_size = u64::from_le_bytes(tr[32..40].try_into().unwrap()) as usize;
+    let offsets_size = u64::from_le_bytes(tr[40..48].try_into().unwrap()) as usize;
+    let data_ptr = u64::from_le_bytes(tr[48..56].try_into().unwrap());
+    let offsets_ptr = u64::from_le_bytes(tr[56..64].try_into().unwrap());
+    if data_size > 1024 * 1024 || offsets_size > 64 * 1024 {
+        b.push_cmd(tid, binder::BR_FAILED_REPLY);
+        return;
+    }
+    let data = if data_size > 0 {
+        match t.cpu.read_vec(data_ptr, data_size) {
+            Ok(v) => v,
+            Err(_) => {
+                b.push_cmd(tid, binder::BR_FAILED_REPLY);
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let offs_raw = if offsets_size >= 8 {
+        t.cpu.read_vec(offsets_ptr, offsets_size & !7).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let offsets: Vec<u64> = offs_raw
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    // Where does it go?
+    let target_pid = if is_reply {
+        match b.reply_target(tid) {
+            Some((_, pid)) => pid,
+            None => {
+                // A reply nobody waits for (e.g. to a stub): just complete it.
+                b.push_cmd(tid, BR_TRANSACTION_COMPLETE);
+                return;
+            }
+        }
+    } else {
+        match b.resolve(handle) {
+            Ok((_, pid)) => pid,
+            Err(binder::Route::Stub(name)) => {
+                let name = name.filter(|n| n != "servicemanager");
+                stub_transaction(t, b, tid, handle, name, code, flags, &data, &offs_raw);
+                return;
+            }
+            Err(binder::Route::Fail(br)) => {
+                trace_log(
+                    t,
+                    format!("binder({}) BC_TRANSACTION handle={handle} code={code:#x} -> {br:#x}", b.path),
+                );
+                b.push_cmd(tid, br);
+                return;
+            }
+            Err(binder::Route::Sent) => return,
+        }
+    };
+
+    // Dup the fds the parcel carries into the target process.
+    let mut fd_map: HashMap<i32, i32> = HashMap::new();
+    let fd_objs: Vec<i32> = offsets
+        .iter()
+        .filter_map(|&o| {
+            let o = o as usize;
+            (o + 24 <= data.len()
+                && u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) == BINDER_TYPE_FD)
+                .then(|| u32::from_le_bytes(data[o + 8..o + 12].try_into().unwrap()) as i32)
+        })
+        .collect();
+    if !fd_objs.is_empty() {
+        let target = if target_pid == t.proc.pid {
+            Some(t.proc.clone())
+        } else {
+            t.proc
+                .kernel
+                .procs
+                .lock()
+                .unwrap()
+                .get(&target_pid)
+                .and_then(|r| r.live_proc.as_ref().and_then(|w| w.upgrade()))
+        };
+        let Some(target) = target else {
+            b.push_cmd(tid, binder::BR_DEAD_REPLY);
+            return;
+        };
+        for f in fd_objs {
+            if fd_map.contains_key(&f) {
+                continue;
+            }
+            let Some(src) = t.proc.fds.lock().unwrap().get(f).cloned() else {
+                b.push_cmd(tid, binder::BR_FAILED_REPLY);
+                return;
+            };
+            let nfd = target.fds.lock().unwrap().alloc(
+                0,
+                FdEntry {
+                    fd: src.fd.clone(),
+                    cloexec: true,
+                },
+            );
+            fd_map.insert(f, nfd);
+        }
+        target.refresh_proc_snapshots();
+    }
+
+    let txn = binder::Txn {
+        handle,
+        code,
+        flags,
+        data,
+        offsets,
+    };
+    if let Err(br) = b.transact(tid, 0, is_reply, txn, &fd_map) {
+        trace_log(
+            t,
+            format!(
+                "binder({}) {} handle={handle} code={code:#x} -> {br:#x}",
+                b.path,
+                if is_reply { "BC_REPLY" } else { "BC_TRANSACTION" }
+            ),
+        );
+        b.push_cmd(tid, br);
+    }
+}
+
+/// A transaction on a stub handle (single-app mode, no real service behind it).
+#[allow(clippy::too_many_arguments)]
+fn stub_transaction(
+    t: &mut GuestThread,
+    b: &Arc<BinderState>,
+    tid: i32,
+    handle: u32,
+    name: Option<String>,
+    code: u32,
+    flags: u32,
+    tx_data: &[u8],
+    tx_offs: &[u8],
+) {
+    b.push_cmd(tid, BR_TRANSACTION_COMPLETE);
+    if (flags & TF_ONE_WAY) != 0 {
+        return;
+    }
+    let Some(name) = name else {
+        // The stub servicemanager.
+        if code == PING_TRANSACTION {
+            if !queue_binder_reply(t, b, tid, &[], &[]) {
+                b.push_cmd(tid, BR_FAILED_REPLY);
+            }
+            return;
+        }
+        let svc = extract_binder_service_name(tx_data);
+        let (rdata, roff, assigned) = build_svcmgr_reply(b, svc.as_deref());
+        trace_log(
+            t,
+            format!(
+                "servicemanager lookup {:?} -> {}",
+                svc.as_deref().unwrap_or(""),
+                assigned
+                    .map(|h| format!("handle {h}"))
+                    .unwrap_or_else(|| "null".to_string())
+            ),
+        );
+        if !queue_binder_reply(t, b, tid, &rdata, &roff) {
+            b.push_cmd(tid, BR_FAILED_REPLY);
+        }
+        return;
+    };
+    let ok = if code == SHELL_COMMAND_TRANSACTION {
+        handle_shell_command(t, b, tid, Some(&name), tx_data, tx_offs)
+    } else {
+        match name.as_str() {
+            "SurfaceFlinger" => handle_surfaceflinger_transaction(t, b, tid, code),
+            "SurfaceFlinger:display_event" => handle_display_event_conn_transaction(t, b, tid, code),
+            _ => false,
+        }
+    };
+    if !ok {
+        trace_log(
+            t,
+            format!(
+                "binder({}) stub {name:?} handle={handle} code={code:#x} -> BR_FAILED_REPLY",
+                b.path
+            ),
+        );
+        b.push_cmd(tid, BR_FAILED_REPLY);
     }
 }
 

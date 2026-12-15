@@ -30,6 +30,7 @@ use super::process::{
     FrozenThread, GuestSigAction, GuestThread, SharedProc, ThreadControl, Vma, VmaTable,
     VmState, CODE_CACHE_BYTES, WORKER_CODE_CACHE_BYTES,
 };
+use super::binder::ProcSnapshot;
 use super::syscall::SyscallOutcome;
 use super::vfs::DirEntryItem;
 use super::Kernel;
@@ -657,16 +658,11 @@ fn write_file<T: Write>(
             w.u32(id)?;
             w.bool(first)?;
             if first {
+                let snap = b
+                    .snapshot()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
                 w.str(&b.path)?;
-                w.u32(*b.max_threads.lock().unwrap())?;
-                let pend = b.pending.lock().unwrap();
-                w.u32(pend.len() as u32)?;
-                for (tid, q) in pend.iter() {
-                    w.i32(*tid)?;
-                    let v: Vec<u8> = q.iter().copied().collect();
-                    w.blob(&v)?;
-                }
-                match *b.mmap.lock().unwrap() {
+                match snap.mmap {
                     Some((base, len)) => {
                         w.bool(true)?;
                         w.u64(base)?;
@@ -674,11 +670,23 @@ fn write_file<T: Write>(
                     }
                     None => w.bool(false)?,
                 }
-                w.u64(*b.alloc_off.lock().unwrap())?;
-                let svcs = b.services.lock().unwrap();
-                w.u32(svcs.len() as u32)?;
-                for s in svcs.iter() {
-                    w.str(s)?;
+                w.u32(snap.bufs.len() as u32)?;
+                for (off, len) in &snap.bufs {
+                    w.u64(*off)?;
+                    w.u64(*len)?;
+                }
+                w.u32(snap.stubs.len() as u32)?;
+                for (h, n) in &snap.stubs {
+                    w.u32(*h)?;
+                    w.str(n)?;
+                }
+                w.u32(snap.next_handle)?;
+                w.u32(snap.max_threads)?;
+                w.u32(snap.started_threads)?;
+                w.u32(snap.loopers.len() as u32)?;
+                for (tid, l) in &snap.loopers {
+                    w.i32(*tid)?;
+                    w.u32(*l)?;
                 }
             }
             Ok(())
@@ -1049,22 +1057,37 @@ pub fn restore(kernel: Arc<Kernel>, path: &std::path::Path) -> Result<GuestThrea
             14 => {
                 let id = r.u32()?;
                 if r.bool()? {
-                    let b = BinderState::new(r.str()?);
-                    *b.max_threads.lock().unwrap() = r.u32()?;
+                    let path = r.str()?;
+                    let mmap = if r.bool()? { Some((r.u64()?, r.u64()?)) } else { None };
+                    let mut bufs = Vec::new();
                     for _ in 0..r.u32()? {
-                        let tid = r.i32()?;
-                        let q = r.blob()?;
-                        b.pending.lock().unwrap().insert(tid, q.into_iter().collect());
+                        bufs.push((r.u64()?, r.u64()?));
                     }
-                    if r.bool()? {
-                        let base = r.u64()?;
-                        let len = r.u64()?;
-                        *b.mmap.lock().unwrap() = Some((base, len));
-                    }
-                    *b.alloc_off.lock().unwrap() = r.u64()?;
+                    let mut stubs = Vec::new();
                     for _ in 0..r.u32()? {
-                        b.services.lock().unwrap().push(r.str()?);
+                        stubs.push((r.u32()?, r.str()?));
                     }
+                    let next_handle = r.u32()?;
+                    let max_threads = r.u32()?;
+                    let started_threads = r.u32()?;
+                    let mut loopers = Vec::new();
+                    for _ in 0..r.u32()? {
+                        loopers.push((r.i32()?, r.u32()?));
+                    }
+                    let dev = kernel.binder_device(&path);
+                    let b = BinderState::open(dev, path, pid);
+                    b.restore(
+                        &ProcSnapshot {
+                            mmap,
+                            bufs,
+                            stubs,
+                            next_handle,
+                            max_threads,
+                            loopers,
+                            started_threads,
+                        },
+                        Some(vm.space.clone()),
+                    );
                     binders.insert(id, Arc::new(b));
                 }
                 OpenFd::Binder(binders.get(&id).cloned().ok_or("snapshot corrupt: binder id")?)

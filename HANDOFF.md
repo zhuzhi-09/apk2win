@@ -1118,6 +1118,53 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - WkHost 的 `-AutoTap` 在 GPU 和软件两种模式下都没有产生 touch 日志，冷启动也一样，属于原有问题。
 - 冷启动时出现过一次卡在 ART 启动后、WkHost 无任何输出的情况（40 s 无进展），之后 5 次未复现，原因未查。
 
+## M3.46 wkernel：进程间真正的 binder（内核级驱动），真实 servicemanager 跑通
+
+这是模式二（开机常驻、多个应用共用系统服务）的地基。原先 `/dev/binder` 只是单个进程内的桩，不会把事务转给别的进程。
+
+1. **`native/src/wkernel/binder.rs`（新）**：按 Linux 驱动的模型实现，每个设备节点（binder/hwbinder/vndbinder）一个 `BinderDevice`，由 `Kernel::binder_device` 管理，所有进程共享。
+   - 每次 open 得到一个 proc，各自有句柄表、mmap 接收缓冲（首次适配分配，`BC_FREE_BUFFER` 时释放）和线程表。
+   - 对象翻译：
+     - 本地对象（`BINDER_TYPE_BINDER`）跨进程时变成节点，接收方拿到一个句柄；
+     - 句柄回到对象的属主进程时，还原成原来的本地对象（ptr/cookie）；
+     - 句柄转给第三个进程时，重新映射成第三方的句柄；
+     - `BINDER_TYPE_FD` 会 dup 到目标进程（带 `O_CLOEXEC`）。
+   - 事务路由：
+     - `BC_TRANSACTION` 进目标 proc 的公共队列；
+     - 如果目标进程有某个线程正在等发送方的回复，这次调用就直接交给那个线程，所以回调嵌套能成立；
+     - `BC_REPLY` 沿事务栈返回发起的线程；
+     - 发往同一节点的 oneway 调用串行执行，前一个的缓冲区释放后才放行下一个。
+   - 线程池：`BC_ENTER_LOOPER`/`BC_REGISTER_LOOPER` 登记线程；没有空闲线程且未达上限时，下发 `BR_SPAWN_LOOPER` 请求多开一个。
+   - 上下文管理者：支持 `BINDER_SET_CONTEXT_MGR(_EXT)`。
+   - 死亡通知：`BC_REQUEST/CLEAR_DEATH_NOTIFICATION` → `BR_DEAD_BINDER` / `BR_CLEAR_DEATH_NOTIFICATION_DONE`；进程退出时（`Kernel::mark_exited`，或 fd 的最后一个引用释放时），等它回复的调用方收到 `BR_DEAD_REPLY`。
+   - binder fd 可以 poll，有待处理的工作就报 POLLIN；servicemanager 就是用 Looper 的 epoll 来等事务的。
+   - 引用计数从简：节点第一次被别的进程引用时，通过发送方线程给属主发 `BR_INCREFS` + `BR_ACQUIRE`（与 Linux 一样放在发送线程的队列里，赶在 Parcel 回收之前处理），之后永远不发 RELEASE/DECREFS。宁可泄漏，也不提前释放。
+2. **兼容单应用模式（`syscall.rs`）**：
+   - 没有 servicemanager 时，句柄 0 和它发出去的句柄仍由内核里的桩服务应答（`stub_transaction`：servicemanager 查找、`_CMD`、SurfaceFlinger），这类句柄在句柄表里记为 `Stub(name)`。
+   - 删除了原来“池线程空读就返回 EBADF”的特例，改成更接近真机的做法：阻塞读每 20 ms 检查一次，发起调用的那个 fd 如果已被关闭就返回 EBADF（`IPCThreadState::stopProcess()` 就是靠关 fd 让池线程退出，DestroyJavaVM 才不会一直等下去）。
+   - 被信号或快照冻结打断时返回 EINTR，返回前先把 `write_consumed` 写回，重发时不会把写缓冲再执行一遍。
+3. **快照**：binder 的状态改为序列化 `ProcSnapshot`（mmap、已分配缓冲、桩句柄、线程池/looper 状态）。如果 proc 持有指向其他进程的引用、有正在进行的事务，或者自己就是上下文管理者，就拒绝快照。
+4. **宽松 SELinux（`vfs.rs`、`syscall.rs`）**：servicemanager 会 CHECK `selinux_status_open` 和 `getcon`，所以：
+   - `statfs("/sys/fs/selinux")` 返回 `SELINUX_MAGIC`；
+   - 提供 `/sys/fs/selinux/{status,enforce,deny_unknown}`，enforcing=0，deny_unknown=0；
+   - 提供 `/proc/<pid|self|thread-self>/attr/current`（servicemanager 是 `u:r:servicemanager:s0`，其他进程是 `u:r:su:s0`）；
+   - 没有 `class/` 目录，所以 `selinux_check_access` 一律放行；
+   - 由此产生的 `SELinux` 日志（“Unknown class …”、netlink）不再打印。
+5. **测试 `tools/binder-test/BinderTest.java`**（`build.ps1` 生成 `/data/local/tmp/binder-test.jar`）：
+   `wkernel --rootfs android-rootfs /system/bin/sh -c "/system/bin/servicemanager & sleep 2; CLASSPATH=/data/local/tmp/binder-test.jar /system/bin/app_process64 /system/bin BinderTest server & sleep 1; CLASSPATH=/data/local/tmp/binder-test.jar /system/bin/app_process64 /system/bin BinderTest client"`
+
+实测：
+- 真实 `/system/bin/servicemanager` 启动后，`service list` 输出 `0 manager: [android.os.IServiceManager]`；`service check manager` 为 found，`service check nosuch` 为 not found。
+- `BinderTest` 连跑 3 次都是 9/9 通过（`BINDER TEST OK`）：服务注册与查找、接口描述符、echo、服务端在处理调用时反向回调客户端（嵌套事务）、传管道 fd、200 个 oneway 调用全部到达且顺序不乱、第二次查找拿到同一个代理对象、服务端退出后客户端收到死亡通知、之后 `pingBinder` 返回 false。
+- 回归：单元测试 9 passed；`uname` 退出码 0；`Am help` 退出码 0；`WkfbPoll` POLL TEST OK；`WkgpuDemo` GPU DEMO OK。WkHost 快照重建后（13 个线程，binder 池线程现在常驻）恢复 4 次，首帧 5.51–5.55 s；冷启动首帧 10.36 s；均无报错。
+
+后续（模式二）：
+- 共用的系统服务进程：FakeServices 独立出来，或者跑真的 system_server；
+- 从快照派生应用进程；
+- Launcher3；
+- 多进程整机快照；
+- 真正的引用计数和释放。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

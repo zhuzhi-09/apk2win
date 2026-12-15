@@ -339,7 +339,9 @@ impl Vfs {
         if guest_dir == "/sys" || guest_dir.starts_with("/sys/") {
             let rel = guest_dir.strip_prefix("/sys").unwrap_or("").trim_matches('/');
             let sys_entries: Vec<(&str, u8)> = match rel {
-                "" => vec![("devices", DT_DIR), ("firmware", DT_DIR)],
+                "" => vec![("devices", DT_DIR), ("firmware", DT_DIR), ("fs", DT_DIR)],
+                "fs" => vec![("selinux", DT_DIR)],
+                "fs/selinux" => vec![("status", DT_REG), ("enforce", DT_REG), ("deny_unknown", DT_REG)],
                 "firmware" => vec![("devicetree", DT_DIR)],
                 "firmware/devicetree" => vec![("base", DT_DIR)],
                 "firmware/devicetree/base" => vec![("model", DT_REG)],
@@ -455,7 +457,7 @@ impl Vfs {
         }
 
         let (pid_part, leaf) = rel.split_once('/')?;
-        let target_pid = if pid_part == "self" {
+        let target_pid = if pid_part == "self" || pid_part == "thread-self" {
             cur_pid
         } else {
             pid_part.parse::<i32>().ok()?
@@ -476,6 +478,15 @@ impl Vfs {
                 Some(b)
             }
             "comm" => Some(format!("{}\n", rec.comm).into_bytes()),
+            // SELinux context (`getcon`/`getpidcon`); see the selinuxfs in `read_sys_file`.
+            "attr/current" => Some(
+                match rec.comm.as_str() {
+                    "servicemanager" => "u:r:servicemanager:s0\0",
+                    _ => "u:r:su:s0\0",
+                }
+                .as_bytes()
+                .to_vec(),
+            ),
             "stat" => Some(
                 format!(
                     "{} ({}) R {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0 18446744073709551615 4194304 4194304 16911368192 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
@@ -496,6 +507,16 @@ impl Vfs {
 
     pub fn read_sys_file(&self, rel: &str) -> Option<Vec<u8>> {
         match rel {
+            // A permissive selinuxfs: enough for libselinux to consider SELinux enabled
+            // (servicemanager CHECKs `selinux_status_open`), while `deny_unknown = 0`
+            // and the absent `class/` directory make every access check pass.
+            "fs/selinux/status" => {
+                // struct selinux_status_t { version, sequence, enforcing, policyload, deny_unknown }
+                let mut page = vec![0u8; 4096];
+                page[0..4].copy_from_slice(&1u32.to_le_bytes());
+                Some(page)
+            }
+            "fs/selinux/enforce" | "fs/selinux/deny_unknown" => Some(b"0".to_vec()),
             "firmware/devicetree/base/model" => {
                 Some(b"apk2win wkernel (Zero-Virtualization ARM64 on Windows)\0".to_vec())
             }
@@ -526,6 +547,8 @@ impl Vfs {
         matches!(
             rel,
             "" | "firmware"
+                | "fs"
+                | "fs/selinux"
                 | "firmware/devicetree"
                 | "firmware/devicetree/base"
                 | "devices"

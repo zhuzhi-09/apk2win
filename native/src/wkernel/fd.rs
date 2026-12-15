@@ -1,6 +1,6 @@
 //! File descriptors, pipes, virtual files, and Windows console TTY handling.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -696,83 +696,7 @@ fn decode_log_msg(data: &[u8]) -> Option<(u8, String, String)> {
     None
 }
 
-pub struct BinderState {
-    pub path: String,
-    pub max_threads: Mutex<u32>,
-    pub pending: Mutex<HashMap<i32, VecDeque<u8>>>,
-    pub mmap: Mutex<Option<(u64, u64)>>,
-    pub alloc_off: Mutex<u64>,
-    /// Names handed out by `servicemanager`, in handle order: `services[i]` is
-    /// handle `i + 1`. The driver keeps handles per driver instance, and so do we.
-    pub services: Mutex<Vec<String>>,
-}
-
-impl BinderState {
-    pub fn new(path: String) -> Self {
-        Self {
-            path,
-            max_threads: Mutex::new(15),
-            pending: Mutex::new(HashMap::new()),
-            mmap: Mutex::new(None),
-            alloc_off: Mutex::new(0),
-            services: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Handle for `name`, allocating a new one on first lookup. A name always
-    /// maps to the same handle so that clients comparing binds still see equality.
-    pub fn service_handle(&self, name: &str) -> u32 {
-        let mut g = self.services.lock().unwrap();
-        if let Some(i) = g.iter().position(|s| s == name) {
-            return i as u32 + 1;
-        }
-        g.push(name.to_string());
-        g.len() as u32
-    }
-
-    pub fn service_name(&self, handle: u32) -> Option<String> {
-        if handle == 0 {
-            return None;
-        }
-        let g = self.services.lock().unwrap();
-        g.get(handle as usize - 1).cloned()
-    }
-
-    pub fn set_mmap(&self, base: u64, len: u64) {
-        *self.mmap.lock().unwrap() = Some((base, len));
-        *self.alloc_off.lock().unwrap() = 0;
-    }
-
-    pub fn alloc(&self, size: u64) -> Option<u64> {
-        let (base, len) = (*self.mmap.lock().unwrap())?;
-        if size == 0 {
-            return Some(base);
-        }
-        let need = (size + 7) & !7;
-        if need > len {
-            return None;
-        }
-        let mut off = self.alloc_off.lock().unwrap();
-        if *off + need > len {
-            *off = 0;
-        }
-        let ptr = base + *off;
-        *off += need;
-        Some(ptr)
-    }
-
-    pub fn push_cmd(&self, tid: i32, cmd: u32) {
-        let mut g = self.pending.lock().unwrap();
-        g.entry(tid)
-            .or_default()
-            .extend(cmd.to_le_bytes());
-    }
-
-    pub fn push_bytes(&self, tid: i32, bytes: &[u8]) {
-        let mut g = self.pending.lock().unwrap();
-        g.entry(tid).or_default().extend(bytes.iter().copied());
-    }
-}
+pub use super::binder::BinderState;
 
 pub enum OpenFd {
     ConsoleIn(TtyState),
@@ -1180,8 +1104,12 @@ impl OpenFd {
                         7 => 'F',
                         _ => '?',
                     };
+                    // Expected with wkernel's permissive selinuxfs (see `Vfs::read_sys_file`):
+                    // every access check of an unknown class is allowed, and logged.
+                    let selinux_noise = tag == "SELinux"
+                        && (msg.starts_with("Unknown class") || msg.contains("netlink socket"));
                     if verbose
-                        || prio >= 6
+                        || (prio >= 6 && !selinux_noise)
                         || *trace
                         || (prio >= 4
                             && matches!(tag.as_str(), "System.out" | "System.err" | "AndroidRuntime"))
@@ -1289,7 +1217,15 @@ impl OpenFd {
                     rev |= POLLOUT;
                 }
             }
-            OpenFd::Epoll(_) | OpenFd::Binder(_) => {}
+            OpenFd::Binder(b) => {
+                if (events & POLLIN) != 0 && b.poll_readable() {
+                    rev |= POLLIN;
+                }
+                if (events & POLLOUT) != 0 {
+                    rev |= POLLOUT;
+                }
+            }
+            OpenFd::Epoll(_) => {}
         }
         rev
     }
