@@ -46,6 +46,23 @@ public final class FakeServices {
 
     private FakeServices() {}
 
+    private static byte[] sBatteryStats;
+
+    /** A full battery on a charger (no battery service here). */
+    static android.content.Intent batteryIntent() {
+        android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED);
+        i.putExtra("present", true);
+        i.putExtra("level", 100);
+        i.putExtra("scale", 100);
+        i.putExtra("status", 5); // BATTERY_STATUS_FULL
+        i.putExtra("health", 2); // BATTERY_HEALTH_GOOD
+        i.putExtra("plugged", 1); // BATTERY_PLUGGED_AC
+        i.putExtra("voltage", 4200);
+        i.putExtra("temperature", 250);
+        i.putExtra("technology", "Li-ion");
+        return i;
+    }
+
     public static void setConfig(Configuration cfg) {
         if (cfg != null) {
             sConfig = cfg;
@@ -813,6 +830,17 @@ public final class FakeServices {
             if ("checkPermission".equals(method)) {
                 return Integer.valueOf(0);
             }
+            if (method.startsWith("registerReceiver") && args != null) {
+                // Sticky broadcasts the system always has: the battery state.
+                for (Object a : args) {
+                    if (a instanceof android.content.IntentFilter
+                            && ((android.content.IntentFilter) a).hasAction(
+                                    android.content.Intent.ACTION_BATTERY_CHANGED)) {
+                        return batteryIntent();
+                    }
+                }
+                return null;
+            }
             if (sSystem && method.startsWith("startActivity") && args != null) {
                 for (Object a : args) {
                     if (a instanceof android.content.Intent) {
@@ -864,6 +892,27 @@ public final class FakeServices {
                         .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
                         .setComponent((ComponentName) args[3]);
                 if (sSystem) startApp(i);
+                return null;
+            }
+        } else if ("com.android.internal.app.IBatteryStats".equals(desc)
+                && "getStatisticsStream".equals(method)) {
+            // Without a stream BatteryStatsHelper falls back to a bare BatteryStatsImpl()
+            // with no timers, and Settings' battery page crashes: send an empty history.
+            try {
+                if (sBatteryStats == null) {
+                    com.android.internal.os.BatteryStatsImpl st = new com.android.internal.os.BatteryStatsImpl(
+                            null, new android.os.Handler(android.os.Looper.getMainLooper()), null, null, null);
+                    android.os.Parcel out = android.os.Parcel.obtain();
+                    try {
+                        st.writeToParcel(out, 0);
+                        sBatteryStats = out.marshall();
+                    } finally {
+                        out.recycle();
+                    }
+                }
+                return android.os.ParcelFileDescriptor.fromData(sBatteryStats, "battery-stats");
+            } catch (Throwable t) {
+                System.err.println("[wkhost] warn battery stats: " + t);
                 return null;
             }
         } else if ("android.os.IUserManager".equals(desc)) {

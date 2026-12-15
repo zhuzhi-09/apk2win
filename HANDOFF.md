@@ -1395,6 +1395,44 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - HOME 键回桌面（应用放到后台）。
 - 多点触控、滚轮、文字输入（IME）。
 
+## M3.52 wkernel：应用内多 Activity
+
+**做法**：每个应用进程在 WkHost 里有一个 Activity 栈（一个任务，标准启动模式）。
+- `WkInstrumentation`（新文件）替换 ActivityThread 的 Instrumentation，字段从原对象复制。所有 startActivity 都经过它的三个 `execStartActivity` 重载：Activity 发起、Fragment（带 who 字符串）发起、AsUser 发起。
+- 目标是本包的 Activity 时（显式组件，或隐式 intent 经 PackageManager 解析到本包；activity-alias 用 `targetActivity`）留在本进程：把 intent 复制一份，post 到主线程执行 `WkHost.startOwnActivity`。其他包的照旧交给（假的）ActivityManager，模式二里由系统进程启动成新进程。
+- `startOwnActivity` 按 Android 的顺序：
+  1. 旧栈顶 `performPause`；
+  2. 新 Activity 走创建流程 `createActivity`，即原 main 里的 5a–6a 抽出来的部分，包括 makeVisible 和 preDraw/globalLayout 监听；
+  3. 旧栈顶 `performStop`；
+  4. 入栈，渲染和输入改指新栈顶。
+  启动失败时恢复旧栈顶；若是 ForResult，回 `RESULT_CANCELED`。
+- 渲染循环每帧检查栈顶 `isFinishing()`，是的话 `finishTop`：
+  1. pause/stop/destroy，并 `removeViewImmediate` 它的 decor；
+  2. 若是 ForResult，把 `mResultCode/mResultData` 用 `dispatchActivityResult(who, requestCode, ...)` 交给下面那个；
+  3. 下面那个 `performRestart` + `performResume`，重新布局重绘；
+  4. 栈空则 `System.exit(0)`（模式二里回到桌面，见 M3.51）。
+  原来按键后 `exitIfFinished` 的做法去掉了；工具栏 ←（up 导航）同样走 finish 这条路。
+- 渲染循环、输入线程、栈打印都改为取栈顶 Activity 和 decor，不再固定是启动时那一个。
+
+**假服务**：
+- `registerReceiver*`：过滤条件含 `ACTION_BATTERY_CHANGED` 时返回一个 sticky 电池 intent（满电、AC 充电）。之前返回 null，设置的"电池"页 `getBatteryLevel` NPE。
+- `IBatteryStats.getStatisticsStream`：返回一个空 `BatteryStatsImpl` 序列化后的 `ParcelFileDescriptor.fromData`。之前返回 null，BatteryStatsHelper 退回到无计时器的 `new BatteryStatsImpl()`，后台加载 NPE，导致整个进程退出。
+
+**结果**（模式二，`-Resident -HomePackage com.android.launcher3`，全程脚本输入、无头截图）：
+- Launcher3 上滑 → 点"设置" → 点"电池"（SubSettings，显示 100% Full）→ 点"省电模式"（第三层 SubSettings）→ 工具栏 ← 回电池页 → BACK 回设置首页 → BACK 设置退出 → 回到 Launcher3 All Apps。
+- 模式一里设置同样能进出子页面。
+- 回归：
+  - demo 点击 1、2；
+  - Activity Manager 首帧 5.41–5.50 s；
+  - 模式二默认桌面首帧 7.2 s。
+
+**还没做 / 没验证**：
+- `startActivityForResult` 的结果回传代码已写，但还没有应用实测过。
+- 启动模式：singleTop/singleTask、`FLAG_ACTIVITY_CLEAR_TOP/NEW_TASK` 都按标准模式处理。
+- 没有切换动画；透明或对话框主题的 Activity 只画栈顶，下面那个不画。
+- `startActivities`（多个 intent）没有拦截。
+- 不保存或恢复状态：不调用 `onSaveInstanceState`，旧 Activity 也不会被回收。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。
