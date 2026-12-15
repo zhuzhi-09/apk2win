@@ -1515,6 +1515,59 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 浮动窗口的 `relayout` 仍回报全屏 frame。
 - HOME 键、多点触控、滚轮、IME。
 
+## M3.54 wkernel：向真机行为对齐（linker 命名空间、/proc、stat、系统属性）；网易云音乐跑过加固壳
+
+起因是试跑网易云音乐 v9.6.22（带网易易盾加固）。思路是不绕过任何检查，只修 wkernel 和真机 Android 11 不一致的地方。本节改动除我之外，大部分由 Antigravity 完成，我做了 review 和回归。
+
+**linker 命名空间**（`tools/extract-android-rootfs.py`，重新生成 `linkerconfig/ld.config.txt`）：
+- "system" 命名空间改为 `visible = false`。libnativeloader 发现有导出的 "system" 时，会把应用的 classloader 命名空间链到它。但进程的 libc、liblog 等加载在 "default" 里，链接又不传递，结果应用的 native 库会再加载一份 libc，报 "TLS symbol ... using IE access model"。隐藏后退回链到 "default"。
+- `run-apk.ps1` 的快照 key 加入 `ld.config.txt`。
+
+**`/proc/<pid>/maps`**（`process.rs`、`elf.rs`、`syscall.rs`）：
+- `Vma` 新增 `file_off`、`shared` 两个字段，在 split、coalesce、protect 时都正确传递。
+- ELF 段按 `p_offset` 记录文件偏移；mmap 文件和 memfd 时记录 `off`。
+- 输出格式：`MAP_SHARED` 显示 `s`；文件映射的 dev 为 `00:01`，inode 和 `stat()` 一致；未命名匿名页不再显示 `[anon]`。
+- 支持 `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME)`，显示为 `[anon:<name>]`。
+
+**`/proc` 其他文件**（`vfs.rs`）：
+- 合成 `/proc/1`（init）的 cmdline、comm、stat、status、attr/current，并在 `/proc` 目录列表里列出。
+- `/proc/<pid>/cmdline` 改为实时读取客体内存 `[arg_start, arg_end)`，对应 Linux 的 `mm->arg_start`。`elf.rs` 的 `write_initial_stack` 按 Linux 顺序排列 argv 字符串，`Process.setArgV0` 改名后立刻可见。
+- `status` 增加 `TracerPid: 0`，Uid、Gid 和线程数改为真实值；`stat` 的线程数也改为真实值。
+- `prctl(PR_SET_NAME)` 在主线程上同步进程的 comm。
+
+**stat 与权限**（`syscall.rs`）：
+- `/data/app/*` 的 stat、fstat、statx 返回属主 `system:system`（1000:1000）。
+- `faccessat(W_OK)` 对 `/data/app/`、`/system/`、`/apex/`、`/vendor/` 返回 `EACCES`。
+
+**系统属性**（`props.rs`）：默认属性改为 Android 11 正式版（user/release-keys）。设备是 Pixel 5（redfin），`ro.secure=1`、`ro.debuggable=0`。
+
+**WkHost / 假服务**：
+- `ActivityThread.mBoundApplication`：设置 processName、appInfo、info、config，并调用 `Process.setArgV0(进程名)`。之前 `Application.getProcessName()` 返回 null。
+- `getPackageInfo` 带 `GET_SIGNATURES`/`GET_SIGNING_CERTIFICATES` 时填充签名，读证书但不校验整个 APK。
+- `getPackageUid`："android"、"system" 返回 1000；应用 uid 不大于 0 时回退到 10000。
+- `IStorageManager.getVolumeList` 返回主存储卷 `/storage/emulated/0`，`getVolumeState` 返回 mounted。之前 `Environment.getExternalStorageDirectory()` 数组越界。
+
+**调试**：
+- `WKERNEL_FAULTS` 下，进程以非零码 `exit_group` 时打印 guest 回溯。
+- `--trace` 下打印 faccessat 的路径。
+- 快照格式升到 `WKSNAP03`。
+
+**结果**：
+- 网易云音乐跑过加固壳的全部检查和 `Application.onCreate`，进入应用自身的初始化。
+- 70 多个线程并发时，创建线程失败（`clone` 返回 EAGAIN，原因是 dynarmic 核心建不出来），应用 abort。
+- 回归：
+  - 单元测试 9 个通过。
+  - demo 点击 1、2。
+  - acttest 的 ForResult、singleTop、recreate、singleTask、BACK、CLEAR_TOP 都正常。
+  - 模式二 Launcher3 → 设置 → BACK 退出（0）→ 回到 All Apps。
+
+**已知问题**：
+- 宿主可用提交内存不足时（实测只剩约 1.8 GB），dynarmic 新建核心会失败。即使代码缓存退到 4 MiB 也申请不到。
+  - 有时设置进程以 127 退出（`/dev/wkzygote restore failed`）。
+  - 有时宿主直接崩溃：`constant_pool.cpp:19`，代码区内存没提交成功仍然写入，所有 guest 进程一起退出。正确做法是只让这次 clone 或 exec 失败。
+- 网易云的线程 EAGAIN 很可能也是这个原因，需要在内存充足时重测。
+- 普通文件上的 FIONREAD 仍返回 ENOTTY（真机返回剩余字节数）。
+
 ## 开源准备
 
 - Apache-2.0：`LICENSE`、`NOTICE`。原生层默认只编 dynarmic，Unicorn（GPL-2.0）改为 `--features unicorn` 才编。

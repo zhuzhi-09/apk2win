@@ -246,6 +246,7 @@ public final class WkHost {
                     "getPackageInfoNoCheck", ApplicationInfo.class, ciCls);
             getPkgInfoM.setAccessible(true);
             loadedApk = getPkgInfoM.invoke(at, ai, compatInfo);
+            setBoundApplication(at, ai, loadedApk);
 
             System.err.println("[wkhost] 4b makeApplication");
             Method makeAppM = loadedApk.getClass().getDeclaredMethod(
@@ -1721,6 +1722,33 @@ public final class WkHost {
         new File(base, "cache").mkdirs();
         new File(base, "files").mkdirs();
         new File(base, "shared_prefs").mkdirs();
+    }
+
+    /**
+     * ActivityThread.mBoundApplication, which handleBindApplication would set: the process
+     * name (Application.getProcessName(), ActivityThread.currentProcessName()) and the app's
+     * ApplicationInfo/LoadedApk, which some apps and hardening shells read from here.
+     */
+    private static void setBoundApplication(Object at, ApplicationInfo ai, Object loadedApk) {
+        try {
+            String procName = ai.processName != null ? ai.processName : ai.packageName;
+            try {
+                Method setArgV0 = android.os.Process.class.getDeclaredMethod("setArgV0", String.class);
+                setArgV0.setAccessible(true);
+                setArgV0.invoke(null, procName);
+            } catch (Throwable ignored) {}
+            Class<?> c = Class.forName("android.app.ActivityThread$AppBindData");
+            java.lang.reflect.Constructor<?> k = c.getDeclaredConstructor();
+            k.setAccessible(true);
+            Object d = k.newInstance();
+            setHiddenField(d, "processName", procName);
+            setHiddenField(d, "appInfo", ai);
+            setHiddenField(d, "info", loadedApk);
+            setHiddenField(d, "config", FakeServices.getConfig());
+            setHiddenField(at, "mBoundApplication", d);
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn mBoundApplication: " + t);
+        }
     }
 
     private static void fail(String step, Throwable t) {

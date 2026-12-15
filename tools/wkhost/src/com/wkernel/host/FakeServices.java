@@ -4,6 +4,7 @@ import android.content.ComponentName;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
@@ -185,6 +186,29 @@ public final class FakeServices {
             }
         }
         return out;
+    }
+
+    /**
+     * Fills in the APK's signing certificates (read once, without verifying the whole APK).
+     * Hardening shells compare them against the expected ones; a null array crashes them.
+     */
+    @SuppressWarnings("deprecation")
+    private static void addSignatures(PackageInfo pi) {
+        if (pi.signatures != null || pi.applicationInfo == null || pi.applicationInfo.sourceDir == null) {
+            return;
+        }
+        synchronized (pi) {
+            if (pi.signatures != null) return;
+            try {
+                android.content.pm.PackageParser.Package p = new android.content.pm.PackageParser()
+                        .parsePackage(new java.io.File(pi.applicationInfo.sourceDir), 0);
+                android.content.pm.PackageParser.collectCertificates(p, true /* skip verify */);
+                pi.signingInfo = new android.content.pm.SigningInfo(p.mSigningDetails);
+                pi.signatures = p.mSigningDetails.signatures;
+            } catch (Throwable t) {
+                System.err.println("[wkhost] warn: signatures of " + pi.packageName + ": " + t);
+            }
+        }
     }
 
     private static PackageInfo findPi(String name) {
@@ -723,7 +747,13 @@ public final class FakeServices {
                 || "android.permission.IPermissionManager".equals(desc)) {
             if ("getPackageInfo".equals(method) && args != null && args.length > 0
                     && args[0] instanceof String) {
-                return findPi((String) args[0]);
+                PackageInfo pi = findPi((String) args[0]);
+                long flags = args.length > 1 && args[1] instanceof Number ? ((Number) args[1]).longValue() : 0;
+                if (pi != null && (flags & (PackageManager.GET_SIGNATURES
+                        | PackageManager.GET_SIGNING_CERTIFICATES)) != 0) {
+                    addSignatures(pi);
+                }
+                return pi;
             }
             if ("getApplicationInfo".equals(method) && args != null && args.length > 0
                     && args[0] instanceof String) {
@@ -786,8 +816,14 @@ public final class FakeServices {
             }
             if ("getPackageUid".equals(method) && args != null && args.length > 0
                     && args[0] instanceof String) {
-                PackageInfo pi = findPi((String) args[0]);
-                return Integer.valueOf(pi == null ? -1 : pi.applicationInfo.uid);
+                String pkgName = (String) args[0];
+                if ("android".equals(pkgName) || "system".equals(pkgName)) {
+                    return Integer.valueOf(1000);
+                }
+                PackageInfo pi = findPi(pkgName);
+                if (pi == null) return Integer.valueOf(-1);
+                int uid = pi.applicationInfo != null ? pi.applicationInfo.uid : 0;
+                return Integer.valueOf(uid > 0 ? uid : FIRST_APPLICATION_UID);
             }
             if ("getPackagesForUid".equals(method) && args != null && args.length > 0) {
                 int uid = ((Integer) args[0]).intValue();
@@ -1011,8 +1047,66 @@ public final class FakeServices {
                 }
                 return b;
             }
+        } else if ("android.os.storage.IStorageManager".equals(desc)) {
+            if ("getVolumeList".equals(method)) {
+                android.os.storage.StorageVolume sv = createPrimaryStorageVolume();
+                if (sv != null) {
+                    return new android.os.storage.StorageVolume[] { sv };
+                }
+            }
+            if ("getVolumeState".equals(method)) {
+                return android.os.Environment.MEDIA_MOUNTED;
+            }
         }
         return UNHANDLED;
+    }
+
+    private static android.os.storage.StorageVolume sPrimaryStorageVolume;
+
+    private static android.os.storage.StorageVolume createPrimaryStorageVolume() {
+        if (sPrimaryStorageVolume != null) return sPrimaryStorageVolume;
+        try {
+            java.io.File dir = new java.io.File("/storage/emulated/0");
+            dir.mkdirs();
+            for (java.lang.reflect.Constructor<?> c :
+                    android.os.storage.StorageVolume.class.getDeclaredConstructors()) {
+                Class<?>[] pt = c.getParameterTypes();
+                if (pt.length < 10) continue;
+                Object[] init = new Object[pt.length];
+                int strIdx = 0;
+                int boolIdx = 0;
+                for (int i = 0; i < pt.length; i++) {
+                    Class<?> t = pt[i];
+                    if (t == java.io.File.class) {
+                        init[i] = dir;
+                    } else if (t == String.class) {
+                        if (strIdx == 0) init[i] = "emulated;0";
+                        else if (strIdx == 1) init[i] = "Internal shared storage";
+                        else if (i == pt.length - 1) init[i] = android.os.Environment.MEDIA_MOUNTED;
+                        else init[i] = null;
+                        strIdx++;
+                    } else if (t == boolean.class) {
+                        // primary=true, removable=false, emulated=true, ...
+                        init[i] = (boolIdx == 0 || boolIdx == 2);
+                        boolIdx++;
+                    } else if (t == long.class) {
+                        init[i] = Long.valueOf(0L);
+                    } else if (t == int.class) {
+                        init[i] = Integer.valueOf(0);
+                    } else if (t == android.os.UserHandle.class) {
+                        init[i] = android.os.Process.myUserHandle();
+                    } else {
+                        init[i] = null;
+                    }
+                }
+                c.setAccessible(true);
+                sPrimaryStorageVolume = (android.os.storage.StorageVolume) c.newInstance(init);
+                return sPrimaryStorageVolume;
+            }
+        } catch (Throwable t) {
+            System.err.println("[wkhost] warn createPrimaryStorageVolume: " + t);
+        }
+        return null;
     }
 
     private static android.view.InputDevice createFakeInputDevice(int id) {
