@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Extract AOSP Android 16 (API 36) x86_64 system.img + APEX/CAPEX + Digitalis prebuilts into android-rootfs-x86_64/."""
+
+import argparse
+import io
+import json
+import os
+import shutil
+import struct
+import sys
+import zipfile
+
+import ext4
+
+EXT4_SUPER_MAGIC = 0xEF53
+EXT4_SB_OFF = 0x400
+
+
+class OffsetStream:
+    """Seekable read-only file slice starting at `base_offset`."""
+
+    def __init__(self, f, base_offset: int):
+        self.f = f
+        self.base = base_offset
+
+    def read(self, n: int = -1) -> bytes:
+        return self.f.read(n)
+
+    def peek(self, n: int = 0) -> bytes:
+        pos = self.f.tell()
+        data = self.f.read(n if n > 0 else 4096)
+        self.f.seek(pos, os.SEEK_SET)
+        return data
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            return self.f.seek(self.base + offset, os.SEEK_SET) - self.base
+        if whence == os.SEEK_CUR:
+            return self.f.seek(offset, os.SEEK_CUR) - self.base
+        if whence == os.SEEK_END:
+            return self.f.seek(offset, os.SEEK_END) - self.base
+        raise ValueError(whence)
+
+    def tell(self) -> int:
+        return self.f.tell() - self.base
+
+
+def is_ext4_at(f, off: int, file_size: int) -> bool:
+    if off < 0 or off + EXT4_SB_OFF + 0x3A > file_size:
+        return False
+    f.seek(off + EXT4_SB_OFF + 0x38)
+    return struct.unpack("<H", f.read(2))[0] == EXT4_SUPER_MAGIC
+
+
+def find_super_partition_offset(f, super_off: int, file_size: int, names=("system", "system_a")):
+    geom_off = super_off + 4096
+    if geom_off + 52 > file_size:
+        return None
+    f.seek(geom_off)
+    if struct.unpack("<I", f.read(4))[0] != 0x616C4467:  # 'gDla'
+        return None
+
+    hdr_off = super_off + 12288
+    if hdr_off + 104 > file_size:
+        return None
+    f.seek(hdr_off)
+    hdr = f.read(104)
+    if struct.unpack("<I", hdr[0:4])[0] != 0x414C5030:  # '0PLA'
+        return None
+    header_size = struct.unpack("<I", hdr[8:12])[0]
+    part_off, part_num, part_esz = struct.unpack("<III", hdr[80:92])
+    ext_off, ext_num, ext_esz = struct.unpack("<III", hdr[92:104])
+    tables_base = hdr_off + header_size
+
+    for i in range(part_num):
+        p_pos = tables_base + part_off + i * part_esz
+        if p_pos + 52 > file_size:
+            break
+        f.seek(p_pos)
+        pent = f.read(part_esz)
+        pname = pent[:36].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        first_ext, num_exts = struct.unpack("<II", pent[40:48])
+        if pname in names and num_exts > 0 and first_ext < ext_num:
+            e_pos = tables_base + ext_off + first_ext * ext_esz
+            if e_pos + 24 > file_size:
+                continue
+            f.seek(e_pos)
+            _num_sec, target_type, target_data, _src = struct.unpack("<QIQI", f.read(24))
+            if target_type == 0:
+                part_start = super_off + target_data * 512
+                if is_ext4_at(f, part_start, file_size):
+                    return part_start
+    return None
+
+
+def find_ext4_offset(f, names=("system", "system_a")) -> int:
+    f.seek(0, os.SEEK_END)
+    file_size = f.tell()
+    if is_ext4_at(f, 0, file_size):
+        return 0
+    if file_size >= 1024:
+        f.seek(512)
+        gpt = f.read(92)
+        if len(gpt) == 92 and gpt[:8] == b"EFI PART":
+            part_lba = struct.unpack("<Q", gpt[72:80])[0]
+            num_parts = struct.unpack("<I", gpt[80:84])[0]
+            entry_sz = struct.unpack("<I", gpt[84:88])[0]
+            for idx in range(num_parts):
+                f.seek(part_lba * 512 + idx * entry_sz)
+                ent = f.read(entry_sz)
+                if len(ent) < 128 or ent[:16] == b"\x00" * 16:
+                    continue
+                first_lba = struct.unpack("<Q", ent[32:40])[0]
+                if first_lba == 0 or first_lba * 512 >= file_size:
+                    continue
+                off = first_lba * 512
+                pname = ent[56:128].decode("utf-16-le", "ignore").rstrip("\x00")
+                if pname == "super":
+                    lp_off = find_super_partition_offset(f, off, file_size, names=names)
+                    if lp_off is not None:
+                        return lp_off
+    raise RuntimeError(f"No ext4 filesystem found for {names}")
+
+
+def extract_ext4_stream(raw_f, off: int, out_root: str, guest_prefix: str, symlinks: dict, keep_prefixes=None):
+    vol = ext4.Volume(OffsetStream(raw_f, off), ignore_flags=True, ignore_checksum=True)
+    seen_dirs = set()
+
+    def walk_dir(d_inode, cur_guest: str):
+        for entry, _ft in d_inode.opendir():
+            name = entry.name_str if hasattr(entry, "name_str") else str(entry)
+            if name in (".", ".."):
+                continue
+            child_guest = f"{cur_guest.rstrip('/')}/{name}"
+            if keep_prefixes is not None and not any(
+                child_guest == p or child_guest.startswith(p + "/") or p.startswith(child_guest + "/")
+                for p in keep_prefixes
+            ):
+                continue
+            inode = d_inode.inode_at(name)
+            if inode is None:
+                continue
+            host_dst = os.path.join(out_root, *child_guest.lstrip("/").split("/"))
+            if isinstance(inode, ext4.Directory):
+                if child_guest not in seen_dirs:
+                    seen_dirs.add(child_guest)
+                    os.makedirs(host_dst, exist_ok=True)
+                    walk_dir(inode, child_guest)
+            elif isinstance(inode, ext4.SymbolicLink):
+                target = inode.readlink()
+                if isinstance(target, bytes):
+                    target = target.decode("utf-8", "replace")
+                symlinks[child_guest] = target
+            elif isinstance(inode, ext4.File):
+                os.makedirs(os.path.dirname(host_dst), exist_ok=True)
+                with open(host_dst, "wb") as out:
+                    out.write(inode.open().read())
+
+    root_inode = vol.root
+    if guest_prefix != "/":
+        os.makedirs(os.path.join(out_root, *guest_prefix.lstrip("/").split("/")), exist_ok=True)
+    walk_dir(root_inode, guest_prefix)
+
+
+def canonical_apex_name(fname: str, zf: zipfile.ZipFile) -> str:
+    if "apex_manifest.json" in zf.namelist():
+        try:
+            m = json.loads(zf.read("apex_manifest.json").decode("utf-8", "ignore"))
+            if m.get("name"):
+                return m["name"]
+        except Exception:
+            pass
+    base = fname
+    for suf in (".capex", ".apex", ".release", ".debug", ".bootstrap"):
+        if base.endswith(suf):
+            base = base[: -len(suf)]
+    return base
+
+
+def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict, wanted_apexes: tuple) -> None:
+    with zipfile.ZipFile(fpath, "r") as zf:
+        inner_zf = zf
+        inner_buf = None
+        if "original_apex" in zf.namelist():
+            inner_buf = io.BytesIO(zf.read("original_apex"))
+            inner_zf = zipfile.ZipFile(inner_buf, "r")
+        try:
+            cname = canonical_apex_name(fname, inner_zf)
+            if not any(cname == w or cname.startswith(w) for w in wanted_apexes):
+                return
+            if "apex_payload.img" not in inner_zf.namelist():
+                return
+            payload = inner_zf.read("apex_payload.img")
+            print(f"[apex] Extracting {fname} -> /apex/{cname} ({len(payload)/(1024*1024):.1f} MiB)")
+            extract_ext4_stream(io.BytesIO(payload), 0, out_root, f"/apex/{cname}", symlinks)
+        finally:
+            if inner_zf is not zf:
+                inner_zf.close()
+
+
+def overlay_digitalis(digitalis_dir: str, out_root: str) -> None:
+    src_sys = os.path.join(digitalis_dir, "system")
+    if not os.path.isdir(src_sys):
+        raise RuntimeError(f"Digitalis system/ dir not found at {src_sys}")
+    count = 0
+    for root, _dirs, files in os.walk(src_sys):
+        rel_dir = os.path.relpath(root, digitalis_dir)
+        dst_dir = os.path.join(out_root, rel_dir)
+        os.makedirs(dst_dir, exist_ok=True)
+        for fn in files:
+            shutil.copy2(os.path.join(root, fn), os.path.join(dst_dir, fn))
+            count += 1
+    # Record Digitalis native-bridge properties from digitalis-prebuilts.mk
+    prop_path = os.path.join(out_root, "system", "etc", "digitalis.prop")
+    os.makedirs(os.path.dirname(prop_path), exist_ok=True)
+    with open(prop_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(
+            "# From vendor_digitalis_prebuilts/digitalis-prebuilts.mk\n"
+            "ro.dalvik.vm.native.bridge=libberberis_arm64.so\n"
+            "ro.dalvik.vm.isa.arm64=x86_64\n"
+            "ro.enable.native.bridge.exec=1\n"
+        )
+    print(f"[digitalis] Overlaid {count} prebuilt artifacts + system/etc/digitalis.prop")
+
+
+def write_linkerconfig(out_root: str) -> None:
+    lc_dir = os.path.join(out_root, "linkerconfig")
+    os.makedirs(lc_dir, exist_ok=True)
+    search_paths = (
+        "/apex/com.android.art/${LIB}:/system/${LIB}:"
+        "/apex/com.android.conscrypt/${LIB}:"
+        "/apex/com.android.os.statsd/${LIB}:/apex/com.android.resolv/${LIB}:"
+        "/apex/com.android.i18n/${LIB}:/apex/com.android.runtime/${LIB}"
+    )
+    all_ns = (
+        "system,art,conscrypt,neuralnetworks,adbd,"
+        "com_android_art,com_android_conscrypt,com_android_i18n,"
+        "com_android_os_statsd,com_android_runtime,com_android_resolv,com_android_neuralnetworks"
+    )
+    ns_blocks = []
+    for ns in ["default"] + all_ns.split(","):
+        if ns == "default":
+            ns_blocks.append(
+                f"namespace.default.isolated = false\n"
+                f"namespace.default.search.paths = {search_paths}\n"
+                f"namespace.default.asan.search.paths = {search_paths}\n"
+                f"namespace.default.permitted.paths = /apex:/system:/data\n"
+            )
+        else:
+            ns_blocks.append(
+                f"namespace.{ns}.isolated = false\n"
+                f"namespace.{ns}.visible = {'false' if ns == 'system' else 'true'}\n"
+                f"namespace.{ns}.links = default\n"
+                f"namespace.{ns}.link.default.allow_all_shared_libs = true\n"
+                f"namespace.{ns}.search.paths = {search_paths}\n"
+                f"namespace.{ns}.asan.search.paths = {search_paths}\n"
+                f"namespace.{ns}.permitted.paths = /apex:/system:/data\n"
+            )
+    sections_body = f"additional.namespaces = {all_ns}\n" + "\n".join(ns_blocks)
+    ld_cfg = (
+        "dir.system = /system/bin/\n"
+        "dir.art = /apex/com.android.art/bin/\n"
+        "dir.runtime = /apex/com.android.runtime/bin/\n\n"
+        f"[system]\n{sections_body}\n"
+        f"[art]\n{sections_body}\n"
+        f"[runtime]\n{sections_body}\n"
+    )
+    with open(os.path.join(lc_dir, "ld.config.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(ld_cfg)
+    art_lc = os.path.join(out_root, "apex", "com.android.art", "etc", "ld.config.txt")
+    if os.path.isdir(os.path.dirname(art_lc)):
+        with open(art_lc, "w", encoding="utf-8", newline="\n") as f:
+            f.write(ld_cfg)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--system-img", default=r"D:\DevTools\dl\sysimg36\system.img")
+    ap.add_argument("--digitalis-dir", default=r"D:\DevTools\dl\digitalis-16arm64_qpr2")
+    ap.add_argument("--out", default=r"G:\apk2win\android-rootfs-x86_64")
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    symlinks: dict[str, str] = {}
+
+    keep = [
+        "/bin",
+        "/etc",
+        "/lib",
+        "/lib64",
+        "/apex",
+        "/system/bin",
+        "/system/lib64",
+        "/system/etc",
+        "/system/fonts",
+        "/system/framework",
+        "/system/apex",
+        "/system/usr",
+        "/system/build.prop",
+    ]
+    print(f"[extract] Extracting system partition from {args.system_img} -> {args.out}...")
+    with open(args.system_img, "rb") as raw_f:
+        off = find_ext4_offset(raw_f, names=("system", "system_a"))
+        extract_ext4_stream(raw_f, off, args.out, "/", symlinks, keep_prefixes=keep)
+
+    apex_dir = os.path.join(args.out, "system", "apex")
+    wanted_apexes = (
+        "com.android.art",
+        "com.android.runtime",
+        "com.android.i18n",
+        "com.android.tzdata",
+        "com.android.conscrypt",
+        "com.android.os.statsd",
+        "com.android.resolv",
+        "com.android.wifi",
+    )
+    if os.path.isdir(apex_dir):
+        for fname in sorted(os.listdir(apex_dir)):
+            fpath = os.path.join(apex_dir, fname)
+            if (fname.endswith(".apex") or fname.endswith(".capex")) and os.path.isfile(fpath):
+                extract_apex_file(fpath, fname, args.out, symlinks, wanted_apexes)
+                os.remove(fpath)
+            elif os.path.isdir(fpath):
+                shutil.rmtree(fpath)
+
+    # Ensure standard runtime symlinks
+    if (
+        "/system/bin/linker64" not in symlinks
+        and not os.path.exists(os.path.join(args.out, "system", "bin", "linker64"))
+        and os.path.exists(os.path.join(args.out, "apex", "com.android.runtime", "bin", "linker64"))
+    ):
+        symlinks["/system/bin/linker64"] = "/apex/com.android.runtime/bin/linker64"
+    if (
+        "/system/bin/dalvikvm64" not in symlinks
+        and not os.path.exists(os.path.join(args.out, "system", "bin", "dalvikvm64"))
+        and os.path.exists(os.path.join(args.out, "apex", "com.android.art", "bin", "dalvikvm64"))
+    ):
+        symlinks["/system/bin/dalvikvm64"] = "/apex/com.android.art/bin/dalvikvm64"
+
+    overlay_digitalis(args.digitalis_dir, args.out)
+    write_linkerconfig(args.out)
+
+    for d in (
+        "data/dalvik-cache/x86_64",
+        "data/dalvik-cache/arm64",
+        "data/local/tmp",
+        "tmp",
+        "proc",
+        "dev",
+        "sys",
+    ):
+        os.makedirs(os.path.join(args.out, *d.split("/")), exist_ok=True)
+
+    tsv = os.path.join(args.out, ".wkernel-symlinks.tsv")
+    with open(tsv, "w", encoding="utf-8", newline="\n") as f:
+        for k in sorted(symlinks):
+            f.write(f"{k}\t{symlinks[k]}\n")
+
+    print(f"[extract] Done! {args.out} ({len(symlinks)} symlinks)")
+
+
+if __name__ == "__main__":
+    main()
