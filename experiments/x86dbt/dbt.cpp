@@ -87,9 +87,12 @@ struct alignas(64) Ctx {
     u64 xsave_ptr;        // points to 64B-aligned xsave area right after Ctx
     Entry* table;         // per-thread indirect branch hash table
     u64 table_gen;        // generation counter for JIT invalidation
+    u8* shadow_base;      // per-thread shadow return stack (256 KiB, bottom 4K guard)
+    u64 shadow_top;       // initial shadow_rsp (points at 16B zero sentinel)
 };
 
-static const size_t CTX_ALLOC_SIZE = 0x10000 + TABLE_SIZE * sizeof(Entry); // 64 KiB (Ctx+xsave) + 256 KiB table
+static const size_t SHADOW_STACK_SIZE = 256ull << 10;
+static const size_t CTX_ALLOC_SIZE = 0x10000 + TABLE_SIZE * sizeof(Entry); // 64 KiB (Ctx+xsave) + 1 MiB table
 static const size_t XSAVE_OFF_IN_ALLOC = 0x1000;
 static const size_t TABLE_OFF_IN_ALLOC = 0x10000;
 
@@ -103,7 +106,9 @@ static u32 TEB_TLS_S2;
 static u32 TEB_TLS_S3;
 static u32 TEB_TLS_TMP;
 static u32 TEB_TLS_JMP;
-static DWORD g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_tls_gs_slot;
+static u32 TEB_TLS_SRSP;
+static u32 TEB_TLS_GRSP;
+static DWORD g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_tls_gs_slot, g_tls_srsp_slot;
 
 // ---- Statistics ----
 static std::atomic<u64> st_blocks{0}, st_guest_bytes{0}, st_host_bytes{0}, st_syscalls{0}, st_links{0}, st_jit_inval{0};
@@ -128,20 +133,7 @@ static double qpc_ms(LONGLONG t) {
     ExitProcess(99);
 }
 
-static void print_stats() {
-    if (!g_stats) return;
-    u64 b = st_blocks.load();
-    fprintf(stderr,
-            "[dbt] %llu blocks, %llu guest bytes -> %llu host bytes, translation %.2f ms (%.2f us/block)\n"
-            "[dbt] exits: direct %llu, indirect miss %llu, syscall %llu; links %llu; jit_inval %llu\n",
-            (unsigned long long)b, (unsigned long long)st_guest_bytes.load(),
-            (unsigned long long)st_host_bytes.load(), qpc_ms(st_xlate_ticks.load()),
-            b ? qpc_ms(st_xlate_ticks.load()) * 1000.0 / b : 0.0,
-            (unsigned long long)st_exits[K_DIRECT].load(), (unsigned long long)st_exits[K_INDIRECT].load(),
-            (unsigned long long)st_exits[K_SYSCALL].load(), (unsigned long long)st_links.load(),
-            (unsigned long long)st_jit_inval.load());
-    fflush(stderr);
-}
+static void print_stats();
 
 // ---- Global translator & thread registry ----
 static SRWLOCK g_xlate_lock = SRWLOCK_INIT;
@@ -177,9 +169,33 @@ static std::map<u64, BlockInfo> g_host_blocks;             // host_start -> Bloc
 static std::unordered_map<u64, std::vector<u64>> g_page_blocks; // guest_page -> list of guest block starts
 static std::unordered_set<u64> g_translated_pages;         // guest pages currently write-protected
 static std::unordered_set<u64> g_checked_ro_pages;         // guest pages already verified non-writable
+struct PicSlot { u8* guest_imm; u8* jmp_rel; bool is32; };
+struct PicSite { PicSlot slots[4]; int count; int max_slots; };
+static std::vector<PicSite*> g_pic_sites;
 static std::string g_exe_guest_path;
 static std::mutex g_threads_mu;
 static std::vector<Ctx*> g_threads;
+
+static void print_stats() {
+    if (!g_stats) return;
+    u64 b = st_blocks.load();
+    Ctx* mc = g_threads.empty() ? nullptr : g_threads[0];
+    fprintf(stderr,
+            "[dbt] %llu blocks, %llu guest bytes -> %llu host bytes, translation %.2f ms (%.2f us/block)\n"
+            "[dbt] exits: direct %llu, indirect miss %llu, syscall %llu; links %llu; jit_inval %llu\n"
+            "[dbt] addrs: teb=%llx slab0=%llx table=%llx shadow=%llx\n",
+            (unsigned long long)b, (unsigned long long)st_guest_bytes.load(),
+            (unsigned long long)st_host_bytes.load(), qpc_ms(st_xlate_ticks.load()),
+            b ? qpc_ms(st_xlate_ticks.load()) * 1000.0 / b : 0.0,
+            (unsigned long long)st_exits[K_DIRECT].load(), (unsigned long long)st_exits[K_INDIRECT].load(),
+            (unsigned long long)st_exits[K_SYSCALL].load(), (unsigned long long)st_links.load(),
+            (unsigned long long)st_jit_inval.load(),
+            (unsigned long long)NtCurrentTeb(),
+            (unsigned long long)(g_slabs.empty() ? 0 : (u64)g_slabs[0].base),
+            (unsigned long long)(mc ? (u64)mc->table : 0),
+            (unsigned long long)(mc ? (u64)mc->shadow_base : 0));
+    fflush(stderr);
+}
 
 static Ctx* alloc_ctx() {
     void* mem = VirtualAlloc(nullptr, CTX_ALLOC_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -189,6 +205,14 @@ static Ctx* alloc_ctx() {
     c->xsave_ptr = (u64)mem + XSAVE_OFF_IN_ALLOC;
     c->table = reinterpret_cast<Entry*>((u8*)mem + TABLE_OFF_IN_ALLOC);
     c->table_gen = g_table_gen.load(std::memory_order_relaxed);
+    // Per-thread shadow return stack (256 KiB, bottom 4 KiB PAGE_NOACCESS guard page).
+    u8* sh = (u8*)VirtualAlloc(nullptr, SHADOW_STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!sh) die("VirtualAlloc shadow stack failed (%lu)", GetLastError());
+    DWORD old_p;
+    VirtualProtect(sh, 4096, PAGE_NOACCESS, &old_p);
+    c->shadow_base = sh;
+    c->shadow_top = (u64)(sh + SHADOW_STACK_SIZE - 16);
+    memset((void*)c->shadow_top, 0, 16); // sentinel {host=0, guest=0}
     std::lock_guard<std::mutex> lk(g_threads_mu);
     g_threads.push_back(c);
     return c;
@@ -199,6 +223,7 @@ static void free_ctx(Ctx* c) {
         std::lock_guard<std::mutex> lk(g_threads_mu);
         g_threads.erase(std::remove(g_threads.begin(), g_threads.end(), c), g_threads.end());
     }
+    if (c->shadow_base) VirtualFree(c->shadow_base, 0, MEM_RELEASE);
     VirtualFree(c, 0, MEM_RELEASE);
 }
 
@@ -207,6 +232,7 @@ static void bind_thread_ctx(Ctx* c) {
     TlsSetValue(g_tls_table_slot, c->table);
     TlsSetValue(g_tls_fs_slot, (LPVOID)c->fs_base);
     TlsSetValue(g_tls_gs_slot, (LPVOID)c->gs_base);
+    TlsSetValue(g_tls_srsp_slot, nullptr);
 }
 
 // ---- Code emission ----
@@ -223,6 +249,8 @@ struct Emit {
     void gs_store(u32 teb_off, int r) { b(0x65); b((u8)(0x48 | ((r >> 3) << 2))); b(0x89); gs_abs((u8)r, teb_off); }
     // mov r64, gs:[teb_off]
     void gs_load(int r, u32 teb_off) { b(0x65); b((u8)(0x48 | ((r >> 3) << 2))); b(0x8B); gs_abs((u8)r, teb_off); }
+    // mov qword ptr gs:[teb_off], simm32
+    void gs_store_imm32(u32 teb_off, u32 imm) { b(0x65); b(0x48); b(0xC7); gs_abs(0, teb_off); d32(imm); }
     // jmp qword ptr gs:[teb_off]
     void gs_jmp(u32 teb_off) { b(0x65); b(0xFF); gs_abs(4, teb_off); }
 
@@ -384,10 +412,54 @@ static u8* emit_stub(Emit& e, u64 thunk_pad, u64 next, u64 kind, u8* site) {
 }
 
 // Inline per-thread hash lookup using direct TEB TLS slots (zero Ctx indirection on hit!).
-// rax = guest target, guest rax is in gs:[TEB_TLS_S1]. Preserves ALL flags!
-static void emit_lookup(Emit& e, u64 thunk_pad) {
+// If `pic_slots > 0` and `flags_dead` is true (indirect CALL), uses macro-fused `cmp + jne`
+// direct-jump PIC slots (no rcx save, no microcoded jrcxz).
+// rax = guest target, guest rax is in gs:[TEB_TLS_S1].
+static void emit_lookup(Emit& e, u64 thunk_pad, int pic_slots = 0, bool flags_dead = false) {
     static_assert(TABLE_BITS == 16, "movzx ecx, ax is the 16-bit hash");
-    e.gs_store(TEB_TLS_S2, 1);                                 // save rcx
+    PicSite* pic = nullptr;
+    if (pic_slots > 0) {
+        if (pic_slots > 4) pic_slots = 4;
+        pic = new PicSite{};
+        pic->max_slots = pic_slots;
+        g_pic_sites.push_back(pic);
+        if (flags_dead) {
+            for (int k = 0; k < pic_slots; k++) {
+                // movabs r11? No, avoid clobbering any reg except rax (already saved in S1) + rcx (saved below):
+                // Wait: for 64-bit guest targets, save rcx once outside loop, then `movabs rcx, guest_k; cmp rax, rcx; jne skip` (macro-fused!)
+                if (k == 0) e.gs_store(TEB_TLS_S2, 1);         // save rcx once
+                e.b(0x48); e.b(0xB9);                          // movabs rcx, guest_k
+                pic->slots[k].guest_imm = e.p;
+                pic->slots[k].is32 = false;
+                e.d64(0);
+                e.b(0x48); e.b(0x39); e.b(0xC8);               // cmp rax, rcx
+                e.b(0x75); u8* skip = e.p; e.b(0);             // jne short .next_slot (MACRO-FUSED!)
+                e.gs_load(1, TEB_TLS_S2);                      // restore rcx
+                e.gs_load(0, TEB_TLS_S1);                      // restore rax
+                pic->slots[k].jmp_rel = e.jmp(thunk_pad);      // direct jmp host_k
+                *skip = (u8)(e.p - (skip + 1));
+            }
+        } else {
+            e.gs_store(TEB_TLS_S2, 1);                         // save rcx once
+            for (int k = 0; k < pic_slots; k++) {
+                e.b(0x48); e.b(0xB9);
+                pic->slots[k].guest_imm = e.p;
+                pic->slots[k].is32 = false;
+                e.d64(0);
+                e.b(0x48); e.b(0xF7); e.b(0xD1);               // not rcx (no flags)
+                e.b(0x48); e.b(0x8D); e.b(0x4C); e.b(0x01); e.b(0x01); // lea rcx, [rcx+rax+1]
+                e.b(0xE3); e.b(2);                             // jrcxz .hit (+2)
+                e.b(0xEB); u8* skip = e.p; e.b(0);             // jmp short .next_slot
+                e.gs_load(1, TEB_TLS_S2);
+                e.gs_load(0, TEB_TLS_S1);
+                pic->slots[k].jmp_rel = e.jmp(thunk_pad);
+                *skip = (u8)(e.p - (skip + 1));
+            }
+        }
+        // Fall through to hash table (rcx already saved in TEB_TLS_S2)
+    } else {
+        e.gs_store(TEB_TLS_S2, 1);                             // save rcx
+    }
     e.gs_store(TEB_TLS_S3, 2);                                 // save rdx
     e.b(0x0F); e.b(0xB7); e.b(0xC8);                           // movzx ecx, ax (no flags)
     e.b(0x8D); e.b(0x0C); e.b(0x09);                           // lea ecx, [rcx+rcx] (idx*2, no flags)
@@ -406,7 +478,7 @@ static void emit_lookup(Emit& e, u64 thunk_pad) {
     e.gs_load(11, TEB_TLS_CTX);
     e.store_r11(COFF(next_rip), 0);                            // next_rip = rax (guest target)
     e.gs_load(0, TEB_TLS_S1);                                  // restore guest rax
-    e.store_r11_imm64(COFF(site), 0);
+    e.store_r11_imm64(COFF(site), (u64)pic);                   // PicSite* (or 0)
     e.store_r11_imm64(COFF(kind), K_INDIRECT);
     e.gs_load(11, TEB_TLS_TMP);
     e.jmp(thunk_pad);
@@ -640,6 +712,8 @@ static u64 translate_locked(u64 guest) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     CodeSlab& slab = get_slab_for(guest);
+    // 16-byte align block starts for consistent I-cache / Op-cache / BTB alignment.
+    slab.cur = (u8*)(((u64)slab.cur + 15) & ~15ull);
     Emit e{slab.cur};
     u64 host = (u64)e.p;
     BlockInfo bi{};
@@ -675,7 +749,7 @@ static u64 translate_locked(u64 guest) {
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
-                emit_lookup(e, slab.thunk_pad);
+                emit_lookup(e, slab.thunk_pad, 4);
             }
             ended = true;
             break;
@@ -690,25 +764,68 @@ static u64 translate_locked(u64 guest) {
                     e.b(0xC7); e.b(0x44); e.b(0x24); e.b(0x04); e.d32((u32)(next >> 32)); // mov dword [rsp+4], hi
                 }
             };
+            // 2-instruction TEB shadow return slot: stores {guest_next, host_ret_stub} for RET fast path.
+            u8* ret_stub_imm = nullptr;
+            u8* ret_stub_disp = nullptr;
+            auto emit_shadow_push = [&]() {
+                if ((next >> 31) == 0) {
+                    e.gs_store_imm32(TEB_TLS_SRSP, (u32)next);
+                } else {
+                    e.gs_store(TEB_TLS_TMP, 11);
+                    e.mov_imm64(11, next);
+                    e.gs_store(TEB_TLS_SRSP, 11);
+                    e.gs_load(11, TEB_TLS_TMP);
+                }
+                if (((u64)e.p >> 31) == 0) {
+                    e.b(0x65); e.b(0x48); e.b(0xC7); e.gs_abs(0, TEB_TLS_GRSP);
+                    ret_stub_imm = e.p; e.d32(0);
+                } else {
+                    e.gs_store(TEB_TLS_TMP, 11);
+                    e.b(0x4C); e.b(0x8D); e.b(0x1D); ret_stub_disp = e.p; e.d32(0);
+                    e.gs_store(TEB_TLS_GRSP, 11);
+                    e.gs_load(11, TEB_TLS_TMP);
+                }
+            };
             if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
                 emit_push_ret();
+                emit_shadow_push();
                 pend.push_back({e.jmp(0), t});
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
                 emit_push_ret();
-                emit_lookup(e, slab.thunk_pad);
+                emit_shadow_push();
+                emit_lookup(e, slab.thunk_pad, 4, true);
             }
+            u8* ret_stub = e.p;
+            if (ret_stub_imm) {
+                u32 v = (u32)(u64)ret_stub;
+                memcpy(ret_stub_imm, &v, 4);
+            } else if (ret_stub_disp) {
+                i32 rdisp = (i32)((u64)ret_stub - (u64)(ret_stub_disp + 4));
+                memcpy(ret_stub_disp, &rdisp, 4);
+            }
+            pend.push_back({e.jmp(0), next});
             ended = true;
             break;
         }
         case ZYDIS_MNEMONIC_RET: {
             u32 extra = (in.operand_count_visible && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) ? (u32)ops[0].imm.value.u : 0;
-            e.gs_store(TEB_TLS_S1, 0);
-            e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x24);                         // mov rax, [rsp]
+            e.gs_store(TEB_TLS_S1, 0);                                          // save guest rax
+            e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x24);                         // mov rax, [rsp] (guest target)
             e.b(0x48); e.b(0x8D); e.b(0xA4); e.b(0x24); e.d32(8 + extra);       // lea rsp, [rsp+8+n]
-            emit_lookup(e, slab.thunk_pad);
+            // Macro-fused shadow return slot check (zero rcx save, zero jrcxz, zero table lookup!):
+            //   cmp rax, qword ptr gs:[TEB_TLS_SRSP]  (65 48 3B 04 25 <disp32>)
+            //   jne short .miss
+            //   mov rax, gs:[TEB_TLS_S1]
+            //   jmp qword ptr gs:[TEB_TLS_GRSP]
+            e.b(0x65); e.b(0x48); e.b(0x3B); e.gs_abs(0, TEB_TLS_SRSP);         // cmp rax, gs:[RET_G]
+            e.b(0x75); u8* miss_rel = e.p; e.b(0);                              // jne short .miss (MACRO-FUSED!)
+            e.gs_load(0, TEB_TLS_S1);                                           // restore guest rax
+            e.gs_jmp(TEB_TLS_GRSP);                                             // jmp qword ptr gs:[RET_H]
+            *miss_rel = (u8)(e.p - (miss_rel + 1));
+            emit_lookup(e, slab.thunk_pad, 0, true);
             ended = true;
             break;
         }
@@ -815,6 +932,14 @@ static void invalidate_code_page(u64 page) {
         g_table_gen.fetch_add(1, std::memory_order_release);
         std::lock_guard<std::mutex> lk(g_threads_mu);
         for (Ctx* tc : g_threads) memset(tc->table, 0, 65536 * sizeof(Entry));
+        for (PicSite* ps : g_pic_sites) {
+            for (int k = 0; k < ps->count; k++) {
+                u64 zero = 0;
+                memcpy(ps->slots[k].guest_imm, &zero, 8);
+            }
+            ps->count = 0;
+        }
+        TlsSetValue(g_tls_srsp_slot, nullptr);
         st_jit_inval++;
     }
     g_translated_pages.erase(page);
@@ -1777,6 +1902,23 @@ extern "C" u64 dispatch(Ctx* c) {
     }
     case K_INDIRECT: {
         u64 g = c->next_rip, h = lookup_or_translate(g);
+        if (c->site) {
+            AcquireSRWLockExclusive(&g_xlate_lock);
+            auto* ps = reinterpret_cast<PicSite*>(c->site);
+            bool dup = false;
+            for (int k = 0; k < ps->count; k++) {
+                u64 existing = 0;
+                memcpy(&existing, ps->slots[k].guest_imm, 8);
+                if (existing == g) { dup = true; break; }
+            }
+            if (!dup && ps->count < ps->max_slots) {
+                int k = ps->count++;
+                patch_rel32(ps->slots[k].jmp_rel, h);
+                memcpy(ps->slots[k].guest_imm, &g, 8);
+                st_links++;
+            }
+            ReleaseSRWLockExclusive(&g_xlate_lock);
+        }
         Entry& en = c->table[g & 0xFFFF];
         en.guest = g;
         en.host = h;
@@ -1825,6 +1967,24 @@ static bool find_guest_rip(u64 host_pc, u64* out_guest_rip) {
 static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     u64 host_pc = ep->ContextRecord->Rip;
+
+    // 0. Check shadow return stack guard page overflow (deep unmatched calls / longjmp leak)
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        Ctx* c = reinterpret_cast<Ctx*>(TlsGetValue(g_tls_ctx_slot));
+        u64 addr = ep->ExceptionRecord->ExceptionInformation[1];
+        if (c && c->shadow_base && addr >= (u64)c->shadow_base && addr < (u64)c->shadow_base + 4096) {
+            for (PicSite* ps : g_pic_sites) {
+            for (int k = 0; k < ps->count; k++) {
+                u64 zero = 0;
+                memcpy(ps->slots[k].guest_imm, &zero, 8);
+            }
+            ps->count = 0;
+        }
+        TlsSetValue(g_tls_srsp_slot, nullptr);
+            ep->ContextRecord->Rcx = c->shadow_top - 16;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
 
     // 1. Check JIT / self-modifying code write to a write-protected translated code page
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
@@ -1960,16 +2120,19 @@ int main(int argc, char** argv) {
     if (!g_rootfs.empty()) load_symlinks_tsv(g_rootfs);
     init_std_fds();
 
-    // Allocate 9 Windows TEB TLS slots (< 64) for direct gs:[teb_off] access (zero Ctx indirection).
+    // Allocate 11 Windows TEB TLS slots (< 64) for direct gs:[teb_off] access (zero Ctx indirection).
     DWORD s_ctx = TlsAlloc(), s_tbl = TlsAlloc(), s_fs = TlsAlloc(), s_gs = TlsAlloc();
     DWORD s_s1 = TlsAlloc(), s_s2 = TlsAlloc(), s_s3 = TlsAlloc(), s_tmp = TlsAlloc(), s_jmp = TlsAlloc();
+    DWORD s_srsp = TlsAlloc(), s_grsp = TlsAlloc();
     if (s_ctx >= 64 || s_tbl >= 64 || s_fs >= 64 || s_gs >= 64 ||
-        s_s1 >= 64 || s_s2 >= 64 || s_s3 >= 64 || s_tmp >= 64 || s_jmp >= 64)
+        s_s1 >= 64 || s_s2 >= 64 || s_s3 >= 64 || s_tmp >= 64 || s_jmp >= 64 ||
+        s_srsp >= 64 || s_grsp >= 64)
         die("TLS slots >= 64");
     g_tls_ctx_slot = s_ctx;
     g_tls_table_slot = s_tbl;
     g_tls_fs_slot = s_fs;
     g_tls_gs_slot = s_gs;
+    g_tls_srsp_slot = s_srsp;
     TEB_TLS_CTX   = 0x1480 + s_ctx * 8;
     TEB_TLS_TABLE = 0x1480 + s_tbl * 8;
     TEB_TLS_FS    = 0x1480 + s_fs * 8;
@@ -1979,6 +2142,8 @@ int main(int argc, char** argv) {
     TEB_TLS_S3    = 0x1480 + s_s3 * 8;
     TEB_TLS_TMP   = 0x1480 + s_tmp * 8;
     TEB_TLS_JMP   = 0x1480 + s_jmp * 8;
+    TEB_TLS_SRSP  = 0x1480 + s_srsp * 8;
+    TEB_TLS_GRSP  = 0x1480 + s_grsp * 8;
 
     // Allocate global THUNK/ENTER page + sigreturn trampoline page.
     thunk_mem = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);

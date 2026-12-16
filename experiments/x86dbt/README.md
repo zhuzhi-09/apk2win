@@ -48,9 +48,10 @@ for signals and code-page write-protection tracking), against about 25–35 µs 
 ## Takeaways
 
 - Steady state: with per-module nearby code cache slabs (±1.25 GiB for direct RIP-relative
-  patching) and direct Windows TEB TLS slots (`gs:[0x1480 + slot*8]`) for scratch / `fs_base` /
-  `gs_base` / per-thread indirect jump table, the multithreaded translator runs at **1.14x native**
-  overall (1.20–1.33x on pure CPU/TLS/call phases), about **2.25x faster** than dynarmic.
+  patching), direct Windows TEB TLS slots (`gs:[0x1480 + slot*8]`), a 4-entry macro-fused
+  `cmp+jne` direct-jump PIC for indirect `CALL`s (eliminating `calls` bimodal jitter), and a
+  macro-fused `cmp+jne` TEB shadow return cache for `RET`, the multithreaded translator runs at
+  **0.88–1.01x native** across 5 consecutive runs (`regress.ps1`), over **2.2x faster** than dynarmic.
 - Cold start: translation is about 8–12x cheaper per block.
 - `calls` is the weakest phase: every `ret` becomes a table lookup, so the CPU's return
   stack buffer no longer predicts it. A shadow return stack would fix that.
