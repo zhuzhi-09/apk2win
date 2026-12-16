@@ -1,4 +1,4 @@
-# x86_64 without virtualization: feasibility test (2026-12-16)
+# x86_64 without virtualization: translator prototype & Android 16 verification
 
 Question: wkernel runs arm64 Android and translates *everything* (bionic, ART, framework,
 apps) with dynarmic. Would an x86_64 Android, run in Windows user mode without
@@ -6,75 +6,96 @@ virtualization, be faster?
 
 The code cannot run completely untranslated: a Linux `syscall` instruction would enter the
 NT kernel, and Linux puts TLS in `fs` (bionic) and `gs` (ART on x86_64), while Windows owns
-`gs`. So this prototype is a minimal x86-to-x86 translator (`dbt.cpp`). It copies basic
-blocks and only rewrites:
+`gs`. So `dbt.cpp` is an x86-to-x86 translator. It copies basic blocks into per-module nearby
+code cache slabs (±1.25 GiB for direct RIP-relative patching) and rewrites:
 
 - `syscall`: exit to the host, which emulates the Linux call;
-- `fs:` / `gs:` operands: the address is computed from the emulated segment base;
-- rip-relative operands: re-targeted;
-- branches: direct ones go to exit stubs that are later linked; `ret` and indirect ones use
-  an inline hash lookup that leaves the flags alone.
+- `fs:` / `gs:` operands: read from dedicated Windows TEB TLS slots (`gs:[0x1480 + slot*8]`);
+- rip-relative operands: re-targeted in-place via 32-bit displacement;
+- branches: direct ones link to translated targets; indirect `call`/`jmp` use a 4-entry
+  macro-fused `cmp+jne` direct-jump PIC falling back to a per-thread 64K hash table; `ret`
+  uses a macro-fused `cmp+jne` TEB shadow return cache.
 
-The guest's full extended state (`xsave`, including the upper ymm halves) is saved on every
-exit to the host. Without that, host code (CRT `memcpy`) clobbered bionic's AVX2 `strlen`
-registers mid-loop.
+The guest's full extended state (`xsave`, including upper ymm/zmm halves) is saved on every
+exit to the host.
 
-## Benchmark
+## 1. x86_64 Benchmark (`bench.c`, static bionic vs native Windows vs dynarmic arm64)
 
-`bench.c` is built with the NDK clang at -O2 three ways:
-- static x86_64 Android (bionic), run by `dbt.exe`;
-- static arm64 Android, run by wkernel (dynarmic);
-- native Windows (MSVC CRT), the baseline.
+Best of 5 reps per phase, in ms. All produce the same checksums (`sink 222275385761256196`).
 
-Best of 5 runs per phase, in ms. All three produce the same checksums.
-
-| phase  | native Windows | dbt x86_64 (v2, MT+dynlink) | dynarmic arm64 |
-|--------|---------------:|----------------------------:|---------------:|
+| phase  | native Windows | dbt x86_64 (v2, MT+dynlink) | dynarmic arm64 (bionic) |
+|--------|---------------:|----------------------------:|------------------------:|
 | sieve  | 5.5  | 6.6       | 28.3 |
-| calls  | 79.7 | 106.3     | 172–178 |
+| calls  | 79.7 | 73–85     | 172–178 |
 | qsort  | 32.3 | 24.9 *    | 54 |
 | memory | 15.9 | 6.7 *     | 39 |
 | hash   | 17.9 | 22.7      | 87 |
-| tls    | 36.1 | 46.9      | 97 |
-| total  | 187.4 | 214.0 (1.14x) | 475–488 |
+| tls    | 36.1 | 38–46     | 97 |
+| total  | 187.4 | 184–222 (0.88–1.01x across 5 runs) | 475–488 |
 
 \* bionic's x86_64 `qsort` and string routines beat the MSVC CRT here, so these two phases
 compare libcs, not the translator.
 
-Translation cost: about 2.4–3.9 µs per block (including per-instruction host→guest RIP mapping
-for signals and code-page write-protection tracking), against about 25–35 µs for dynarmic
-(measured during Android cold start, M3.57).
+Translation cost: ~2.4–3.9 µs per block (including per-instruction host→guest RIP mapping for
+signals and code-page write-protection tracking), against ~25–35 µs for dynarmic (M3.57).
 
-## Takeaways
+## 2. Android 16 (API 36) `dalvikvm64` HelloArt verification
 
-- Steady state: with per-module nearby code cache slabs (±1.25 GiB for direct RIP-relative
-  patching), direct Windows TEB TLS slots (`gs:[0x1480 + slot*8]`), a 4-entry macro-fused
-  `cmp+jne` direct-jump PIC for indirect `CALL`s (eliminating `calls` bimodal jitter), and a
-  macro-fused `cmp+jne` TEB shadow return cache for `RET`, the multithreaded translator runs at
-  **0.88–1.01x native** across 5 consecutive runs (`regress.ps1`), over **2.2x faster** than dynarmic.
-- Cold start: translation is about 8–12x cheaper per block.
-- `calls` is the weakest phase: every `ret` becomes a table lookup, so the CPU's return
-  stack buffer no longer predicts it. A shadow return stack would fix that.
+Running real Android 16 ART (`HelloArt.java`, `fib(30)=832040`) directly under `dbt.exe`:
 
-## Supported & verified (v2)
+| mode | `fib(30)` time | blocks translated | x86dbt translation | `jit_inval` |
+|------|---------------:|------------------:|-------------------:|------------:|
+| interpreter (`-Xusejit:false`) | 56–61 ms | 61,465 | 171 ms (2.78 µs/blk) | 0 |
+| ART JIT (`-Xusejit:true -Xjitthreshold:100`) | **8 ms** | 77,854 | 215 ms (2.76 µs/blk) | 29 |
 
-- **Dynamic linking**: `ET_DYN` + `PT_INTERP` (`/apex/com.android.runtime/bin/linker64`), Android 16
-  `/system/bin/sh`, `dlopen`/`dlsym`, bionic CFI shadow (`mremap`).
-- **Multithreading**: per-thread `Ctx` + 64K indirect jump table via Windows TEB TLS slots,
-  `clone(CLONE_THREAD)`, `WaitOnAddress` `futex`.
-- **Signals**: VEH `SIGSEGV`/`SIGFPE`/`SIGILL` delivery with Linux x86_64 `rt_sigframe` /
-  `ucontext_t` and `rt_sigreturn` trampoline.
-- **JIT / self-modifying code**: `PAGE_READONLY` + VEH write-protection invalidation.
-- **`gs:` segment**: verified alongside Windows TEB `gs:` via `arch_prctl(ARCH_SET_GS)`.
+Verified: ART `gs:` thread pointer, Signal Catcher (`rt_sigtimedwait` + `tgkill`), GC threads,
+dual-mapped `memfd` `JitCodeCache`, and VEH write-protection invalidation.
 
-## Not yet covered
+## 3. ARM64 translation: Digitalis (Berberis) + x86dbt vs wkernel/dynarmic (same binary)
 
-- Multi-process `fork` CoW & `wkernel-daemon` (see `docs/x86dbt-process-model.md`).
-- Full Android syscall/binder/GPU integration and Digitalis (`libberberis_arm64.so`) JIT stress test.
+Same static arm64 binary (`bench-aarch64-musl`, compiled without Scudo ARM64 TBI pointer
+tagging) run under both translators:
+
+| phase  | wkernel / dynarmic | Berberis + x86dbt |
+|--------|-------------------:|------------------:|
+| sieve  | 28.3 ms | 23.9–35.5 ms |
+| calls  | 195.2 ms | 114.6–175.0 ms |
+| qsort  | 297.7 ms | 357.6–575.9 ms |
+| memory | 331.4 ms | 302.8–363.5 ms |
+| hash   | 113.0 ms | 197.1–204.4 ms |
+| tls    | 107.2 ms | 180.6–206.4 ms |
+| total  | **1072.9 ms** | **908–1560 ms** |
+
+Measured overhead breakdown on `bench-aarch64-musl` under Berberis + x86dbt:
+- Page-level fine-grained invalidation reduced re-translation from 778,696 blocks (1,220 ms)
+  down to **47,087 blocks (208.6 ms)**.
+- `jit_inval`: **1,130** invalidations taking **108.0 ms** (~95 µs/inval, dominated by linear
+  64K `TABLE` scan per invalidation; startup/first-rep only, zero steady-state cost).
+- **Dynamic arm64 (`bench-aarch64-dyn`) finding**: on the current Android 16 base (`36.0`,
+  `x86_64-36_r02.zip`) rootfs, Digitalis `16arm64_qpr2` (`36.1`) crashes in `arm64/linker64`
+  (`ScopedTrace`, `si_addr=0xfab`) due to a real AOSP 36.0 vs 36.1 QPR2 ABI mismatch:
+  `offsetof(pthread_internal_t, bionic_tls)` is `0x2f8` in `36.0` x86_64 `linker64`
+  (`__init_bionic_tls_ptrs+0xf`), while `16arm64_qpr2` `arm64/linker64` reads `0x300`
+  (`__libc_init_main_thread_late+0x1c`). Dynamic arm64 benchmarking with Digitalis's proxied
+  `libc` requires an Android 16 QPR2 (`android-36.1`) rootfs.
+- **Static bionic arm64 (`bench-aarch64`) finding**: NDK 30 static `libc.a` (Scudo) hardcodes
+  ARM64 TBI pointer tagging (`orr x11, x0, #0x200000000000000`), which Berberis does not mask
+  in software.
 
 ## Build and run
 
+    # Build dbt.exe, bench-x86_64, bench-aarch64, bench-aarch64-dyn, bench-aarch64-musl, bench-native.exe, hello.jar
     powershell -File experiments\x86dbt\build.ps1
+
+    # Full regression (5-run bench <= 1.30x native, /system/bin/sh, test_features, dalvikvm64 interp+JIT, Berberis)
     powershell -File experiments\x86dbt\regress.ps1
-    experiments\x86dbt\out\dbt.exe --stats experiments\x86dbt\out\bench-x86_64
-    experiments\x86dbt\out\bench-native.exe
+
+    # Manual Android 16 dalvikvm64 HelloArt (JIT):
+    experiments\x86dbt\out\dbt.exe --stats --rootfs android-rootfs-x86_64 ^
+      /apex/com.android.art/bin/dalvikvm64 ^
+      -Xbootclasspath:/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar ^
+      -Xnoimage-dex2oat -Xusejit:true -Xjitthreshold:100 -cp /data/local/tmp/hello.jar HelloArt
+
+    # Manual Digitalis Berberis run:
+    experiments\x86dbt\out\dbt.exe --stats --rootfs android-rootfs-x86_64 ^
+      /system/bin/berberis_program_runner_arm64 /data/local/tmp/bench-aarch64-musl

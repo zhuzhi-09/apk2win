@@ -1,7 +1,9 @@
 # Regression suite for experiments/x86dbt:
-#   1. Static benchmark vs native Windows baseline (checksums + TOTAL <= 1.30x native)
+#   1. Static x86_64 benchmark vs native Windows baseline (5 consecutive runs, all <= 1.30x native)
 #   2. Android 16 dynamically linked /system/bin/sh
 #   3. test_features (dlopen, 4-thread pthread+TLS+futex, SIGSEGV+rt_sigreturn, JIT SMC, gs:)
+#   4. Android 16 dalvikvm64 HelloArt (interpreter + ART JIT)
+#   5. Digitalis Berberis (bench-aarch64-musl; plus bench-aarch64-dyn when rootfs matches 36.1 QPR2)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $out = Join-Path $here 'out'
@@ -34,7 +36,7 @@ function Run-Capture([string]$exe, [string[]]$argList) {
     return @{ Code = $rc; Lines = $lines }
 }
 
-Write-Host "[1/3] Benchmark regression (5 consecutive runs, all must be <= 1.30x native)..."
+Write-Host "[1/5] Benchmark regression (5 consecutive runs, all must be <= 1.30x native)..."
 $rNat = Run-Capture (Join-Path $out 'bench-native.exe') @()
 if ($rNat.Code -ne 0) { throw "bench-native failed ($($rNat.Code))" }
 $nat = Parse-Bench $rNat.Lines
@@ -54,14 +56,14 @@ for ($run = 1; $run -le 5; $run++) {
 Write-Host ("  PASS: all 5 runs <= 1.30x native (worst={0:F2}x)" -f $maxRatio)
 
 if (Test-Path $rootfs) {
-    Write-Host "[2/3] Android 16 dynamic /system/bin/sh..."
-    $shOut = & $dbt --rootfs $rootfs /system/bin/sh -c "echo ok-android16"
-    if ($LASTEXITCODE -ne 0 -or ($shOut -join '') -notmatch 'ok-android16') {
-        throw "sh test failed (rc=$LASTEXITCODE, out=$shOut)"
+    Write-Host "[2/5] Android 16 dynamic /system/bin/sh..."
+    $rSh = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', 'echo ok-android16')
+    if ($rSh.Code -ne 0 -or ($rSh.Lines -join '') -notmatch 'ok-android16') {
+        throw "sh test failed (rc=$($rSh.Code), out=$($rSh.Lines -join ' '))"
     }
-    Write-Host "  PASS: $shOut"
+    Write-Host "  PASS: $($rSh.Lines -join ' ')"
 
-    Write-Host "[3/3] test_features (dlopen, threads, SIGSEGV, JIT, gs:)..."
+    Write-Host "[3/5] test_features (dlopen, threads, SIGSEGV, JIT, gs:)..."
     $tfBin = Join-Path $rootfs 'data\local\tmp\test_features'
     $ndk = 'G:\android-sdk\ndk\30.0.16248370'
     $clang = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe"
@@ -72,9 +74,59 @@ if (Test-Path $rootfs) {
     if ($rTf.Code -ne 0 -or ($rTf.Lines -join "`n") -notmatch 'ALL TESTS PASSED') {
         throw "test_features failed (rc=$($rTf.Code))`n$($rTf.Lines -join "`n")"
     }
-    $rTf.Lines | ForEach-Object { Write-Host "  $_" }
+    $rTf.Lines | Where-Object { $_ -match '^\[(PASS|dbt)\]|ALL TESTS' } | ForEach-Object { Write-Host "  $_" }
+
+    Write-Host "[4/5] Android 16 dalvikvm64 HelloArt (interpreter + JIT)..."
+    $helloJar = Join-Path $out 'hello.jar'
+    if (Test-Path $helloJar) {
+        Copy-Item $helloJar (Join-Path $rootfs 'data\local\tmp\hello.jar') -Force
+        $bcp = '/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/apex/com.android.i18n/javalib/core-icu4j.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar'
+        foreach ($mode in @(
+            @{ Name = 'interpreter'; Flags = @('-Xusejit:false') },
+            @{ Name = 'ART JIT';     Flags = @('-Xusejit:true', '-Xjitthreshold:100') }
+        )) {
+            $artArgs = @('--stats', '--rootfs', $rootfs, '/apex/com.android.art/bin/dalvikvm64', "-Xbootclasspath:$bcp", '-Xnoimage-dex2oat') + $mode.Flags + @('-cp', '/data/local/tmp/hello.jar', 'HelloArt')
+            $rArt = Run-Capture $dbt $artArgs
+            $joined = $rArt.Lines -join "`n"
+            if ($rArt.Code -ne 0 -or $joined -notmatch 'fib\(30\)=832040') {
+                throw "dalvikvm64 ($($mode.Name)) failed (rc=$($rArt.Code))`n$joined"
+            }
+            $fibLine = ($rArt.Lines | Where-Object { $_ -match 'fib\(30\)=832040' }) | Select-Object -First 1
+            $dbtLine = ($rArt.Lines | Where-Object { $_ -match 'jit_inval' }) | Select-Object -First 1
+            Write-Host "  PASS [$($mode.Name)]: $fibLine | $dbtLine"
+        }
+    } else {
+        Write-Host "  SKIP: $helloJar not found (run build.ps1)"
+    }
+
+    Write-Host "[5/5] Digitalis Berberis arm64 runner..."
+    $muslBin = Join-Path $out 'bench-aarch64-musl'
+    if (Test-Path $muslBin) {
+        Copy-Item $muslBin (Join-Path $rootfs 'data\local\tmp\bench-aarch64-musl') -Force
+        $rBerb = Run-Capture $dbt @('--stats', '--rootfs', $rootfs, '/system/bin/berberis_program_runner_arm64', '/data/local/tmp/bench-aarch64-musl')
+        if ($rBerb.Code -ne 0) { throw "Berberis bench-aarch64-musl failed (rc=$($rBerb.Code))" }
+        $bb = Parse-Bench $rBerb.Lines
+        if ($bb.Sink -ne $nat.Sink) { throw "Berberis checksum mismatch: $($bb.Sink) != $($nat.Sink)" }
+        $bStats = ($rBerb.Lines | Where-Object { $_ -match 'jit_inval' }) | Select-Object -First 1
+        Write-Host ("  PASS [bench-aarch64-musl]: best={0:F1} ms sink={1} | {2}" -f $bb.Total, $bb.Sink, $bStats)
+    } else {
+        Write-Host "  SKIP: $muslBin not found"
+    }
+    # Dynamic arm64 test (requires Android 16 QPR2 / 36.1 rootfs matching Digitalis 16arm64_qpr2)
+    $buildProp = Join-Path $rootfs 'system\build.prop'
+    if ((Test-Path $buildProp) -and ((Get-Content $buildProp -Raw) -match 'ro\.build\.version\.sdk_full=36\.1')) {
+        $dynBin = Join-Path $out 'bench-aarch64-dyn'
+        Copy-Item $dynBin (Join-Path $rootfs 'data\local\tmp\bench-aarch64-dyn') -Force
+        $rDyn = Run-Capture $dbt @('--stats', '--rootfs', $rootfs, '/system/bin/berberis_program_runner_arm64', '/data/local/tmp/bench-aarch64-dyn')
+        if ($rDyn.Code -ne 0) { throw "Berberis bench-aarch64-dyn failed (rc=$($rDyn.Code))" }
+        $bd = Parse-Bench $rDyn.Lines
+        if ($bd.Sink -ne $nat.Sink) { throw "Berberis dyn checksum mismatch: $($bd.Sink) != $($nat.Sink)" }
+        Write-Host ("  PASS [bench-aarch64-dyn]: best={0:F1} ms sink={1}" -f $bd.Total, $bd.Sink)
+    } else {
+        Write-Host "  NOTE: bench-aarch64-dyn skipped on 36.0 base rootfs (Digitalis 16arm64_qpr2 requires 36.1 QPR2 pthread_internal_t::bionic_tls@0x300 vs 36.0@0x2f8)"
+    }
 } else {
-    Write-Host "[2-3/3] Skipped Android 16 rootfs tests ($rootfs not found)"
+    Write-Host "[2-5/5] Skipped Android 16 rootfs tests ($rootfs not found)"
 }
 
 Write-Host "ALL X86DBT REGRESSIONS PASSED"

@@ -25,6 +25,27 @@ $bench = Join-Path $here 'bench.c'
 foreach ($t in 'x86_64', 'aarch64') {
     Run $clang --target=$t-linux-android30 --sysroot=$sysroot -O2 -static '-Wl,--image-base=0x30000000' -o "$out\bench-$t" $bench
 }
+# Dynamic arm64 executable (for Digitalis / Berberis real-app dynamic path).
+Run $clang --target=aarch64-linux-android30 --sysroot=$sysroot -O2 -o "$out\bench-aarch64-dyn" $bench
+# Static arm64 executable linked with musl (no Scudo ARM64 TBI, for same-binary Berberis vs dynarmic comparison).
+$repoRoot = Split-Path (Split-Path $here)
+$musl = Join-Path $repoRoot '.cache\musl-sysroot\usr'
+if (Test-Path "$musl\lib\libc.a") {
+    $rt = Get-ChildItem "$llvm\lib\clang" -Recurse -Filter 'libclang_rt.builtins-aarch64-android.a' | Select-Object -First 1 -ExpandProperty FullName
+    Run $clang --target=aarch64-linux-musl -nostdlib "-I$musl\include" -O2 -static '-Wl,--image-base=0x30000000' `
+        "$musl\lib\crt1.o" "$musl\lib\crti.o" $bench "$musl\lib\libc.a" $rt "$musl\lib\crtn.o" -o "$out\bench-aarch64-musl"
+}
+# HelloArt dex jar for Android 16 dalvikvm64 verification (built with javac + Android build-tools d8).
+$d8 = Get-ChildItem 'G:\android-sdk\build-tools' -Recurse -Filter 'd8.bat' -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
+$javac = Get-Command javac -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+if ($d8 -and $javac) {
+    $clsDir = Join-Path $out 'hello_cls'
+    New-Item -ItemType Directory -Force $clsDir | Out-Null
+    Run $javac --release 11 -d $clsDir (Join-Path $here 'HelloArt.java')
+    Run $d8 --output "$out\hello.jar" "$clsDir\HelloArt.class"
+} elseif (Test-Path (Join-Path $repoRoot '.cache\hello.jar')) {
+    Copy-Item (Join-Path $repoRoot '.cache\hello.jar') "$out\hello.jar" -Force
+}
 # Native Windows baseline, same compiler (the NDK has no lld-link: MSVC's linker links it).
 Run $clang --target=x86_64-pc-windows-msvc -O2 -c -o "$out\bench-native.obj" $bench
 Run "$msvc\bin\HostX64\x64\link.exe" /nologo "/OUT:$out\bench-native.exe" "$out\bench-native.obj" libcmt.lib

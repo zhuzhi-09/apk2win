@@ -249,7 +249,7 @@ def write_linkerconfig(out_root: str) -> None:
         else:
             ns_blocks.append(
                 f"namespace.{ns}.isolated = false\n"
-                f"namespace.{ns}.visible = {'false' if ns == 'system' else 'true'}\n"
+                f"namespace.{ns}.visible = true\n"
                 f"namespace.{ns}.links = default\n"
                 f"namespace.{ns}.link.default.allow_all_shared_libs = true\n"
                 f"namespace.{ns}.search.paths = {search_paths}\n"

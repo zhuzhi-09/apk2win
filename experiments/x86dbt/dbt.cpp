@@ -115,7 +115,7 @@ static DWORD g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_tls_gs_slot, g_t
 // ---- Statistics ----
 static std::atomic<u64> st_blocks{0}, st_guest_bytes{0}, st_host_bytes{0}, st_syscalls{0}, st_links{0}, st_jit_inval{0};
 static std::atomic<u64> st_exits[6];
-static std::atomic<LONGLONG> st_xlate_ticks{0};
+static std::atomic<LONGLONG> st_xlate_ticks{0}, st_inval_ticks{0};
 static bool g_trace = false;
 static bool g_stats = false;
 
@@ -190,14 +190,14 @@ static void print_stats() {
     Ctx* mc = g_threads.empty() ? nullptr : g_threads[0];
     fprintf(stderr,
             "[dbt] %llu blocks, %llu guest bytes -> %llu host bytes, translation %.2f ms (%.2f us/block)\n"
-            "[dbt] exits: direct %llu, indirect miss %llu, syscall %llu; links %llu; jit_inval %llu\n"
+            "[dbt] exits: direct %llu, indirect miss %llu, syscall %llu; links %llu; jit_inval %llu (%.2f ms)\n"
             "[dbt] addrs: teb=%llx slab0=%llx table=%llx shadow=%llx\n",
             (unsigned long long)b, (unsigned long long)st_guest_bytes.load(),
             (unsigned long long)st_host_bytes.load(), qpc_ms(st_xlate_ticks.load()),
             b ? qpc_ms(st_xlate_ticks.load()) * 1000.0 / b : 0.0,
             (unsigned long long)st_exits[K_DIRECT].load(), (unsigned long long)st_exits[K_INDIRECT].load(),
             (unsigned long long)st_exits[K_SYSCALL].load(), (unsigned long long)st_links.load(),
-            (unsigned long long)st_jit_inval.load(),
+            (unsigned long long)st_jit_inval.load(), qpc_ms(st_inval_ticks.load()),
             (unsigned long long)NtCurrentTeb(),
             (unsigned long long)(g_slabs.empty() ? 0 : (u64)g_slabs[0].base),
             (unsigned long long)(mc ? (u64)mc->table : 0),
@@ -952,6 +952,8 @@ static u64 lookup_or_translate(u64 guest) {
 // unlinking only incoming direct/PIC/table edges to those pages so non-JIT code (libc, Berberis, ART)
 // is NEVER re-translated!
 static void invalidate_code_page(u64 page) {
+    LARGE_INTEGER it0, it1;
+    QueryPerformanceCounter(&it0);
     AcquireSRWLockExclusive(&g_xlate_lock);
     std::vector<u64> target_pages;
     target_pages.push_back(page);
@@ -1001,6 +1003,8 @@ static void invalidate_code_page(u64 page) {
     }
     g_translated_pages.erase(page);
     ReleaseSRWLockExclusive(&g_xlate_lock);
+    QueryPerformanceCounter(&it1);
+    st_inval_ticks += it1.QuadPart - it0.QuadPart;
 }
 
 // ---- VFS & Rootfs ----
