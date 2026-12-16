@@ -95,10 +95,15 @@ static const size_t TABLE_OFF_IN_ALLOC = 0x10000;
 
 // Windows x64 TEB TLS slot offsets: gs:[0x1480 + slot * 8] for slot < 64.
 static u32 TEB_TLS_CTX;
+static u32 TEB_TLS_TABLE;
+static u32 TEB_TLS_FS;
+static u32 TEB_TLS_GS;
 static u32 TEB_TLS_S1;
 static u32 TEB_TLS_S2;
+static u32 TEB_TLS_S3;
+static u32 TEB_TLS_TMP;
 static u32 TEB_TLS_JMP;
-static DWORD g_tls_ctx_slot;
+static DWORD g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_tls_gs_slot;
 
 // ---- Statistics ----
 static std::atomic<u64> st_blocks{0}, st_guest_bytes{0}, st_host_bytes{0}, st_syscalls{0}, st_links{0}, st_jit_inval{0};
@@ -140,8 +145,17 @@ static void print_stats() {
 
 // ---- Global translator & thread registry ----
 static SRWLOCK g_xlate_lock = SRWLOCK_INIT;
-static u8* cache_cur = nullptr;
-static u8* cache_end = nullptr;
+struct CodeSlab {
+    u8* base;
+    u8* cur;
+    u8* committed_end;
+    u8* end;
+    u64 thunk_pad; // 14-byte `jmp qword ptr [rip+0]; dq THUNK`
+};
+static const u64 SLAB_SIZE = 32ull << 20;    // 32 MiB reserved per nearby slab
+static const u64 SLAB_COMMIT_CHUNK = 256ull << 10; // commit lazily in 256 KiB chunks
+static std::vector<CodeSlab> g_slabs;
+static u8* thunk_mem = nullptr;
 static u64 THUNK = 0, ENTER = 0;
 static ZydisDecoder decoder;
 static std::atomic<u64> g_table_gen{1};
@@ -190,6 +204,9 @@ static void free_ctx(Ctx* c) {
 
 static void bind_thread_ctx(Ctx* c) {
     TlsSetValue(g_tls_ctx_slot, c);
+    TlsSetValue(g_tls_table_slot, c->table);
+    TlsSetValue(g_tls_fs_slot, (LPVOID)c->fs_base);
+    TlsSetValue(g_tls_gs_slot, (LPVOID)c->gs_base);
 }
 
 // ---- Code emission ----
@@ -231,10 +248,74 @@ struct Emit {
     u8* jcc(u8 cc, u64 target) { b(0x0F); b((u8)(0x80 | cc)); u8* f = p; d32((u32)(target - (u64)(p + 4))); return f; }
 };
 
-static void set_rel32(u8* field, u64 target) {
+static CodeSlab* find_slab_containing(u8* addr) {
+    for (auto& s : g_slabs) {
+        if (addr >= s.base && addr < s.end) return &s;
+    }
+    return nullptr;
+}
+
+static void ensure_slab_committed(CodeSlab& s, size_t need) {
+    if (s.committed_end - s.cur >= (ptrdiff_t)need) return;
+    u64 want = ((u64)(s.cur + need) - (u64)s.committed_end + SLAB_COMMIT_CHUNK - 1) & ~(SLAB_COMMIT_CHUNK - 1);
+    if (s.committed_end + want > s.end) want = (u64)(s.end - s.committed_end);
+    if (want == 0 || !VirtualAlloc(s.committed_end, want, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+        die("VirtualAlloc commit code slab failed (%lu)", GetLastError());
+    s.committed_end += want;
+}
+
+// Allocate or reuse a 32 MiB code cache slab within ±1.25 GiB of `guest` so RIP-relative
+// memory operands can be patched with a single 32-bit displacement (zero extra instructions).
+static CodeSlab& get_slab_for(u64 guest) {
+    for (auto& s : g_slabs) {
+        if (s.end - s.cur < 16384) continue;
+        i64 dist = (i64)s.base - (i64)guest;
+        if (dist > -(i64)0x50000000 && dist < (i64)0x50000000) {
+            ensure_slab_committed(s, 16384);
+            return s;
+        }
+    }
+    u64 anchor = guest & ~0x1FFFFFFull; // 32 MiB aligned
+    u8* mem = nullptr;
+    for (i64 step = 1; step <= 40 && !mem; step++) {
+        for (int sign : {1, -1}) {
+            i64 cand = (i64)anchor + sign * step * (i64)SLAB_SIZE;
+            if (cand < 0x10000000ll || cand >= 0x6F0000000000ll) continue;
+            mem = (u8*)VirtualAlloc((void*)cand, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+            if (mem) break;
+        }
+    }
+    if (!mem) mem = (u8*)VirtualAlloc(nullptr, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+    if (!mem) die("VirtualAlloc reserve code slab near %llx failed (%lu)", (unsigned long long)guest, GetLastError());
+    if (!VirtualAlloc(mem, SLAB_COMMIT_CHUNK, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+        die("VirtualAlloc commit initial code slab failed (%lu)", GetLastError());
+    // Emit a 14-byte per-slab THUNK trampoline at base: `jmp qword ptr [rip + 0]; dq THUNK`
+    mem[0] = 0xFF; mem[1] = 0x25;
+    memset(mem + 2, 0, 4);
+    memcpy(mem + 6, &THUNK, 8);
+    g_slabs.push_back({mem, mem + 16, mem + SLAB_COMMIT_CHUNK, mem + SLAB_SIZE, (u64)mem});
+    return g_slabs.back();
+}
+
+static void patch_rel32(u8* field, u64 target) {
     i64 rel = (i64)target - (i64)(field + 4);
-    if (rel != (i32)rel) die("rel32 out of range (%llx -> %llx)", (unsigned long long)field, (unsigned long long)target);
-    i32 r = (i32)rel;
+    if (rel == (i32)rel) {
+        i32 r = (i32)rel;
+        memcpy(field, &r, 4);
+        return;
+    }
+    // Cross-slab far jump (> 2 GiB): emit a 14-byte `jmp qword ptr [rip+0]; dq target` pad in field's slab.
+    CodeSlab* slab = find_slab_containing(field);
+    if (!slab || slab->end - slab->cur < 16) die("far jump pad out of space (%llx -> %llx)", (unsigned long long)field, (unsigned long long)target);
+    ensure_slab_committed(*slab, 16);
+    u8* pad = slab->cur;
+    pad[0] = 0xFF; pad[1] = 0x25;
+    memset(pad + 2, 0, 4);
+    memcpy(pad + 6, &target, 8);
+    slab->cur += 16;
+    i64 prel = (i64)pad - (i64)(field + 4);
+    if (prel != (i32)prel) die("far pad rel32 out of range");
+    i32 r = (i32)prel;
     memcpy(field, &r, 4);
 }
 
@@ -246,12 +327,12 @@ extern "C" u64 dispatch(Ctx* c);
 // Per-thread THUNK and ENTER using Windows TEB TLS slots.
 // On entry to THUNK: all 16 guest GPRs and guest RFLAGS are live; Ctx has next_rip/site/kind set.
 static void emit_thunk() {
-    Emit e{cache_cur};
+    Emit e{thunk_mem};
     THUNK = (u64)e.p;
-    e.gs_store(TEB_TLS_S2, 11);                         // save guest r11
+    e.gs_store(TEB_TLS_TMP, 11);                        // save guest r11
     e.gs_load(11, TEB_TLS_CTX);                         // r11 = Ctx*
     for (int r = 0; r < 16; r++) if (r != 11) e.store_r11(CGPR(r), r);
-    e.gs_load(0, TEB_TLS_S2);                           // rax = guest r11
+    e.gs_load(0, TEB_TLS_TMP);                          // rax = guest r11
     e.store_r11(CGPR(11), 0);
     e.load_r11(4, COFF(host_rsp));                      // rsp = host stack
     e.b(0x9C); e.b(0x58);                               // pushfq; pop rax
@@ -288,53 +369,51 @@ static void emit_thunk() {
     e.gs_load(11, TEB_TLS_CTX);
     e.store_r11(COFF(host_rsp), 4);                     // [r11 + host_rsp] = rsp
     e.jmp((u64)resume);
-    cache_cur = e.p;
 }
 
-static u8* emit_stub(Emit& e, u64 next, u64 kind, u8* site) {
+static u8* emit_stub(Emit& e, u64 thunk_pad, u64 next, u64 kind, u8* site) {
     u8* s = e.p;
-    e.gs_store(TEB_TLS_S2, 11);
+    e.gs_store(TEB_TLS_TMP, 11);
     e.gs_load(11, TEB_TLS_CTX);
     e.store_r11_imm64(COFF(next_rip), next);
     e.store_r11_imm64(COFF(site), (u64)site);
     e.store_r11_imm64(COFF(kind), kind);
-    e.gs_load(11, TEB_TLS_S2);
-    e.jmp(THUNK);
+    e.gs_load(11, TEB_TLS_TMP);
+    e.jmp(thunk_pad);
     return s;
 }
 
-// Inline per-thread hash lookup; rax = guest target, guest rax is in gs:[TEB_TLS_S1].
-// Preserves ALL flags (no add/sub/and/cmp)!
-static void emit_lookup(Emit& e) {
+// Inline per-thread hash lookup using direct TEB TLS slots (zero Ctx indirection on hit!).
+// rax = guest target, guest rax is in gs:[TEB_TLS_S1]. Preserves ALL flags!
+static void emit_lookup(Emit& e, u64 thunk_pad) {
     static_assert(TABLE_BITS == 16, "movzx ecx, ax is the 16-bit hash");
-    e.gs_store(TEB_TLS_S2, 11);                                // save guest r11
-    e.gs_load(11, TEB_TLS_CTX);                                // r11 = Ctx*
-    e.store_r11(COFF(s2), 1);                                  // save rcx
-    e.store_r11(COFF(s3), 2);                                  // save rdx
-    e.b(0x0F); e.b(0xB7); e.b(0xC8);                           // movzx ecx, ax (no flags!)
+    e.gs_store(TEB_TLS_S2, 1);                                 // save rcx
+    e.gs_store(TEB_TLS_S3, 2);                                 // save rdx
+    e.b(0x0F); e.b(0xB7); e.b(0xC8);                           // movzx ecx, ax (no flags)
     e.b(0x8D); e.b(0x0C); e.b(0x09);                           // lea ecx, [rcx+rcx] (idx*2, no flags)
-    // rdx = [r11 + rcx*8 + TABLE_OFF_IN_ALLOC + 8] (host)
-    e.b(0x49); e.b(0x8B); e.b(0x94); e.b(0xCB); e.d32((u32)(TABLE_OFF_IN_ALLOC + 8));
-    // rcx = [r11 + rcx*8 + TABLE_OFF_IN_ALLOC] (guest)
-    e.b(0x49); e.b(0x8B); e.b(0x8C); e.b(0xCB); e.d32((u32)TABLE_OFF_IN_ALLOC);
+    e.gs_load(2, TEB_TLS_TABLE);                               // rdx = thread's Entry* table
+    e.b(0x48); e.b(0x8D); e.b(0x14); e.b(0xCA);                // lea rdx, [rdx + rcx*8] (&table[hash], no flags)
+    e.b(0x48); e.b(0x8B); e.b(0x0A);                           // mov rcx, [rdx] (guest)
+    e.b(0x48); e.b(0x8B); e.b(0x52); e.b(0x08);                // mov rdx, [rdx + 8] (host)
     e.b(0x48); e.b(0xF7); e.b(0xD1);                           // not rcx (no flags)
     e.b(0x48); e.b(0x8D); e.b(0x4C); e.b(0x01); e.b(0x01);     // lea rcx, [rcx+rax+1] = rax - guest (no flags)
     e.gs_store(TEB_TLS_JMP, 2);                                // gs:[TLS_JMP] = host
-    e.load_r11(2, COFF(s3));                                   // restore rdx
+    e.gs_load(2, TEB_TLS_S3);                                  // restore rdx
     e.b(0xE3); u8* hit = e.p; e.b(0);                          // jrcxz hit (no flags)
     // miss:
-    e.load_r11(1, COFF(s2));                                   // restore rcx
+    e.gs_load(1, TEB_TLS_S2);                                  // restore rcx
+    e.gs_store(TEB_TLS_TMP, 11);
+    e.gs_load(11, TEB_TLS_CTX);
     e.store_r11(COFF(next_rip), 0);                            // next_rip = rax (guest target)
     e.gs_load(0, TEB_TLS_S1);                                  // restore guest rax
     e.store_r11_imm64(COFF(site), 0);
     e.store_r11_imm64(COFF(kind), K_INDIRECT);
-    e.gs_load(11, TEB_TLS_S2);                                 // restore guest r11
-    e.jmp(THUNK);
+    e.gs_load(11, TEB_TLS_TMP);
+    e.jmp(thunk_pad);
     *hit = (u8)(e.p - (hit + 1));
     // hit:
-    e.load_r11(1, COFF(s2));                                   // restore rcx
+    e.gs_load(1, TEB_TLS_S2);                                  // restore rcx
     e.gs_load(0, TEB_TLS_S1);                                  // restore guest rax
-    e.gs_load(11, TEB_TLS_S2);                                 // restore guest r11
     e.gs_jmp(TEB_TLS_JMP);                                     // jmp qword ptr gs:[TLS_JMP]
 }
 
@@ -386,16 +465,18 @@ static void emit_mov_rax_operand(Emit& e, const ZydisDecodedInstruction& in, con
     if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
         if (op.mem.base == ZYDIS_REGISTER_RIP) {
             u64 target = ip + in.length + (i64)op.mem.disp.value;
-            e.mov_imm64(0, target);
-            e.b(0x48); e.b(0x8B); e.b(0x00); // mov rax, [rax]
+            i64 nd = (i64)target - (i64)(e.p + 7);
+            if (nd == (i32)nd) {
+                // mov rax, qword ptr [rip + nd] (7 bytes, 1 instruction)
+                e.b(0x48); e.b(0x8B); e.b(0x05); e.d32((u32)(i32)nd);
+            } else {
+                e.mov_imm64(0, target);
+                e.b(0x48); e.b(0x8B); e.b(0x00); // mov rax, [rax]
+            }
             return;
         }
         if (op.mem.segment == ZYDIS_REGISTER_FS || op.mem.segment == ZYDIS_REGISTER_GS) {
-            // mov rax, [fs/gs: base + index*scale + disp]
-            e.gs_load(0, TEB_TLS_CTX);
-            u32 base_off = (op.mem.segment == ZYDIS_REGISTER_FS) ? COFF(fs_base) : COFF(gs_base);
-            // mov rax, [rax + base_off]
-            e.b(0x48); e.b(0x8B); e.b(0x80); e.d32(base_off);
+            e.gs_load(0, (op.mem.segment == ZYDIS_REGISTER_FS) ? TEB_TLS_FS : TEB_TLS_GS);
             int b = reg_index(op.mem.base);
             if (b >= 0) {
                 if (b == 0) {
@@ -467,13 +548,8 @@ static void emit_segment(Emit& e, const ZydisDecodedInstruction& in, const Zydis
     int t = pick_scratch(in, ops);
     if (t < 0) die("no scratch register for fs/gs at %llx", (unsigned long long)ip);
 
-    e.gs_store(TEB_TLS_S2, t);
-    e.gs_load(t, TEB_TLS_CTX);
-    u32 seg_off = (m.mem.segment == ZYDIS_REGISTER_FS) ? COFF(fs_base) : COFF(gs_base);
-    // mov t, [t + seg_off]
-    e.b((u8)(0x48 | ((t >> 3) << 2) | (t >> 3))); e.b(0x8B);
-    if ((t & 7) == 4) { e.b((u8)(0x84 | ((t & 7) << 3))); e.b(0x24); e.d32(seg_off); }
-    else { e.b((u8)(0x80 | ((t & 7) << 3) | (t & 7))); e.d32(seg_off); }
+    e.gs_store(TEB_TLS_TMP, t);
+    e.gs_load(t, (m.mem.segment == ZYDIS_REGISTER_FS) ? TEB_TLS_FS : TEB_TLS_GS);
 
     int base = reg_index(m.mem.base);
     if (base >= 0) {
@@ -503,7 +579,7 @@ static void emit_segment(Emit& e, const ZydisDecodedInstruction& in, const Zydis
     if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, e.p, &len)))
         die("re-encode fs/gs instruction failed at %llx", (unsigned long long)ip);
     e.p += len;
-    e.gs_load(t, TEB_TLS_S2);
+    e.gs_load(t, TEB_TLS_TMP);
 }
 
 // Rewrites a RIP-relative instruction whose target is > 2 GiB from the code cache.
@@ -518,7 +594,7 @@ static void emit_rip_rel_far(Emit& e, const ZydisDecodedInstruction& in, const Z
     }
     int t = pick_scratch(in, ops);
     if (t < 0) die("no scratch register for far rip-relative at %llx", (unsigned long long)ip);
-    e.gs_store(TEB_TLS_S2, t);
+    e.gs_store(TEB_TLS_TMP, t);
     e.mov_imm64(t, target);
     ZydisEncoderRequest req;
     if (ZYAN_FAILED(ZydisEncoderDecodedInstructionToEncoderRequest(&in, ops, in.operand_count_visible, &req)))
@@ -537,7 +613,7 @@ static void emit_rip_rel_far(Emit& e, const ZydisDecodedInstruction& in, const Z
     if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, e.p, &len)))
         die("re-encode far rip-rel instruction failed at %llx", (unsigned long long)ip);
     e.p += len;
-    e.gs_load(t, TEB_TLS_S2);
+    e.gs_load(t, TEB_TLS_TMP);
 }
 
 // Write-protect a guest code page so self-modifying/JIT writes trigger VEH invalidation.
@@ -563,8 +639,8 @@ struct Pending { u8* field; u64 target; };
 static u64 translate_locked(u64 guest) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
-    if (cache_end - cache_cur < 8192) die("code cache full");
-    Emit e{cache_cur};
+    CodeSlab& slab = get_slab_for(guest);
+    Emit e{slab.cur};
     u64 host = (u64)e.p;
     BlockInfo bi{};
     bi.host_start = host;
@@ -589,7 +665,7 @@ static u64 translate_locked(u64 guest) {
 
         switch (in.mnemonic) {
         case ZYDIS_MNEMONIC_SYSCALL:
-            emit_stub(e, next, K_SYSCALL, nullptr);
+            emit_stub(e, slab.thunk_pad, next, K_SYSCALL, nullptr);
             ended = true;
             break;
         case ZYDIS_MNEMONIC_JMP: {
@@ -599,20 +675,20 @@ static u64 translate_locked(u64 guest) {
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
-                emit_lookup(e);
+                emit_lookup(e, slab.thunk_pad);
             }
             ended = true;
             break;
         }
         case ZYDIS_MNEMONIC_CALL: {
-            // Push 64-bit return address without modifying flags:
-            //   lea rsp, [rsp - 8]
-            //   mov dword [rsp], lo32
-            //   mov dword [rsp + 4], hi32
             auto emit_push_ret = [&]() {
-                e.b(0x48); e.b(0x8D); e.b(0x64); e.b(0x24); e.b(0xF8);          // lea rsp, [rsp-8]
-                e.b(0xC7); e.b(0x04); e.b(0x24); e.d32((u32)next);              // mov dword [rsp], lo
-                e.b(0xC7); e.b(0x44); e.b(0x24); e.b(0x04); e.d32((u32)(next >> 32)); // mov dword [rsp+4], hi
+                if ((next >> 31) == 0) {
+                    e.b(0x68); e.d32((u32)next);                                // push imm32 (fast path < 2 GiB)
+                } else {
+                    e.b(0x48); e.b(0x8D); e.b(0x64); e.b(0x24); e.b(0xF8);      // lea rsp, [rsp-8]
+                    e.b(0xC7); e.b(0x04); e.b(0x24); e.d32((u32)next);          // mov dword [rsp], lo
+                    e.b(0xC7); e.b(0x44); e.b(0x24); e.b(0x04); e.d32((u32)(next >> 32)); // mov dword [rsp+4], hi
+                }
             };
             if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
@@ -622,7 +698,7 @@ static u64 translate_locked(u64 guest) {
                 e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
                 emit_push_ret();
-                emit_lookup(e);
+                emit_lookup(e, slab.thunk_pad);
             }
             ended = true;
             break;
@@ -632,7 +708,7 @@ static u64 translate_locked(u64 guest) {
             e.gs_store(TEB_TLS_S1, 0);
             e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x24);                         // mov rax, [rsp]
             e.b(0x48); e.b(0x8D); e.b(0xA4); e.b(0x24); e.d32(8 + extra);       // lea rsp, [rsp+8+n]
-            emit_lookup(e);
+            emit_lookup(e, slab.thunk_pad);
             ended = true;
             break;
         }
@@ -649,7 +725,7 @@ static u64 translate_locked(u64 guest) {
             break;
         }
         case ZYDIS_MNEMONIC_INT3: case ZYDIS_MNEMONIC_UD2: case ZYDIS_MNEMONIC_HLT:
-            emit_stub(e, ip, K_FAULT, nullptr);
+            emit_stub(e, slab.thunk_pad, ip, K_FAULT, nullptr);
             ended = true;
             break;
         default:
@@ -687,16 +763,18 @@ static u64 translate_locked(u64 guest) {
     }
     if (!ended) pend.push_back({e.jmp(0), ip});
 
+    // Advance slab.cur before patching so far-jump pads (if any) never overlap stubs.
+    slab.cur = e.p;
     for (Pending& p : pend) {
         bi.out_sites.push_back(p.field);
         auto it = g_blocks.find(p.target);
-        if (it != g_blocks.end()) { set_rel32(p.field, it->second); st_links++; continue; }
-        u8* s = emit_stub(e, p.target, K_DIRECT, p.field);
-        set_rel32(p.field, (u64)s);
+        if (it != g_blocks.end()) { patch_rel32(p.field, it->second); st_links++; continue; }
+        Emit se{slab.cur};
+        u8* s = emit_stub(se, slab.thunk_pad, p.target, K_DIRECT, p.field);
+        slab.cur = se.p;
+        patch_rel32(p.field, (u64)s);
     }
-
-    cache_cur = e.p;
-    bi.host_end = (u64)e.p;
+    bi.host_end = (u64)slab.cur;
     bi.guest_end = ip;
     g_blocks[guest] = host;
     for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks[pg].push_back(guest);
@@ -704,7 +782,7 @@ static u64 translate_locked(u64 guest) {
 
     st_blocks++;
     st_guest_bytes += ip - guest;
-    st_host_bytes += (u64)(e.p - (u8*)host);
+    st_host_bytes += (u64)(slab.cur - (u8*)host);
     QueryPerformanceCounter(&t1);
     st_xlate_ticks += t1.QuadPart - t0.QuadPart;
     return host;
@@ -1552,8 +1630,8 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     case 157: return 0; // prctl
     case 158: // arch_prctl
         switch (a0) {
-        case 0x1001: c->gs_base = a1; return 0;
-        case 0x1002: c->fs_base = a1; return 0;
+        case 0x1001: c->gs_base = a1; TlsSetValue(g_tls_gs_slot, (LPVOID)a1); return 0;
+        case 0x1002: c->fs_base = a1; TlsSetValue(g_tls_fs_slot, (LPVOID)a1); return 0;
         case 0x1003: *(u64*)a1 = c->fs_base; return 0;
         case 0x1004: *(u64*)a1 = c->gs_base; return 0;
         }
@@ -1691,7 +1769,7 @@ extern "C" u64 dispatch(Ctx* c) {
         u64 h = lookup_or_translate(c->next_rip);
         if (c->site) {
             AcquireSRWLockExclusive(&g_xlate_lock);
-            set_rel32((u8*)c->site, h);
+            patch_rel32((u8*)c->site, h);
             st_links++;
             ReleaseSRWLockExclusive(&g_xlate_lock);
         }
@@ -1771,7 +1849,7 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
     else if (code == EXCEPTION_ILLEGAL_INSTRUCTION) sig = 4;// SIGILL
 
     u64 guest_rip = 0;
-    if (sig && host_pc >= CACHE_ADDR && host_pc < CACHE_ADDR + CACHE_SIZE && find_guest_rip(host_pc, &guest_rip)) {
+    if (sig && find_guest_rip(host_pc, &guest_rip)) {
         Ctx* c = reinterpret_cast<Ctx*>(TlsGetValue(g_tls_ctx_slot));
         if (c) {
             c->pending_sig = (u32)sig;
@@ -1882,21 +1960,29 @@ int main(int argc, char** argv) {
     if (!g_rootfs.empty()) load_symlinks_tsv(g_rootfs);
     init_std_fds();
 
-    // Allocate 4 Windows TEB TLS slots (< 64) for lock-free per-thread Ctx access.
-    DWORD s_ctx = TlsAlloc(), s_s1 = TlsAlloc(), s_s2 = TlsAlloc(), s_jmp = TlsAlloc();
-    if (s_ctx >= 64 || s_s1 >= 64 || s_s2 >= 64 || s_jmp >= 64)
-        die("TLS slots >= 64 (%lu %lu %lu %lu)", s_ctx, s_s1, s_s2, s_jmp);
+    // Allocate 9 Windows TEB TLS slots (< 64) for direct gs:[teb_off] access (zero Ctx indirection).
+    DWORD s_ctx = TlsAlloc(), s_tbl = TlsAlloc(), s_fs = TlsAlloc(), s_gs = TlsAlloc();
+    DWORD s_s1 = TlsAlloc(), s_s2 = TlsAlloc(), s_s3 = TlsAlloc(), s_tmp = TlsAlloc(), s_jmp = TlsAlloc();
+    if (s_ctx >= 64 || s_tbl >= 64 || s_fs >= 64 || s_gs >= 64 ||
+        s_s1 >= 64 || s_s2 >= 64 || s_s3 >= 64 || s_tmp >= 64 || s_jmp >= 64)
+        die("TLS slots >= 64");
     g_tls_ctx_slot = s_ctx;
-    TEB_TLS_CTX = 0x1480 + s_ctx * 8;
-    TEB_TLS_S1  = 0x1480 + s_s1 * 8;
-    TEB_TLS_S2  = 0x1480 + s_s2 * 8;
-    TEB_TLS_JMP = 0x1480 + s_jmp * 8;
+    g_tls_table_slot = s_tbl;
+    g_tls_fs_slot = s_fs;
+    g_tls_gs_slot = s_gs;
+    TEB_TLS_CTX   = 0x1480 + s_ctx * 8;
+    TEB_TLS_TABLE = 0x1480 + s_tbl * 8;
+    TEB_TLS_FS    = 0x1480 + s_fs * 8;
+    TEB_TLS_GS    = 0x1480 + s_gs * 8;
+    TEB_TLS_S1    = 0x1480 + s_s1 * 8;
+    TEB_TLS_S2    = 0x1480 + s_s2 * 8;
+    TEB_TLS_S3    = 0x1480 + s_s3 * 8;
+    TEB_TLS_TMP   = 0x1480 + s_tmp * 8;
+    TEB_TLS_JMP   = 0x1480 + s_jmp * 8;
 
-    // Reserve & commit translator code cache + sigreturn trampoline page.
-    if (!VirtualAlloc((void*)CACHE_ADDR, CACHE_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
-        die("cannot map code cache at %llx (%lu)", (unsigned long long)CACHE_ADDR, GetLastError());
-    cache_cur = (u8*)CACHE_ADDR;
-    cache_end = cache_cur + CACHE_SIZE;
+    // Allocate global THUNK/ENTER page + sigreturn trampoline page.
+    thunk_mem = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!thunk_mem) die("cannot map thunk page (%lu)", GetLastError());
 
     if (!VirtualAlloc((void*)SIGRET_PAGE, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
         die("cannot map sigreturn page (%lu)", GetLastError());

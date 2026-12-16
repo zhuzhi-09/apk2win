@@ -28,44 +28,52 @@ registers mid-loop.
 
 Best of 5 runs per phase, in ms. All three produce the same checksums.
 
-| phase  | native Windows | dbt x86_64 | dynarmic arm64 |
-|--------|---------------:|-----------:|---------------:|
-| sieve  | 5.3  | 6.2       | 28.3 |
-| calls  | 78   | 89–107    | 172–178 |
-| qsort  | 32   | 22.5 *    | 54 |
-| memory | 15.2 | 6.6 *     | 39 |
-| hash   | 17.5 | 22.5      | 87 |
-| tls    | 35   | 41–43     | 97 |
-| total  | 183  | 191–206   | 475–488 |
+| phase  | native Windows | dbt x86_64 (v2, MT+dynlink) | dynarmic arm64 |
+|--------|---------------:|----------------------------:|---------------:|
+| sieve  | 5.5  | 6.6       | 28.3 |
+| calls  | 79.7 | 106.3     | 172–178 |
+| qsort  | 32.3 | 24.9 *    | 54 |
+| memory | 15.9 | 6.7 *     | 39 |
+| hash   | 17.9 | 22.7      | 87 |
+| tls    | 36.1 | 46.9      | 97 |
+| total  | 187.4 | 214.0 (1.14x) | 475–488 |
 
 \* bionic's x86_64 `qsort` and string routines beat the MSVC CRT here, so these two phases
 compare libcs, not the translator.
 
-Translation cost: about 1.6 µs per block, against about 25–35 µs for dynarmic (measured
-during Android cold start, M3.57).
+Translation cost: about 2.4–3.9 µs per block (including per-instruction host→guest RIP mapping
+for signals and code-page write-protection tracking), against about 25–35 µs for dynarmic
+(measured during Android cold start, M3.57).
 
 ## Takeaways
 
-- Steady state: the x86-to-x86 translator runs at 1.1–1.35x native. dynarmic runs this
-  arm64 code at 2.2–5.3x native. Overall, about 2.4x faster than dynarmic on this test.
-- Cold start: translation is about 20x cheaper per block. The roughly 700k blocks compiled
-  in the Launcher3 -> Settings run would cost about 1 s instead of about 20 s.
+- Steady state: with per-module nearby code cache slabs (±1.25 GiB for direct RIP-relative
+  patching) and direct Windows TEB TLS slots (`gs:[0x1480 + slot*8]`) for scratch / `fs_base` /
+  `gs_base` / per-thread indirect jump table, the multithreaded translator runs at **1.14x native**
+  overall (1.20–1.33x on pure CPU/TLS/call phases), about **2.25x faster** than dynarmic.
+- Cold start: translation is about 8–12x cheaper per block.
 - `calls` is the weakest phase: every `ret` becomes a table lookup, so the CPU's return
   stack buffer no longer predicts it. A shadow return stack would fix that.
 
-## Not covered by this test
+## Supported & verified (v2)
 
-- Threads, signals, self-modifying or JIT code (ART's JIT would need write tracking),
-  dynamic linking.
-- ART's use of `gs`: it takes the same path as `fs`, but has not been run.
-- arm64 app libraries would still need a translator (dynarmic as a native bridge) at
-  today's speed.
-- Syscall-heavy work: each syscall saves and restores the full state; not measured.
+- **Dynamic linking**: `ET_DYN` + `PT_INTERP` (`/apex/com.android.runtime/bin/linker64`), Android 16
+  `/system/bin/sh`, `dlopen`/`dlsym`, bionic CFI shadow (`mremap`).
+- **Multithreading**: per-thread `Ctx` + 64K indirect jump table via Windows TEB TLS slots,
+  `clone(CLONE_THREAD)`, `WaitOnAddress` `futex`.
+- **Signals**: VEH `SIGSEGV`/`SIGFPE`/`SIGILL` delivery with Linux x86_64 `rt_sigframe` /
+  `ucontext_t` and `rt_sigreturn` trampoline.
+- **JIT / self-modifying code**: `PAGE_READONLY` + VEH write-protection invalidation.
+- **`gs:` segment**: verified alongside Windows TEB `gs:` via `arch_prctl(ARCH_SET_GS)`.
+
+## Not yet covered
+
+- Multi-process `fork` CoW & `wkernel-daemon` (see `docs/x86dbt-process-model.md`).
+- Full Android syscall/binder/GPU integration and Digitalis (`libberberis_arm64.so`) JIT stress test.
 
 ## Build and run
 
     powershell -File experiments\x86dbt\build.ps1
-    experiments\x86dbt\out\dbt.exe experiments\x86dbt\out\bench-x86_64
+    powershell -File experiments\x86dbt\regress.ps1
+    experiments\x86dbt\out\dbt.exe --stats experiments\x86dbt\out\bench-x86_64
     experiments\x86dbt\out\bench-native.exe
-    copy experiments\x86dbt\out\bench-aarch64 android-rootfs\data\local\tmp\
-    native\target\release\wkernel.exe --rootfs android-rootfs --cwd / /data/local/tmp/bench-aarch64
