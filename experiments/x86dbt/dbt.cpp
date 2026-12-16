@@ -89,6 +89,8 @@ struct alignas(64) Ctx {
     u64 table_gen;        // generation counter for JIT invalidation
     u8* shadow_base;      // per-thread shadow return stack (256 KiB, bottom 4K guard)
     u64 shadow_top;       // initial shadow_rsp (points at 16B zero sentinel)
+    HANDLE sigwait_ev;    // wakeup event for rt_sigtimedwait <- tgkill
+    std::atomic<int> sigwait_sig;
 };
 
 static const size_t SHADOW_STACK_SIZE = 256ull << 10;
@@ -154,6 +156,8 @@ static std::atomic<u64> g_table_gen{1};
 static std::atomic<u64> g_next_tid{101};
 static u64 g_pid = 100;
 
+struct InEdge { u8* site; u64 stub_addr; };
+static std::unordered_map<u64, std::vector<InEdge>> g_page_in_edges; // target_page -> incoming direct-link sites
 struct InsnMap { u16 host_off; u16 guest_off; };
 struct BlockInfo {
     u64 host_start;
@@ -169,6 +173,10 @@ static std::map<u64, BlockInfo> g_host_blocks;             // host_start -> Bloc
 static std::unordered_map<u64, std::vector<u64>> g_page_blocks; // guest_page -> list of guest block starts
 static std::unordered_set<u64> g_translated_pages;         // guest pages currently write-protected
 static std::unordered_set<u64> g_checked_ro_pages;         // guest pages already verified non-writable
+struct MemfdView { HANDLE section; u64 base, len, off, prot; };
+static std::mutex g_memfd_mu;
+static std::vector<MemfdView> g_memfd_views;
+static std::unordered_map<u64, std::vector<u64>> g_rw_to_rx_pages;
 struct PicSlot { u8* guest_imm; u8* jmp_rel; bool is32; };
 struct PicSite { PicSlot slots[4]; int count; int max_slots; };
 static std::vector<PicSite*> g_pic_sites;
@@ -213,6 +221,8 @@ static Ctx* alloc_ctx() {
     c->shadow_base = sh;
     c->shadow_top = (u64)(sh + SHADOW_STACK_SIZE - 16);
     memset((void*)c->shadow_top, 0, 16); // sentinel {host=0, guest=0}
+    c->sigwait_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    c->sigwait_sig.store(0);
     std::lock_guard<std::mutex> lk(g_threads_mu);
     g_threads.push_back(c);
     return c;
@@ -223,6 +233,7 @@ static void free_ctx(Ctx* c) {
         std::lock_guard<std::mutex> lk(g_threads_mu);
         g_threads.erase(std::remove(g_threads.begin(), g_threads.end(), c), g_threads.end());
     }
+    if (c->sigwait_ev) CloseHandle(c->sigwait_ev);
     if (c->shadow_base) VirtualFree(c->shadow_base, 0, MEM_RELEASE);
     VirtualFree(c, 0, MEM_RELEASE);
 }
@@ -692,6 +703,28 @@ static void emit_rip_rel_far(Emit& e, const ZydisDecodedInstruction& in, const Z
 static void protect_code_page(u64 guest_addr) {
     u64 page = guest_addr & ~0xFFFull;
     if (g_translated_pages.count(page) || g_checked_ro_pages.count(page)) return;
+    // Check if this page belongs to a dual-mapped memfd RX view (e.g. Berberis / ART JIT):
+    // if so, write-protect the corresponding page in any RW view of the same Section!
+    {
+        std::lock_guard<std::mutex> lk(g_memfd_mu);
+        for (const auto& rx : g_memfd_views) {
+            if (page >= rx.base && page < rx.base + rx.len) {
+                u64 file_off = rx.off + (page - rx.base);
+                for (const auto& rw : g_memfd_views) {
+                    if (rw.section == rx.section && (rw.prot & 2) &&
+                        file_off >= rw.off && file_off < rw.off + rw.len) {
+                        u64 rw_page = rw.base + (file_off - rw.off);
+                        DWORD old;
+                        VirtualProtect((void*)rw_page, 4096, PAGE_READONLY, &old);
+                        g_translated_pages.insert(rw_page);
+                        g_rw_to_rx_pages[rw_page].push_back(page);
+                    }
+                }
+                g_checked_ro_pages.insert(page);
+                return;
+            }
+        }
+    }
     MEMORY_BASIC_INFORMATION mi;
     if (VirtualQuery((void*)page, &mi, sizeof mi) && mi.State == MEM_COMMIT) {
         if (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE ||
@@ -816,10 +849,6 @@ static u64 translate_locked(u64 guest) {
             e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x24);                         // mov rax, [rsp] (guest target)
             e.b(0x48); e.b(0x8D); e.b(0xA4); e.b(0x24); e.d32(8 + extra);       // lea rsp, [rsp+8+n]
             // Macro-fused shadow return slot check (zero rcx save, zero jrcxz, zero table lookup!):
-            //   cmp rax, qword ptr gs:[TEB_TLS_SRSP]  (65 48 3B 04 25 <disp32>)
-            //   jne short .miss
-            //   mov rax, gs:[TEB_TLS_S1]
-            //   jmp qword ptr gs:[TEB_TLS_GRSP]
             e.b(0x65); e.b(0x48); e.b(0x3B); e.gs_abs(0, TEB_TLS_SRSP);         // cmp rax, gs:[RET_G]
             e.b(0x75); u8* miss_rel = e.p; e.b(0);                              // jne short .miss (MACRO-FUSED!)
             e.gs_load(0, TEB_TLS_S1);                                           // restore guest rax
@@ -884,12 +913,18 @@ static u64 translate_locked(u64 guest) {
     slab.cur = e.p;
     for (Pending& p : pend) {
         bi.out_sites.push_back(p.field);
-        auto it = g_blocks.find(p.target);
-        if (it != g_blocks.end()) { patch_rel32(p.field, it->second); st_links++; continue; }
         Emit se{slab.cur};
         u8* s = emit_stub(se, slab.thunk_pad, p.target, K_DIRECT, p.field);
         slab.cur = se.p;
-        patch_rel32(p.field, (u64)s);
+        auto it = g_blocks.find(p.target);
+        if (it != g_blocks.end()) {
+            patch_rel32(p.field, it->second);
+            g_page_in_edges[p.target & ~0xFFFull].push_back({p.field, (u64)s});
+            st_links++;
+        } else {
+            patch_rel32(p.field, (u64)s);
+            g_page_in_edges[p.target & ~0xFFFull].push_back({p.field, (u64)s});
+        }
     }
     bi.host_end = (u64)slab.cur;
     bi.guest_end = ip;
@@ -913,31 +948,53 @@ static u64 lookup_or_translate(u64 guest) {
     return h;
 }
 
-// Invalidate all translated blocks on `page` (called from VEH on JIT write or munmap/mprotect).
+// Fine-grained page-level invalidation: only removes blocks on `page` (and its dual-mapped RX page),
+// unlinking only incoming direct/PIC/table edges to those pages so non-JIT code (libc, Berberis, ART)
+// is NEVER re-translated!
 static void invalidate_code_page(u64 page) {
     AcquireSRWLockExclusive(&g_xlate_lock);
-    auto pit = g_page_blocks.find(page);
-    if (pit != g_page_blocks.end()) {
-        for (u64 g : pit->second) g_blocks.erase(g);
-        g_page_blocks.erase(pit);
-        // Bump generation and wipe all threads' indirect jump tables & unlink direct edges safely:
-        // For simplicity in prototype, clear all direct-link targets on affected blocks by flushing g_blocks
-        // on full JIT invalidation if any block linked into `page`.
-        // Even cleaner: clear g_blocks + g_host_blocks + all thread tables (re-translating costs ~1.6 us/block!).
-        g_blocks.clear();
-        g_page_blocks.clear();
-        g_host_blocks.clear();
-        // Reset code cache after THUNK/ENTER? No, other threads may still be executing old blocks!
-        // Keep old code bytes intact (they just won't be reached after tables clear), and clear tables.
-        g_table_gen.fetch_add(1, std::memory_order_release);
+    std::vector<u64> target_pages;
+    target_pages.push_back(page);
+    auto rwit = g_rw_to_rx_pages.find(page);
+    if (rwit != g_rw_to_rx_pages.end()) {
+        for (u64 rxp : rwit->second) {
+            target_pages.push_back(rxp);
+            g_checked_ro_pages.erase(rxp);
+        }
+        g_rw_to_rx_pages.erase(rwit);
+    }
+    bool any = false;
+    for (u64 tp : target_pages) {
+        auto pit = g_page_blocks.find(tp);
+        if (pit != g_page_blocks.end()) {
+            any = true;
+            for (u64 g : pit->second) g_blocks.erase(g);
+            g_page_blocks.erase(pit);
+        }
+        auto eit = g_page_in_edges.find(tp);
+        if (eit != g_page_in_edges.end()) {
+            for (const auto& edge : eit->second) patch_rel32(edge.site, edge.stub_addr);
+            // Keep edges registered so re-linking can be unlinked again later if needed
+        }
+    }
+    if (any) {
+        auto is_hit = [&](u64 addr) {
+            u64 pg = addr & ~0xFFFull;
+            for (u64 tp : target_pages) if (pg == tp) return true;
+            return false;
+        };
         std::lock_guard<std::mutex> lk(g_threads_mu);
-        for (Ctx* tc : g_threads) memset(tc->table, 0, 65536 * sizeof(Entry));
+        for (Ctx* tc : g_threads) {
+            for (u32 i = 0; i < TABLE_SIZE; i++) {
+                if (tc->table[i].guest && is_hit(tc->table[i].guest)) tc->table[i] = {0, 0};
+            }
+        }
         for (PicSite* ps : g_pic_sites) {
             for (int k = 0; k < ps->count; k++) {
-                u64 zero = 0;
-                memcpy(ps->slots[k].guest_imm, &zero, 8);
+                u64 g = 0;
+                memcpy(&g, ps->slots[k].guest_imm, 8);
+                if (is_hit(g)) { u64 zero = 0; memcpy(ps->slots[k].guest_imm, &zero, 8); }
             }
-            ps->count = 0;
         }
         TlsSetValue(g_tls_srsp_slot, nullptr);
         st_jit_inval++;
@@ -1027,10 +1084,18 @@ static std::string guest_to_host(const std::string& guest_abs) {
 // ---- FD table ----
 struct FdObj {
     HANDLE h = INVALID_HANDLE_VALUE;
+    HANDLE section = INVALID_HANDLE_VALUE; // for memfd_create (pagefile-backed Section)
+    u64 memfd_size = 0;
+    u64 memfd_pos = 0;
     std::string guest_path;
     bool is_dir = false;
     bool is_std = false;
     bool is_devnull = false;
+    bool is_memfd = false;
+    bool is_vfile = false;
+    bool is_logd = false;
+    std::string vdata;
+    size_t vpos = 0;
     bool cloexec = false;
     std::vector<std::string> dir_entries;
     size_t dir_pos = 0;
@@ -1040,9 +1105,9 @@ static std::unordered_map<int, FdObj> g_fds;
 static int g_next_fd = 3;
 
 static void init_std_fds() {
-    g_fds[0] = {GetStdHandle(STD_INPUT_HANDLE), "/dev/stdin", false, true, false, false};
-    g_fds[1] = {GetStdHandle(STD_OUTPUT_HANDLE), "/dev/stdout", false, true, false, false};
-    g_fds[2] = {GetStdHandle(STD_ERROR_HANDLE), "/dev/stderr", false, true, false, false};
+    FdObj f0; f0.h = GetStdHandle(STD_INPUT_HANDLE); f0.guest_path = "/dev/stdin"; f0.is_std = true; g_fds[0] = f0;
+    FdObj f1; f1.h = GetStdHandle(STD_OUTPUT_HANDLE); f1.guest_path = "/dev/stdout"; f1.is_std = true; g_fds[1] = f1;
+    FdObj f2; f2.h = GetStdHandle(STD_ERROR_HANDLE); f2.guest_path = "/dev/stderr"; f2.is_std = true; g_fds[2] = f2;
 }
 
 static int alloc_fd_locked(FdObj obj, int min_fd = 3) {
@@ -1055,8 +1120,55 @@ static int alloc_fd_locked(FdObj obj, int min_fd = 3) {
 // ---- Virtual memory allocator ----
 static std::mutex g_vm_mu;
 static u64 g_mmap_cursor = MMAP_MIN_ADDR;
+static u64 g_mmap32_cursor = 0x10000000ull; // for MAP_32BIT (< 2 GiB, e.g. Berberis exec_region)
 static u64 g_brk_base = 0;
 static u64 g_brk_cur = 0;
+
+// Simple VMA list for /proc/self/maps (needed by bionic stack detection & ART)
+struct SimpleVma { u64 start, end, prot; std::string label; };
+static std::vector<SimpleVma> g_simple_vmas;
+
+static void record_vma(u64 start, u64 end, u64 prot, const std::string& label) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    std::vector<SimpleVma> out;
+    out.reserve(g_simple_vmas.size() + 2);
+    for (const auto& v : g_simple_vmas) {
+        if (v.end <= start || v.start >= end) { out.push_back(v); continue; }
+        if (v.start < start) out.push_back({v.start, start, v.prot, v.label});
+        if (v.end > end) out.push_back({end, v.end, v.prot, v.label});
+    }
+    out.push_back({start, end, prot, label});
+    std::sort(out.begin(), out.end(), [](const SimpleVma& a, const SimpleVma& b) { return a.start < b.start; });
+    g_simple_vmas.swap(out);
+}
+// Lazy demand-paged anonymous reservations (e.g. Berberis 48 GiB MAP_NORESERVE table, ART heap).
+struct LazyRegion { u64 start, end, prot; };
+static std::vector<LazyRegion> g_lazy_regions;
+
+static void add_lazy_region(u64 start, u64 end, u64 prot) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    g_lazy_regions.push_back({start, end, prot});
+}
+
+static void remove_lazy_range(u64 start, u64 end) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    std::vector<LazyRegion> out;
+    out.reserve(g_lazy_regions.size());
+    for (const auto& r : g_lazy_regions) {
+        if (r.end <= start || r.start >= end) { out.push_back(r); continue; }
+        if (r.start < start) out.push_back({r.start, start, r.prot});
+        if (r.end > end) out.push_back({end, r.end, r.prot});
+    }
+    g_lazy_regions.swap(out);
+}
+
+static bool lookup_lazy_prot(u64 addr, u64* out_prot) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    for (const auto& r : g_lazy_regions) {
+        if (addr >= r.start && addr < r.end) { *out_prot = r.prot; return true; }
+    }
+    return false;
+}
 
 static DWORD win_prot(u64 prot) {
     if (prot & 4) return (prot & 2) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
@@ -1105,15 +1217,45 @@ static void vm_decommit(u64 addr, u64 len) {
     }
 }
 
-static u64 vm_alloc_range(u64 len, u64 prot) {
+static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bool map32 = false) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
     u64 sz = (len + 0xFFFF) & ~0xFFFFull;
-    while (g_mmap_cursor + sz <= MMAP_MAX_ADDR) {
-        u64 cand = g_mmap_cursor;
-        g_mmap_cursor += sz;
-        void* p = VirtualAlloc((void*)cand, sz, MEM_RESERVE, PAGE_NOACCESS);
+    if (map32 || (hint >= 0x10000000ull && hint < 0x100000000ull)) {
+        u64 h = hint ? ((hint + 0xFFFF) & ~0xFFFFull) : 0;
+        if (h >= 0x10000000ull && h + sz <= 0xF0000000ull) {
+            void* p = VirtualAlloc((void*)h, sz, MEM_RESERVE, PAGE_NOACCESS);
+            if (p) {
+                if (prot && !lazy) {
+                    if (!VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
+                        VirtualFree(p, 0, MEM_RELEASE);
+                        return 0;
+                    }
+                }
+                return (u64)p;
+            }
+        }
+        u64 lim = map32 ? 0x7E000000ull : 0xF0000000ull;
+        while (g_mmap32_cursor + sz <= lim) {
+            u64 cand = g_mmap32_cursor;
+            g_mmap32_cursor += sz;
+            void* p = VirtualAlloc((void*)cand, sz, MEM_RESERVE, PAGE_NOACCESS);
+            if (p) {
+                if (prot && !lazy) {
+                    if (!VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
+                        VirtualFree(p, 0, MEM_RELEASE);
+                        return 0;
+                    }
+                }
+                return (u64)p;
+            }
+        }
+        if (map32) return 0;
+    }
+    // Honor in-pool hints when available.
+    if (hint && (hint & 0xFFFF) == 0 && hint >= MMAP_MIN_ADDR && hint + sz <= MMAP_MAX_ADDR) {
+        void* p = VirtualAlloc((void*)hint, sz, MEM_RESERVE, PAGE_NOACCESS);
         if (p) {
-            if (prot) {
+            if (prot && !lazy) {
                 if (!VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
                     VirtualFree(p, 0, MEM_RELEASE);
                     return 0;
@@ -1121,6 +1263,23 @@ static u64 vm_alloc_range(u64 len, u64 prot) {
             }
             return (u64)p;
         }
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        while (g_mmap_cursor + sz <= MMAP_MAX_ADDR) {
+            u64 cand = g_mmap_cursor;
+            g_mmap_cursor += sz;
+            void* p = VirtualAlloc((void*)cand, sz, MEM_RESERVE, PAGE_NOACCESS);
+            if (p) {
+                if (prot && !lazy) {
+                    if (!VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
+                        VirtualFree(p, 0, MEM_RELEASE);
+                        return 0;
+                    }
+                }
+                return (u64)p;
+            }
+        }
+        g_mmap_cursor = MMAP_MIN_ADDR;
     }
     return 0;
 }
@@ -1182,9 +1341,27 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
         if (sig < 1 || sig > 64) die("invalid signal %d", sig);
         sa = g_sigactions[sig];
     }
+    if (g_stats && sig == 11) {
+        fprintf(stderr, "[dbt] deliver SIGSEGV tid=%llu rip=%llx addr=%llx handler=%llx gs=%llx bytes:",
+                (unsigned long long)c->tid, (unsigned long long)fault_rip, (unsigned long long)fault_addr,
+                (unsigned long long)sa.handler, (unsigned long long)c->gs_base);
+        if (fault_rip >= 0x10000) {
+            const u8* b = (const u8*)fault_rip;
+            for (int i = 0; i < 12; i++) fprintf(stderr, " %02x", b[i]);
+        }
+        fprintf(stderr, "\n");
+    }
     if (sa.handler == 0 || sa.handler == 1) {
-        fprintf(stderr, "[dbt] unhandled signal %d at guest %llx addr %llx\n",
-                sig, (unsigned long long)fault_rip, (unsigned long long)fault_addr);
+        fprintf(stderr, "[dbt] unhandled signal %d at guest %llx addr %llx (rax=%llx rbx=%llx rcx=%llx rdx=%llx rbp=%llx rsp=%llx)\n",
+                sig, (unsigned long long)fault_rip, (unsigned long long)fault_addr,
+                (unsigned long long)c->gpr[0], (unsigned long long)c->gpr[3], (unsigned long long)c->gpr[1],
+                (unsigned long long)c->gpr[2], (unsigned long long)c->gpr[5], (unsigned long long)c->gpr[4]);
+        if (fault_rip >= 0x10000) {
+            const u8* b = (const u8*)fault_rip;
+            fprintf(stderr, "[dbt] guest bytes:");
+            for (int i = 0; i < 16; i++) fprintf(stderr, " %02x", b[i]);
+            fprintf(stderr, "\n");
+        }
         print_stats();
         ExitProcess(128 + sig);
     }
@@ -1348,6 +1525,65 @@ static DWORD WINAPI guest_thread_entry(LPVOID param) {
 // ---- Linux x86_64 system calls ----
 static std::atomic<u64> g_rng{0x9E3779B97F4A7C15ull};
 
+static bool make_virtual_file(const std::string& gp, std::string& out) {
+    if (gp == "/proc/self/stat" || gp == "/proc/100/stat") {
+        char buf[512];
+        // Field 28 is startstack (used by bionic to locate [stack] in /proc/self/maps).
+        snprintf(buf, sizeof buf,
+                 "%llu (dbt) R 1 %llu %llu 0 -1 4194304 100 0 0 0 1 1 0 0 20 0 1 0 100 104857600 1000 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                 (unsigned long long)g_pid, (unsigned long long)g_pid, (unsigned long long)g_pid,
+                 (unsigned long long)(STACK_TOP - 4096));
+        out = buf;
+        return true;
+    }
+    if (gp == "/proc/self/status" || gp == "/proc/100/status") {
+        char buf[512];
+        snprintf(buf, sizeof buf,
+                 "Name:\tdbt\nState:\tR (running)\nTgid:\t%llu\nPid:\t%llu\nPPid:\t1\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n",
+                 (unsigned long long)g_pid, (unsigned long long)g_pid);
+        out = buf;
+        return true;
+    }
+    if (gp == "/proc/self/cmdline" || gp == "/proc/100/cmdline") {
+        out = g_exe_guest_path;
+        out.push_back('\0');
+        return true;
+    }
+    if (gp == "/proc/self/maps" || gp == "/proc/100/maps") {
+        std::ostringstream oss;
+        char line[256];
+        {
+            std::lock_guard<std::mutex> lk(g_vm_mu);
+            for (const auto& v : g_simple_vmas) {
+                char r = (v.prot & 1) ? 'r' : '-';
+                char w = (v.prot & 2) ? 'w' : '-';
+                char x = (v.prot & 4) ? 'x' : '-';
+                snprintf(line, sizeof line, "%012llx-%012llx %c%c%cp 00000000 00:00 0          %s\n",
+                         (unsigned long long)v.start, (unsigned long long)v.end, r, w, x, v.label.c_str());
+                oss << line;
+            }
+        }
+        snprintf(line, sizeof line, "%012llx-%012llx rw-p 00000000 00:00 0          [stack]\n",
+                 (unsigned long long)(STACK_TOP - STACK_SIZE), (unsigned long long)STACK_TOP);
+        oss << line;
+        out = oss.str();
+        return true;
+    }
+    if (gp == "/proc/cpuinfo") {
+        out = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: x86_64\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand avx2 bmi1 bmi2\n\n";
+        return true;
+    }
+    if (gp == "/proc/meminfo") {
+        out = "MemTotal:        8388608 kB\nMemFree:         4194304 kB\nMemAvailable:    4194304 kB\n";
+        return true;
+    }
+    if (gp == "/sys/devices/system/cpu/possible" || gp == "/sys/devices/system/cpu/online" || gp == "/sys/devices/system/cpu/present") {
+        out = "0-3\n";
+        return true;
+    }
+    return false;
+}
+
 static long long handle_openat(int dirfd, const char* path, u64 flags, u64 mode) {
     (void)mode;
     std::string p(path ? path : "");
@@ -1362,7 +1598,14 @@ static long long handle_openat(int dirfd, const char* path, u64 flags, u64 mode)
     std::string gp = resolve_guest_path(p, !nofollow);
     if (gp == "/dev/null") {
         std::lock_guard<std::mutex> lk(g_fd_mu);
-        return alloc_fd_locked({INVALID_HANDLE_VALUE, gp, false, false, true, (flags & 02000000) != 0});
+        FdObj obj; obj.guest_path = gp; obj.is_devnull = true; obj.cloexec = (flags & 02000000) != 0;
+        return alloc_fd_locked(std::move(obj));
+    }
+    std::string vcontent;
+    if (make_virtual_file(gp, vcontent)) {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        FdObj obj; obj.guest_path = gp; obj.is_vfile = true; obj.vdata = std::move(vcontent); obj.cloexec = (flags & 02000000) != 0;
+        return alloc_fd_locked(std::move(obj));
     }
     std::string hp = guest_to_host(gp);
     DWORD attr = GetFileAttributesA(hp.c_str());
@@ -1390,7 +1633,8 @@ static long long handle_openat(int dirfd, const char* path, u64 flags, u64 mode)
     if (h == INVALID_HANDLE_VALUE) return -2; // ENOENT
     if (flags & 02000) SetFilePointer(h, 0, nullptr, FILE_END);
     std::lock_guard<std::mutex> lk(g_fd_mu);
-    return alloc_fd_locked({h, gp, false, false, false, (flags & 02000000) != 0});
+    FdObj obj; obj.h = h; obj.guest_path = gp; obj.cloexec = (flags & 02000000) != 0;
+    return alloc_fd_locked(std::move(obj));
 }
 
 static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
@@ -1402,6 +1646,18 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                          (unsigned long long)a2, (unsigned long long)a3);
     switch (nr) {
     case 0: { // read
+        {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find((int)a0);
+            if (it == g_fds.end()) return L_EBADF;
+            if (it->second.is_vfile) {
+                size_t rem = it->second.vdata.size() - it->second.vpos;
+                size_t n = std::min<size_t>(rem, (size_t)a2);
+                if (n) memcpy((void*)a1, it->second.vdata.data() + it->second.vpos, n);
+                it->second.vpos += n;
+                return (long long)n;
+            }
+        }
         FdObj obj;
         { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
         if (obj.is_devnull) return 0;
@@ -1414,6 +1670,27 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         FdObj obj;
         { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
         if (obj.is_devnull) return (long long)a2;
+        if (obj.is_memfd) {
+            u64 off = obj.memfd_pos, len = a2;
+            if (len == 0) return 0;
+            if (obj.section == INVALID_HANDLE_VALUE) {
+                u64 msz = (off + len + 0xFFFF) & ~0xFFFFull;
+                obj.section = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
+                                                 (DWORD)(msz >> 32), (DWORD)msz, nullptr);
+                if (!obj.section) return L_ENOMEM;
+                std::lock_guard<std::mutex> lk(g_fd_mu);
+                g_fds[(int)a0].section = obj.section;
+                g_fds[(int)a0].memfd_size = msz;
+            }
+            u64 map_off = off & ~0xFFFFull;
+            u64 delta = off - map_off;
+            void* v = MapViewOfFile(obj.section, FILE_MAP_WRITE, (DWORD)(map_off >> 32), (DWORD)map_off, (SIZE_T)(delta + len));
+            if (!v) return L_ENOMEM;
+            memcpy((u8*)v + delta, (const void*)a1, (size_t)len);
+            UnmapViewOfFile(v);
+            { std::lock_guard<std::mutex> lk(g_fd_mu); g_fds[(int)a0].memfd_pos += len; }
+            return (long long)len;
+        }
         DWORD n = 0;
         if (!WriteFile(obj.h, (void*)a1, (DWORD)a2, &n, nullptr)) return L_EBADF;
         return n;
@@ -1434,6 +1711,8 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         auto* st = (LinuxStat64*)a1;
         memset(st, 0, sizeof *st);
         if (obj.is_std || obj.is_devnull) { st->st_mode = 0020666; st->st_blksize = 4096; return 0; }
+        if (obj.is_vfile) { st->st_mode = 0100444; st->st_size = 0; st->st_blksize = 4096; return 0; }
+        if (obj.is_memfd) { st->st_mode = 0100600; st->st_size = (i64)obj.memfd_size; st->st_blksize = 4096; return 0; }
         return fill_stat(obj.guest_path, true, st) ? 0 : L_ENOENT;
     }
     case 6: return fill_stat((const char*)a0, false, (LinuxStat64*)a1) ? 0 : L_ENOENT; // lstat
@@ -1454,22 +1733,114 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         if (!len) return L_EINVAL;
         bool fixed = (flags & (0x10 | 0x100000)) != 0;
         bool anon = (flags & 0x20) != 0;
+        bool map32 = (flags & 0x40) != 0; // MAP_32BIT
+        bool noreserve = (flags & 0x4000) != 0;
+        bool lazy = anon && prot != 0 && (noreserve || len >= (16ull << 20));
         u64 base = 0;
         if (fixed) {
             for (u64 pg = addr & ~0xFFFull; pg < addr + len; pg += 4096) {
                 if (g_translated_pages.count(pg)) invalidate_code_page(pg);
                 g_checked_ro_pages.erase(pg);
             }
-            if (!vm_commit(addr, len, anon ? prot : (prot | 2))) return L_ENOMEM;
-            base = addr;
-            if (anon && prot) memset((void*)base, 0, len);
+            remove_lazy_range(addr, addr + len);
+            if (lazy) {
+                // Ensure reserved, defer commit until demand fault
+                MEMORY_BASIC_INFORMATION mi{};
+                if (!VirtualQuery((void*)addr, &mi, sizeof mi) || mi.State == MEM_FREE) {
+                    u64 rbase = addr & ~0xFFFFull;
+                    u64 rsz = ((addr + len + 0xFFFF) & ~0xFFFFull) - rbase;
+                    if (!VirtualAlloc((void*)rbase, rsz, MEM_RESERVE, PAGE_NOACCESS)) return L_ENOMEM;
+                }
+                add_lazy_region(addr, addr + len, prot);
+                base = addr;
+            } else {
+                if (!vm_commit(addr, len, anon ? prot : (prot | 2))) return L_ENOMEM;
+                base = addr;
+                if (anon && prot) memset((void*)base, 0, len);
+            }
         } else {
-            base = vm_alloc_range(len, anon ? prot : (prot | 2));
+            base = vm_alloc_range(len, anon ? prot : (prot | 2), lazy, addr, map32);
             if (!base) return L_ENOMEM;
+            if (lazy) add_lazy_region(base, base + len, prot);
         }
         if (!anon) {
             FdObj obj;
             { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find(fd); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+            if (obj.is_memfd) {
+                // Section-backed dual-view mmap (e.g. Berberis / ART JIT RW + RX views of the same memfd)
+                if (obj.section == INVALID_HANDLE_VALUE) {
+                    u64 msz = std::max<u64>(obj.memfd_size, off + len);
+                    msz = (msz + 0xFFFF) & ~0xFFFFull;
+                    obj.section = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
+                                                     (DWORD)(msz >> 32), (DWORD)msz, nullptr);
+                    if (!obj.section) return L_ENOMEM;
+                    std::lock_guard<std::mutex> lk(g_fd_mu);
+                    g_fds[fd].section = obj.section;
+                    g_fds[fd].memfd_size = msz;
+                }
+                // Release our reserved placeholder at `base` so MapViewOfFileEx can map the Section there.
+                // If `base` sits inside an existing larger MapViewOfFile view (e.g. ART JitCodeCache
+                // maps 64 MiB RO at 0xb0000000 then MAP_FIXED 32 MiB RX at 0xb2000000), preserve the prefix!
+                MemfdView prefix_to_restore{};
+                bool has_prefix = false;
+                if (!fixed) VirtualFree((void*)base, 0, MEM_RELEASE);
+                else {
+                    MEMORY_BASIC_INFORMATION mi{};
+                    if (VirtualQuery((void*)base, &mi, sizeof mi) && mi.State != MEM_FREE) {
+                        if (mi.Type == MEM_MAPPED) {
+                            u64 alloc_base = (u64)mi.AllocationBase;
+                            if (alloc_base < base) {
+                                std::lock_guard<std::mutex> lk(g_memfd_mu);
+                                for (const auto& mv : g_memfd_views) {
+                                    if (mv.base == alloc_base && base < mv.base + mv.len) {
+                                        prefix_to_restore = mv;
+                                        prefix_to_restore.len = base - alloc_base;
+                                        has_prefix = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            UnmapViewOfFile((void*)alloc_base);
+                            if (has_prefix) {
+                                DWORD pacc = FILE_MAP_READ | ((prefix_to_restore.prot & 2) ? FILE_MAP_WRITE : 0) | ((prefix_to_restore.prot & 4) ? FILE_MAP_EXECUTE : 0);
+                                MapViewOfFileEx(prefix_to_restore.section, pacc,
+                                                (DWORD)(prefix_to_restore.off >> 32), (DWORD)prefix_to_restore.off,
+                                                (SIZE_T)prefix_to_restore.len, (void*)prefix_to_restore.base);
+                            }
+                        } else {
+                            VirtualFree((void*)base, 0, MEM_RELEASE);
+                        }
+                    }
+                }
+                DWORD access = FILE_MAP_READ;
+                if (prot & 2) access |= FILE_MAP_WRITE;
+                if (prot & 4) access |= FILE_MAP_EXECUTE;
+                void* view = nullptr;
+                if ((base & 0xFFFF) == 0 && (off & 0xFFFF) == 0) {
+                    view = MapViewOfFileEx(obj.section, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)len, (void*)base);
+                }
+                if (!view && fixed) {
+                    // Non-64KiB-aligned MAP_FIXED on memfd (e.g. linker64/vdso segment): commit + copy bytes
+                    if (!vm_commit(base, len, 3)) return L_ENOMEM;
+                    u64 map_off = off & ~0xFFFFull;
+                    u64 delta = off - map_off;
+                    void* tmp = MapViewOfFile(obj.section, FILE_MAP_READ, (DWORD)(map_off >> 32), (DWORD)map_off, (SIZE_T)(delta + len));
+                    if (tmp) {
+                        memcpy((void*)base, (u8*)tmp + delta, (size_t)len);
+                        UnmapViewOfFile(tmp);
+                    }
+                    vm_commit(base, len, prot);
+                    record_vma(base, base + len, prot, obj.guest_path);
+                    return (long long)base;
+                }
+                if (!view && !fixed) view = MapViewOfFileEx(obj.section, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)len, nullptr);
+                if (!view) return L_ENOMEM;
+                {
+                    std::lock_guard<std::mutex> lk(g_memfd_mu);
+                    g_memfd_views.push_back({obj.section, (u64)view, len, off, prot});
+                }
+                return (long long)(u64)view;
+            }
             if (obj.h != INVALID_HANDLE_VALUE) {
                 if (!vm_commit(base, len, 3)) return L_ENOMEM;
                 memset((void*)base, 0, len);
@@ -1488,6 +1859,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 vm_commit(base, len, prot);
             }
         }
+        record_vma(base, base + len, prot, anon ? "" : "");
         return (long long)base;
     }
     case 10: { // mprotect
@@ -1496,9 +1868,15 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             if (g_translated_pages.count(pg)) invalidate_code_page(pg);
             g_checked_ro_pages.erase(pg);
         }
+        remove_lazy_range(a0, a0 + len);
+        record_vma(a0, a0 + len, a2, "");
+        if (a2 != 0 && len >= (16ull << 20)) {
+            add_lazy_region(a0, a0 + len, a2);
+            return 0;
+        }
         return vm_commit(a0, len, a2) ? 0 : L_ENOMEM;
     }
-    case 11: vm_decommit(a0, (a1 + 0xFFF) & ~0xFFFull); return 0; // munmap
+    case 11: remove_lazy_range(a0, a0 + ((a1 + 0xFFF) & ~0xFFFull)); vm_decommit(a0, (a1 + 0xFFF) & ~0xFFFull); return 0; // munmap
     case 12: { // brk
         std::lock_guard<std::mutex> lk(g_vm_mu);
         if (!g_brk_base) {
@@ -1544,7 +1922,26 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         return got;
     }
     case 20: { // writev
+        FdObj obj;
+        bool is_log = false;
+        { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it != g_fds.end()) is_log = it->second.is_logd; }
         struct iov { u64 base, len; };
+        if (is_log) {
+            fprintf(stderr, "[logd]");
+            for (u64 i = 0; i < a2; i++) {
+                const u8* s = (const u8*)((iov*)a1)[i].base;
+                size_t n = (size_t)((iov*)a1)[i].len;
+                if (i >= 2 && s && n > 0 && s[0] >= 0x20 && s[0] < 0x7F) {
+                    while (n > 0 && (s[n - 1] == 0 || s[n - 1] == '\n')) n--;
+                    fprintf(stderr, " %.*s", (int)n, (const char*)s);
+                }
+            }
+            fprintf(stderr, "\n");
+            fflush(stderr);
+            long long tot = 0;
+            for (u64 i = 0; i < a2; i++) tot += (long long)((iov*)a1)[i].len;
+            return tot;
+        }
         long long tot = 0;
         for (u64 i = 0; i < a2; i++) {
             long long r = sys(c, 1, a0, ((iov*)a1)[i].base, ((iov*)a1)[i].len, 0, 0, 0);
@@ -1585,6 +1982,11 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         if (dst != old_addr) vm_decommit(old_addr, old_len);
         return (long long)dst;
     }
+    case 26: { // msync (ART uses msync == -ENOMEM to probe free low-4G address space)
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery((void*)a0, &mi, sizeof mi) || mi.State == MEM_FREE) return L_ENOMEM;
+        return 0;
+    }
     case 28: { // madvise
         if (a2 == 4) { // MADV_DONTNEED
             MEMORY_BASIC_INFORMATION mi;
@@ -1617,6 +2019,15 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         return 0;
     }
     case 39: return (long long)g_pid; // getpid
+    case 41: { // socket (capture AF_UNIX logd sockets so ART/Berberis fatal logs print to stderr)
+        if (a0 == 1) { // AF_UNIX
+            FdObj obj; obj.guest_path = "socket:unix"; obj.is_logd = true;
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            return alloc_fd_locked(std::move(obj));
+        }
+        return L_ENOSYS;
+    }
+    case 42: return 0; // connect (accept logdw)
     case 56: { // clone
         u64 flags = a0, child_stack = a1, ptid = a2, ctid = a3, tls = a4;
         if (!(flags & 0x00010000)) return L_ENOSYS; // CLONE_THREAD required here (fork is multi-process)
@@ -1676,6 +2087,22 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         }
         return 0;
     }
+    case 77: { // ftruncate
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find((int)a0);
+        if (it == g_fds.end()) return L_EBADF;
+        if (it->second.is_memfd) {
+            u64 msz = (a1 + 0xFFFF) & ~0xFFFFull;
+            if (msz == 0) msz = 0x10000;
+            if (it->second.section != INVALID_HANDLE_VALUE) CloseHandle(it->second.section);
+            it->second.section = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE,
+                                                    (DWORD)(msz >> 32), (DWORD)msz, nullptr);
+            if (!it->second.section) return L_ENOMEM;
+            it->second.memfd_size = a1;
+            return 0;
+        }
+        return 0;
+    }
     case 79: { // getcwd
         if (a1 < g_cwd.size() + 1) return -34;
         memcpy((void*)a0, g_cwd.c_str(), g_cwd.size() + 1);
@@ -1721,6 +2148,20 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     }
     case 102: case 104: case 107: case 108: return 0; // get[e]uid/gid
     case 110: return 1; // getppid
+    case 128: { // rt_sigtimedwait (Signal Catcher blocks here waiting for SIGQUIT/SIGUSR1)
+        DWORD ms = INFINITE;
+        if (a2) {
+            auto* ts = (const i64*)a2;
+            ms = (DWORD)std::max<i64>(0, ts[0] * 1000 + ts[1] / 1000000);
+        }
+        DWORD wr = WaitForSingleObject(c->sigwait_ev, ms);
+        if (wr == WAIT_OBJECT_0) {
+            int sig = c->sigwait_sig.exchange(0);
+            if (a1 && sig) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; }
+            return sig ? sig : -4;
+        }
+        return L_EAGAIN;
+    }
     case 131: { // sigaltstack
         if (a1) {
             auto* old = (LinuxStackT*)a1;
@@ -1750,9 +2191,13 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         sf[9] = 4096;     // f_frsize
         return 0;
     }
+    case 140: return 20; // getpriority
+    case 141: return 0;  // setpriority
     case 143: if (a1) *(u32*)a1 = 0; return 0; // sched_getparam
     case 145: return 0; // sched_getscheduler (SCHED_OTHER)
-    case 157: return 0; // prctl
+    case 157: // prctl
+        if (a0 == 55 || a0 == 56) return L_EINVAL; // PR_SET/GET_TAGGED_ADDR_CTRL: no TBI/MTE on x86_64
+        return 0;
     case 158: // arch_prctl
         switch (a0) {
         case 0x1001: c->gs_base = a1; TlsSetValue(g_tls_gs_slot, (LPVOID)a1); return 0;
@@ -1765,12 +2210,30 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     case 202: { // futex
         u32* uaddr = (u32*)a0;
         int op = (int)(a1 & 0x7F);
+        bool is_realtime = (a1 & 0x100) != 0; // FUTEX_CLOCK_REALTIME
         u32 val = (u32)a2;
-        if (op == 0 || op == 9) { // FUTEX_WAIT / FUTEX_WAIT_BITSET
+        if (op == 0 || op == 9) { // FUTEX_WAIT (relative) / FUTEX_WAIT_BITSET (absolute)
             DWORD timeout = INFINITE;
             if (a3) {
                 auto* ts = (const i64*)a3;
-                timeout = (DWORD)std::max<i64>(0, ts[0] * 1000 + ts[1] / 1000000);
+                i64 target_ms = ts[0] * 1000 + ts[1] / 1000000;
+                if (op == 9) {
+                    i64 now_ms = 0;
+                    if (is_realtime) {
+                        FILETIME ft; GetSystemTimePreciseAsFileTime(&ft);
+                        u64 t = (((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull;
+                        now_ms = (i64)(t / 10000);
+                    } else {
+                        static LARGE_INTEGER f;
+                        if (!f.QuadPart) QueryPerformanceFrequency(&f);
+                        LARGE_INTEGER cnt; QueryPerformanceCounter(&cnt);
+                        now_ms = (i64)(cnt.QuadPart * 1000 / f.QuadPart);
+                    }
+                    i64 delta = target_ms - now_ms;
+                    timeout = (delta <= 0) ? 0 : (DWORD)std::min<i64>(delta, 0x7FFFFFFF);
+                } else {
+                    timeout = (target_ms <= 0) ? 0 : (DWORD)std::min<i64>(target_ms, 0x7FFFFFFF);
+                }
             }
             if (!WaitOnAddress(uaddr, &val, 4, timeout)) {
                 return (GetLastError() == ERROR_TIMEOUT) ? -110 : L_EAGAIN;
@@ -1780,6 +2243,12 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         if (op == 1 || op == 10) { // FUTEX_WAKE / FUTEX_WAKE_BITSET
             if (val <= 1) WakeByAddressSingle(uaddr);
             else WakeByAddressAll(uaddr);
+            return (long long)val;
+        }
+        if (op == 3 || op == 4) { // FUTEX_REQUEUE / FUTEX_CMP_REQUEUE
+            if (op == 4 && *(volatile u32*)uaddr != (u32)a5) return L_EAGAIN;
+            WakeByAddressAll(uaddr);
+            if (a4) WakeByAddressAll((void*)a4);
             return (long long)val;
         }
         return 0;
@@ -1824,6 +2293,19 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         fflush(stdout);
         print_stats();
         ExitProcess((UINT)a0);
+    case 234: { // tgkill(tgid, tid, sig)
+        u64 target_tid = a1;
+        int sig = (int)a2;
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        for (Ctx* tc : g_threads) {
+            if (tc->tid == target_tid) {
+                tc->sigwait_sig.store(sig);
+                if (tc->sigwait_ev) SetEvent(tc->sigwait_ev);
+                return 0;
+            }
+        }
+        return -3; // ESRCH
+    }
     case 257: return handle_openat((int)a0, (const char*)a1, a2, a3); // openat
     case 262: { // newfstatat
         std::string p((const char*)a1 ? (const char*)a1 : "");
@@ -1860,6 +2342,16 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         }
         return (long long)a1;
     }
+    case 319: { // memfd_create
+        std::string name((const char*)a0 ? (const char*)a0 : "memfd");
+        FdObj obj;
+        obj.guest_path = "/memfd:" + name;
+        obj.is_memfd = true;
+        obj.cloexec = (a1 & 1) != 0;
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        return alloc_fd_locked(std::move(obj));
+    }
+    case 324: return (a0 == 0) ? 0x7F : 0; // membarrier (QUERY -> supported bitmask, cmds -> 0)
     case 332: { // statx
         LinuxStat64 st;
         std::string p((const char*)a1 ? (const char*)a1 : "");
@@ -1999,6 +2491,21 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
             DWORD old;
             VirtualProtect((void*)page, 4096, PAGE_READWRITE, &old);
             return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    // 1b. Demand-page commit for lazy MAP_NORESERVE / large anonymous reservations
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        u64 addr = ep->ExceptionRecord->ExceptionInformation[1];
+        u64 lprot = 0;
+        if (lookup_lazy_prot(addr, &lprot)) {
+            bool is_write = (ep->ExceptionRecord->ExceptionInformation[0] == 1);
+            if (!is_write || (lprot & 2)) {
+                u64 page = addr & ~0xFFFull;
+                if (VirtualAlloc((void*)page, 4096, MEM_COMMIT, win_prot(lprot))) {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
         }
     }
 
@@ -2183,6 +2690,9 @@ int main(int argc, char** argv) {
     ev.push_back(push_str("PATH=/system/bin:/apex/com.android.art/bin:/apex/com.android.runtime/bin"));
     ev.push_back(push_str("ANDROID_ROOT=/system"));
     ev.push_back(push_str("ANDROID_DATA=/data"));
+    ev.push_back(push_str("ANDROID_ART_ROOT=/apex/com.android.art"));
+    ev.push_back(push_str("ANDROID_I18N_ROOT=/apex/com.android.i18n"));
+    ev.push_back(push_str("ANDROID_TZDATA_ROOT=/apex/com.android.tzdata"));
     u64 execfn = av[0];
     sp -= 16;
     u64 random = (u64)sp;
