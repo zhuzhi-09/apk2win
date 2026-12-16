@@ -1,69 +1,112 @@
-// Minimal x86_64-to-x86_64 dynamic binary translator for Windows user mode: feasibility test
-// for running x86_64 Android without virtualization (see README.md). Single guest thread.
-//
-// Guest code runs natively out of a code cache. Translation copies each basic block and only
-// rewrites what cannot run as is inside a Windows process:
-//   - syscall          -> exit to the host, which emulates the Linux system call;
-//   - fs:/gs: operands -> address computed from the emulated fs/gs base (Windows owns gs);
-//   - rip-relative     -> displacement re-targeted to the copied location;
-//   - branches         -> direct ones go to exit stubs that get linked to the translated
-//                         target; ret / indirect ones look the target up in a hash table.
-// Flags are assumed dead at ret and indirect branches (true for compiler-generated code).
+// x86_64-to-x86_64 dynamic binary translator for Windows user mode.
+// Supports:
+//   - Static ET_EXEC and dynamically linked ET_DYN + PT_INTERP (/system/bin/linker64)
+//   - Full 64-bit guest address space (PIE, linker, shared libs, mmap)
+//   - Multithreading via per-thread Ctx in Windows TEB TLS slots (gs:[0x1480 + slot*8])
+//   - fs: (bionic TLS) and gs: (ART thread register) emulation
+//   - POSIX signals (rt_sigaction, rt_sigprocmask, sigaltstack, rt_sigreturn, VEH SIGSEGV/SIGFPE/SIGILL)
+//   - JIT / self-modifying code invalidation via PAGE_READONLY + VEH write tracking
+//   - Android rootfs VFS (--rootfs <dir>, .wkernel-symlinks.tsv)
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
+#define NOMINMAX
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
 
 #include <Zydis/Zydis.h>
 
 #include <intrin.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#pragma comment(lib, "synchronization.lib")
+
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef int32_t i32;
 typedef int64_t i64;
 typedef uint64_t u64;
 
-// ---- fixed low addresses (all below 2 GiB, so code can use 32-bit absolute addresses) ----
-static const u64 TABLE_ADDR = 0x3E000000;  // indirect branch table: {guest, host} x 64K
-static const u64 CTX_ADDR = 0x3F000000;    // guest context
-static const u64 CACHE_ADDR = 0x40000000;  // code cache
-static const u64 CACHE_SIZE = 64ull << 20;
-static const u32 TABLE_MASK = 0xFFFF;
+// ---- Guest / Translator address layout ----
+// Keep low 4 GiB clear for ET_EXEC / ART compressed heap; PIE at 0x5555..., linker at 0x5556...,
+// dynamic mmap pool at 0x6000..., x86dbt code cache at 0x6800....
+static const u64 MAIN_PIE_BIAS = 0x0000555500000000ull;
+static const u64 INTERP_BIAS   = 0x0000555600000000ull;
+static const u64 MMAP_MIN_ADDR = 0x0000600000000000ull;
+static const u64 MMAP_MAX_ADDR = 0x000067FF00000000ull;
+static const u64 STACK_TOP     = 0x000067FFFE000000ull;
+static const u64 STACK_SIZE    = 8ull << 20;
+static const u64 SIGRET_PAGE   = 0x000067FFFF000000ull;
+static const u64 CACHE_ADDR    = 0x0000680000000000ull;
+static const u64 CACHE_SIZE    = 128ull << 20;
 
-enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4 };
+static const u32 TABLE_BITS = 16;
+static const u32 TABLE_SIZE = 1u << TABLE_BITS;  // 64K entries per thread (1 MiB)
+static const u32 TABLE_MASK = TABLE_SIZE - 1;
+
+enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5 };
+
+struct Entry { u64 guest, host; };
 
 struct alignas(64) Ctx {
-    u64 gpr[16];      // rax rcx rdx rbx rsp rbp rsi rdi r8..r15 (encoding order)
+    u64 gpr[16];          // rax rcx rdx rbx rsp rbp rsi rdi r8..r15
     u64 rflags;
-    u64 next_rip;     // guest address to continue at
-    u64 site;         // rel32 field to link, 0 if none
+    u64 next_rip;
+    u64 site;             // rel32 field to link, 0 if none
     u64 kind;
     u64 host_rsp;
-    u64 jmp_target;   // host address the thunk jumps to
+    u64 jmp_target;
     u64 s1, s2, s3, tmp;  // scratch for translated code
     u64 fs_base, gs_base;
-    u64 pad[4];
+    u64 tid;
+    u64 clear_child_tid;
+    u64 sigmask;
+    u64 altstack_sp;
+    u64 altstack_size;
+    u32 altstack_flags;
+    u32 pending_sig;
+    u64 fault_addr;
+    u64 fault_rip;
+    u64 fault_err;
+    u64 xsave_ptr;        // points to 64B-aligned xsave area right after Ctx
+    Entry* table;         // per-thread indirect branch hash table
+    u64 table_gen;        // generation counter for JIT invalidation
 };
-// xsave area for the guest's x87/SSE/AVX(-512) state, 64-byte aligned, after the context.
-static const u64 XSAVE_ADDR = CTX_ADDR + 0x1000;
-static Ctx* const C = reinterpret_cast<Ctx*>(CTX_ADDR);
-// Absolute addresses of context fields (used as 32-bit absolute operands).
-#define OFF(f) ((u32)(CTX_ADDR + offsetof(Ctx, f)))
-#define GPR(i) ((u32)(CTX_ADDR + offsetof(Ctx, gpr) + 8 * (i)))
-struct Entry { u64 guest, host; };
-static Entry* const TABLE = reinterpret_cast<Entry*>(TABLE_ADDR);
 
-// ---- statistics ----
-static u64 st_blocks, st_guest_bytes, st_host_bytes, st_exits[5], st_syscalls, st_links;
-static LARGE_INTEGER st_xlate_ticks;
+static const size_t CTX_ALLOC_SIZE = 0x10000 + TABLE_SIZE * sizeof(Entry); // 64 KiB (Ctx+xsave) + 256 KiB table
+static const size_t XSAVE_OFF_IN_ALLOC = 0x1000;
+static const size_t TABLE_OFF_IN_ALLOC = 0x10000;
+
+// Windows x64 TEB TLS slot offsets: gs:[0x1480 + slot * 8] for slot < 64.
+static u32 TEB_TLS_CTX;
+static u32 TEB_TLS_S1;
+static u32 TEB_TLS_S2;
+static u32 TEB_TLS_JMP;
+static DWORD g_tls_ctx_slot;
+
+// ---- Statistics ----
+static std::atomic<u64> st_blocks{0}, st_guest_bytes{0}, st_host_bytes{0}, st_syscalls{0}, st_links{0}, st_jit_inval{0};
+static std::atomic<u64> st_exits[6];
+static std::atomic<LONGLONG> st_xlate_ticks{0};
+static bool g_trace = false;
+static bool g_stats = false;
+
 static double qpc_ms(LONGLONG t) {
     static LARGE_INTEGER f;
     if (!f.QuadPart) QueryPerformanceFrequency(&f);
@@ -80,119 +123,219 @@ static double qpc_ms(LONGLONG t) {
     ExitProcess(99);
 }
 
-// ---- code emission ----
-static u8* cache_cur;
-static u8* cache_end;
+static void print_stats() {
+    if (!g_stats) return;
+    u64 b = st_blocks.load();
+    fprintf(stderr,
+            "[dbt] %llu blocks, %llu guest bytes -> %llu host bytes, translation %.2f ms (%.2f us/block)\n"
+            "[dbt] exits: direct %llu, indirect miss %llu, syscall %llu; links %llu; jit_inval %llu\n",
+            (unsigned long long)b, (unsigned long long)st_guest_bytes.load(),
+            (unsigned long long)st_host_bytes.load(), qpc_ms(st_xlate_ticks.load()),
+            b ? qpc_ms(st_xlate_ticks.load()) * 1000.0 / b : 0.0,
+            (unsigned long long)st_exits[K_DIRECT].load(), (unsigned long long)st_exits[K_INDIRECT].load(),
+            (unsigned long long)st_exits[K_SYSCALL].load(), (unsigned long long)st_links.load(),
+            (unsigned long long)st_jit_inval.load());
+    fflush(stderr);
+}
+
+// ---- Global translator & thread registry ----
+static SRWLOCK g_xlate_lock = SRWLOCK_INIT;
+static u8* cache_cur = nullptr;
+static u8* cache_end = nullptr;
+static u64 THUNK = 0, ENTER = 0;
+static ZydisDecoder decoder;
+static std::atomic<u64> g_table_gen{1};
+static std::atomic<u64> g_next_tid{101};
+static u64 g_pid = 100;
+
+struct InsnMap { u16 host_off; u16 guest_off; };
+struct BlockInfo {
+    u64 host_start;
+    u64 host_end;
+    u64 guest_start;
+    u64 guest_end;
+    std::vector<InsnMap> insns;
+    std::vector<u8*> out_sites;  // rel32 patch sites inside this block
+};
+
+static std::unordered_map<u64, u64> g_blocks;              // guest -> host
+static std::map<u64, BlockInfo> g_host_blocks;             // host_start -> BlockInfo
+static std::unordered_map<u64, std::vector<u64>> g_page_blocks; // guest_page -> list of guest block starts
+static std::unordered_set<u64> g_translated_pages;         // guest pages currently write-protected
+static std::unordered_set<u64> g_checked_ro_pages;         // guest pages already verified non-writable
+static std::string g_exe_guest_path;
+static std::mutex g_threads_mu;
+static std::vector<Ctx*> g_threads;
+
+static Ctx* alloc_ctx() {
+    void* mem = VirtualAlloc(nullptr, CTX_ALLOC_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!mem) die("VirtualAlloc Ctx failed (%lu)", GetLastError());
+    memset(mem, 0, XSAVE_OFF_IN_ALLOC + 0x2000);
+    Ctx* c = reinterpret_cast<Ctx*>(mem);
+    c->xsave_ptr = (u64)mem + XSAVE_OFF_IN_ALLOC;
+    c->table = reinterpret_cast<Entry*>((u8*)mem + TABLE_OFF_IN_ALLOC);
+    c->table_gen = g_table_gen.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_threads_mu);
+    g_threads.push_back(c);
+    return c;
+}
+
+static void free_ctx(Ctx* c) {
+    {
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        g_threads.erase(std::remove(g_threads.begin(), g_threads.end(), c), g_threads.end());
+    }
+    VirtualFree(c, 0, MEM_RELEASE);
+}
+
+static void bind_thread_ctx(Ctx* c) {
+    TlsSetValue(g_tls_ctx_slot, c);
+}
+
+// ---- Code emission ----
 struct Emit {
     u8* p;
     void b(u8 x) { *p++ = x; }
     void bytes(const void* s, size_t n) { memcpy(p, s, n); p += n; }
     void d32(u32 x) { memcpy(p, &x, 4); p += 4; }
     void d64(u64 x) { memcpy(p, &x, 8); p += 8; }
-    // ModRM + SIB for a 32-bit absolute address: mod=00 rm=100, SIB base=101 index=100.
-    void abs(u8 reg, u32 addr) { b((u8)(0x04 | ((reg & 7) << 3))); b(0x25); d32(addr); }
-    // mov [addr], r64
-    void store(u32 addr, int r) { b((u8)(0x48 | ((r >> 3) << 2))); b(0x89); abs((u8)r, addr); }
-    // mov r64, [addr]
-    void load(int r, u32 addr) { b((u8)(0x48 | ((r >> 3) << 2))); b(0x8B); abs((u8)r, addr); }
-    // mov qword [addr], simm32
-    void store_imm(u32 addr, u32 imm) { b(0x48); b(0xC7); abs(0, addr); d32(imm); }
-    // jmp qword [addr]
-    void jmp_mem(u32 addr) { b(0xFF); abs(4, addr); }
+
+    // GS-prefixed 32-bit absolute memory operand (Windows TEB access): gs:[teb_off]
+    void gs_abs(u8 reg, u32 teb_off) { b((u8)(0x04 | ((reg & 7) << 3))); b(0x25); d32(teb_off); }
+    // mov gs:[teb_off], r64
+    void gs_store(u32 teb_off, int r) { b(0x65); b((u8)(0x48 | ((r >> 3) << 2))); b(0x89); gs_abs((u8)r, teb_off); }
+    // mov r64, gs:[teb_off]
+    void gs_load(int r, u32 teb_off) { b(0x65); b((u8)(0x48 | ((r >> 3) << 2))); b(0x8B); gs_abs((u8)r, teb_off); }
+    // jmp qword ptr gs:[teb_off]
+    void gs_jmp(u32 teb_off) { b(0x65); b(0xFF); gs_abs(4, teb_off); }
+
+    // [r11 + disp32] helpers (r11 = 11 -> REX.B=1, rm=3)
+    void store_r11(u32 off, int r) {
+        b((u8)(0x49 | ((r >> 3) << 2))); b(0x89); b((u8)(0x83 | ((r & 7) << 3))); d32(off);
+    }
+    void load_r11(int r, u32 off) {
+        b((u8)(0x49 | ((r >> 3) << 2))); b(0x8B); b((u8)(0x83 | ((r & 7) << 3))); d32(off);
+    }
+    void store_r11_imm32(u32 off, u32 imm) {
+        b(0x41); b(0xC7); b(0x83); d32(off); d32(imm);
+    }
+    void store_r11_imm64(u32 off, u64 imm) {
+        store_r11_imm32(off, (u32)imm);
+        store_r11_imm32(off + 4, (u32)(imm >> 32));
+    }
+    // movabs r64, imm64
+    void mov_imm64(int r, u64 imm) { b((u8)(0x48 | (r >> 3))); b((u8)(0xB8 | (r & 7))); d64(imm); }
+
     // jmp rel32 to target; returns the rel32 field
     u8* jmp(u64 target) { b(0xE9); u8* f = p; d32((u32)(target - (u64)(p + 4))); return f; }
     u8* jcc(u8 cc, u64 target) { b(0x0F); b((u8)(0x80 | cc)); u8* f = p; d32((u32)(target - (u64)(p + 4))); return f; }
 };
+
 static void set_rel32(u8* field, u64 target) {
     i64 rel = (i64)target - (i64)(field + 4);
-    if (rel != (i32)rel) die("rel32 out of range");
+    if (rel != (i32)rel) die("rel32 out of range (%llx -> %llx)", (unsigned long long)field, (unsigned long long)target);
     i32 r = (i32)rel;
     memcpy(field, &r, 4);
 }
 
-static u64 THUNK, ENTER;  // dispatcher entry, host -> guest entry
+#define COFF(f) ((u32)offsetof(Ctx, f))
+#define CGPR(i) ((u32)(offsetof(Ctx, gpr) + 8 * (i)))
 
-extern "C" u64 dispatch();
+extern "C" u64 dispatch(Ctx* c);
 
-// Saves the guest state, calls dispatch() on the host stack, restores and jumps to
-// ctx.jmp_target. ENTER is the restore half, entered once from C++.
+// Per-thread THUNK and ENTER using Windows TEB TLS slots.
+// On entry to THUNK: all 16 guest GPRs and guest RFLAGS are live; Ctx has next_rip/site/kind set.
 static void emit_thunk() {
     Emit e{cache_cur};
     THUNK = (u64)e.p;
-    for (int r = 0; r < 16; r++) e.store(GPR(r), r);
-    e.load(4, OFF(host_rsp));                         // rsp = host stack
-    e.b(0x9C); e.b(0x58);                             // pushfq; pop rax
-    e.store(OFF(rflags), 0);
-    // xsave64 [XSAVE_ADDR] with every component (edx:eax = -1): fxsave would miss the
-    // upper ymm/zmm halves, which host code (CRT memcpy, ntdll) is free to clobber.
-    e.b(0xB9); e.d32((u32)XSAVE_ADDR);                // mov ecx, XSAVE_ADDR
-    e.b(0xB8); e.d32(0xFFFFFFFF);                     // mov eax, -1
-    e.b(0xBA); e.d32(0xFFFFFFFF);                     // mov edx, -1
-    e.b(0x48); e.b(0x0F); e.b(0xAE); e.b(0x21);       // xsave64 [rcx]
-    e.b(0x48); e.b(0x83); e.b(0xEC); e.b(40);         // sub rsp, 40
-    e.b(0x48); e.b(0xB8); e.d64((u64)&dispatch);      // mov rax, dispatch
-    e.b(0xFF); e.b(0xD0);                             // call rax
-    e.b(0x48); e.b(0x83); e.b(0xC4); e.b(40);         // add rsp, 40
-    e.store(OFF(jmp_target), 0);
+    e.gs_store(TEB_TLS_S2, 11);                         // save guest r11
+    e.gs_load(11, TEB_TLS_CTX);                         // r11 = Ctx*
+    for (int r = 0; r < 16; r++) if (r != 11) e.store_r11(CGPR(r), r);
+    e.gs_load(0, TEB_TLS_S2);                           // rax = guest r11
+    e.store_r11(CGPR(11), 0);
+    e.load_r11(4, COFF(host_rsp));                      // rsp = host stack
+    e.b(0x9C); e.b(0x58);                               // pushfq; pop rax
+    e.store_r11(COFF(rflags), 0);
+    // xsave64 [r11->xsave_ptr]
+    e.load_r11(1, COFF(xsave_ptr));                     // mov rcx, [r11 + xsave_ptr]
+    e.b(0xB8); e.d32(0xFFFFFFFF);                       // mov eax, -1
+    e.b(0xBA); e.d32(0xFFFFFFFF);                       // mov edx, -1
+    e.b(0x48); e.b(0x0F); e.b(0xAE); e.b(0x21);         // xsave64 [rcx]
+    // Windows x64 ABI: rcx = Ctx*, 32B shadow + 8B align = 40B
+    e.b(0x4C); e.b(0x89); e.b(0xD9);                    // mov rcx, r11
+    e.b(0x48); e.b(0x83); e.b(0xEC); e.b(40);           // sub rsp, 40
+    e.mov_imm64(0, (u64)&dispatch);
+    e.b(0xFF); e.b(0xD0);                               // call rax
+    e.b(0x48); e.b(0x83); e.b(0xC4); e.b(40);           // add rsp, 40
+    e.gs_load(11, TEB_TLS_CTX);                         // r11 = Ctx*
+    e.store_r11(COFF(jmp_target), 0);
     u8* resume = e.p;
-    e.b(0xB9); e.d32((u32)XSAVE_ADDR);                // mov ecx, XSAVE_ADDR
-    e.b(0xB8); e.d32(0xFFFFFFFF);                     // mov eax, -1
-    e.b(0xBA); e.d32(0xFFFFFFFF);                     // mov edx, -1
-    e.b(0x48); e.b(0x0F); e.b(0xAE); e.b(0x29);       // xrstor64 [rcx]
-    e.load(0, OFF(rflags));
-    e.b(0x50); e.b(0x9D);                             // push rax; popfq
-    e.load(4, GPR(4));                                // guest rsp
-    for (int r = 0; r < 16; r++) if (r != 4) e.load(r, GPR(r));
-    e.jmp_mem(OFF(jmp_target));
-    // ENTER: remember the host stack, then resume.
+    e.load_r11(1, COFF(xsave_ptr));                     // mov rcx, [r11 + xsave_ptr]
+    e.b(0xB8); e.d32(0xFFFFFFFF);
+    e.b(0xBA); e.d32(0xFFFFFFFF);
+    e.b(0x48); e.b(0x0F); e.b(0xAE); e.b(0x29);         // xrstor64 [rcx]
+    e.load_r11(0, COFF(rflags));
+    e.b(0x50); e.b(0x9D);                               // push rax; popfq
+    e.load_r11(0, COFF(jmp_target));
+    e.gs_store(TEB_TLS_JMP, 0);                         // gs:[TLS_JMP] = jmp_target
+    e.load_r11(4, CGPR(4));                             // guest rsp
+    for (int r = 0; r < 16; r++) if (r != 4 && r != 11) e.load_r11(r, CGPR(r));
+    e.load_r11(11, CGPR(11));                           // restore guest r11 last
+    e.gs_jmp(TEB_TLS_JMP);                              // jmp qword ptr gs:[TLS_JMP]
+
+    // ENTER(): remembers host rsp in Ctx->host_rsp, then enters guest via resume.
     ENTER = (u64)e.p;
-    e.b(0x48); e.b(0x89); e.abs(4, OFF(host_rsp)); // mov [host_rsp], rsp
+    e.gs_load(11, TEB_TLS_CTX);
+    e.store_r11(COFF(host_rsp), 4);                     // [r11 + host_rsp] = rsp
     e.jmp((u64)resume);
     cache_cur = e.p;
 }
 
-// ---- translation ----
-static ZydisDecoder decoder;
-static std::unordered_map<u64, u64> blocks;      // guest -> host
-static std::vector<std::pair<u64, u64>> starts;  // host block start, guest start (for faults)
-
-struct Pending { u8* field; u64 target; };
-
-static u8* stub(Emit& e, u64 next, u64 kind, u8* site) {
+static u8* emit_stub(Emit& e, u64 next, u64 kind, u8* site) {
     u8* s = e.p;
-    e.store_imm(OFF(next_rip), (u32)next);
-    e.store_imm(OFF(site), (u32)(u64)site);
-    e.store_imm(OFF(kind), (u32)kind);
+    e.gs_store(TEB_TLS_S2, 11);
+    e.gs_load(11, TEB_TLS_CTX);
+    e.store_r11_imm64(COFF(next_rip), next);
+    e.store_r11_imm64(COFF(site), (u64)site);
+    e.store_r11_imm64(COFF(kind), kind);
+    e.gs_load(11, TEB_TLS_S2);
     e.jmp(THUNK);
     return s;
 }
 
-// Inline hash lookup; rax = guest target, the guest's rax is in ctx.s1. Leaves the flags
-// alone (movzx / lea / not / jrcxz only): hand-written assembly can keep flags live across
-// an indirect jump.
+// Inline per-thread hash lookup; rax = guest target, guest rax is in gs:[TEB_TLS_S1].
+// Preserves ALL flags (no add/sub/and/cmp)!
 static void emit_lookup(Emit& e) {
-    static_assert(TABLE_MASK == 0xFFFF, "movzx ecx, ax is the hash");
-    e.store(OFF(s2), 1);                                         // save rcx
-    e.store(OFF(s3), 2);                                         // save rdx
-    e.b(0x0F); e.b(0xB7); e.b(0xC8);                             // movzx ecx, ax
-    e.b(0x8D); e.b(0x0C); e.b(0x09);                             // lea ecx, [rcx+rcx]
-    e.b(0x48); e.b(0x8B); e.b(0x14); e.b(0xCD); e.d32((u32)TABLE_ADDR + 8); // mov rdx, [rcx*8+TABLE+8] (host)
-    e.b(0x48); e.b(0x8B); e.b(0x0C); e.b(0xCD); e.d32((u32)TABLE_ADDR);     // mov rcx, [rcx*8+TABLE]   (guest)
-    e.b(0x48); e.b(0xF7); e.b(0xD1);                             // not rcx
-    e.b(0x48); e.b(0x8D); e.b(0x4C); e.b(0x01); e.b(0x01);       // lea rcx, [rcx+rax+1] = rax - guest
-    e.store(OFF(jmp_target), 2);
-    e.load(2, OFF(s3));
-    e.b(0xE3); u8* hit = e.p; e.b(0);                            // jrcxz hit
-    e.load(1, OFF(s2));                                          // miss
-    e.store(OFF(next_rip), 0);
-    e.load(0, OFF(s1));
-    e.store_imm(OFF(site), 0);
-    e.store_imm(OFF(kind), K_INDIRECT);
+    static_assert(TABLE_BITS == 16, "movzx ecx, ax is the 16-bit hash");
+    e.gs_store(TEB_TLS_S2, 11);                                // save guest r11
+    e.gs_load(11, TEB_TLS_CTX);                                // r11 = Ctx*
+    e.store_r11(COFF(s2), 1);                                  // save rcx
+    e.store_r11(COFF(s3), 2);                                  // save rdx
+    e.b(0x0F); e.b(0xB7); e.b(0xC8);                           // movzx ecx, ax (no flags!)
+    e.b(0x8D); e.b(0x0C); e.b(0x09);                           // lea ecx, [rcx+rcx] (idx*2, no flags)
+    // rdx = [r11 + rcx*8 + TABLE_OFF_IN_ALLOC + 8] (host)
+    e.b(0x49); e.b(0x8B); e.b(0x94); e.b(0xCB); e.d32((u32)(TABLE_OFF_IN_ALLOC + 8));
+    // rcx = [r11 + rcx*8 + TABLE_OFF_IN_ALLOC] (guest)
+    e.b(0x49); e.b(0x8B); e.b(0x8C); e.b(0xCB); e.d32((u32)TABLE_OFF_IN_ALLOC);
+    e.b(0x48); e.b(0xF7); e.b(0xD1);                           // not rcx (no flags)
+    e.b(0x48); e.b(0x8D); e.b(0x4C); e.b(0x01); e.b(0x01);     // lea rcx, [rcx+rax+1] = rax - guest (no flags)
+    e.gs_store(TEB_TLS_JMP, 2);                                // gs:[TLS_JMP] = host
+    e.load_r11(2, COFF(s3));                                   // restore rdx
+    e.b(0xE3); u8* hit = e.p; e.b(0);                          // jrcxz hit (no flags)
+    // miss:
+    e.load_r11(1, COFF(s2));                                   // restore rcx
+    e.store_r11(COFF(next_rip), 0);                            // next_rip = rax (guest target)
+    e.gs_load(0, TEB_TLS_S1);                                  // restore guest rax
+    e.store_r11_imm64(COFF(site), 0);
+    e.store_r11_imm64(COFF(kind), K_INDIRECT);
+    e.gs_load(11, TEB_TLS_S2);                                 // restore guest r11
     e.jmp(THUNK);
     *hit = (u8)(e.p - (hit + 1));
-    e.load(1, OFF(s2));                                          // hit
-    e.load(0, OFF(s1));
-    e.jmp_mem(OFF(jmp_target));
+    // hit:
+    e.load_r11(1, COFF(s2));                                   // restore rcx
+    e.gs_load(0, TEB_TLS_S1);                                  // restore guest rax
+    e.gs_load(11, TEB_TLS_S2);                                 // restore guest r11
+    e.gs_jmp(TEB_TLS_JMP);                                     // jmp qword ptr gs:[TLS_JMP]
 }
 
 static int reg_index(ZydisRegister r) {
@@ -201,45 +344,9 @@ static int reg_index(ZydisRegister r) {
     return -1;
 }
 
-// Encodes `mov rax, <operand>` for the target of an indirect call/jmp.
-static void emit_mov_rax_operand(Emit& e, const ZydisDecodedInstruction& in, const ZydisDecodedOperand& op, u64 ip) {
-    ZydisEncoderRequest req;
-    memset(&req, 0, sizeof req);
-    req.machine_mode = ZYDIS_MACHINE_MODE_LONG_64;
-    req.mnemonic = ZYDIS_MNEMONIC_MOV;
-    req.operand_count = 2;
-    req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
-    req.operands[0].reg.value = ZYDIS_REGISTER_RAX;
-    if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
-        req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
-        req.operands[1].reg.value = op.reg.value;
-    } else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-        if (op.mem.segment == ZYDIS_REGISTER_FS || op.mem.segment == ZYDIS_REGISTER_GS)
-            die("fs/gs indirect branch at %llx", (unsigned long long)ip);
-        req.operands[1].type = ZYDIS_OPERAND_TYPE_MEMORY;
-        req.operands[1].mem.size = 8;
-        req.operands[1].mem.base = op.mem.base;
-        req.operands[1].mem.index = op.mem.index;
-        req.operands[1].mem.scale = op.mem.index ? op.mem.scale : 0;
-        req.operands[1].mem.displacement = op.mem.disp.value;
-        if (op.mem.base == ZYDIS_REGISTER_RIP) {
-            req.operands[1].mem.base = ZYDIS_REGISTER_NONE;
-            req.operands[1].mem.displacement = (i64)(ip + in.length + op.mem.disp.value);
-        }
-    } else {
-        die("indirect branch operand at %llx", (unsigned long long)ip);
-    }
-    ZyanUSize len = 15;
-    if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, e.p, &len)))
-        die("encode mov rax, target failed at %llx", (unsigned long long)ip);
-    e.p += len;
-}
-
-// Rewrites an instruction with an fs:/gs: memory operand to use [T + index*scale + disp],
-// T = segment base (+ the original base register).
-static void emit_segment(Emit& e, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, u64 ip) {
+static int pick_scratch(const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, int forbid = -1) {
     bool used[16] = {};
-    int memi = -1;
+    if (forbid >= 0 && forbid < 16) used[forbid] = true;
     for (int i = 0; i < in.operand_count; i++) {
         const ZydisDecodedOperand& o = ops[i];
         if (o.type == ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -249,29 +356,141 @@ static void emit_segment(Emit& e, const ZydisDecodedInstruction& in, const Zydis
             int b = reg_index(o.mem.base), x = reg_index(o.mem.index);
             if (b >= 0) used[b] = true;
             if (x >= 0) used[x] = true;
-            if (o.mem.segment == ZYDIS_REGISTER_FS || o.mem.segment == ZYDIS_REGISTER_GS) memi = i;
+        }
+    }
+    static const int cand[] = {11, 10, 9, 8, 6, 7, 2, 1, 3, 0, 5, 12, 13, 14, 15};
+    for (int c : cand) if (!used[c]) return c;
+    return -1;
+}
+
+// Encodes `mov rax, <operand>` for the target of an indirect call/jmp.
+// Guest rax is already saved in gs:[TEB_TLS_S1]; all other 15 guest regs are intact.
+static void emit_mov_rax_operand(Emit& e, const ZydisDecodedInstruction& in, const ZydisDecodedOperand& op, u64 ip) {
+    if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        int r = reg_index(op.reg.value);
+        if (r == 0) return; // already in rax
+        ZydisEncoderRequest req{};
+        req.machine_mode = ZYDIS_MACHINE_MODE_LONG_64;
+        req.mnemonic = ZYDIS_MNEMONIC_MOV;
+        req.operand_count = 2;
+        req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+        req.operands[0].reg.value = ZYDIS_REGISTER_RAX;
+        req.operands[1].type = ZYDIS_OPERAND_TYPE_REGISTER;
+        req.operands[1].reg.value = op.reg.value;
+        ZyanUSize len = 15;
+        if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, e.p, &len)))
+            die("encode mov rax, reg failed at %llx", (unsigned long long)ip);
+        e.p += len;
+        return;
+    }
+    if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+        if (op.mem.base == ZYDIS_REGISTER_RIP) {
+            u64 target = ip + in.length + (i64)op.mem.disp.value;
+            e.mov_imm64(0, target);
+            e.b(0x48); e.b(0x8B); e.b(0x00); // mov rax, [rax]
+            return;
+        }
+        if (op.mem.segment == ZYDIS_REGISTER_FS || op.mem.segment == ZYDIS_REGISTER_GS) {
+            // mov rax, [fs/gs: base + index*scale + disp]
+            e.gs_load(0, TEB_TLS_CTX);
+            u32 base_off = (op.mem.segment == ZYDIS_REGISTER_FS) ? COFF(fs_base) : COFF(gs_base);
+            // mov rax, [rax + base_off]
+            e.b(0x48); e.b(0x8B); e.b(0x80); e.d32(base_off);
+            int b = reg_index(op.mem.base);
+            if (b >= 0) {
+                if (b == 0) {
+                    // guest rax is in gs:[TEB_TLS_S1]; add via tmp
+                    e.gs_store(TEB_TLS_S2, 11);
+                    e.gs_load(11, TEB_TLS_S1);
+                    e.b(0x49); e.b(0x8D); e.b(0x04); e.b(0x18); // lea rax, [r8? wait: rax + r11 -> 4A 8D 04 18]
+                    e.p -= 4;
+                    e.b(0x4A); e.b(0x8D); e.b(0x04); e.b(0x18); // lea rax, [rax + r11]
+                    e.gs_load(11, TEB_TLS_S2);
+                } else {
+                    // lea rax, [rax + b]
+                    e.b((u8)(0x48 | ((b >> 3) << 1))); e.b(0x8D);
+                    e.b(0x04); e.b((u8)(((b & 7) << 3) | 0));
+                }
+            }
+            ZydisEncoderRequest req{};
+            req.machine_mode = ZYDIS_MACHINE_MODE_LONG_64;
+            req.mnemonic = ZYDIS_MNEMONIC_MOV;
+            req.operand_count = 2;
+            req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+            req.operands[0].reg.value = ZYDIS_REGISTER_RAX;
+            req.operands[1].type = ZYDIS_OPERAND_TYPE_MEMORY;
+            req.operands[1].mem.size = 8;
+            req.operands[1].mem.base = ZYDIS_REGISTER_RAX;
+            req.operands[1].mem.index = op.mem.index;
+            req.operands[1].mem.scale = op.mem.index ? op.mem.scale : 0;
+            req.operands[1].mem.displacement = op.mem.disp.value;
+            ZyanUSize len = 15;
+            if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, e.p, &len)))
+                die("encode fs/gs indirect branch failed at %llx", (unsigned long long)ip);
+            e.p += len;
+            return;
+        }
+        ZydisEncoderRequest req{};
+        req.machine_mode = ZYDIS_MACHINE_MODE_LONG_64;
+        req.mnemonic = ZYDIS_MNEMONIC_MOV;
+        req.operand_count = 2;
+        req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+        req.operands[0].reg.value = ZYDIS_REGISTER_RAX;
+        req.operands[1].type = ZYDIS_OPERAND_TYPE_MEMORY;
+        req.operands[1].mem.size = 8;
+        req.operands[1].mem.base = op.mem.base;
+        req.operands[1].mem.index = op.mem.index;
+        req.operands[1].mem.scale = op.mem.index ? op.mem.scale : 0;
+        req.operands[1].mem.displacement = op.mem.disp.value;
+        ZyanUSize len = 15;
+        if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, e.p, &len)))
+            die("encode mov rax, mem failed at %llx", (unsigned long long)ip);
+        e.p += len;
+        return;
+    }
+    die("indirect branch operand at %llx", (unsigned long long)ip);
+}
+
+// Rewrites an instruction with an fs:/gs: memory operand using per-thread Ctx->fs_base/gs_base.
+static void emit_segment(Emit& e, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, u64 ip) {
+    int memi = -1;
+    for (int i = 0; i < in.operand_count; i++) {
+        if (ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            (ops[i].mem.segment == ZYDIS_REGISTER_FS || ops[i].mem.segment == ZYDIS_REGISTER_GS)) {
+            memi = i;
+            break;
         }
     }
     if (memi < 0) die("segment prefix without fs/gs operand at %llx", (unsigned long long)ip);
     const ZydisDecodedOperand& m = ops[memi];
     if (m.mem.base == ZYDIS_REGISTER_RIP) die("fs:[rip] at %llx", (unsigned long long)ip);
-    static const int cand[] = {11, 10, 9, 8, 6, 7, 2, 1, 3};
-    int t = -1;
-    for (int c : cand) if (!used[c]) { t = c; break; }
-    if (t < 0) die("no scratch register at %llx", (unsigned long long)ip);
+    int t = pick_scratch(in, ops);
+    if (t < 0) die("no scratch register for fs/gs at %llx", (unsigned long long)ip);
 
-    e.store(OFF(tmp), t);
-    e.load(t, m.mem.segment == ZYDIS_REGISTER_FS ? OFF(fs_base) : OFF(gs_base));
+    e.gs_store(TEB_TLS_S2, t);
+    e.gs_load(t, TEB_TLS_CTX);
+    u32 seg_off = (m.mem.segment == ZYDIS_REGISTER_FS) ? COFF(fs_base) : COFF(gs_base);
+    // mov t, [t + seg_off]
+    e.b((u8)(0x48 | ((t >> 3) << 2) | (t >> 3))); e.b(0x8B);
+    if ((t & 7) == 4) { e.b((u8)(0x84 | ((t & 7) << 3))); e.b(0x24); e.d32(seg_off); }
+    else { e.b((u8)(0x80 | ((t & 7) << 3) | (t & 7))); e.d32(seg_off); }
+
     int base = reg_index(m.mem.base);
-    if (base >= 0) {  // lea t, [t + base] (no flags)
-        // SIB form [base + t*1]: t is the index (REX.X) and the destination (REX.R).
+    if (base >= 0) {
+        // lea t, [base + t*1] (no flags)
         e.b((u8)(0x48 | ((t >> 3) << 2) | ((t >> 3) << 1) | (base >> 3))); e.b(0x8D);
-        if ((base & 7) == 5) { e.b((u8)(0x44 | ((t & 7) << 3))); e.b((u8)(((t & 7) << 3) | (base & 7))); e.b(0); }
-        else { e.b((u8)(0x04 | ((t & 7) << 3))); e.b((u8)(((t & 7) << 3) | (base & 7))); }
+        if ((base & 7) == 5) {
+            e.b((u8)(0x44 | ((t & 7) << 3)));
+            e.b((u8)(((t & 7) << 3) | (base & 7)));
+            e.b(0);
+        } else {
+            e.b((u8)(0x04 | ((t & 7) << 3)));
+            e.b((u8)(((t & 7) << 3) | (base & 7)));
+        }
     }
     ZydisEncoderRequest req;
     if (ZYAN_FAILED(ZydisEncoderDecodedInstructionToEncoderRequest(&in, ops, in.operand_count_visible, &req)))
-        die("re-encode request failed at %llx", (unsigned long long)ip);
+        die("re-encode fs/gs request failed at %llx", (unsigned long long)ip);
     req.prefixes &= ~(ZYDIS_ATTRIB_HAS_SEGMENT_FS | ZYDIS_ATTRIB_HAS_SEGMENT_GS | ZYDIS_ATTRIB_HAS_SEGMENT);
     bool done = false;
     for (int i = 0; i < req.operand_count; i++) {
@@ -284,28 +503,93 @@ static void emit_segment(Emit& e, const ZydisDecodedInstruction& in, const Zydis
     if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, e.p, &len)))
         die("re-encode fs/gs instruction failed at %llx", (unsigned long long)ip);
     e.p += len;
-    e.load(t, OFF(tmp));
+    e.gs_load(t, TEB_TLS_S2);
 }
 
-static u64 translate(u64 guest) {
+// Rewrites a RIP-relative instruction whose target is > 2 GiB from the code cache.
+static void emit_rip_rel_far(Emit& e, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, u64 ip, u64 target) {
+    // Special case: `lea dst, [rip + disp]` -> `movabs dst, target` (zero scratch needed!)
+    if (in.mnemonic == ZYDIS_MNEMONIC_LEA && ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        int dst = reg_index(ops[0].reg.value);
+        if (dst >= 0 && ops[0].size == 64) {
+            e.mov_imm64(dst, target);
+            return;
+        }
+    }
+    int t = pick_scratch(in, ops);
+    if (t < 0) die("no scratch register for far rip-relative at %llx", (unsigned long long)ip);
+    e.gs_store(TEB_TLS_S2, t);
+    e.mov_imm64(t, target);
+    ZydisEncoderRequest req;
+    if (ZYAN_FAILED(ZydisEncoderDecodedInstructionToEncoderRequest(&in, ops, in.operand_count_visible, &req)))
+        die("re-encode far rip-rel request failed at %llx", (unsigned long long)ip);
+    bool done = false;
+    for (int i = 0; i < req.operand_count; i++) {
+        if (req.operands[i].type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
+        if (req.operands[i].mem.base == ZYDIS_REGISTER_RIP) {
+            req.operands[i].mem.base = (ZydisRegister)(ZYDIS_REGISTER_RAX + t);
+            req.operands[i].mem.displacement = 0;
+            done = true;
+        }
+    }
+    if (!done) die("far rip-rel had no rip memory operand at %llx", (unsigned long long)ip);
+    ZyanUSize len = 15;
+    if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, e.p, &len)))
+        die("re-encode far rip-rel instruction failed at %llx", (unsigned long long)ip);
+    e.p += len;
+    e.gs_load(t, TEB_TLS_S2);
+}
+
+// Write-protect a guest code page so self-modifying/JIT writes trigger VEH invalidation.
+static void protect_code_page(u64 guest_addr) {
+    u64 page = guest_addr & ~0xFFFull;
+    if (g_translated_pages.count(page) || g_checked_ro_pages.count(page)) return;
+    MEMORY_BASIC_INFORMATION mi;
+    if (VirtualQuery((void*)page, &mi, sizeof mi) && mi.State == MEM_COMMIT) {
+        if (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE ||
+            mi.Protect == PAGE_WRITECOPY || mi.Protect == PAGE_EXECUTE_WRITECOPY) {
+            DWORD old;
+            VirtualProtect((void*)page, 4096, PAGE_READONLY, &old);
+            g_translated_pages.insert(page);
+        } else {
+            g_checked_ro_pages.insert(page);
+        }
+    }
+}
+
+struct Pending { u8* field; u64 target; };
+
+// Caller must hold g_xlate_lock exclusively.
+static u64 translate_locked(u64 guest) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
-    if (cache_end - cache_cur < 4096) die("code cache full");
+    if (cache_end - cache_cur < 8192) die("code cache full");
     Emit e{cache_cur};
     u64 host = (u64)e.p;
+    BlockInfo bi{};
+    bi.host_start = host;
+    bi.guest_start = guest;
+
     std::vector<Pending> pend;
     u64 ip = guest;
     bool ended = false;
     for (int n = 0; n < 200 && !ended; n++) {
+        protect_code_page(ip);
+        u64 h_off = (u64)e.p - host;
+        u64 g_off = ip - guest;
+        if (h_off < 0x10000 && g_off < 0x10000) bi.insns.push_back({(u16)h_off, (u16)g_off});
+
         ZydisDecodedInstruction in;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
         if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (const void*)ip, 15, &in, ops)))
             die("undecodable instruction at %llx", (unsigned long long)ip);
         u64 next = ip + in.length;
+        if ((next - 1) >> 12 != ip >> 12) protect_code_page(next - 1);
         const u8* raw = (const u8*)ip;
+
         switch (in.mnemonic) {
         case ZYDIS_MNEMONIC_SYSCALL:
-            stub(e, next, K_SYSCALL, nullptr);
+            emit_stub(e, next, K_SYSCALL, nullptr);
             ended = true;
             break;
         case ZYDIS_MNEMONIC_JMP: {
@@ -313,7 +597,7 @@ static u64 translate(u64 guest) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
                 pend.push_back({e.jmp(0), t});
             } else {
-                e.store(OFF(s1), 0);
+                e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
                 emit_lookup(e);
             }
@@ -321,15 +605,23 @@ static u64 translate(u64 guest) {
             break;
         }
         case ZYDIS_MNEMONIC_CALL: {
-            if (next >> 31) die("return address above 2 GiB");
+            // Push 64-bit return address without modifying flags:
+            //   lea rsp, [rsp - 8]
+            //   mov dword [rsp], lo32
+            //   mov dword [rsp + 4], hi32
+            auto emit_push_ret = [&]() {
+                e.b(0x48); e.b(0x8D); e.b(0x64); e.b(0x24); e.b(0xF8);          // lea rsp, [rsp-8]
+                e.b(0xC7); e.b(0x04); e.b(0x24); e.d32((u32)next);              // mov dword [rsp], lo
+                e.b(0xC7); e.b(0x44); e.b(0x24); e.b(0x04); e.d32((u32)(next >> 32)); // mov dword [rsp+4], hi
+            };
             if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
-                e.b(0x68); e.d32((u32)next);                // push next
+                emit_push_ret();
                 pend.push_back({e.jmp(0), t});
             } else {
-                e.store(OFF(s1), 0);
+                e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
-                e.b(0x68); e.d32((u32)next);
+                emit_push_ret();
                 emit_lookup(e);
             }
             ended = true;
@@ -337,9 +629,9 @@ static u64 translate(u64 guest) {
         }
         case ZYDIS_MNEMONIC_RET: {
             u32 extra = (in.operand_count_visible && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) ? (u32)ops[0].imm.value.u : 0;
-            e.store(OFF(s1), 0);
-            e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x24);     // mov rax, [rsp]
-            e.b(0x48); e.b(0x8D); e.b(0xA4); e.b(0x24); e.d32(8 + extra); // lea rsp, [rsp+8+n]
+            e.gs_store(TEB_TLS_S1, 0);
+            e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x24);                         // mov rax, [rsp]
+            e.b(0x48); e.b(0x8D); e.b(0xA4); e.b(0x24); e.d32(8 + extra);       // lea rsp, [rsp+8+n]
             emit_lookup(e);
             ended = true;
             break;
@@ -347,17 +639,17 @@ static u64 translate(u64 guest) {
         case ZYDIS_MNEMONIC_JRCXZ: case ZYDIS_MNEMONIC_JECXZ:
         case ZYDIS_MNEMONIC_LOOP: case ZYDIS_MNEMONIC_LOOPE: case ZYDIS_MNEMONIC_LOOPNE: {
             u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
-            u8 op = raw[in.raw.prefix_count];  // E0..E3
+            u8 op = raw[in.raw.prefix_count];
             if (in.raw.prefix_count) e.bytes(raw, in.raw.prefix_count);
-            e.b(op); e.b(2);                    // -> taken
-            e.b(0xEB); e.b(5);                  // -> fallthrough
+            e.b(op); e.b(2);
+            e.b(0xEB); e.b(5);
             pend.push_back({e.jmp(0), t});
             pend.push_back({e.jmp(0), next});
             ended = true;
             break;
         }
         case ZYDIS_MNEMONIC_INT3: case ZYDIS_MNEMONIC_UD2: case ZYDIS_MNEMONIC_HLT:
-            stub(e, ip, K_FAULT, nullptr);
+            emit_stub(e, ip, K_FAULT, nullptr);
             ended = true;
             break;
         default:
@@ -375,87 +667,202 @@ static u64 translate(u64 guest) {
                 emit_segment(e, in, ops, ip);
                 break;
             }
-            u8* at = e.p;
-            e.bytes(raw, in.length);
-            if (in.attributes & ZYDIS_ATTRIB_IS_RELATIVE) {  // rip-relative memory operand
+            if (in.attributes & ZYDIS_ATTRIB_IS_RELATIVE) {
                 u64 target = next + (i64)in.raw.disp.value;
-                i64 nd = (i64)target - (i64)(at + in.length);
-                if (nd != (i32)nd) die("rip-relative out of range at %llx", (unsigned long long)ip);
-                i32 d = (i32)nd;
-                memcpy(at + in.raw.disp.offset, &d, 4);
+                i64 nd = (i64)target - (i64)(e.p + in.length);
+                if (nd == (i32)nd) {
+                    u8* at = e.p;
+                    e.bytes(raw, in.length);
+                    i32 d = (i32)nd;
+                    memcpy(at + in.raw.disp.offset, &d, 4);
+                } else {
+                    emit_rip_rel_far(e, in, ops, ip, target);
+                }
+                break;
             }
+            e.bytes(raw, in.length);
             break;
         }
         ip = next;
     }
     if (!ended) pend.push_back({e.jmp(0), ip});
-    // Exit stubs, or direct links to blocks that already exist.
+
     for (Pending& p : pend) {
-        auto it = blocks.find(p.target);
-        if (it != blocks.end()) { set_rel32(p.field, it->second); st_links++; continue; }
-        u8* s = stub(e, p.target, K_DIRECT, p.field);
+        bi.out_sites.push_back(p.field);
+        auto it = g_blocks.find(p.target);
+        if (it != g_blocks.end()) { set_rel32(p.field, it->second); st_links++; continue; }
+        u8* s = emit_stub(e, p.target, K_DIRECT, p.field);
         set_rel32(p.field, (u64)s);
     }
+
     cache_cur = e.p;
-    blocks[guest] = host;
-    starts.push_back({host, guest});
+    bi.host_end = (u64)e.p;
+    bi.guest_end = ip;
+    g_blocks[guest] = host;
+    for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks[pg].push_back(guest);
+    g_host_blocks[host] = std::move(bi);
+
     st_blocks++;
     st_guest_bytes += ip - guest;
     st_host_bytes += (u64)(e.p - (u8*)host);
     QueryPerformanceCounter(&t1);
-    st_xlate_ticks.QuadPart += t1.QuadPart - t0.QuadPart;
+    st_xlate_ticks += t1.QuadPart - t0.QuadPart;
     return host;
 }
 
 static u64 lookup_or_translate(u64 guest) {
-    auto it = blocks.find(guest);
-    return it != blocks.end() ? it->second : translate(guest);
+    AcquireSRWLockExclusive(&g_xlate_lock);
+    auto it = g_blocks.find(guest);
+    u64 h = (it != g_blocks.end()) ? it->second : translate_locked(guest);
+    ReleaseSRWLockExclusive(&g_xlate_lock);
+    return h;
 }
 
-// ---- Linux system calls (x86_64 numbers) ----
-static void print_stats();
-static long long sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
+// Invalidate all translated blocks on `page` (called from VEH on JIT write or munmap/mprotect).
+static void invalidate_code_page(u64 page) {
+    AcquireSRWLockExclusive(&g_xlate_lock);
+    auto pit = g_page_blocks.find(page);
+    if (pit != g_page_blocks.end()) {
+        for (u64 g : pit->second) g_blocks.erase(g);
+        g_page_blocks.erase(pit);
+        // Bump generation and wipe all threads' indirect jump tables & unlink direct edges safely:
+        // For simplicity in prototype, clear all direct-link targets on affected blocks by flushing g_blocks
+        // on full JIT invalidation if any block linked into `page`.
+        // Even cleaner: clear g_blocks + g_host_blocks + all thread tables (re-translating costs ~1.6 us/block!).
+        g_blocks.clear();
+        g_page_blocks.clear();
+        g_host_blocks.clear();
+        // Reset code cache after THUNK/ENTER? No, other threads may still be executing old blocks!
+        // Keep old code bytes intact (they just won't be reached after tables clear), and clear tables.
+        g_table_gen.fetch_add(1, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        for (Ctx* tc : g_threads) memset(tc->table, 0, 65536 * sizeof(Entry));
+        st_jit_inval++;
+    }
+    g_translated_pages.erase(page);
+    ReleaseSRWLockExclusive(&g_xlate_lock);
+}
 
-extern "C" u64 dispatch() {
-    st_exits[C->kind]++;
-    switch (C->kind) {
-    case K_DIRECT: {
-        u64 h = lookup_or_translate(C->next_rip);
-        if (C->site) { set_rel32((u8*)C->site, h); st_links++; }
-        return h;
-    }
-    case K_INDIRECT: {
-        u64 g = C->next_rip, h = lookup_or_translate(g);
-        Entry& en = TABLE[g & TABLE_MASK];
-        en.guest = g;
-        en.host = h;
-        return h;
-    }
-    case K_SYSCALL: {
-        st_syscalls++;
-        u64* r = C->gpr;
-        long long ret = sys(r[0], r[7], r[6], r[2], r[10], r[8], r[9]);
-        r[0] = (u64)ret;
-        r[1] = C->next_rip;  // syscall clobbers rcx / r11
-        r[11] = C->rflags;
-        return lookup_or_translate(C->next_rip);
-    }
-    default:
-        die("guest trap (int3/ud2/hlt) at %llx", (unsigned long long)C->next_rip);
+// ---- VFS & Rootfs ----
+static std::string g_rootfs;
+static std::string g_cwd = "/";
+static std::unordered_map<std::string, std::string> g_symlinks;
+
+static void load_symlinks_tsv(const std::string& rootfs) {
+    std::ifstream f(rootfs + "\\.wkernel-symlinks.tsv");
+    std::string line;
+    while (std::getline(f, line)) {
+        auto tab = line.find('\t');
+        if (tab != std::string::npos) {
+            std::string k = line.substr(0, tab);
+            std::string v = line.substr(tab + 1);
+            if (!v.empty() && v.back() == '\r') v.pop_back();
+            g_symlinks[k] = v;
+        }
     }
 }
 
-static u64 tid_address;
-static u64 rng_state = 0x9E3779B97F4A7C15ull;
+static std::string normalize_guest_path(const std::string& raw) {
+    std::string p = (!raw.empty() && raw[0] == '/') ? raw : (g_cwd + "/" + raw);
+    std::vector<std::string> parts;
+    std::stringstream ss(p);
+    std::string item;
+    while (std::getline(ss, item, '/')) {
+        if (item.empty() || item == ".") continue;
+        if (item == "..") { if (!parts.empty()) parts.pop_back(); }
+        else parts.push_back(item);
+    }
+    std::string out = "/";
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (i) out += "/";
+        out += parts[i];
+    }
+    return out;
+}
+
+static std::string resolve_guest_path(const std::string& raw, bool follow_last = true) {
+    std::string cur = normalize_guest_path(raw);
+    for (int depth = 0; depth < 24; depth++) {
+        // Check prefixes for symlinks
+        std::vector<std::string> parts;
+        std::stringstream ss(cur);
+        std::string item;
+        while (std::getline(ss, item, '/')) if (!item.empty()) parts.push_back(item);
+        bool replaced = false;
+        std::string prefix;
+        for (size_t i = 0; i < parts.size(); i++) {
+            prefix += "/" + parts[i];
+            if (i + 1 == parts.size() && !follow_last) break;
+            auto it = g_symlinks.find(prefix);
+            if (it != g_symlinks.end()) {
+                std::string target = it->second;
+                std::string rest;
+                for (size_t j = i + 1; j < parts.size(); j++) rest += "/" + parts[j];
+                if (!target.empty() && target[0] == '/') {
+                    cur = normalize_guest_path(target + rest);
+                } else {
+                    auto slash = prefix.rfind('/');
+                    std::string dir = (slash == 0) ? "/" : prefix.substr(0, slash);
+                    cur = normalize_guest_path(dir + "/" + target + rest);
+                }
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) break;
+    }
+    return cur;
+}
+
+static std::string guest_to_host(const std::string& guest_abs) {
+    if (g_rootfs.empty()) return guest_abs;
+    std::string h = g_rootfs;
+    for (char ch : guest_abs) h.push_back(ch == '/' ? '\\' : ch);
+    return h;
+}
+
+// ---- FD table ----
+struct FdObj {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    std::string guest_path;
+    bool is_dir = false;
+    bool is_std = false;
+    bool is_devnull = false;
+    bool cloexec = false;
+    std::vector<std::string> dir_entries;
+    size_t dir_pos = 0;
+};
+static std::mutex g_fd_mu;
+static std::unordered_map<int, FdObj> g_fds;
+static int g_next_fd = 3;
+
+static void init_std_fds() {
+    g_fds[0] = {GetStdHandle(STD_INPUT_HANDLE), "/dev/stdin", false, true, false, false};
+    g_fds[1] = {GetStdHandle(STD_OUTPUT_HANDLE), "/dev/stdout", false, true, false, false};
+    g_fds[2] = {GetStdHandle(STD_ERROR_HANDLE), "/dev/stderr", false, true, false, false};
+}
+
+static int alloc_fd_locked(FdObj obj, int min_fd = 3) {
+    int fd = std::max(min_fd, 3);
+    while (g_fds.count(fd)) fd++;
+    g_fds[fd] = std::move(obj);
+    return fd;
+}
+
+// ---- Virtual memory allocator ----
+static std::mutex g_vm_mu;
+static u64 g_mmap_cursor = MMAP_MIN_ADDR;
+static u64 g_brk_base = 0;
+static u64 g_brk_cur = 0;
 
 static DWORD win_prot(u64 prot) {
-    if (prot & 4) return PAGE_EXECUTE_READWRITE;
+    if (prot & 4) return (prot & 2) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
     if (prot & 2) return PAGE_READWRITE;
     if (prot & 1) return PAGE_READONLY;
     return PAGE_NOACCESS;
 }
-// Commits [addr, addr+len) region by region with the given protection.
-static bool commit(u64 addr, u64 len, u64 prot) {
+
+static bool vm_commit(u64 addr, u64 len, u64 prot) {
     u64 end = addr + len;
     while (addr < end) {
         MEMORY_BASIC_INFORMATION mi;
@@ -463,9 +870,14 @@ static bool commit(u64 addr, u64 len, u64 prot) {
         u64 rend = (u64)mi.BaseAddress + mi.RegionSize;
         u64 n = (rend < end ? rend : end) - addr;
         if (mi.State == MEM_FREE) {
-            if (!VirtualAlloc((void*)addr, n, MEM_RESERVE | MEM_COMMIT, win_prot(prot))) return false;
+            u64 base = addr & ~0xFFFFull;
+            u64 sz = ((addr + n + 0xFFFF) & ~0xFFFFull) - base;
+            if (!VirtualAlloc((void*)base, sz, MEM_RESERVE, PAGE_NOACCESS)) return false;
+            continue;
+        }
+        if (mi.State == MEM_RESERVE) {
+            if (!VirtualAlloc((void*)addr, n, MEM_COMMIT, prot ? win_prot(prot) : PAGE_NOACCESS)) return false;
         } else {
-            if (!VirtualAlloc((void*)addr, n, MEM_COMMIT, prot ? win_prot(prot) : PAGE_READWRITE)) return false;
             DWORD old;
             VirtualProtect((void*)addr, n, win_prot(prot), &old);
         }
@@ -473,7 +885,12 @@ static bool commit(u64 addr, u64 len, u64 prot) {
     }
     return true;
 }
-static void decommit(u64 addr, u64 len) {
+
+static void vm_decommit(u64 addr, u64 len) {
+    for (u64 pg = addr & ~0xFFFull; pg < addr + len; pg += 4096) {
+        if (g_translated_pages.count(pg)) invalidate_code_page(pg);
+        g_checked_ro_pages.erase(pg);
+    }
     u64 end = addr + len;
     while (addr < end) {
         MEMORY_BASIC_INFORMATION mi;
@@ -485,200 +902,1072 @@ static void decommit(u64 addr, u64 len) {
     }
 }
 
-static long long sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
-    (void)a5;
-    const long long L_ENOENT = -2, L_EBADF = -9, L_ENOMEM = -12, L_EINVAL = -22, L_ENOTTY = -25, L_ENOSYS = -38, L_ENODEV = -19;
-    switch (nr) {
-    case 0: return L_EBADF;                                    // read
-    case 1: {                                                // write
-        if (a0 != 1 && a0 != 2) return L_EBADF;
-        DWORD w = 0;
-        WriteFile(GetStdHandle(a0 == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE), (void*)a1, (DWORD)a2, &w, nullptr);
-        return w;
+static u64 vm_alloc_range(u64 len, u64 prot) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    u64 sz = (len + 0xFFFF) & ~0xFFFFull;
+    while (g_mmap_cursor + sz <= MMAP_MAX_ADDR) {
+        u64 cand = g_mmap_cursor;
+        g_mmap_cursor += sz;
+        void* p = VirtualAlloc((void*)cand, sz, MEM_RESERVE, PAGE_NOACCESS);
+        if (p) {
+            if (prot) {
+                if (!VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
+                    VirtualFree(p, 0, MEM_RELEASE);
+                    return 0;
+                }
+            }
+            return (u64)p;
+        }
     }
-    case 20: {                                               // writev
-        if (a0 != 1 && a0 != 2) return L_EBADF;
+    return 0;
+}
+
+// ---- Signals (Linux x86_64 rt_sigframe / ucontext_t) ----
+struct GuestSigAction {
+    u64 handler = 0;  // SIG_DFL=0, SIG_IGN=1
+    u64 flags = 0;
+    u64 restorer = 0;
+    u64 mask = 0;
+};
+static std::mutex g_sig_mu;
+static GuestSigAction g_sigactions[65];
+
+static const u64 SA_ONSTACK  = 0x08000000;
+static const u64 SA_RESTORER = 0x04000000;
+static const u64 SA_NODEFER  = 0x40000000;
+
+struct LinuxSigInfo {
+    i32 si_signo;
+    i32 si_errno;
+    i32 si_code;
+    i32 pad0;
+    u64 si_addr;
+    u8  pad[128 - 24];
+};
+
+struct LinuxStackT {
+    u64 ss_sp;
+    i32 ss_flags;
+    i32 pad;
+    u64 ss_size;
+};
+
+struct LinuxMContext {
+    u64 gregs[23]; // R8..R15, RDI, RSI, RBP, RBX, RDX, RAX, RCX, RSP, RIP, EFL, CSGSFS, ERR, TRAPNO, OLDMASK, CR2
+    u64 fpstate;
+    u64 reserved1[8];
+};
+
+struct LinuxUContext {
+    u64 uc_flags;
+    u64 uc_link;
+    LinuxStackT uc_stack;
+    LinuxMContext uc_mcontext;
+    u64 uc_sigmask;
+};
+
+struct LinuxRtSigFrame {
+    u64 pretcode;
+    LinuxUContext uc;
+    LinuxSigInfo info;
+};
+
+static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err) {
+    GuestSigAction sa;
+    {
+        std::lock_guard<std::mutex> lk(g_sig_mu);
+        if (sig < 1 || sig > 64) die("invalid signal %d", sig);
+        sa = g_sigactions[sig];
+    }
+    if (sa.handler == 0 || sa.handler == 1) {
+        fprintf(stderr, "[dbt] unhandled signal %d at guest %llx addr %llx\n",
+                sig, (unsigned long long)fault_rip, (unsigned long long)fault_addr);
+        print_stats();
+        ExitProcess(128 + sig);
+    }
+
+    u64 sp = c->gpr[4];
+    if ((sa.flags & SA_ONSTACK) && c->altstack_sp && !(c->altstack_flags & 2)) {
+        sp = c->altstack_sp + c->altstack_size;
+    } else {
+        sp -= 128; // x86_64 red zone
+    }
+    // At handler entry, rsp % 16 must be 8 (pretcode at [rsp], uc at [rsp+8]).
+    sp = (sp - sizeof(LinuxRtSigFrame)) & ~15ull;
+    sp -= 8;
+
+    auto* frame = reinterpret_cast<LinuxRtSigFrame*>(sp);
+    memset(frame, 0, sizeof *frame);
+    frame->pretcode = (sa.flags & SA_RESTORER) && sa.restorer ? sa.restorer : SIGRET_PAGE;
+
+    // Fill ucontext_t gregs in Linux x86_64 order
+    u64* g = frame->uc.uc_mcontext.gregs;
+    g[0]  = c->gpr[8];   // R8
+    g[1]  = c->gpr[9];   // R9
+    g[2]  = c->gpr[10];  // R10
+    g[3]  = c->gpr[11];  // R11
+    g[4]  = c->gpr[12];  // R12
+    g[5]  = c->gpr[13];  // R13
+    g[6]  = c->gpr[14];  // R14
+    g[7]  = c->gpr[15];  // R15
+    g[8]  = c->gpr[7];   // RDI
+    g[9]  = c->gpr[6];   // RSI
+    g[10] = c->gpr[5];   // RBP
+    g[11] = c->gpr[3];   // RBX
+    g[12] = c->gpr[2];   // RDX
+    g[13] = c->gpr[0];   // RAX
+    g[14] = c->gpr[1];   // RCX
+    g[15] = c->gpr[4];   // RSP
+    g[16] = fault_rip;   // RIP
+    g[17] = c->rflags;   // EFL
+    g[19] = fault_err;   // ERR
+    g[21] = c->sigmask;  // OLDMASK
+    g[22] = fault_addr;  // CR2
+    frame->uc.uc_sigmask = c->sigmask;
+
+    frame->info.si_signo = sig;
+    frame->info.si_code = 1; // SEGV_MAPERR / SI_KERNEL
+    frame->info.si_addr = fault_addr;
+
+    if (!(sa.flags & SA_NODEFER)) c->sigmask |= (1ull << (sig - 1));
+    c->sigmask |= sa.mask;
+
+    c->gpr[4] = sp;
+    c->gpr[7] = (u64)sig;                    // rdi = sig
+    c->gpr[6] = (u64)&frame->info;           // rsi = &siginfo
+    c->gpr[2] = (u64)&frame->uc;             // rdx = &ucontext
+    c->rflags &= ~0x400ull;                  // clear DF
+    c->next_rip = sa.handler;
+    return lookup_or_translate(sa.handler);
+}
+
+static u64 do_rt_sigreturn(Ctx* c) {
+    // At rt_sigreturn syscall, rsp points to LinuxUContext (pretcode was popped by ret).
+    auto* uc = reinterpret_cast<LinuxUContext*>(c->gpr[4]);
+    const u64* g = uc->uc_mcontext.gregs;
+    c->gpr[8]  = g[0];
+    c->gpr[9]  = g[1];
+    c->gpr[10] = g[2];
+    c->gpr[11] = g[3];
+    c->gpr[12] = g[4];
+    c->gpr[13] = g[5];
+    c->gpr[14] = g[6];
+    c->gpr[15] = g[7];
+    c->gpr[7]  = g[8];
+    c->gpr[6]  = g[9];
+    c->gpr[5]  = g[10];
+    c->gpr[3]  = g[11];
+    c->gpr[2]  = g[12];
+    c->gpr[0]  = g[13];
+    c->gpr[1]  = g[14];
+    c->gpr[4]  = g[15];
+    c->next_rip = g[16];
+    c->rflags   = (g[17] & 0x3F7FD5ull) | 0x202ull;
+    c->sigmask  = uc->uc_sigmask;
+    return lookup_or_translate(c->next_rip);
+}
+
+// ---- Linux x86_64 stat struct (144 bytes) ----
+struct LinuxStat64 {
+    u64 st_dev;
+    u64 st_ino;
+    u64 st_nlink;
+    u32 st_mode;
+    u32 st_uid;
+    u32 st_gid;
+    u32 pad0;
+    u64 st_rdev;
+    i64 st_size;
+    i64 st_blksize;
+    i64 st_blocks;
+    i64 st_atime;
+    i64 st_atime_nsec;
+    i64 st_mtime;
+    i64 st_mtime_nsec;
+    i64 st_ctime;
+    i64 st_ctime_nsec;
+    i64 unused[3];
+};
+
+static u64 fnv1a(const std::string& s) {
+    u64 h = 14695981039346656037ull;
+    for (u8 c : s) { h ^= c; h *= 1099511628211ull; }
+    return h ? h : 1;
+}
+
+static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat64* st) {
+    memset(st, 0, sizeof *st);
+    std::string gp = resolve_guest_path(guest_path, follow_last);
+    if (!follow_last && g_symlinks.count(gp)) {
+        st->st_dev = 1;
+        st->st_ino = fnv1a(gp);
+        st->st_nlink = 1;
+        st->st_mode = 0120777; // S_IFLNK
+        st->st_size = (i64)g_symlinks[gp].size();
+        st->st_blksize = 4096;
+        return true;
+    }
+    if (gp == "/dev/null") {
+        st->st_dev = 5; st->st_ino = 3; st->st_nlink = 1; st->st_mode = 0020666; st->st_blksize = 4096;
+        return true;
+    }
+    std::string hp = guest_to_host(gp);
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(hp.c_str(), GetFileExInfoStandard, &fad)) return false;
+    bool is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    st->st_dev = 1;
+    st->st_ino = fnv1a(gp);
+    st->st_nlink = is_dir ? 2 : 1;
+    st->st_mode = is_dir ? 0040755 : 0100755;
+    st->st_size = is_dir ? 4096 : (((i64)fad.nFileSizeHigh << 32) | fad.nFileSizeLow);
+    st->st_blksize = 4096;
+    st->st_blocks = (st->st_size + 511) / 512;
+    return true;
+}
+
+// ---- Guest thread trampoline for clone(CLONE_THREAD) ----
+struct ThreadStart {
+    Ctx* ctx;
+    u64 start_rip;
+};
+
+static DWORD WINAPI guest_thread_entry(LPVOID param) {
+    auto* ts = reinterpret_cast<ThreadStart*>(param);
+    Ctx* c = ts->ctx;
+    u64 rip = ts->start_rip;
+    delete ts;
+    bind_thread_ctx(c);
+    c->jmp_target = lookup_or_translate(rip);
+    ((void (*)())ENTER)();
+    return 0;
+}
+
+// ---- Linux x86_64 system calls ----
+static std::atomic<u64> g_rng{0x9E3779B97F4A7C15ull};
+
+static long long handle_openat(int dirfd, const char* path, u64 flags, u64 mode) {
+    (void)mode;
+    std::string p(path ? path : "");
+    if (p.empty()) return -2;
+    if (p[0] != '/' && dirfd != -100) {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find(dirfd);
+        if (it == g_fds.end()) return -9;
+        p = it->second.guest_path + "/" + p;
+    }
+    bool nofollow = (flags & 0400000) != 0; // O_NOFOLLOW
+    std::string gp = resolve_guest_path(p, !nofollow);
+    if (gp == "/dev/null") {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        return alloc_fd_locked({INVALID_HANDLE_VALUE, gp, false, false, true, (flags & 02000000) != 0});
+    }
+    std::string hp = guest_to_host(gp);
+    DWORD attr = GetFileAttributesA(hp.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        FdObj obj;
+        obj.guest_path = gp;
+        obj.is_dir = true;
+        obj.cloexec = (flags & 02000000) != 0;
+        WIN32_FIND_DATAA fd;
+        HANDLE fh = FindFirstFileA((hp + "\\*").c_str(), &fd);
+        if (fh != INVALID_HANDLE_VALUE) {
+            do { obj.dir_entries.push_back(fd.cFileName); } while (FindNextFileA(fh, &fd));
+            FindClose(fh);
+        }
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        return alloc_fd_locked(std::move(obj));
+    }
+    u64 acc_mode = flags & 3;
+    DWORD access = (acc_mode == 0) ? GENERIC_READ : (acc_mode == 1 ? GENERIC_WRITE : (GENERIC_READ | GENERIC_WRITE));
+    DWORD disp = OPEN_EXISTING;
+    if (flags & 0100) disp = (flags & 01000) ? CREATE_ALWAYS : OPEN_ALWAYS;
+    else if (flags & 01000) disp = TRUNCATE_EXISTING;
+    HANDLE h = CreateFileA(hp.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -2; // ENOENT
+    if (flags & 02000) SetFilePointer(h, 0, nullptr, FILE_END);
+    std::lock_guard<std::mutex> lk(g_fd_mu);
+    return alloc_fd_locked({h, gp, false, false, false, (flags & 02000000) != 0});
+}
+
+static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    const long long L_ENOENT = -2, L_EBADF = -9, L_EAGAIN = -11, L_ENOMEM = -12, L_EACCES = -13,
+                    L_ENODEV = -19, L_ENOTDIR = -20, L_EINVAL = -22, L_ENOTTY = -25, L_ENOSYS = -38;
+    if (g_trace) fprintf(stderr, "[tid %llu] sys %llu(%llx, %llx, %llx, %llx)\n",
+                         (unsigned long long)c->tid, (unsigned long long)nr,
+                         (unsigned long long)a0, (unsigned long long)a1,
+                         (unsigned long long)a2, (unsigned long long)a3);
+    switch (nr) {
+    case 0: { // read
+        FdObj obj;
+        { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+        if (obj.is_devnull) return 0;
+        if (obj.is_dir) return -21; // EISDIR
+        DWORD n = 0;
+        if (!ReadFile(obj.h, (void*)a1, (DWORD)a2, &n, nullptr)) return 0;
+        return n;
+    }
+    case 1: { // write
+        FdObj obj;
+        { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+        if (obj.is_devnull) return (long long)a2;
+        DWORD n = 0;
+        if (!WriteFile(obj.h, (void*)a1, (DWORD)a2, &n, nullptr)) return L_EBADF;
+        return n;
+    }
+    case 2: return handle_openat(-100, (const char*)a0, a1, a2); // open
+    case 3: { // close
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find((int)a0);
+        if (it == g_fds.end()) return L_EBADF;
+        if (!it->second.is_std && it->second.h != INVALID_HANDLE_VALUE) CloseHandle(it->second.h);
+        g_fds.erase(it);
+        return 0;
+    }
+    case 4: return fill_stat((const char*)a0, true, (LinuxStat64*)a1) ? 0 : L_ENOENT;  // stat
+    case 5: { // fstat
+        FdObj obj;
+        { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+        auto* st = (LinuxStat64*)a1;
+        memset(st, 0, sizeof *st);
+        if (obj.is_std || obj.is_devnull) { st->st_mode = 0020666; st->st_blksize = 4096; return 0; }
+        return fill_stat(obj.guest_path, true, st) ? 0 : L_ENOENT;
+    }
+    case 6: return fill_stat((const char*)a0, false, (LinuxStat64*)a1) ? 0 : L_ENOENT; // lstat
+    case 8: { // lseek
+        FdObj obj;
+        { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+        if (obj.h == INVALID_HANDLE_VALUE) return -29;
+        LARGE_INTEGER dist{}, out{};
+        dist.QuadPart = (LONGLONG)a1;
+        DWORD method = (a2 == 0) ? FILE_BEGIN : (a2 == 1 ? FILE_CURRENT : FILE_END);
+        if (!SetFilePointerEx(obj.h, dist, &out, method)) return L_EINVAL;
+        return out.QuadPart;
+    }
+    case 9: { // mmap
+        u64 addr = a0, len = (a1 + 0xFFF) & ~0xFFFull, prot = a2, flags = a3;
+        int fd = (int)a4;
+        u64 off = a5;
+        if (!len) return L_EINVAL;
+        bool fixed = (flags & (0x10 | 0x100000)) != 0;
+        bool anon = (flags & 0x20) != 0;
+        u64 base = 0;
+        if (fixed) {
+            for (u64 pg = addr & ~0xFFFull; pg < addr + len; pg += 4096) {
+                if (g_translated_pages.count(pg)) invalidate_code_page(pg);
+                g_checked_ro_pages.erase(pg);
+            }
+            if (!vm_commit(addr, len, anon ? prot : (prot | 2))) return L_ENOMEM;
+            base = addr;
+            if (anon && prot) memset((void*)base, 0, len);
+        } else {
+            base = vm_alloc_range(len, anon ? prot : (prot | 2));
+            if (!base) return L_ENOMEM;
+        }
+        if (!anon) {
+            FdObj obj;
+            { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find(fd); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+            if (obj.h != INVALID_HANDLE_VALUE) {
+                if (!vm_commit(base, len, 3)) return L_ENOMEM;
+                memset((void*)base, 0, len);
+                OVERLAPPED ov{};
+                ov.Offset = (DWORD)off;
+                ov.OffsetHigh = (DWORD)(off >> 32);
+                u64 rem = len, dst = base;
+                while (rem > 0) {
+                    DWORD chunk = (DWORD)std::min<u64>(rem, 64 << 20);
+                    DWORD got = 0;
+                    if (!ReadFile(obj.h, (void*)dst, chunk, &got, &ov) || got == 0) break;
+                    dst += got; rem -= got;
+                    u64 cur = (((u64)ov.OffsetHigh << 32) | ov.Offset) + got;
+                    ov.Offset = (DWORD)cur; ov.OffsetHigh = (DWORD)(cur >> 32);
+                }
+                vm_commit(base, len, prot);
+            }
+        }
+        return (long long)base;
+    }
+    case 10: { // mprotect
+        u64 len = (a1 + 0xFFF) & ~0xFFFull;
+        for (u64 pg = a0 & ~0xFFFull; pg < a0 + len; pg += 4096) {
+            if (g_translated_pages.count(pg)) invalidate_code_page(pg);
+            g_checked_ro_pages.erase(pg);
+        }
+        return vm_commit(a0, len, a2) ? 0 : L_ENOMEM;
+    }
+    case 11: vm_decommit(a0, (a1 + 0xFFF) & ~0xFFFull); return 0; // munmap
+    case 12: { // brk
+        std::lock_guard<std::mutex> lk(g_vm_mu);
+        if (!g_brk_base) {
+            g_brk_base = (u64)VirtualAlloc((void*)0x0000555580000000ull, 64 << 20, MEM_RESERVE, PAGE_NOACCESS);
+            if (!g_brk_base) g_brk_base = (u64)VirtualAlloc(nullptr, 64 << 20, MEM_RESERVE, PAGE_NOACCESS);
+            g_brk_cur = g_brk_base;
+        }
+        if (a0 == 0 || a0 < g_brk_base || a0 > g_brk_base + (64 << 20)) return (long long)g_brk_cur;
+        u64 old_pg = (g_brk_cur + 0xFFF) & ~0xFFFull;
+        u64 new_pg = (a0 + 0xFFF) & ~0xFFFull;
+        if (new_pg > old_pg) VirtualAlloc((void*)old_pg, new_pg - old_pg, MEM_COMMIT, PAGE_READWRITE);
+        g_brk_cur = a0;
+        return (long long)g_brk_cur;
+    }
+    case 13: { // rt_sigaction
+        int sig = (int)a0;
+        if (sig < 1 || sig > 64) return L_EINVAL;
+        std::lock_guard<std::mutex> lk(g_sig_mu);
+        if (a2) memcpy((void*)a2, &g_sigactions[sig], sizeof(GuestSigAction));
+        if (a1) memcpy(&g_sigactions[sig], (const void*)a1, sizeof(GuestSigAction));
+        return 0;
+    }
+    case 14: { // rt_sigprocmask
+        if (a2) *(u64*)a2 = c->sigmask;
+        if (a1) {
+            u64 set = *(const u64*)a1;
+            if (a0 == 0) c->sigmask |= set;       // SIG_BLOCK
+            else if (a0 == 1) c->sigmask &= ~set; // SIG_UNBLOCK
+            else if (a0 == 2) c->sigmask = set;   // SIG_SETMASK
+        }
+        return 0;
+    }
+    case 16: return L_ENOTTY; // ioctl
+    case 17: { // pread64
+        FdObj obj;
+        { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+        if (obj.h == INVALID_HANDLE_VALUE) return L_EBADF;
+        OVERLAPPED ov{};
+        ov.Offset = (DWORD)a3;
+        ov.OffsetHigh = (DWORD)(a3 >> 32);
+        DWORD got = 0;
+        if (!ReadFile(obj.h, (void*)a1, (DWORD)a2, &got, &ov)) return 0;
+        return got;
+    }
+    case 20: { // writev
         struct iov { u64 base, len; };
         long long tot = 0;
-        for (u64 i = 0; i < a2; i++) tot += sys(1, a0, ((iov*)a1)[i].base, ((iov*)a1)[i].len, 0, 0, 0);
+        for (u64 i = 0; i < a2; i++) {
+            long long r = sys(c, 1, a0, ((iov*)a1)[i].base, ((iov*)a1)[i].len, 0, 0, 0);
+            if (r < 0) return tot ? tot : r;
+            tot += r;
+        }
         return tot;
     }
-    case 3: return 0;                                        // close
-    case 9: {                                                // mmap
-        u64 addr = a0, len = (a1 + 0xFFF) & ~0xFFFull, prot = a2, flags = a3;
-        if (!(flags & 0x20)) return L_ENODEV;                  // only MAP_ANONYMOUS
-        if (flags & (0x10 | 0x100000)) {                     // MAP_FIXED(_NOREPLACE)
-            if (!commit(addr, len, prot ? prot : 1)) return L_ENOMEM;
-            if (!prot) { DWORD o; VirtualProtect((void*)addr, len, PAGE_NOACCESS, &o); }
-            else memset((void*)addr, 0, len);
-            return (long long)addr;
+    case 21: { // access
+        LinuxStat64 st;
+        return fill_stat((const char*)a0, true, &st) ? 0 : L_ENOENT;
+    }
+    case 24: SwitchToThread(); return 0; // sched_yield
+    case 25: { // mremap(old_addr, old_size, new_size, flags, new_addr)
+        u64 old_addr = a0, old_len = (a1 + 0xFFF) & ~0xFFFull, new_len = (a2 + 0xFFF) & ~0xFFFull, flags = a3, new_addr = a4;
+        if (!new_len) return L_EINVAL;
+        MEMORY_BASIC_INFORMATION mi{};
+        VirtualQuery((void*)old_addr, &mi, sizeof mi);
+        u64 prot = 3;
+        if (mi.Protect == PAGE_READONLY) prot = 1;
+        else if (mi.Protect == PAGE_EXECUTE_READ) prot = 5;
+        else if (mi.Protect == PAGE_EXECUTE_READWRITE) prot = 7;
+        else if (mi.Protect == PAGE_NOACCESS) prot = 0;
+        u64 dst = 0;
+        if (flags & 2) { // MREMAP_FIXED
+            dst = new_addr;
+            if (!vm_commit(dst, new_len, 3)) return L_ENOMEM;
+        } else if (new_len <= old_len) {
+            return (long long)old_addr;
+        } else if (flags & 1) { // MREMAP_MAYMOVE
+            dst = vm_alloc_range(new_len, 3);
+            if (!dst) return L_ENOMEM;
+        } else {
+            return L_ENOMEM;
         }
-        void* p = VirtualAlloc(nullptr, len, prot ? (MEM_RESERVE | MEM_COMMIT) : MEM_RESERVE, prot ? win_prot(prot) : PAGE_NOACCESS);
-        return p ? (long long)p : L_ENOMEM;
+        if (old_len && prot) memcpy((void*)dst, (void*)old_addr, (size_t)std::min(old_len, new_len));
+        if (prot != 3) vm_commit(dst, new_len, prot);
+        if (dst != old_addr) vm_decommit(old_addr, old_len);
+        return (long long)dst;
     }
-    case 10: {                                               // mprotect
-        u64 len = (a1 + 0xFFF) & ~0xFFFull;
-        if (!a2) { DWORD o; VirtualProtect((void*)a0, len, PAGE_NOACCESS, &o); return 0; }
-        return commit(a0, len, a2) ? 0 : L_ENOMEM;
-    }
-    case 11: decommit(a0, (a1 + 0xFFF) & ~0xFFFull); return 0; // munmap
-    case 28:                                                 // madvise
-        if (a2 == 4) {                                       // MADV_DONTNEED: zero
+    case 28: { // madvise
+        if (a2 == 4) { // MADV_DONTNEED
             MEMORY_BASIC_INFORMATION mi;
-            if (VirtualQuery((void*)a0, &mi, sizeof mi) && mi.State == MEM_COMMIT && mi.Protect != PAGE_NOACCESS)
+            if (VirtualQuery((void*)a0, &mi, sizeof mi) && mi.State == MEM_COMMIT &&
+                (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE))
                 memset((void*)a0, 0, (a1 + 0xFFF) & ~0xFFFull);
         }
         return 0;
-    case 12: return 0;                                       // brk
-    case 13: case 14: case 131: case 273: return 0;          // rt_sigaction, rt_sigprocmask, sigaltstack, set_robust_list
-    case 16: return L_ENOTTY;                                  // ioctl
-    case 39: case 186: return 1;                             // getpid, gettid
-    case 102: case 104: case 107: case 108: return 0;        // get[e]uid / get[e]gid
-    case 157: return L_EINVAL;                                 // prctl
-    case 158:                                                // arch_prctl
+    }
+    case 32: case 33: case 292: { // dup, dup2, dup3
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find((int)a0);
+        if (it == g_fds.end()) return L_EBADF;
+        FdObj copy = it->second;
+        if (!copy.is_std && copy.h != INVALID_HANDLE_VALUE)
+            DuplicateHandle(GetCurrentProcess(), copy.h, GetCurrentProcess(), &copy.h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        if (nr == 32) return alloc_fd_locked(std::move(copy));
+        int dst = (int)a1;
+        if (dst == (int)a0) return dst;
+        if (g_fds.count(dst) && !g_fds[dst].is_std && g_fds[dst].h != INVALID_HANDLE_VALUE) CloseHandle(g_fds[dst].h);
+        g_fds[dst] = std::move(copy);
+        return dst;
+    }
+    case 35: { // nanosleep
+        if (a0) {
+            auto* ts = (const i64*)a0;
+            DWORD ms = (DWORD)(ts[0] * 1000 + ts[1] / 1000000);
+            Sleep(ms);
+        }
+        return 0;
+    }
+    case 39: return (long long)g_pid; // getpid
+    case 56: { // clone
+        u64 flags = a0, child_stack = a1, ptid = a2, ctid = a3, tls = a4;
+        if (!(flags & 0x00010000)) return L_ENOSYS; // CLONE_THREAD required here (fork is multi-process)
+        Ctx* child = alloc_ctx();
+        memcpy(child->gpr, c->gpr, sizeof child->gpr);
+        child->rflags = c->rflags;
+        child->gpr[0] = 0; // child returns 0
+        if (child_stack) child->gpr[4] = child_stack;
+        child->fs_base = (flags & 0x00080000) ? tls : c->fs_base; // CLONE_SETTLS
+        child->gs_base = c->gs_base;
+        child->sigmask = c->sigmask;
+        child->tid = g_next_tid.fetch_add(1);
+        memcpy((void*)child->xsave_ptr, (void*)c->xsave_ptr, 0x1000);
+        if (flags & 0x00100000) *(u32*)ptid = (u32)child->tid; // CLONE_PARENT_SETTID
+        if (flags & 0x01000000) *(u32*)ctid = (u32)child->tid; // CLONE_CHILD_SETTID
+        if (flags & 0x00200000) child->clear_child_tid = ctid; // CLONE_CHILD_CLEARTID
+        auto* ts = new ThreadStart{child, c->next_rip};
+        HANDLE th = CreateThread(nullptr, 0, guest_thread_entry, ts, 0, nullptr);
+        if (!th) { delete ts; free_ctx(child); return L_EAGAIN; }
+        CloseHandle(th);
+        return (long long)child->tid;
+    }
+    case 60: { // exit (single thread)
+        if (c->clear_child_tid) {
+            *(volatile u32*)c->clear_child_tid = 0;
+            WakeByAddressAll((void*)c->clear_child_tid);
+        }
+        if (c->tid == g_pid) { fflush(stdout); print_stats(); ExitProcess((UINT)a0); }
+        free_ctx(c);
+        ExitThread((DWORD)a0);
+    }
+    case 63: { // uname
+        struct Uts { char s[65], n[65], r[65], v[65], m[65], d[65]; };
+        auto* u = (Uts*)a0;
+        memset(u, 0, sizeof *u);
+        strcpy(u->s, "Linux");
+        strcpy(u->n, "localhost");
+        strcpy(u->r, "6.6.30-android16-wkernel");
+        strcpy(u->v, "#1 SMP PREEMPT");
+        strcpy(u->m, "x86_64");
+        strcpy(u->d, "localdomain");
+        return 0;
+    }
+    case 72: { // fcntl
+        if (a1 == 1) return 0; // F_GETFD
+        if (a1 == 2) return 0; // F_SETFD
+        if (a1 == 3) return 0; // F_GETFL
+        if (a1 == 4) return 0; // F_SETFL
+        if (a1 == 0 || a1 == 1030) { // F_DUPFD / F_DUPFD_CLOEXEC
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find((int)a0);
+            if (it == g_fds.end()) return L_EBADF;
+            FdObj copy = it->second;
+            if (!copy.is_std && copy.h != INVALID_HANDLE_VALUE)
+                DuplicateHandle(GetCurrentProcess(), copy.h, GetCurrentProcess(), &copy.h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            return alloc_fd_locked(std::move(copy), (int)a2);
+        }
+        return 0;
+    }
+    case 79: { // getcwd
+        if (a1 < g_cwd.size() + 1) return -34;
+        memcpy((void*)a0, g_cwd.c_str(), g_cwd.size() + 1);
+        return (long long)g_cwd.size() + 1;
+    }
+    case 80: { // chdir
+        std::string np = resolve_guest_path((const char*)a0, true);
+        g_cwd = np;
+        return 0;
+    }
+    case 89: { // readlink
+        std::string gp = normalize_guest_path((const char*)a0);
+        std::string target;
+        if (gp == "/proc/self/exe") {
+            target = g_exe_guest_path;
+        } else if (gp.rfind("/proc/self/fd/", 0) == 0) {
+            int fd = atoi(gp.c_str() + 14);
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find(fd);
+            if (it == g_fds.end()) return L_ENOENT;
+            target = it->second.guest_path;
+        } else {
+            auto it = g_symlinks.find(gp);
+            if (it == g_symlinks.end()) return L_ENOENT;
+            target = it->second;
+        }
+        size_t n = std::min<size_t>(target.size(), (size_t)a2);
+        memcpy((void*)a1, target.data(), n);
+        return (long long)n;
+    }
+    case 96: { // gettimeofday
+        if (a0) {
+            FILETIME ft; GetSystemTimePreciseAsFileTime(&ft);
+            u64 t = (((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull;
+            ((u64*)a0)[0] = t / 10000000;
+            ((u64*)a0)[1] = (t % 10000000) / 10;
+        }
+        return 0;
+    }
+    case 97: { // getrlimit
+        if (a1) { ((u64*)a1)[0] = 8 << 20; ((u64*)a1)[1] = ~0ull; }
+        return 0;
+    }
+    case 102: case 104: case 107: case 108: return 0; // get[e]uid/gid
+    case 110: return 1; // getppid
+    case 131: { // sigaltstack
+        if (a1) {
+            auto* old = (LinuxStackT*)a1;
+            old->ss_sp = c->altstack_sp;
+            old->ss_flags = (i32)c->altstack_flags;
+            old->ss_size = c->altstack_size;
+        }
+        if (a0) {
+            auto* ss = (const LinuxStackT*)a0;
+            c->altstack_sp = ss->ss_sp;
+            c->altstack_flags = (u32)ss->ss_flags;
+            c->altstack_size = ss->ss_size;
+        }
+        return 0;
+    }
+    case 137: case 138: { // statfs / fstatfs
+        u64* sf = (u64*)a1;
+        memset(sf, 0, 120);
+        sf[0] = 0xEF53;   // EXT4_SUPER_MAGIC
+        sf[1] = 4096;     // f_bsize
+        sf[2] = 1000000;  // f_blocks
+        sf[3] = 500000;   // f_bfree
+        sf[4] = 500000;   // f_bavail
+        sf[5] = 100000;   // f_files
+        sf[6] = 50000;    // f_ffree
+        sf[8] = 255;      // f_namelen
+        sf[9] = 4096;     // f_frsize
+        return 0;
+    }
+    case 143: if (a1) *(u32*)a1 = 0; return 0; // sched_getparam
+    case 145: return 0; // sched_getscheduler (SCHED_OTHER)
+    case 157: return 0; // prctl
+    case 158: // arch_prctl
         switch (a0) {
-        case 0x1001: C->gs_base = a1; return 0;
-        case 0x1002: C->fs_base = a1; return 0;
-        case 0x1003: *(u64*)a1 = C->fs_base; return 0;
-        case 0x1004: *(u64*)a1 = C->gs_base; return 0;
+        case 0x1001: c->gs_base = a1; return 0;
+        case 0x1002: c->fs_base = a1; return 0;
+        case 0x1003: *(u64*)a1 = c->fs_base; return 0;
+        case 0x1004: *(u64*)a1 = c->gs_base; return 0;
         }
         return L_EINVAL;
-    case 218: tid_address = a0; return 1;                    // set_tid_address
-    case 228: {                                              // clock_gettime
+    case 186: return (long long)c->tid; // gettid
+    case 202: { // futex
+        u32* uaddr = (u32*)a0;
+        int op = (int)(a1 & 0x7F);
+        u32 val = (u32)a2;
+        if (op == 0 || op == 9) { // FUTEX_WAIT / FUTEX_WAIT_BITSET
+            DWORD timeout = INFINITE;
+            if (a3) {
+                auto* ts = (const i64*)a3;
+                timeout = (DWORD)std::max<i64>(0, ts[0] * 1000 + ts[1] / 1000000);
+            }
+            if (!WaitOnAddress(uaddr, &val, 4, timeout)) {
+                return (GetLastError() == ERROR_TIMEOUT) ? -110 : L_EAGAIN;
+            }
+            return 0;
+        }
+        if (op == 1 || op == 10) { // FUTEX_WAKE / FUTEX_WAKE_BITSET
+            if (val <= 1) WakeByAddressSingle(uaddr);
+            else WakeByAddressAll(uaddr);
+            return (long long)val;
+        }
+        return 0;
+    }
+    case 217: { // getdents64
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find((int)a0);
+        if (it == g_fds.end() || !it->second.is_dir) return L_ENOTDIR;
+        u8* out = (u8*)a1;
+        size_t pos = 0, cap = (size_t)a2;
+        while (it->second.dir_pos < it->second.dir_entries.size()) {
+            const std::string& name = it->second.dir_entries[it->second.dir_pos];
+            size_t reclen = (19 + name.size() + 1 + 7) & ~7ull;
+            if (pos + reclen > cap) break;
+            *(u64*)(out + pos) = fnv1a(name);
+            *(i64*)(out + pos + 8) = (i64)(it->second.dir_pos + 1);
+            *(u16*)(out + pos + 16) = (u16)reclen;
+            out[pos + 18] = 0; // DT_UNKNOWN
+            memcpy(out + pos + 19, name.c_str(), name.size() + 1);
+            pos += reclen;
+            it->second.dir_pos++;
+        }
+        return (long long)pos;
+    }
+    case 218: c->clear_child_tid = a0; return (long long)c->tid; // set_tid_address
+    case 228: { // clock_gettime
         u64* ts = (u64*)a1;
         if (a0 == 0) {
-            FILETIME ft;
-            GetSystemTimePreciseAsFileTime(&ft);
+            FILETIME ft; GetSystemTimePreciseAsFileTime(&ft);
             u64 t = (((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull;
             ts[0] = t / 10000000; ts[1] = (t % 10000000) * 100;
         } else {
             static LARGE_INTEGER f;
             if (!f.QuadPart) QueryPerformanceFrequency(&f);
-            LARGE_INTEGER c;
-            QueryPerformanceCounter(&c);
-            ts[0] = c.QuadPart / f.QuadPart;
-            ts[1] = (c.QuadPart % f.QuadPart) * 1000000000ull / f.QuadPart;
+            LARGE_INTEGER cnt; QueryPerformanceCounter(&cnt);
+            ts[0] = cnt.QuadPart / f.QuadPart;
+            ts[1] = (cnt.QuadPart % f.QuadPart) * 1000000000ull / f.QuadPart;
         }
         return 0;
     }
-    case 302:                                                // prlimit64
-        if (a3) { u64* r = (u64*)a3; r[0] = 8 << 20; r[1] = ~0ull; }
-        return 0;
-    case 318:                                                // getrandom
-        for (u64 i = 0; i < a1; i++) {
-            rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17;
-            ((u8*)a0)[i] = (u8)rng_state;
-        }
-        return (long long)a1;
-    case 257: case 2: case 89: case 267: return L_ENOENT;      // openat, open, readlink(at)
-    case 60: case 231:                                       // exit, exit_group
+    case 231: // exit_group
         fflush(stdout);
         print_stats();
         ExitProcess((UINT)a0);
+    case 257: return handle_openat((int)a0, (const char*)a1, a2, a3); // openat
+    case 262: { // newfstatat
+        std::string p((const char*)a1 ? (const char*)a1 : "");
+        if ((a3 & 0x1000) && p.empty()) return sys(c, 5, a0, a2, 0, 0, 0, 0); // AT_EMPTY_PATH
+        if (!p.empty() && p[0] != '/' && (int)a0 != -100) {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find((int)a0);
+            if (it == g_fds.end()) return L_EBADF;
+            p = it->second.guest_path + "/" + p;
+        }
+        bool follow = !(a3 & 0x100); // AT_SYMLINK_NOFOLLOW
+        return fill_stat(p, follow, (LinuxStat64*)a2) ? 0 : L_ENOENT;
+    }
+    case 267: { // readlinkat
+        std::string p((const char*)a1 ? (const char*)a1 : "");
+        if (p == "/proc/self/exe") {
+            // handled below if needed
+        }
+        return sys(c, 89, (u64)p.c_str(), a2, a3, 0, 0, 0);
+    }
+    case 269: case 439: { // faccessat / faccessat2
+        LinuxStat64 st;
+        return fill_stat((const char*)a1, true, &st) ? 0 : L_ENOENT;
+    }
+    case 273: return 0; // set_robust_list
+    case 302: // prlimit64
+        if (a3) { ((u64*)a3)[0] = 8 << 20; ((u64*)a3)[1] = ~0ull; }
+        return 0;
+    case 318: { // getrandom
+        u64 s = g_rng.fetch_add(0x9E3779B97F4A7C15ull);
+        for (u64 i = 0; i < a1; i++) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            ((u8*)a0)[i] = (u8)s;
+        }
+        return (long long)a1;
+    }
+    case 332: { // statx
+        LinuxStat64 st;
+        std::string p((const char*)a1 ? (const char*)a1 : "");
+        if (!fill_stat(p, !(a2 & 0x100), &st)) return L_ENOENT;
+        u8* sx = (u8*)a4;
+        memset(sx, 0, 256);
+        *(u32*)(sx + 0)  = 0x7FF; // stx_mask
+        *(u32*)(sx + 4)  = 4096;  // stx_blksize
+        *(u32*)(sx + 16) = (u32)st.st_nlink;
+        *(u16*)(sx + 28) = (u16)st.st_mode;
+        *(u64*)(sx + 32) = st.st_ino;
+        *(u64*)(sx + 40) = (u64)st.st_size;
+        *(u64*)(sx + 48) = (u64)st.st_blocks;
+        return 0;
+    }
+    case 334: return L_ENOSYS; // rseq (bionic handles ENOSYS cleanly)
     default: {
-        static bool seen[512];
-        if (nr < 512 && !seen[nr]) { seen[nr] = true; fprintf(stderr, "[dbt] unimplemented syscall %llu\n", (unsigned long long)nr); }
+        static std::mutex mu;
+        static std::unordered_set<u64> seen;
+        std::lock_guard<std::mutex> lk(mu);
+        if (seen.insert(nr).second && g_trace)
+            fprintf(stderr, "[dbt] unimplemented syscall %llu\n", (unsigned long long)nr);
         return L_ENOSYS;
     }
     }
 }
 
-static void print_stats() {
-    fprintf(stderr,
-            "[dbt] %llu blocks, %llu guest bytes -> %llu host bytes, translation %.2f ms (%.2f us/block)\n"
-            "[dbt] exits: direct %llu, indirect miss %llu, syscall %llu; links %llu\n",
-            (unsigned long long)st_blocks, (unsigned long long)st_guest_bytes, (unsigned long long)st_host_bytes,
-            qpc_ms(st_xlate_ticks.QuadPart), st_blocks ? qpc_ms(st_xlate_ticks.QuadPart) * 1000.0 / st_blocks : 0.0,
-            (unsigned long long)st_exits[K_DIRECT], (unsigned long long)st_exits[K_INDIRECT],
-            (unsigned long long)st_exits[K_SYSCALL], (unsigned long long)st_links);
-    fflush(stderr);
+extern "C" u64 dispatch(Ctx* c) {
+    st_exits[c->kind]++;
+    switch (c->kind) {
+    case K_DIRECT: {
+        u64 h = lookup_or_translate(c->next_rip);
+        if (c->site) {
+            AcquireSRWLockExclusive(&g_xlate_lock);
+            set_rel32((u8*)c->site, h);
+            st_links++;
+            ReleaseSRWLockExclusive(&g_xlate_lock);
+        }
+        return h;
+    }
+    case K_INDIRECT: {
+        u64 g = c->next_rip, h = lookup_or_translate(g);
+        Entry& en = c->table[g & 0xFFFF];
+        en.guest = g;
+        en.host = h;
+        return h;
+    }
+    case K_SYSCALL: {
+        st_syscalls++;
+        u64* r = c->gpr;
+        if (r[0] == 15) return do_rt_sigreturn(c); // rt_sigreturn
+        long long ret = sys(c, r[0], r[7], r[6], r[2], r[10], r[8], r[9]);
+        r[0] = (u64)ret;
+        r[1] = c->next_rip;
+        r[11] = c->rflags;
+        return lookup_or_translate(c->next_rip);
+    }
+    case K_SIGDELIVER:
+        return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err);
+    default:
+        die("guest trap (int3/ud2/hlt) at %llx", (unsigned long long)c->next_rip);
+    }
+}
+
+// ---- VEH: JIT write-protection invalidation + guest signal delivery ----
+static bool find_guest_rip(u64 host_pc, u64* out_guest_rip) {
+    AcquireSRWLockShared(&g_xlate_lock);
+    auto it = g_host_blocks.upper_bound(host_pc);
+    if (it != g_host_blocks.begin()) {
+        --it;
+        const BlockInfo& bi = it->second;
+        if (host_pc >= bi.host_start && host_pc < bi.host_end) {
+            u64 off = host_pc - bi.host_start;
+            u64 g_off = 0;
+            for (const auto& im : bi.insns) {
+                if (im.host_off <= off) g_off = im.guest_off;
+                else break;
+            }
+            *out_guest_rip = bi.guest_start + g_off;
+            ReleaseSRWLockShared(&g_xlate_lock);
+            return true;
+        }
+    }
+    ReleaseSRWLockShared(&g_xlate_lock);
+    return false;
 }
 
 static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
-    u64 pc = ep->ContextRecord->Rip;
-    u64 bh = 0, bg = 0;
-    for (auto& s : starts) if (s.first <= pc && s.first > bh) { bh = s.first; bg = s.second; }
-    fprintf(stderr, "[dbt] exception %08lx at host %llx (block for guest %llx +%llx), addr %llx\n",
-            ep->ExceptionRecord->ExceptionCode, (unsigned long long)pc, (unsigned long long)bg,
-            (unsigned long long)(pc - bh), (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    u64 host_pc = ep->ContextRecord->Rip;
+
+    // 1. Check JIT / self-modifying code write to a write-protected translated code page
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
+        u64 addr = ep->ExceptionRecord->ExceptionInformation[1];
+        u64 page = addr & ~0xFFFull;
+        bool is_code_page = false;
+        AcquireSRWLockShared(&g_xlate_lock);
+        is_code_page = g_translated_pages.count(page) != 0;
+        ReleaseSRWLockShared(&g_xlate_lock);
+        if (is_code_page) {
+            invalidate_code_page(page);
+            DWORD old;
+            VirtualProtect((void*)page, 4096, PAGE_READWRITE, &old);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    // 2. Guest synchronous signal (SIGSEGV / SIGFPE / SIGILL) inside translated code
+    int sig = 0;
+    if (code == EXCEPTION_ACCESS_VIOLATION) sig = 11;       // SIGSEGV
+    else if (code == EXCEPTION_INT_DIVIDE_BY_ZERO) sig = 8; // SIGFPE
+    else if (code == EXCEPTION_ILLEGAL_INSTRUCTION) sig = 4;// SIGILL
+
+    u64 guest_rip = 0;
+    if (sig && host_pc >= CACHE_ADDR && host_pc < CACHE_ADDR + CACHE_SIZE && find_guest_rip(host_pc, &guest_rip)) {
+        Ctx* c = reinterpret_cast<Ctx*>(TlsGetValue(g_tls_ctx_slot));
+        if (c) {
+            c->pending_sig = (u32)sig;
+            c->fault_addr = (sig == 11) ? ep->ExceptionRecord->ExceptionInformation[1] : guest_rip;
+            c->fault_rip = guest_rip;
+            c->fault_err = (sig == 11 && ep->ExceptionRecord->ExceptionInformation[0] == 1) ? 6 : 4;
+            c->kind = K_SIGDELIVER;
+            c->site = 0;
+            c->next_rip = guest_rip;
+            // Redirect execution to THUNK (all 16 guest GPRs + RFLAGS are in ContextRecord!)
+            ep->ContextRecord->Rip = THUNK;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    fprintf(stderr, "[dbt] fatal exception %08lx at host %llx (guest %llx), addr %llx\n",
+            code, (unsigned long long)host_pc, (unsigned long long)guest_rip,
+            (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
     print_stats();
     ExitProcess(98);
 }
 
-// ---- ELF loading ----
-struct Ehdr { u8 ident[16]; uint16_t type, machine; u32 version; u64 entry, phoff, shoff; u32 flags; uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; };
+// ---- ELF loader (ET_EXEC + ET_DYN + PT_INTERP) ----
+struct Ehdr { u8 ident[16]; u16 type, machine; u32 version; u64 entry, phoff, shoff; u32 flags; u16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx; };
 struct Phdr { u32 type, flags; u64 offset, vaddr, paddr, filesz, memsz, align; };
 
-int main(int argc, char** argv) {
-    if (argc < 2) die("usage: dbt <static x86_64 ELF> [args]");
-    FILE* f = fopen(argv[1], "rb");
-    if (!f) die("cannot open %s", argv[1]);
-    std::vector<u8> img;
+struct MappedElf {
+    u64 entry, bias, phdr_vaddr, phent, phnum, max_end;
+    std::string interp;
+};
+
+static MappedElf load_elf_file(const std::string& host_path, u64 default_bias) {
+    FILE* f = fopen(host_path.c_str(), "rb");
+    if (!f) die("cannot open ELF %s", host_path.c_str());
     fseek(f, 0, SEEK_END);
-    img.resize(ftell(f));
+    size_t sz = (size_t)ftell(f);
     fseek(f, 0, SEEK_SET);
-    fread(img.data(), 1, img.size(), f);
+    std::vector<u8> img(sz);
+    fread(img.data(), 1, sz, f);
     fclose(f);
-    Ehdr* eh = (Ehdr*)img.data();
-    if (memcmp(eh->ident, "\x7f" "ELF", 4) || eh->machine != 62 || eh->type != 2) die("not a static x86_64 ET_EXEC");
-    Phdr* ph = (Phdr*)(img.data() + eh->phoff);
+
+    auto* eh = (Ehdr*)img.data();
+    if (sz < sizeof(Ehdr) || memcmp(eh->ident, "\x7f" "ELF", 4) || eh->machine != 62)
+        die("%s: not an x86_64 ELF", host_path.c_str());
+    if (eh->type != 2 && eh->type != 3) die("%s: unsupported ELF type %u", host_path.c_str(), eh->type);
+
+    u64 bias = (eh->type == 2) ? 0 : default_bias;
+    auto* ph = (Phdr*)(img.data() + eh->phoff);
+    MappedElf m{};
+    m.bias = bias;
+    m.entry = bias + eh->entry;
+    m.phent = eh->phentsize;
+    m.phnum = eh->phnum;
+
     u64 lo = ~0ull, hi = 0;
-    for (int i = 0; i < eh->phnum; i++) if (ph[i].type == 1) {
-        lo = ph[i].vaddr < lo ? ph[i].vaddr : lo;
-        hi = ph[i].vaddr + ph[i].memsz > hi ? ph[i].vaddr + ph[i].memsz : hi;
+    for (int i = 0; i < eh->phnum; i++) {
+        if (ph[i].type == 3 && ph[i].filesz > 0) { // PT_INTERP
+            m.interp.assign((const char*)(img.data() + ph[i].offset), (size_t)ph[i].filesz);
+            while (!m.interp.empty() && m.interp.back() == '\0') m.interp.pop_back();
+        }
+        if (ph[i].type == 1) { // PT_LOAD
+            u64 s = (bias + ph[i].vaddr) & ~0xFFFull;
+            u64 e = (bias + ph[i].vaddr + ph[i].memsz + 0xFFF) & ~0xFFFull;
+            lo = std::min(lo, s);
+            hi = std::max(hi, e);
+            if (ph[i].offset <= eh->phoff && eh->phoff < ph[i].offset + ph[i].filesz)
+                m.phdr_vaddr = bias + ph[i].vaddr + (eh->phoff - ph[i].offset);
+        }
     }
-    lo &= ~0xFFFFull;
-    hi = (hi + 0xFFFF) & ~0xFFFFull;
-    if (hi > TABLE_ADDR) die("guest image must end below %llx", (unsigned long long)TABLE_ADDR);
-    if (!VirtualAlloc((void*)lo, hi - lo, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
-        die("cannot map guest image at %llx (%lu)", (unsigned long long)lo, GetLastError());
-    for (int i = 0; i < eh->phnum; i++) if (ph[i].type == 1)
-        memcpy((void*)ph[i].vaddr, img.data() + ph[i].offset, ph[i].filesz);
-    if (!VirtualAlloc((void*)TABLE_ADDR, (TABLE_MASK + 1) * sizeof(Entry), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||
-        !VirtualAlloc((void*)CTX_ADDR, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ||
-        !VirtualAlloc((void*)CACHE_ADDR, CACHE_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
-        die("cannot map translator regions (%lu)", GetLastError());
+    if (!m.phdr_vaddr) m.phdr_vaddr = lo + eh->phoff;
+    m.max_end = hi;
+
+    u64 rlo = lo & ~0xFFFFull;
+    u64 rhi = (hi + 0xFFFF) & ~0xFFFFull;
+    if (!VirtualAlloc((void*)rlo, rhi - rlo, MEM_RESERVE, PAGE_NOACCESS))
+        die("VirtualAlloc reserve %llx..%llx failed (%lu)", (unsigned long long)rlo, (unsigned long long)rhi, GetLastError());
+    for (int i = 0; i < eh->phnum; i++) {
+        if (ph[i].type != 1 || ph[i].memsz == 0) continue;
+        u64 s = (bias + ph[i].vaddr) & ~0xFFFull;
+        u64 e = (bias + ph[i].vaddr + ph[i].memsz + 0xFFF) & ~0xFFFull;
+        if (!VirtualAlloc((void*)s, e - s, MEM_COMMIT, PAGE_READWRITE))
+            die("VirtualAlloc commit %llx..%llx failed (%lu)", (unsigned long long)s, (unsigned long long)e, GetLastError());
+        if (ph[i].filesz > 0)
+            memcpy((void*)(bias + ph[i].vaddr), img.data() + ph[i].offset, (size_t)ph[i].filesz);
+    }
+    for (int i = 0; i < eh->phnum; i++) {
+        if (ph[i].type != 1 || ph[i].memsz == 0) continue;
+        u64 s = (bias + ph[i].vaddr) & ~0xFFFull;
+        u64 e = (bias + ph[i].vaddr + ph[i].memsz + 0xFFF) & ~0xFFFull;
+        u64 prot = ((ph[i].flags & 4) ? 1 : 0) | ((ph[i].flags & 2) ? 2 : 0) | ((ph[i].flags & 1) ? 4 : 0);
+        DWORD old;
+        VirtualProtect((void*)s, e - s, win_prot(prot ? prot : 1), &old);
+    }
+    return m;
+}
+
+int main(int argc, char** argv) {
+    int argi = 1;
+    while (argi < argc) {
+        if (!strcmp(argv[argi], "--rootfs") && argi + 1 < argc) { g_rootfs = argv[++argi]; argi++; }
+        else if (!strcmp(argv[argi], "--trace")) { g_trace = true; argi++; }
+        else if (!strcmp(argv[argi], "--stats")) { g_stats = true; argi++; }
+        else if (!strcmp(argv[argi], "--")) { argi++; break; }
+        else break;
+    }
+    if (argi >= argc) die("usage: dbt [--rootfs <dir>] [--trace] [--stats] <x86_64 ELF> [args...]");
+
+    if (!g_rootfs.empty()) load_symlinks_tsv(g_rootfs);
+    init_std_fds();
+
+    // Allocate 4 Windows TEB TLS slots (< 64) for lock-free per-thread Ctx access.
+    DWORD s_ctx = TlsAlloc(), s_s1 = TlsAlloc(), s_s2 = TlsAlloc(), s_jmp = TlsAlloc();
+    if (s_ctx >= 64 || s_s1 >= 64 || s_s2 >= 64 || s_jmp >= 64)
+        die("TLS slots >= 64 (%lu %lu %lu %lu)", s_ctx, s_s1, s_s2, s_jmp);
+    g_tls_ctx_slot = s_ctx;
+    TEB_TLS_CTX = 0x1480 + s_ctx * 8;
+    TEB_TLS_S1  = 0x1480 + s_s1 * 8;
+    TEB_TLS_S2  = 0x1480 + s_s2 * 8;
+    TEB_TLS_JMP = 0x1480 + s_jmp * 8;
+
+    // Reserve & commit translator code cache + sigreturn trampoline page.
+    if (!VirtualAlloc((void*)CACHE_ADDR, CACHE_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+        die("cannot map code cache at %llx (%lu)", (unsigned long long)CACHE_ADDR, GetLastError());
     cache_cur = (u8*)CACHE_ADDR;
     cache_end = cache_cur + CACHE_SIZE;
+
+    if (!VirtualAlloc((void*)SIGRET_PAGE, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+        die("cannot map sigreturn page (%lu)", GetLastError());
+    // mov eax, 15; syscall
+    static const u8 sigret_code[] = {0xB8, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05};
+    memcpy((void*)SIGRET_PAGE, sigret_code, sizeof sigret_code);
+
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     AddVectoredExceptionHandler(1, on_fault);
     emit_thunk();
 
-    // Initial stack: argc, argv, envp, auxv (what bionic's static start-up reads).
-    const u64 stack_size = 8 << 20;
-    u8* stack = (u8*)VirtualAlloc(nullptr, stack_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    u8* sp = stack + stack_size;
+    std::string exe_guest = argv[argi];
+    g_exe_guest_path = normalize_guest_path(exe_guest);
+    std::string exe_host = g_rootfs.empty() ? exe_guest : guest_to_host(resolve_guest_path(exe_guest, true));
+    MappedElf main_elf = load_elf_file(exe_host, MAIN_PIE_BIAS);
+    u64 start_pc = main_elf.entry;
+    u64 at_base = 0;
+    if (!main_elf.interp.empty()) {
+        std::string interp_host = g_rootfs.empty() ? main_elf.interp : guest_to_host(resolve_guest_path(main_elf.interp, true));
+        MappedElf interp_elf = load_elf_file(interp_host, INTERP_BIAS);
+        start_pc = interp_elf.entry;
+        at_base = interp_elf.bias;
+    }
+
+    // Guest initial stack
+    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - STACK_SIZE), STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!stack) die("cannot map guest stack (%lu)", GetLastError());
+    u8* sp = stack + STACK_SIZE;
     auto push_str = [&](const char* s) { size_t n = strlen(s) + 1; sp -= n; memcpy(sp, s, n); return (u64)sp; };
     std::vector<u64> av;
-    for (int i = 1; i < argc; i++) av.push_back(push_str(argv[i]));
-    u64 env0 = push_str("PATH=/system/bin");
+    for (int i = argi; i < argc; i++) av.push_back(push_str(argv[i]));
+    std::vector<u64> ev;
+    ev.push_back(push_str("PATH=/system/bin:/apex/com.android.art/bin:/apex/com.android.runtime/bin"));
+    ev.push_back(push_str("ANDROID_ROOT=/system"));
+    ev.push_back(push_str("ANDROID_DATA=/data"));
+    u64 execfn = av[0];
     sp -= 16;
     u64 random = (u64)sp;
     for (int i = 0; i < 16; i++) sp[i] = (u8)(i * 37 + 11);
     sp = (u8*)((u64)sp & ~15ull);
+
     std::vector<u64> w;
     w.push_back(av.size());
     for (u64 a : av) w.push_back(a);
     w.push_back(0);
-    w.push_back(env0);
+    for (u64 e : ev) w.push_back(e);
     w.push_back(0);
-    u64 aux[][2] = { {3, lo + eh->phoff}, {4, sizeof(Phdr)}, {5, eh->phnum}, {6, 4096}, {9, eh->entry},
-                     {25, random}, {23, 0}, {11, 0}, {12, 0}, {13, 0}, {14, 0}, {16, 0}, {0, 0} };
+    u64 aux[][2] = {
+        {3, main_elf.phdr_vaddr}, {4, main_elf.phent}, {5, main_elf.phnum},
+        {6, 4096}, {7, at_base}, {9, main_elf.entry},
+        {11, 0}, {12, 0}, {13, 0}, {14, 0}, {16, 0}, {17, 100},
+        {23, 0}, {25, random}, {31, execfn}, {0, 0}
+    };
     for (auto& a : aux) { w.push_back(a[0]); w.push_back(a[1]); }
     if (w.size() & 1) w.push_back(0);
     sp -= w.size() * 8;
     memcpy(sp, w.data(), w.size() * 8);
 
-    memset(C, 0, sizeof *C);
-    C->gpr[4] = (u64)sp;
-    C->rflags = 0x202;
-    // A valid xsave image of the current (default) state for the first xrstor.
+    // Main thread Ctx
+    Ctx* main_ctx = alloc_ctx();
+    main_ctx->tid = g_pid;
+    main_ctx->gpr[4] = (u64)sp;
+    main_ctx->rflags = 0x202;
     int ci[4];
     __cpuidex(ci, 0xD, 0);
-    if ((u64)ci[1] > 0xF000) die("xsave area too large (%d)", ci[1]);
-    memset((void*)XSAVE_ADDR, 0, ci[1]);
-    _xsave64((void*)XSAVE_ADDR, ~0ull);
-    C->jmp_target = translate(eh->entry);
+    if ((u64)ci[1] > 0xE000) die("xsave area too large (%d)", ci[1]);
+    memset((void*)main_ctx->xsave_ptr, 0, ci[1]);
+    _xsave64((void*)main_ctx->xsave_ptr, ~0ull);
+    bind_thread_ctx(main_ctx);
+
+    main_ctx->jmp_target = lookup_or_translate(start_pc);
     ((void (*)())ENTER)();
-    die("returned from the guest");
+    die("returned from guest");
 }
