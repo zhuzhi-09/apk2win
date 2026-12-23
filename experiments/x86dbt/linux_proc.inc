@@ -1577,6 +1577,12 @@ static bool proc_file(const std::string& gp, std::string& out) {
                "\nprocs_running 1\nprocs_blocked 0\n";
         return true;
     }
+    if (gp == "/proc/sys/kernel/random/boot_id") {
+        char buf[64];
+        snprintf(buf, sizeof buf, "%08lx-0000-4000-8000-%012llx\n", g_root_winpid, (unsigned long long)boot_time() & 0xFFFFFFFFFFFFull);
+        out = buf;
+        return true;
+    }
     if (gp == "/proc/loadavg") {
         int n = 0;
         for (auto& p : g_sh->procs) n += p.state != 0;
@@ -1736,6 +1742,9 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     else if (gp == "/dev/tty") {
         if (g_con_in == INVALID_HANDLE_VALUE || g_con_out == INVALID_HANDLE_VALUE) return -6; // ENXIO
         obj.is_tty = true;
+    } else if (is_android() && gp.compare(0, 11, "/dev/ashmem") == 0) {
+        obj.is_memfd = true;
+        obj.id = new_shared_key();
     } else if (is_android() && (gp == "/dev/dri/card0" || gp == "/dev/dri/renderD128")) obj.drm = drm_open(gp == "/dev/dri/card0");
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
         if (!(obj.binder = binder_open(dev))) return -12;
@@ -1829,7 +1838,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         st->st_mode = 0100666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; st->st_size = (i64)v.size();
         return 0;
     }
-    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0) && is_android())) {
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0) && is_android())) {
         memset(st, 0, sizeof *st);
         if (gp.compare(0, 9, "/dev/dri/") == 0 && gp != "/dev/dri/card0" && gp != "/dev/dri/renderD128") return -2;
         st->st_rdev = gp == "/dev/dri/card0" ? 226 << 8 : gp == "/dev/dri/renderD128" ? 226 << 8 | 128 : 0;
@@ -2373,6 +2382,19 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 16: { // ioctl
         FdView v;
         if (!fd_view((int)a0, &v)) RET(-9);
+        if ((a1 >> 8 & 0xFF) == 0x77) { // ashmem, which memfds understand on Android's kernels, too
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            FdObj& o = g_fds[(int)a0];
+            if (!o.is_memfd) RET(-25);
+            switch (a1 & 0xFF) {
+            case 1: o.guest_path = "/dev/ashmem/" + std::string((const char*)a2, strnlen((const char*)a2, 255)); RET(0);
+            case 2: strncpy((char*)a2, o.guest_path.c_str(), 255); RET(0);
+            case 3: o.memfd_size = a2; RET(0);
+            case 4: RET(o.memfd_size);
+            case 6: RET(7);
+            }
+            RET(0); // protection, pinning
+        }
         if (v.fence) RET(fence_ioctl(v.id, (u32)a1, a2));
         if (v.drm) RET(drm_ioctl(*v.drm, (u32)a1, a2));
         if (a1 == 0x40086200) RET(0); // DMA_BUF_IOCTL_SYNC
