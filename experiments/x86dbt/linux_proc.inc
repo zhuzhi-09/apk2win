@@ -706,9 +706,11 @@ static bool fd_view(int fd, FdView* v) {
     if (it == g_fds.end()) return false;
     const FdObj& o = it->second;
     if (o.is_tty) {
+        bool nonblock = o.nonblock;
         lk.unlock();
         use_console();
         *v = {g_con_in, g_con_out, true};
+        v->nonblock = nonblock;
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
@@ -744,7 +746,18 @@ static bool tty_has_key() {
     return false;
 }
 
-static long long read_tty(Ctx* c, u64 buf, u64 len) {
+// Whether a line-mode read would come back at once: Enter or Ctrl+D is among the waiting keys.
+static bool tty_has_line() {
+    std::vector<INPUT_RECORD> rec(4096);
+    DWORD n = 0;
+    if (!PeekConsoleInputW(g_con_in, rec.data(), (DWORD)rec.size(), &n)) return false;
+    for (DWORD i = 0; i < n; i++)
+        if (rec[i].EventType == KEY_EVENT && rec[i].Event.KeyEvent.bKeyDown &&
+            (rec[i].Event.KeyEvent.uChar.UnicodeChar == L'\r' || rec[i].Event.KeyEvent.uChar.UnicodeChar == 4)) return true;
+    return false;
+}
+
+static long long read_tty(Ctx* c, u64 buf, u64 len, bool nonblock) {
     for (;;) {
         if (interrupted(c)) return -4;
         bool canon = (tio(3) & 2) != 0;
@@ -758,6 +771,8 @@ static long long read_tty(Ctx* c, u64 buf, u64 len) {
             TtyBuf b;
             if (g_sh->tty_len) return (long long)b.take((void*)buf, len, canon);
         }
+        // apt empties the keyboard buffer this way before it starts dpkg.
+        if (nonblock && !(canon ? tty_has_line() : tty_has_key())) return -11;
         // A console read cannot be cancelled, so only start one when there is something.
         if (!tty_has_key()) {
             HANDLE hs[] = {g_wake_ev, g_con_in};
@@ -807,7 +822,7 @@ static long long read_tty(Ctx* c, u64 buf, u64 len) {
 
 static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     if (!len) return 0;
-    if (v.tty) { touch_pages(buf, std::min<u64>(len, 1 << 16)); return read_tty(c, buf, std::min<u64>(len, 1 << 16)); }
+    if (v.tty) { touch_pages(buf, std::min<u64>(len, 1 << 16)); return read_tty(c, buf, std::min<u64>(len, 1 << 16), v.nonblock); }
     if (!v.pipe && len > 1 << 20) { // in parts: each must be touched first, and a huge buffer may stay unused
         long long tot = 0;
         while (len) {
@@ -1358,6 +1373,9 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     for (auto* m : locks) m->unlock();
 
     if (st == STATUS_PROCESS_CLONED) {
+        // The console handle in the process parameters is not inherited, and its number may mean
+        // a pipe here before long: Windows talks to it whenever a thread starts, which then hung.
+        *(HANDLE*)(*(u8**)(__readgsqword(0x60) + 0x20) + 0x10) = nullptr; // Peb->ProcessParameters->ConsoleHandle
         g_pid = (u64)pid;
         g_me = slot;
         g_main_ctx = c;

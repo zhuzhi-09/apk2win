@@ -94,6 +94,11 @@ with open(os.path.join(rootfs, 'etc', 'motd'), 'w', encoding='utf-8', newline='\
     f.write('Welcome to wkernel (zero-virtualization ARM64 Linux on Windows)\n' if not amd64 else
             'Ubuntu x86_64 on Windows (x86dbt)\n')
 
+if amd64:
+    # No pseudo terminals yet; without this apt complains that it cannot write its log.
+    with open(os.path.join(rootfs, 'etc', 'apt', 'apt.conf.d', '99x86dbt'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write('Dpkg::Use-Pty "0";\n')
+
 tsv = os.path.join(rootfs, '.wkernel-symlinks.tsv')
 with open(tsv, 'w', encoding='utf-8', newline='\n') as f:
     for k in sorted(symlinks):

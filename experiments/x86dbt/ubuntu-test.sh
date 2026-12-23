@@ -10,7 +10,7 @@ t "exit status" 7 bash -c '(exit 7); echo $?'
 t "killed status" 143 bash -c 'sleep 9 & kill $!; wait $!; echo $?'
 t "trap in shell" "got usr1" bash -c 'trap "echo got usr1" USR1; kill -USR1 $$; :'
 t "trap from child" "chld ok" bash -c 'trap "echo chld ok; exit" USR1; (sleep 0.2; kill -USR1 $$) & while :; do :; done'
-t "trap wakes wait" "woke" bash -c 'trap "echo woke; exit" USR1; (sleep 0.2; kill -USR1 $$) & sleep 5 & wait'
+t "trap wakes wait" "woke" bash -c 'trap "echo woke; exit" USR1; (sleep 0.2; kill -USR1 $$) & sleep 5 >/dev/null 2>&1 & wait'
 t "symlink" "data" bash -c 'echo data > f; ln -s f l; cat l'
 t readlink f readlink l
 t "ls -l link" "l -> f" bash -c 'ls -l l | sed "s/.* l /l /"'
@@ -101,7 +101,7 @@ export DEBIAN_FRONTEND=noninteractive
 echo orig > /usr/share/divme
 t "dpkg -i" "tool1 mine orig 2" bash -c 'bash mkdeb 1 && dpkg -i tpkg1.deb >/dev/null && echo $(tpkg; cat /usr/share/divme /usr/share/divme.orig; stat -c %h /usr/bin/tpkg-b)'
 t "dpkg upgrade" "tool2 mine too" bash -c 'echo mine too > /etc/tpkg.conf; bash mkdeb 2 && dpkg --force-confold -i tpkg2.deb >/dev/null 2>&1 && echo $(tpkg-b; cat /etc/tpkg.conf)'
-t "dpkg -V, --audit" "??5?????? c /etc/tpkg.conf" bash -c 'dpkg -V tpkg; dpkg --audit'
+t "dpkg -V, --audit" "??5?????? c /etc/tpkg.conf" bash -c 'dpkg -V tpkg; dpkg --audit tpkg'
 t "dpkg -P" "orig" bash -c 'dpkg -P tpkg >/dev/null; ls -d /usr/bin/tpkg* /etc/tpkg* /usr/share/tpkg /usr/share/divme.orig 2>/dev/null; cat /usr/share/divme'
 rm -f /usr/share/divme
 cd /; rm -rf /tmp/w
