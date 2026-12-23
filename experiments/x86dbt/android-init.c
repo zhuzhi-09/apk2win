@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // A small init for Android under dbt.exe. Static x86_64 Android.
 //   android-init <service>...   makes the directories, reads the .rc files that Android comes with,
 //                               starts the named services in this order, and later those that
@@ -24,7 +25,8 @@
 typedef struct Service {
     struct Service *next;
     char *args[MAX_ARGS]; char *name;
-    int argc, uid, gid, oneshot, disabled, sockets, envs, fails;
+    int argc, uid, gid, oneshot, disabled, sockets, envs, fails, faces;
+    char *face[8]; // "aidl/<name>": started when somebody waits for this interface
     struct { char *name; int type, perm, uid, gid; } socket[6];
     char *env[8][2];
     pid_t pid;
@@ -82,6 +84,7 @@ static void read_rc(const char *path) {
         else if (!strcmp(w[0], "group") && n > 1) s->gid = id_of(w[1]);
         else if (!strcmp(w[0], "oneshot")) s->oneshot = 1;
         else if (!strcmp(w[0], "disabled")) s->disabled = 1;
+        else if (!strcmp(w[0], "interface") && n > 2 && s->faces < 8) asprintf(&s->face[s->faces++], "%s/%s", w[1], w[2]);
         else if (!strcmp(w[0], "setenv") && n > 2 && s->envs < 8) { s->env[s->envs][0] = strdup(w[1]); s->env[s->envs++][1] = strdup(w[2]); }
         else if (!strcmp(w[0], "socket") && n > 3 && s->sockets < 6) {
             int k = s->sockets++;
@@ -212,7 +215,14 @@ int main(int argc, char **argv) {
             if (name) {
                 *name++ = 0;
                 Service *s = NULL;
-                if (!strncmp(name, "aidl/", 5) || !strncmp(name, "interface/", 10)) continue;
+                if (!strncmp(m, "interface_", 10)) {
+                    for (s = services; s; s = s->next) for (int i = 0; i < s->faces; i++) if (!strcmp(s->face[i], name)) goto found;
+                found:
+                    if (!s || strcmp(m, "interface_start") || s->pid) continue;
+                    say("[init] %s is wanted\n", name, 0);
+                    start(s);
+                    continue;
+                }
                 s = find(name);
                 say("[init] ctl %s", m, 0); say(" %s\n", name, 0);
                 if (s && !strcmp(m, "stop") && s->pid) { s->disabled = 1; kill(s->pid, SIGKILL); }
