@@ -2031,3 +2031,10 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 会话临时目录 `D:\claude-work\temp\claude\s\087324269232\scratchpad` 里的脚本：`b.sh` 编译 dbt.exe，`ai.sh` 编译 android-init，`icd.sh` 编译 Vulkan 驱动，`lc.sh` 重写 ld.config，`sf.sh` 只跑图形，`ss.sh <秒>` 跑整个系统（日志 `ss.txt`，画面 `shot.bmp`），`png.py` 转 PNG。
 - 还没回归：图形这批改动之后只跑过 binder 测试，完整的 `regress.ps1 -Busy` 要补跑。
 
+**进度（05:45）：`system_server` 开始启动服务，卡在等 `apexservice`。**
+- `installd` 已能启动（原因是缺 `/init.environ.rc` 里的环境变量，`android-init` 现在会读它）。
+- ashmem 已实现：memfd 支持 ashmem 的控制命令，`sys.use_memfd=true`，另加 `/dev/ashmem*` 和 `boot_id`。
+- `system_server` 过了 `InitializeProtoLog`、`PlatformCompat`，停在 `ApexManagerTiming getActiveApexInfos_noCache`，等 `apexservice`。原版 `apexd` 要 loop/device-mapper 设备；先试它能否直接注册服务，不行就写一个替身服务，按已解包的 `/apex/*` 回答，并生成 `/apex/apex-info-list.xml`（现在没有）。
+- 日志里大量 `Unknown class service_manager`：SELinux 类映射缺这一项（`/sys/fs/selinux/class/`），只是刷屏，但应补上。
+- 45 至 60 秒的整机试跑：`ss.sh 60`。图形批次之后完整回归仍未跑。
+
