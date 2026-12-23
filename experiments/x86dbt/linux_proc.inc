@@ -170,10 +170,8 @@ static void drop_file_locks();
         if (g_con_out != INVALID_HANDLE_VALUE) { SetConsoleMode(g_con_out, g_con_out_mode); SetConsoleOutputCP(g_con_ocp); }
     }
     if (g_me) {
-        for (auto& p : g_sh->procs) if (p.state && p.ppid == g_me->pid) {
-            p.ppid = 1;
-            if (p.state == 2) p.state = 0;
-        }
+        for (auto& p : g_sh->procs) // the slot may be getting a new owner this moment
+            if (p.state && InterlockedCompareExchange((volatile LONG*)&p.ppid, 1, g_me->pid) == g_me->pid && p.state == 2) p.state = 0;
         i64 u, s;
         cpu_times(&u, &s);
         g_me->utime = u + g_child_utime;
@@ -253,6 +251,18 @@ static u64 take_signal(Ctx* c) {
         return deliver_signal_frame(c, sig, 0, c->next_rip, 0, true);
     }
     return 0;
+}
+
+// A child that died without saying so (killed from outside, out of memory) gets its status and
+// SIGCHLD from here: dash waits for the signal, not in wait4.
+static void check_children() {
+    std::lock_guard<std::mutex> lk(g_child_mu);
+    for (auto& kv : g_children) {
+        ProcSlot* p = find_proc(kv.first);
+        if (!p || p->state != 1 || WaitForSingleObject(kv.second, 0) != WAIT_OBJECT_0) continue;
+        p->status = 9;
+        if (InterlockedCompareExchange(&p->state, 2, 1) == 1) post_signal(g_me, 17);
+    }
 }
 
 // Gets the main thread to look at its pending signals: out of a blocking host call, or out
@@ -1514,7 +1524,7 @@ static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage
                 int st = 0;
                 i64 u = 0, s = 0;
                 if (p && p->state == 2) { st = p->status; u = p->utime; s = p->stime; }
-                else { DWORD ec = 0; GetExitCodeProcess(it->second, &ec); st = (int)((ec & 0xFF) << 8); }
+                else st = 9; // it did not get to exit_proc, see check_children
                 g_child_utime += u;
                 g_child_stime += s;
                 if (p) InterlockedExchange(&p->state, 0);
@@ -1781,7 +1791,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(0);
     }
     case 73: RET(do_flock(c, (int)a0, (int)a1));
-    case 74: case 75: case 162: case 306: case 221: case 187: RET(0); // fsync, fdatasync, sync, syncfs, fadvise, readahead
+    case 74: case 75: case 162: case 306: case 221: case 187: case 277: RET(0); // fsync, fdatasync, sync, syncfs, fadvise, readahead
     case 76: case 77: { // truncate, ftruncate
         HANDLE h;
         bool own = nr == 76;
@@ -2062,7 +2072,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             c->has_saved_mask = true;
             c->sigmask = *(u64*)a0;
         }
-        while (!interrupted(c)) WaitForSingleObject(g_wake_ev, 1000);
+        while (!interrupted(c)) if (WaitForSingleObject(g_wake_ev, 1000) == WAIT_TIMEOUT) check_children();
         RET(-4);
     }
     case 35: RET(do_sleep(c, ts_ms(a0), a1));

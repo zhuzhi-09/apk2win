@@ -62,5 +62,47 @@ t "odd names" "3" bash -c 'mkdir O; cd O; touch "a?b" "c*d" "e|f"; ls | wc -l'
 t "ps" "1" bash -c 'ps -e | grep -c " ps$"'
 t "large read" "20000000" bash -c 'head -c 20000000 /dev/zero > z; dd if=z bs=32M 2>/dev/null | wc -c'
 t "waiting costs no CPU" "idle" bash -c 'TIMEFORMAT="%U %S"; x=$( { time (sleep 1 & sleep 1 & sleep 1 & wait); } 2>&1 ); set -- ${x//./}; [ $((10#$1 + 10#$2)) -lt 700 ] && echo idle || echo "busy $x"'
+t "no x, no exec" "126" bash -c 'echo "echo hi" > nx; chmod 644 nx; ./nx 2>/dev/null; echo $?'
+t "deep path" "deep" bash -c 'd=$(printf "directory-%s/" $(seq 60)); mkdir -p $d; echo deep > $d/f; cat $d/f; rm -r directory-1'
+t "useradd" "tu:/home/tu" bash -c 'groupadd tg && useradd -g tg -d /home/tu tu; getent passwd tu | cut -d: -f1,6; userdel tu; groupdel tg 2>/dev/null; :'
+# dpkg: install, upgrade with a changed conffile, verify, purge
+cat > mkdeb <<'X'
+# mkdeb version: a package with a bit of everything
+rm -rf p; mkdir -p p/DEBIAN p/etc p/usr/bin p/usr/share/tpkg/Sub
+printf 'Package: tpkg\nVersion: %s\nArchitecture: all\nMaintainer: a <a@b.c>\nDescription: test\n' $1 > p/DEBIAN/control
+echo conf$1 > p/etc/tpkg.conf; echo /etc/tpkg.conf > p/DEBIAN/conffiles
+printf '#!/bin/sh\necho tool%s\n' $1 > p/usr/bin/tpkg-a; chmod 755 p/usr/bin/tpkg-a; ln p/usr/bin/tpkg-a p/usr/bin/tpkg-b; ln -s tpkg-a p/usr/bin/tpkg-c
+echo 1 > p/usr/share/tpkg/A::B.3pm; echo 2 > p/usr/share/tpkg/sub; echo mine > p/usr/share/divme
+seq 60000 > p/usr/share/tpkg/big
+cat > p/DEBIAN/preinst <<'Y'
+#!/bin/sh
+set -e
+[ "$1" != install ] || dpkg-divert --quiet --package tpkg --add --rename --divert /usr/share/divme.orig /usr/share/divme
+Y
+cat > p/DEBIAN/postinst <<'Y'
+#!/bin/sh
+set -e
+update-alternatives --quiet --install /usr/bin/tpkg tpkg /usr/bin/tpkg-c 10
+Y
+cat > p/DEBIAN/prerm <<'Y'
+#!/bin/sh
+set -e
+[ "$1" != remove ] || update-alternatives --quiet --remove tpkg /usr/bin/tpkg-c
+Y
+cat > p/DEBIAN/postrm <<'Y'
+#!/bin/sh
+set -e
+[ "$1" != remove ] || dpkg-divert --quiet --package tpkg --remove --rename --divert /usr/share/divme.orig /usr/share/divme
+Y
+chmod 755 p/DEBIAN/*inst p/DEBIAN/*rm
+dpkg-deb --root-owner-group -b p tpkg$1.deb > /dev/null
+X
+export DEBIAN_FRONTEND=noninteractive
+echo orig > /usr/share/divme
+t "dpkg -i" "tool1 mine orig 2" bash -c 'bash mkdeb 1 && dpkg -i tpkg1.deb >/dev/null && echo $(tpkg; cat /usr/share/divme /usr/share/divme.orig; stat -c %h /usr/bin/tpkg-b)'
+t "dpkg upgrade" "tool2 mine too" bash -c 'echo mine too > /etc/tpkg.conf; bash mkdeb 2 && dpkg --force-confold -i tpkg2.deb >/dev/null 2>&1 && echo $(tpkg-b; cat /etc/tpkg.conf)'
+t "dpkg -V, --audit" "??5?????? c /etc/tpkg.conf" bash -c 'dpkg -V tpkg; dpkg --audit'
+t "dpkg -P" "orig" bash -c 'dpkg -P tpkg >/dev/null; ls -d /usr/bin/tpkg* /etc/tpkg* /usr/share/tpkg /usr/share/divme.orig 2>/dev/null; cat /usr/share/divme'
+rm -f /usr/share/divme
 cd /; rm -rf /tmp/w
 [ $fails = 0 ] && echo "ALL UBUNTU TESTS PASSED"
