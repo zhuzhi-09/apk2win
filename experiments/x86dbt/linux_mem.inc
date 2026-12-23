@@ -346,7 +346,7 @@ static void zero_anonymous(u64 addr, u64 end) {
     }
     add(STACK_TOP - STACK_SIZE, STACK_TOP, 3);
     for (const Range& r : rs) {
-        for (u64 pg = r.s; pg < r.e; pg += 4096) if (g_translated_pages.count(pg)) invalidate_code_page(pg);
+        drop_code_range(r.s, r.e);
         for_regions(r.s, r.e, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
             if (mi.State != MEM_COMMIT || mi.Type != MEM_PRIVATE || (mi.Protect & PAGE_GUARD)) return;
             bool writable = mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE;

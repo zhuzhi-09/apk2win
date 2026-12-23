@@ -988,7 +988,11 @@ static u64 lookup_or_translate(u64 guest) {
 // Fine-grained page-level invalidation: only removes blocks on `page` (and its dual-mapped RX page),
 // unlinking only incoming direct/PIC/table edges to those pages so non-JIT code (libc, Berberis, ART)
 // is NEVER re-translated!
-static void invalidate_code_page(u64 page) {
+static bool protect_pages(u64 addr, u64 len, u64 prot);
+
+// `writable`: the guest is writing to it, so also ends the protection. That has to happen before
+// another thread can translate from the page again, or its next change would go unnoticed.
+static void invalidate_code_page(u64 page, bool writable = false) {
     LARGE_INTEGER it0, it1;
     QueryPerformanceCounter(&it0);
     AcquireSRWLockExclusive(&g_xlate_lock);
@@ -1003,11 +1007,18 @@ static void invalidate_code_page(u64 page) {
         g_rw_to_rx_pages.erase(rwit);
     }
     bool any = false;
-    for (u64 tp : target_pages) {
+    for (size_t i = 0; i < target_pages.size(); i++) { // grows
+        u64 tp = target_pages[i];
         auto pit = g_page_blocks.find(tp);
         if (pit != g_page_blocks.end()) {
             any = true;
-            for (u64 g : pit->second) g_blocks.erase(g);
+            for (u64 g : pit->second) {
+                g_blocks.erase(g);
+                // It may begin on the page before, which is where the ways into it are listed:
+                // Berberis changes jumps at the end of its code, and the old ones went on being used.
+                u64 start = g & ~0xFFFull;
+                if (std::find(target_pages.begin(), target_pages.end(), start) == target_pages.end()) target_pages.push_back(start);
+            }
             g_page_blocks.erase(pit);
         }
         auto eit = g_page_in_edges.find(tp);
@@ -1039,9 +1050,27 @@ static void invalidate_code_page(u64 page) {
         st_jit_inval++;
     }
     g_translated_pages.erase(page);
+    if (writable) protect_pages(page, 4096, 3);
     ReleaseSRWLockExclusive(&g_xlate_lock);
     QueryPerformanceCounter(&it1);
     st_inval_ticks += it1.QuadPart - it0.QuadPart;
+}
+
+// The memory in [addr, end) is about to change: forgets what was translated from it.
+static void drop_code_range(u64 addr, u64 end) {
+    std::vector<u64> hit;
+    auto each = [&](std::unordered_set<u64>& set, auto f) {
+        if ((end - addr) / 4096 > set.size()) { for (u64 pg : set) if (pg >= addr && pg < end) f(pg); }
+        else for (u64 pg = addr; pg < end; pg += 4096) if (set.count(pg)) f(pg);
+    };
+    addr &= ~0xFFFull;
+    AcquireSRWLockExclusive(&g_xlate_lock);
+    each(g_checked_ro_pages, [&](u64 pg) { hit.push_back(pg); });
+    for (u64 pg : hit) g_checked_ro_pages.erase(pg);
+    hit.erase(std::remove_if(hit.begin(), hit.end(), [](u64 pg) { return !g_page_blocks.count(pg); }), hit.end());
+    each(g_translated_pages, [&](u64 pg) { hit.push_back(pg); });
+    ReleaseSRWLockExclusive(&g_xlate_lock);
+    for (u64 pg : hit) invalidate_code_page(pg);
 }
 
 // ---- VFS & Rootfs ----
@@ -1346,6 +1375,13 @@ static DWORD win_prot(u64 prot) {
     return PAGE_NOACCESS;
 }
 
+// Views that copy on write do not take the plain writable protections.
+static bool protect_pages(u64 addr, u64 len, u64 prot) {
+    DWORD old;
+    if (VirtualProtect((void*)addr, len, win_prot(prot), &old)) return true;
+    return (prot & 2) && VirtualProtect((void*)addr, len, (prot & 4) ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY, &old);
+}
+
 static bool vm_commit(u64 addr, u64 len, u64 prot) {
     u64 end = addr + len;
     while (addr < end) {
@@ -1362,8 +1398,7 @@ static bool vm_commit(u64 addr, u64 len, u64 prot) {
         if (mi.State == MEM_RESERVE) {
             if (!VirtualAlloc((void*)addr, n, MEM_COMMIT, prot ? win_prot(prot) : PAGE_NOACCESS)) return false;
         } else {
-            DWORD old;
-            VirtualProtect((void*)addr, n, win_prot(prot), &old);
+            protect_pages(addr, n, prot);
         }
         addr += n;
     }
@@ -1371,10 +1406,7 @@ static bool vm_commit(u64 addr, u64 len, u64 prot) {
 }
 
 static void vm_decommit(u64 addr, u64 len) {
-    for (u64 pg = addr & ~0xFFFull; pg < addr + len; pg += 4096) {
-        if (g_translated_pages.count(pg)) invalidate_code_page(pg);
-        g_checked_ro_pages.erase(pg);
-    }
+    drop_code_range(addr, addr + len);
     u64 end = addr + len;
     while (addr < end) {
         MEMORY_BASIC_INFORMATION mi;
@@ -2109,10 +2141,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             if (g_trace) fprintf(stderr, "[dbt] fixed shared memory at %llx is private\n", (unsigned long long)addr);
         }
         if (fixed) {
-            for (u64 pg = addr & ~0xFFFull; pg < addr + len; pg += 4096) {
-                if (g_translated_pages.count(pg)) invalidate_code_page(pg);
-                g_checked_ro_pages.erase(pg);
-            }
+            drop_code_range(addr, addr + len);
             remove_lazy_range(addr, addr + len);
             if (anon) vm_decommit(addr, len); // new pages are zero, also ones made readable later
             if (lazy) {
@@ -2186,8 +2215,10 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                         }
                     }
                 }
-                DWORD access = FILE_MAP_READ;
-                if (prot & 2) access |= FILE_MAP_WRITE;
+                // MAP_PRIVATE: copy on write. Berberis maps one memfd as the initial content of many
+                // tables; when they shared their memory, entries of one showed up in the others.
+                DWORD access = shared ? FILE_MAP_READ : FILE_MAP_COPY;
+                if (shared && (prot & 2)) access |= FILE_MAP_WRITE;
                 if (prot & 4) access |= FILE_MAP_EXECUTE;
                 void* view = nullptr;
                 if ((base & 0xFFFF) == 0 && (off & 0xFFFF) == 0) {
@@ -2209,7 +2240,10 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 }
                 if (!view && !fixed) view = MapViewOfFileEx(obj.section, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)len, nullptr);
                 if (!view) return L_ENOMEM;
-                {
+                if (!shared) {
+                    vm_commit((u64)view, len, prot);
+                    record_vma((u64)view, (u64)view + len, prot, obj.guest_path);
+                } else {
                     std::lock_guard<std::mutex> lk(g_memfd_mu);
                     g_memfd_views.push_back({obj.section, (u64)view, len, off, prot});
                 }
@@ -2228,10 +2262,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     }
     case 10: { // mprotect
         u64 len = (a1 + 0xFFF) & ~0xFFFull;
-        for (u64 pg = a0 & ~0xFFFull; pg < a0 + len; pg += 4096) {
-            if (g_translated_pages.count(pg)) invalidate_code_page(pg);
-            g_checked_ro_pages.erase(pg);
-        }
+        drop_code_range(a0, a0 + len);
         remove_lazy_range(a0, a0 + len);
         if (!(a2 & 1)) writeback(a0, a0 + len); // not readable later
         protect_vma(a0, a0 + len, a2);
@@ -2768,14 +2799,16 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
         Ctx* c = reinterpret_cast<Ctx*>(TlsGetValue(g_tls_ctx_slot));
         u64 addr = ep->ExceptionRecord->ExceptionInformation[1];
         if (c && c->shadow_base && addr >= (u64)c->shadow_base && addr < (u64)c->shadow_base + 4096) {
+            AcquireSRWLockExclusive(&g_xlate_lock);
             for (PicSite* ps : g_pic_sites) {
-            for (int k = 0; k < ps->count; k++) {
-                u64 zero = 0;
-                memcpy(ps->slots[k].guest_imm, &zero, 8);
+                for (int k = 0; k < ps->count; k++) {
+                    u64 zero = 0;
+                    memcpy(ps->slots[k].guest_imm, &zero, 8);
+                }
+                ps->count = 0;
             }
-            ps->count = 0;
-        }
-        TlsSetValue(g_tls_srsp_slot, nullptr);
+            ReleaseSRWLockExclusive(&g_xlate_lock);
+            TlsSetValue(g_tls_srsp_slot, nullptr);
             ep->ContextRecord->Rcx = c->shadow_top - 16;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -2790,11 +2823,13 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
         is_code_page = g_translated_pages.count(page) != 0;
         ReleaseSRWLockShared(&g_xlate_lock);
         if (is_code_page) {
-            invalidate_code_page(page);
-            DWORD old;
-            VirtualProtect((void*)page, 4096, PAGE_READWRITE, &old);
+            invalidate_code_page(page, true);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // Or another thread wrote to it as well and was faster.
+        MEMORY_BASIC_INFORMATION mi;
+        if (VirtualQuery((void*)addr, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE))
+            return EXCEPTION_CONTINUE_EXECUTION;
     }
 
     // 1b. Demand-page commit for lazy MAP_NORESERVE / large anonymous reservations

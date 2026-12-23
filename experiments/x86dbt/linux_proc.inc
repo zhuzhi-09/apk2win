@@ -374,7 +374,15 @@ static u64 take_signal(Ctx* c) {
             if (c == g_main_ctx) stop_here(c, sig);
             else { // the main thread stops the process; do not run on before it has
                 post_signal(g_me, sig);
-                for (int i = 0; i < 20 && !g_stopped && !must_leave(c); i++) WaitForSingleObject(c->wake_ev, 5);
+                u64 bit = 1ull << (sig - 1);
+                bool blocked = (g_main_ctx->sigmask & bit & ~UNBLOCKABLE) != 0;
+                ULONGLONG end = GetTickCount64() + 5000, taken = end; // on a busy machine it may need a while
+                while (!blocked && !g_stopped && !must_leave(c)) {
+                    ULONGLONG now = GetTickCount64();
+                    if (!((u64)g_me->pending & bit)) taken = std::min(taken, now + 200); // dropped for a SIGCONT, or just about to stop
+                    if (now >= taken) break;
+                    WaitForSingleObject(c->wake_ev, 5);
+                }
                 park(c);
             }
             if (must_leave(c)) leave_thread(c);

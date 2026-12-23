@@ -122,6 +122,30 @@ static void fork_during_translation(void) {
     for (int i = 0; i < 120; i++) { pid_t p = fork(); int st; if (!p) _exit(0); waitpid(p, &st, 0); if (st) _exit(4); }
     _exit(0);
 }
+static void code_across_pages(void) { // it begins on one page and is changed on the next
+    unsigned char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *f = p + 4096 - 2, code[] = {0xB8, 0, 0, 0, 0, 0xC3}; // mov eax, imm32; ret
+    memcpy(f, code, sizeof code);
+    for (int i = 0; i < 20; i++) {
+        f[2] = (unsigned char)i;
+        for (int k = 0; k < 3; k++) { int got = ((int (*)(void))f)(); if (got != i << 8) { printf("  round %d: got %#x\n", i, got); _exit(6); } }
+    }
+    _exit(0);
+}
+static void private_memfd(void) { // two private mappings and the file are three different things
+    int fd = (int)syscall(SYS_memfd_create, "t", 0), n = 1 << 17;
+    char *src = malloc(n); memset(src, 'a', n);
+    if (fd < 0 || ftruncate(fd, n) || write(fd, src, n) != n) _exit(6);
+    char *a = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0), *b = mmap(NULL, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    char *hole = mmap(NULL, 1 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *c = mmap(hole + (1 << 17), n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    if (a == MAP_FAILED || b == MAP_FAILED || c == MAP_FAILED || mprotect(b, n, PROT_READ | PROT_WRITE)) _exit(7);
+    a[5] = 'A'; b[70000] = 'B'; c[9] = 'C';
+    char *d = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), *e = mmap(NULL, n, PROT_READ, MAP_SHARED, fd, 0);
+    d[1] = 'D';
+    if (a[70000] != 'a' || a[9] != 'a' || b[5] != 'a' || b[9] != 'a' || c[5] != 'a' || d[5] != 'a' || d[70000] != 'a') { printf("  private writes are seen elsewhere\n"); _exit(8); }
+    _exit(a[5] != 'A' || b[70000] != 'B' || c[9] != 'C' || e[1] != 'D');
+}
 static void *link_loop(void *a) {
     char p[64]; snprintf(p, sizeof p, "/tmp/tl-%d-%ld", getpid(), (long)a);
     while (!stop) { if (symlink("x", p)) break; if (unlink(p)) break; }
@@ -234,7 +258,13 @@ static void stops(void) {
     for (int i = 0; i < 24; i++) { // around an execve from a thread
         if (!(k = fork())) { static int d = 10; stop = 0; pthread_create(&t, NULL, in_loop, NULL); pthread_create(&t, NULL, exec_true, &d); for (;;) pause(); }
         ms(5 + i % 12 * 2); kill(k, SIGSTOP); ms(i % 3 * 8); kill(k, SIGCONT);
-        if (!ended(k)) { printf("  round %d stays stopped\n", i); _exit(10); }
+        int st = 0, r = 0;
+        for (int n = 0; n < 400 && !(r = waitpid(k, &st, WNOHANG)); n++) ms(5);
+        if (r != k || st) {
+            char p[64], b[256] = ""; snprintf(p, sizeof p, "/proc/%d/stat", k);
+            int fd = open(p, O_RDONLY); if (fd >= 0) { b[read(fd, b, 60)] = 0; close(fd); }
+            printf("  round %d: %d status %#x, %s\n", i, r, st, b); _exit(10);
+        }
     }
     _exit(0);
 }
@@ -271,6 +301,8 @@ static int sockets_close(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "quiet")) return 0;
     if (argc > 1 && !strcmp(argv[1], "sockets")) return sockets_close();
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "stops")) { child_case("stopping and continuing", stops, 6, 15000); return fails; }
     if (argc > 1) { // after execve from a thread
         printf("exec %d %d\n", getpid() == gettid(), count_tasks());
         return 0;
@@ -339,6 +371,8 @@ int main(int argc, char **argv) {
     child_case("execve after the main thread is gone", exec_without_main, 4, 3000);
     child_case("blocked signals while threads start", create_with_pending, 2, 15000);
     child_case("fork while others translate code", fork_during_translation, 3, 15000);
+    child_case("changed code that crosses a page", code_across_pages, 1, 3000);
+    child_case("private mappings of a memfd", private_memfd, 1, 3000);
     child_case("a stopped program holds no lock", stopped_without_locks, 1, 15000);
     child_case("sigsuspend in several threads", suspend_one, 3, 5000);
     child_case("a pipe with a waiting reader", pipe_with_waiting_reader, 3, 3000);

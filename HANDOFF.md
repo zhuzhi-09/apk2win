@@ -1901,19 +1901,22 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 修完后又做了第二轮复查，再修：`execve` 期间丢失 `SIGCONT`、`SIGSTOP` 能被屏蔽、线程 `raise(SIGSTOP)` 后还会多跑一段、两个读者同时等一个管道时写者卡住、非阻塞读被别的读者抢走数据后卡住、写未触碰过的大块内存报 `EFAULT`、标准输出接 Windows 程序时 `poll` 一直说不可写、`/dev/shm` 文件映射后不能截短、`ps` 不显示 T 状态。
 
-- 测试：`test-threads.c`（26 项）、`test-pthread.py`（9 项，含 `multiprocessing` 和 `asyncio`），另有 `test-threads sockets` 作为第一个进程单独跑。完整 `regress.ps1` 通过，约 1 分钟，性能不变。
+- 测试：`test-threads.c`（28 项）、`test-pthread.py`（9 项，含 `multiprocessing` 和 `asyncio`），另有 `test-threads sockets` 作为第一个进程单独跑。完整 `regress.ps1` 通过，约 1 分钟，性能不变。
 - 复查发现但没修的少见情况：
   - `/dev/shm`：先映射后 `ftruncate`、偏移不是 64 KB 的倍数、带 `PROT_EXEC` 或固定到预留区中间时，映射退回私有副本（只有 `--trace` 会提示）；`mremap` 不能放大；映射期间截短后内容清零但文件大小不变。
   - `FUTEX_WAKE_OP` 对共享内存无效。
   - 标准输入来自 Windows 程序且一个进程正在读它时，另一个进程对它 `poll` 会等到读结束。
 
-**未解决：arm64 动态基准偶发失败（老问题）**
-- `berberis_program_runner_arm64 bench-aarch64-dyn` 偶尔段错误或卡死，`regress.ps1` 第 5 步因此偶尔失败。实测：改动前的 `b9f5565` 24 次里 1 次，这次提交的版本 24 次里 2 次（样本小，不能说变差或没变）。Ubuntu 侧没见过。
-- 怀疑翻译代码失效的处理：
-  - `mprotect`/`munmap`/`mmap` 不加锁就读写 `g_translated_pages`、`g_checked_ro_pages`。
-  - 只读映射（在 `g_checked_ro_pages` 里）被 `munmap` 后，它的翻译块不会失效，地址复用时会跑旧代码。
-  - 写保护触发的异常会覆盖栈下 128 字节红区。
-- 前一条的加锁改法试过，39 次里失败 10 次，反而更多，原因没查清，没有采用；改动存在 `git stash`（`jit-invalidation experiment`）。
+**已解决：arm64 动态基准偶发段错误或卡死（老问题）**
+- 失败率：修复前 48 次失败 10 次（`b9f5565` 和 `0b4bc57` 一样，都是 21%），修复后 72 次 0 失败。
+- 根因：memfd 的 `MAP_PRIVATE` 映射被做成了共享映射。Berberis 用一个 memfd 作为多张 64 MB 地址表的初始内容，结果几张表是同一块内存。两个库的地址对 32 MB 取余后重叠时，表项互相覆盖，程序跳到错误的代码。库的位置随机，所以是偶发。现在用 `FILE_MAP_COPY`（写时复制）。
+- 与线程、JIT 失效、红区都无关。昨晚说加锁改法"失败更多"是样本太小造成的误判。
+- 排查方法：把 `random_bytes` 换成固定种子后 100% 重现；再逐个关掉 Berberis 的部件（环境变量 `BERBERIS_MODE=interpret-only` 或 `lite-translate-or-interpret`、`BERBERIS_FLAGS=disable-heavy-opts`、`BERBERIS_CHAIN=0`），纯解释模式也失败，从而排除 JIT。
+- 顺带修的真实缺陷（不是根因）：
+  - 代码块从 A 页跨到 B 页、只改 B 页时，进入它的旧跳转没有断开（`invalidate_code_page`）。
+  - `mmap`/`munmap`/`mprotect` 无锁读写翻译器的页集合；只读代码被 `munmap` 后旧翻译没有失效（`drop_code_range`）。
+  - 机器满载时，线程 `raise(SIGSTOP)` 后可能多跑一段。
+- 新测试：`test-threads.c` 的 `changed code that crosses a page` 和 `private mappings of a memfd`，在旧程序上确认会失败。
 
 **之后**
 - 建议先试安卓 16 的 zygote：多线程 ART 里克隆进程还没验证过。
