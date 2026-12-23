@@ -40,6 +40,13 @@ struct FileDesc {              // an open file description, for flock: which dup
     u64 ino;
 };
 static const int MAX_DESCS = 16384;
+struct FutexWait {             // a futex wait in shared memory, which WaitOnAddress only knows within a process
+    volatile LONG state;       // 0 free, 1 being filled in, 2 waiting, 3 woken
+    LONG pid;
+    u32 bits;                  // of FUTEX_WAIT_BITSET
+    u64 key;
+};
+static const int MAX_FUTEX_WAITS = 1024;
 struct Shared {
     volatile LONG next_id;     // last pid/tid handed out
     volatile LONG fg_pgid;     // foreground process group of the terminal
@@ -55,6 +62,9 @@ struct Shared {
     volatile LONG desc_hint, desc_top; // next slot to try, one past the highest used
     volatile LONG flock_mu;
     FileDesc descs[MAX_DESCS];
+    volatile LONG64 next_key;  // see SharedView
+    volatile LONG futex_top;   // one past the highest slot used
+    FutexWait futexes[MAX_FUTEX_WAITS];
 };
 static Shared* g_sh = nullptr;
 static ProcSlot* g_me = nullptr;
@@ -79,7 +89,7 @@ static PSECURITY_DESCRIPTOR g_owner_sd = nullptr; // full access for the owner, 
 static DWORD g_con_in_mode = 0, g_con_out_mode = 0;
 static HANDLE g_con_in = INVALID_HANDLE_VALUE, g_con_out = INVALID_HANDLE_VALUE;
 static UINT g_con_cp = 0, g_con_ocp = 0;
-static volatile bool g_stopped = false; // the main thread waits for SIGCONT
+static volatile bool g_stopped = false; // all threads wait for SIGCONT
 static std::atomic<Ctx*> g_exec_ctx{nullptr}; // it is in execve: the other threads have to go
 static bool g_con_stale = false;     // cloned: the console does not know this process yet
 
@@ -145,6 +155,11 @@ static void unregister_threads(int pid) { // of a process that is gone
     for (LONG i = 1; i < g_sh->thread_top; i++) InterlockedCompareExchange(&g_sh->threads[i].pid, 0, pid);
 }
 
+static void free_futex_waits(int pid) {
+    for (LONG i = 0; i < g_sh->futex_top; i++)
+        if (g_sh->futexes[i].pid == pid && g_sh->futexes[i].state) InterlockedExchange(&g_sh->futexes[i].state, 0);
+}
+
 static bool sig_default_ignored(int s) { return s == 17 || s == 18 || s == 23 || s == 28; }
 static bool sig_default_stops(int s) { return s >= 19 && s <= 22; }
 
@@ -203,6 +218,7 @@ static void drop_file_locks();
     }
     if (g_me) {
         unregister_threads(g_me->pid);
+        free_futex_waits(g_me->pid);
         for (auto& p : g_sh->procs) // the slot may be getting a new owner this moment
             if (p.state && InterlockedCompareExchange((volatile LONG*)&p.ppid, 1, g_me->pid) == g_me->pid && p.state == 2) p.state = 0;
         i64 u, s;
@@ -224,6 +240,8 @@ static void drop_file_locks();
     for (;;) Sleep(INFINITE);
 }
 
+static const u64 UNBLOCKABLE = 1ull << 8 | 1ull << 18; // SIGKILL and SIGSTOP
+
 static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err, int sender);
 
 // Signals sent to the process go to the main thread, or if that blocks them to any other that
@@ -241,7 +259,7 @@ static u64 process_signals(Ctx* c) {
 }
 
 static u64 deliverable(Ctx* c) {
-    return (c->tpending.load() | process_signals(c)) & (~c->sigmask | (1ull << 8));
+    return (c->tpending.load() | process_signals(c)) & (~c->sigmask | UNBLOCKABLE);
 }
 
 // Takes one pending signal off the list; false if another thread was faster.
@@ -253,38 +271,61 @@ static bool claim_signal(Ctx* c, int sig, int* sender = nullptr) {
     return (process_signals(c) & bit) && ((u64)InterlockedAnd64(&g_me->pending, ~(LONG64)bit) & bit);
 }
 
-// SIGSTOP and friends stop all threads. They may hold any lock but g_threads_mu meanwhile.
-static void hold_other_threads(bool hold) {
-    std::lock_guard<std::mutex> lk(g_threads_mu);
-    for (Ctx* t : g_threads) if (t != g_main_ctx && t->thread) { if (hold) SuspendThread(t->thread); else ResumeThread(t->thread); }
-}
-
-// The default action of SIGTSTP and friends: the main thread waits here for SIGCONT.
-static void stop_here(int sig) {
-    ProcSlot* parent = find_proc(g_me->ppid);
-    InterlockedExchange(&g_me->stop, sig);
-    InterlockedExchange(&g_me->stop_news, 1);
-    if (parent) post_signal(parent, 17);
-    hold_other_threads(true);
-    g_stopped = true;
-    while (!(g_me->pending & (1ll << 17))) WaitForSingleObject(g_main_ctx->wake_ev, 100); // SIGKILL: the watcher ends us
-    g_stopped = false;
-    hold_other_threads(false);
-    if (g_sigactions[18].handler <= 1) InterlockedAnd64(&g_me->pending, ~(1ll << 17));
-    InterlockedExchange(&g_me->stop, 0);
-    InterlockedExchange(&g_me->stop_news, 2);
-    if (parent) post_signal(parent, 17);
-}
-
 static bool must_leave(Ctx* c) { // for another thread's execve
     Ctx* e = g_exec_ctx.load();
     return e && e != c;
+}
+
+// SIGSTOP and friends: every thread stops by itself where it looks at signals anyway, so none
+// holds a lock meanwhile. The watcher brings them there. One in a blocking call may stay in it.
+static void park(Ctx* c) {
+    c->parked = true;
+    while (g_stopped && !must_leave(c)) WaitForSingleObject(c->wake_ev, 100);
+    c->parked = false;
+}
+
+// The default action of SIGTSTP and friends: the main thread waits here for SIGCONT.
+static void stop_here(Ctx* c, int sig) {
+    auto others = [&](bool wake) {
+        bool running = false;
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        for (Ctx* t : g_threads) {
+            if (t == c) continue;
+            if (wake) SetEvent(t->wake_ev);
+            running |= !t->parked;
+        }
+        return running;
+    };
+    ProcSlot* parent = find_proc(g_me->ppid);
+    c->parked = true;
+    g_stopped = true;
+    SetEvent(g_sig_ev);
+    for (int i = 0; i < 10 && !must_leave(c) && others(false); i++) Sleep(1);
+    InterlockedExchange(&g_me->stop, sig);
+    InterlockedExchange(&g_me->stop_news, 1);
+    if (parent) post_signal(parent, 17);
+    while (!(g_me->pending & (1ll << 17)) && !must_leave(c)) WaitForSingleObject(c->wake_ev, 100); // SIGKILL: the watcher ends us
+    bool leave = must_leave(c);
+    if (!leave && g_sigactions[18].handler <= 1) InterlockedAnd64(&g_me->pending, ~(1ll << 17));
+    InterlockedExchange(&g_me->stop, 0);
+    InterlockedExchange(&g_me->stop_news, 2);
+    if (parent) post_signal(parent, 17);
+    c->parked = false;
+    g_stopped = false;
+    others(true);
+    // The thread that is main now goes on with the stop, unless SIGCONT has come already.
+    for (LONG64 p = g_me->pending; leave && !(p & (1ll << 17));) {
+        LONG64 seen = InterlockedCompareExchange64(&g_me->pending, p | (1ll << (sig - 1)), p);
+        if (seen == p) break;
+        p = seen;
+    }
 }
 
 // Whether a pending signal would interrupt a blocking call (ignored ones are dropped). Called
 // by the thread itself and by the signal watcher.
 static bool interrupted(Ctx* c) {
     if (must_leave(c)) return true;
+    if (g_stopped && c != g_main_ctx && cur_ctx() == c) park(c);
     for (u64 p = deliverable(c); p; p &= p - 1) {
         int sig = (int)_tzcnt_u64(p) + 1;
         u64 h = g_sigactions[sig].handler;
@@ -294,10 +335,11 @@ static bool interrupted(Ctx* c) {
                 continue;
             }
             if (cur_ctx() != c) return true;
-            if (claim_signal(c, sig)) stop_here(sig); // the call this one is in goes on afterwards
+            if (claim_signal(c, sig)) stop_here(c, sig); // the call this one is in goes on afterwards
             return interrupted(c);
         }
         if (h > 1 || (h == 0 && !sig_default_ignored(sig))) return true;
+        if (sig == 18 && cur_ctx() != c) continue; // the thread may be about to stop and need it
         claim_signal(c, sig);
     }
     return false;
@@ -305,12 +347,13 @@ static bool interrupted(Ctx* c) {
 
 // Ends the calling guest thread, which is not the last one.
 [[noreturn]] static void leave_thread(Ctx* c) {
+    if (c->thread_slot) InterlockedExchange(&g_sh->threads[c->thread_slot].pid, 0);
     if (c->clear_child_tid) {
         *(volatile u32*)c->clear_child_tid = 0;
         WakeByAddressAll((void*)c->clear_child_tid);
     }
-    if (c->thread_slot) InterlockedExchange(&g_sh->threads[c->thread_slot].pid, 0);
     free_ctx(c);
+    if (Ctx* e = g_exec_ctx.load()) SetEvent(e->wake_ev);
     // The thread-detach code of DLLs does not expect to run in a cloned process.
     if (GetCurrentProcessId() != g_root_winpid) TerminateThread(GetCurrentThread(), 0);
     ExitThread(0);
@@ -319,6 +362,7 @@ static bool interrupted(Ctx* c) {
 // Before going back to guest code at c->next_rip: runs what pending signals ask for.
 // Returns the host address of a handler, or 0.
 static u64 take_signal(Ctx* c) {
+    if (g_stopped && c != g_main_ctx) park(c);
     if (must_leave(c)) leave_thread(c);
     while (u64 p = deliverable(c)) {
         int sig = (int)_tzcnt_u64(p) + 1;
@@ -326,7 +370,16 @@ static u64 take_signal(Ctx* c) {
         if (!claim_signal(c, sig, &sender)) continue;
         u64 h = g_sigactions[sig].handler;
         if (h == 1 || (h == 0 && sig_default_ignored(sig))) continue;
-        if (h == 0 && sig_default_stops(sig)) { if (c == g_main_ctx) stop_here(sig); else post_signal(g_me, sig); continue; }
+        if (h == 0 && sig_default_stops(sig)) {
+            if (c == g_main_ctx) stop_here(c, sig);
+            else { // the main thread stops the process; do not run on before it has
+                post_signal(g_me, sig);
+                for (int i = 0; i < 20 && !g_stopped && !must_leave(c); i++) WaitForSingleObject(c->wake_ev, 5);
+                park(c);
+            }
+            if (must_leave(c)) leave_thread(c);
+            continue;
+        }
         if (h == 0) exit_proc(sig);
         return deliver_signal_frame(c, sig, 0, c->next_rip, 0, sender);
     }
@@ -335,16 +388,33 @@ static u64 take_signal(Ctx* c) {
 
 // Before execve: ends the other threads. The caller becomes the main thread.
 static void end_other_threads(Ctx* c) {
-    auto alone = [] { std::lock_guard<std::mutex> lk(g_threads_mu); return g_threads.size() == 1; };
-    if (!alone()) {
-        g_exec_ctx = c;
+    bool others, late;
+    {
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        late = g_exec_ctx.load() != nullptr;
+        others = !late && g_threads.size() > 1;
+        if (others) {
+            // The old main thread goes like the others, but whoever read g_main_ctx a moment
+            // ago may still use what it points at.
+            if (g_main_ctx != c) g_old_main = g_main_ctx;
+            g_main_ctx = c;
+            g_exec_ctx = c;
+        }
+    }
+    if (late) leave_thread(c); // another thread called execve first
+    if (others) {
+        auto alone = [] { std::lock_guard<std::mutex> lk(g_threads_mu); return g_threads.size() == 1; };
         SetEvent(g_sig_ev);
-        for (int i = 0; i < 2000 && !alone(); i++) Sleep(1);
+        for (ULONGLONG end = GetTickCount64() + 5000; !alone() && GetTickCount64() < end;) WaitForSingleObject(c->wake_ev, 5);
         std::lock_guard<std::mutex> lk(g_threads_mu);
         for (Ctx* t : g_threads) if (t != c && t->thread) TerminateThread(t->thread, 0); // stuck in a host call
         g_threads.assign(1, c);
         unregister_threads((int)g_pid);
         g_exec_ctx = nullptr;
+    }
+    if (Ctx* old = g_old_main) {
+        { std::lock_guard<std::mutex> lk(g_threads_mu); g_old_main = nullptr; } // the watcher is done with it, too
+        free_ctx(old);
     }
     c->thread_slot = 0;
     c->tid = g_pid;
@@ -412,12 +482,18 @@ static DWORD WINAPI signal_watcher(LPVOID) {
             InterlockedOr64(&g_me->pending, 1ll << 13); // SIGALRM
         }
         for (int round = 0;; round++) {
-            if (g_me->pending & (1ll << 8)) {
-                if (g_stopped) hold_other_threads(false); // they may hold locks that ending needs
-                exit_proc(9);
-            }
-            if (g_stopped) { SetEvent(g_main_ctx->wake_ev); break; }
+            if (g_me->pending & (1ll << 8)) exit_proc(9);
             bool busy = false;
+            if (g_stopped) {
+                std::lock_guard<std::mutex> lk(g_threads_mu);
+                if (g_me->pending & (1ll << 17)) { SetEvent(g_main_ctx->wake_ev); break; }
+                for (Ctx* c : g_threads) if (!c->parked || must_leave(c)) { poke_thread(c); busy = true; }
+            }
+            if (g_stopped) {
+                if (!busy || round > 300) break;
+                Sleep(round < 20 ? 1 : 10);
+                continue;
+            }
             int fatal = 0;
             {
                 std::lock_guard<std::mutex> lk(g_threads_mu);
@@ -434,7 +510,9 @@ static DWORD WINAPI signal_watcher(LPVOID) {
             }
             if (fatal) exit_proc(fatal);
             if (!busy) break;
-            Sleep(round < 20 ? 1 : 10);
+            // Mostly a busy thread was not at the start of a guest instruction: soon it will be.
+            if (round < 10) for (int i = 0; i < 1000; i++) _mm_pause();
+            else Sleep(round < 30 ? 1 : 10);
         }
     }
 }
@@ -446,7 +524,9 @@ static void start_process_threads() { // called on the main thread
     if (!g_sig_ev) die("cannot create the signal event of process %llu", (unsigned long long)g_pid);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_ctx->thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
     HANDLE t = CreateThread(nullptr, 64 << 10, signal_watcher, nullptr, 0, nullptr);
-    if (t) CloseHandle(t);
+    if (!t) return;
+    SetThreadPriority(t, THREAD_PRIORITY_HIGHEST); // it sleeps mostly, and signals should arrive on a busy machine too
+    CloseHandle(t);
 }
 
 static void signal_group(int pgid, int sig) {
@@ -520,6 +600,7 @@ static DWORD WINAPI suspend_key_watcher(LPVOID) {
     }
 }
 static void open_links();
+static void set_up_shm(bool first);
 
 static void init_session() {
     open_links();
@@ -580,7 +661,7 @@ static long long win_errno(DWORD e = GetLastError()) {
     }
 }
 
-static void sync_symlinks() {
+static void sync_symlinks_locked() {
     if (!g_link_log) return;
     u64 size = (u64)g_link_log->size, base = g_link_log->base; // not more: another process may be appending right now
     if (size <= g_links_read) return;
@@ -590,12 +671,18 @@ static void sync_symlinks() {
     g_links_read = size;
 }
 
+static void sync_symlinks() {
+    if (g_link_log && (u64)g_link_log->size == *(volatile u64*)&g_links_read) return;
+    std::lock_guard<std::mutex> lk(g_links_sync);
+    sync_symlinks_locked();
+}
+
 // Changes to the symlinks: one process at a time, starting from what the others did, written
 // by appending to the file. Rewriting it each time made packages with many links slow.
 struct LinkEdit {
     std::string log;
-    LinkEdit() { WaitForSingleObject(g_links_mu, INFINITE); sync_symlinks(); }
-    void set(const std::string& path, const std::string& target) { g_symlinks[path] = target; log += path + "\t" + target + "\n"; }
+    LinkEdit() { g_links_sync.lock(); WaitForSingleObject(g_links_mu, INFINITE); sync_symlinks_locked(); }
+    void set(const std::string& path, const std::string& target) { g_symlinks.set(path, target); log += path + "\t" + target + "\n"; }
     void del(const std::string& path) { g_symlinks.erase(path); log += path + "\t\n"; }
     ~LinkEdit() {
         if (!log.empty()) {
@@ -613,6 +700,7 @@ struct LinkEdit {
             g_links_read += n;
         }
         ReleaseMutex(g_links_mu);
+        g_links_sync.unlock();
     }
 };
 
@@ -628,18 +716,17 @@ static void open_links() {
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(LinkLog), name.c_str());
     bool first = GetLastError() != ERROR_ALREADY_EXISTS;
     if (sec) g_link_log = (LinkLog*)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    g_symlinks.clear();
+    g_symlinks.map.clear();
     g_links_read = 0;
     size_t lines = load_symlinks_tsv(g_rootfs);
     std::string file = g_rootfs + "\\.wkernel-symlinks.tsv", tmp = g_rootfs + "\\.wkernel-symlinks.tmp";
     if (first && lines) {
         std::ifstream f(file, std::ios::binary);
         f.seekg(-1, std::ios::end);
-        if (f.get() != '\n' || lines > g_symlinks.size()) {
+        if (f.get() != '\n' || lines > g_symlinks.map.size()) {
             f.close();
             std::string all;
-            std::map<std::string, std::string> sorted(g_symlinks.begin(), g_symlinks.end());
-            for (auto& kv : sorted) all += kv.first + "\t" + kv.second + "\n";
+            for (auto& kv : g_symlinks.below("")) all += kv.first + "\t" + kv.second + "\n";
             std::ofstream o(tmp, std::ios::binary);
             o << all;
             o.close();
@@ -647,6 +734,7 @@ static void open_links() {
         }
     }
     if (g_link_log && first) { g_link_log->base = g_links_read; g_link_log->size = (LONG64)g_links_read; }
+    set_up_shm(first);
     ReleaseMutex(g_links_mu);
 }
 
@@ -696,6 +784,23 @@ static void set_up_new_dir(const std::string& hp, u32 mode) {
     CloseHandle(h);
 }
 
+// /dev/shm of a normal Linux: a directory for all, empty after each start.
+static void set_up_shm(bool first) {
+    if (GetFileAttributesA(guest_to_host("/usr/bin").c_str()) == INVALID_FILE_ATTRIBUTES) return; // Android has none
+    std::string dir = guest_to_host("/dev/shm");
+    CreateDirectoryA(guest_to_host("/dev").c_str(), nullptr);
+    if (CreateDirectoryA(dir.c_str(), nullptr)) set_up_new_dir(dir, 01777);
+    else if (first) {
+        WIN32_FIND_DATAA fd;
+        HANDLE f = FindFirstFileA((dir + "\\*").c_str(), &fd);
+        if (f == INVALID_HANDLE_VALUE) return;
+        do {
+            if (!(fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) DeleteFileA((dir + "\\" + fd.cFileName).c_str());
+        } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+}
+
 // Absolute guest path of (dirfd, path), symlinks resolved except, if asked, the last one.
 static long long at_path(int dirfd, const char* path, bool follow, std::string* out) {
     std::string p(path ? path : "");
@@ -728,7 +833,7 @@ static long long open_meta(int fd, const char* path, bool follow, DWORD access, 
         }
         gp = it->second.guest_path;
     }
-    if (g_symlinks.count(gp)) { *link = true; return 0; }
+    if (g_symlinks.has(gp)) { *link = true; return 0; }
     *out = CreateFileA(guest_to_host(gp).c_str(), access, 7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     return *out == INVALID_HANDLE_VALUE ? win_errno() : 0;
 }
@@ -751,19 +856,17 @@ static long long do_chmod(int fd, const char* path, bool follow, u32 mode) {
 }
 
 static bool path_exists(const std::string& gp) {
-    return g_symlinks.count(gp) || GetFileAttributesA(guest_to_host(gp).c_str()) != INVALID_FILE_ATTRIBUTES;
+    return g_symlinks.has(gp) || GetFileAttributesA(guest_to_host(gp).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 static bool has_links_below(const std::string& gp) {
-    std::string p = gp + "/";
-    for (auto& kv : g_symlinks) if (kv.first.compare(0, p.size(), p) == 0) return true;
-    return false;
+    return !g_symlinks.below(gp + "/").empty();
 }
 
 static long long rename_path(const std::string& from, const std::string& to) {
     std::string hf = guest_to_host(from), ht = guest_to_host(to);
     DWORD fa = GetFileAttributesA(hf.c_str()), ta = GetFileAttributesA(ht.c_str());
-    bool from_link = g_symlinks.count(from) != 0, to_link = g_symlinks.count(to) != 0;
+    bool from_link = g_symlinks.has(from), to_link = g_symlinks.has(to);
     if (!from_link && fa == INVALID_FILE_ATTRIBUTES) return -2;
     if (from == to) return 0;
     bool fdir = !from_link && (fa & FILE_ATTRIBUTE_DIRECTORY), tdir = !to_link && ta != INVALID_FILE_ATTRIBUTES && (ta & FILE_ATTRIBUTE_DIRECTORY);
@@ -773,9 +876,8 @@ static long long rename_path(const std::string& from, const std::string& to) {
     if (tdir && has_links_below(to)) return -39;
     if (from_link) {
         LinkEdit le;
-        auto it = g_symlinks.find(from);
-        if (it == g_symlinks.end()) return -2;
-        std::string target = it->second;
+        std::string target;
+        if (!g_symlinks.get(from, &target)) return -2;
         DeleteFileA(ht.c_str());
         le.del(from);
         le.set(to, target);
@@ -801,17 +903,15 @@ static long long rename_path(const std::string& from, const std::string& to) {
     }
     if (!to_link && !(fdir && has_links_below(from))) return 0;
     LinkEdit le;
-    if (g_symlinks.count(to)) le.del(to);
+    if (g_symlinks.has(to)) le.del(to);
     // Links below a renamed directory move along.
-    std::vector<std::pair<std::string, std::string>> moved;
-    for (auto& kv : g_symlinks) if (kv.first.compare(0, from.size() + 1, from + "/") == 0) moved.push_back(kv);
-    for (auto& kv : moved) { le.del(kv.first); le.set(to + kv.first.substr(from.size()), kv.second); }
+    for (auto& kv : g_symlinks.below(from + "/")) { le.del(kv.first); le.set(to + kv.first.substr(from.size()), kv.second); }
     return 0;
 }
 
 struct FdView {
     HANDLE h, hw;
-    bool tty, pipe, append, nonblock, null, zero, random, dir, old;
+    bool tty, pipe, append, nonblock, null, zero, random, dir, old, outside;
     std::shared_ptr<NetSock> net;
     std::shared_ptr<EventFd> ev;
 };
@@ -831,7 +931,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.net, o.ev};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev};
     return true;
 }
 
@@ -937,6 +1037,30 @@ static long long read_tty(Ctx* c, u64 buf, u64 len, bool nonblock) {
     }
 }
 
+// ReadFile or WriteFile on a pipe, until it is done or a signal comes (ERROR_OPERATION_ABORTED).
+// Guest pipes are asynchronous: on a synchronous one a waiting read holds up everything else that
+// is done with the pipe, in all processes that have it, even a look at how much is in it.
+// Those from outside may be synchronous; there poke_thread() cancels the call.
+static bool pipe_io(Ctx* c, HANDLE h, bool write, void* buf, DWORD len, DWORD* n) {
+    if (!c->io_ev) c->io_ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    OVERLAPPED ov{};
+    ov.hEvent = c->io_ev;
+    *n = 0;
+    c->cancellable = true;
+    BOOL ok = write ? WriteFile(h, buf, len, nullptr, &ov) : ReadFile(h, buf, len, nullptr, &ov);
+    DWORD e = ok ? 0 : GetLastError();
+    c->cancellable = false;
+    if (ok || e == ERROR_IO_PENDING) {
+        HANDLE hs[] = {c->io_ev, c->wake_ev};
+        // Another reader was faster if a read of what was there has to wait.
+        if (!ok && ((!write && len) || WaitForMultipleObjects(2, hs, FALSE, INFINITE) != WAIT_OBJECT_0)) CancelIoEx(h, &ov);
+        ok = GetOverlappedResult(h, &ov, n, TRUE);
+        e = ok ? 0 : GetLastError();
+    }
+    SetLastError(e);
+    return ok != 0;
+}
+
 static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     if (!len) return 0;
     if (v.tty) { touch_pages(buf, std::min<u64>(len, 1 << 16)); return read_tty(c, buf, std::min<u64>(len, 1 << 16), v.nonblock); }
@@ -953,18 +1077,20 @@ static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     }
     len = std::min<u64>(len, 1 << 20);
     touch_pages(buf, len);
-    if (v.pipe && v.nonblock) {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(v.h, nullptr, 0, nullptr, &avail, nullptr)) return 0;
-        if (!avail) return -11;
-    }
     for (;;) {
         if (v.pipe && interrupted(c)) return -4;
-        DWORD n = 0;
-        c->cancellable = v.pipe;
-        BOOL ok = ReadFile(v.h, (void*)buf, (DWORD)std::min<u64>(len, 1 << 30), &n, nullptr);
+        DWORD n = 0, want = (DWORD)std::min<u64>(len, 1 << 30);
+        if (v.pipe) {
+            // A waiting read takes room from the writers as if its buffer were data, which a
+            // non-blocking writer sees as a full pipe. One of 0 bytes ends when there is data.
+            DWORD avail = 0;
+            if (PeekNamedPipe(v.h, nullptr, 0, nullptr, &avail, nullptr)) want = std::min(want, avail);
+            else if (v.nonblock || GetLastError() == ERROR_BROKEN_PIPE) return 0;
+            if (v.nonblock && !avail) return -11;
+        }
+        BOOL ok = v.pipe ? pipe_io(c, v.h, false, (void*)buf, want, &n) : ReadFile(v.h, (void*)buf, want, &n, nullptr);
         DWORD e = GetLastError();
-        c->cancellable = false;
+        if (ok && !want) continue;
         if (ok) return n;
         if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) return 0;
         if (e != ERROR_OPERATION_ABORTED || interrupted(c)) return win_errno(e);
@@ -973,27 +1099,31 @@ static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
 
 struct PipeLocalInfo { ULONG type, config, max_instances, instances, in_quota, read_avail, out_quota, write_avail, state, end; };
 
-// A blocked write that a signal cancels may have been read in part, and Windows does not say
-// how much. So only write what fits, and wait for room with a single byte.
-static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, u64 buf, u64 len) {
+static bool pipe_info(HANDLE h, PipeLocalInfo* info) {
     typedef LONG(NTAPI* QueryFn)(HANDLE, void*, void*, ULONG, int);
     static auto query = (QueryFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile");
+    u64 iosb[2];
+    return query && query(h, iosb, info, sizeof *info, 24 /* FilePipeLocalInformation */) >= 0;
+}
+
+// A blocked write that a signal cancels may have been read in part, and Windows does not say
+// how much. So only write what fits, and wait for room with a single byte.
+// `outside`: a reader there may wait with a large buffer, which looks like a full pipe.
+static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, bool outside, u64 buf, u64 len) {
     u64 done = 0;
     while (done < len) {
         u64 want = std::min<u64>(len - done, 65536);
         PipeLocalInfo info{};
-        u64 iosb[2];
-        bool known = query && query(h, iosb, &info, sizeof info, 24 /* FilePipeLocalInformation */) >= 0 && info.state == 3;
+        bool known = pipe_info(h, &info) && info.state == 3;
         bool small = len <= 4096; // PIPE_BUF: goes in one piece
         if (known && info.write_avail < want) {
-            if (nonblock && (small || !info.write_avail)) return done ? (long long)done : -11;
+            if (nonblock && !outside && (small || !info.write_avail)) return done ? (long long)done : -11;
             if (!small) want = std::max<u64>(info.write_avail, 1);
         }
         DWORD n = 0;
-        c->cancellable = true;
-        BOOL ok = WriteFile(h, (void*)(buf + done), (DWORD)want, &n, nullptr);
+        touch_pages(buf + done, want);
+        bool ok = pipe_io(c, h, true, (void*)(buf + done), (DWORD)want, &n);
         DWORD err = GetLastError();
-        c->cancellable = false;
         if (!ok) {
             long long e = win_errno(err);
             if (e == -4 && !interrupted(c)) continue;
@@ -1009,7 +1139,7 @@ static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, u64 buf, u64 len) {
 
 static long long write_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     HANDLE h = v.hw != INVALID_HANDLE_VALUE ? v.hw : v.h;
-    if (v.pipe && len) return write_pipe(c, h, v.nonblock, buf, len);
+    if (v.pipe && len) return write_pipe(c, h, v.nonblock, v.outside, buf, len);
     OVERLAPPED end{};
     end.Offset = end.OffsetHigh = 0xFFFFFFFF;
     DWORD n = 0;
@@ -1033,6 +1163,11 @@ static int poll_fd(int fd, int events) {
     }
     if (v.pipe) {
         DWORD avail = 0;
+        PipeLocalInfo info{};
+        if ((r || !v.outside) && pipe_info(v.hw != INVALID_HANDLE_VALUE ? v.hw : v.h, &info)) {
+            if (info.state != 3 && (r || !info.end)) r |= 8; // POLLERR: nobody reads any more
+            else if (!v.outside && info.write_avail < std::min<ULONG>(4096, info.out_quota)) r = 0;
+        }
         if (!PeekNamedPipe(v.h, nullptr, 0, nullptr, &avail, nullptr)) {
             if (GetLastError() == ERROR_BROKEN_PIPE) return r | 0x10; // POLLHUP
         } else if (avail) r |= events & 1;
@@ -1426,14 +1561,14 @@ static bool proc_file(const std::string& gp, std::string& out) {
     if (rest == "/stat") {
         // Field 28 is startstack, which bionic looks up in /proc/self/maps.
         snprintf(buf, sizeof buf, "%d (%.15s) %c %d %d %d 34816 %ld 4194304 100 0 0 0 %lld %lld 0 0 20 0 %d 0 %lld %llu %llu 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                 id, comm, zombie ? 'Z' : p == g_me ? 'R' : 'S', p->ppid, p->pgid, p->sid, g_sh->fg_pgid,
+                 id, comm, zombie ? 'Z' : p->stop ? 'T' : p == g_me ? 'R' : 'S', p->ppid, p->pgid, p->sid, g_sh->fg_pgid,
                  (long long)u.utime / 100000, (long long)u.stime / 100000, (int)threads_of(p).size(), (long long)u.start, (unsigned long long)u.size,
                  (unsigned long long)u.rss / 4096, (unsigned long long)(STACK_TOP - 4096));
     } else if (rest == "/statm") {
         snprintf(buf, sizeof buf, "%llu %llu 0 0 0 %llu 0\n", (unsigned long long)u.size / 4096, (unsigned long long)u.rss / 4096, (unsigned long long)u.size / 4096);
     } else if (rest == "/status") {
         snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nThreads:\t%d\n",
-                 comm, g_umask, zombie ? "Z (zombie)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, id, p->ppid,
+                 comm, g_umask, zombie ? "Z (zombie)" : p->stop ? "T (stopped)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, id, p->ppid,
                  (unsigned long long)u.size >> 10, (unsigned long long)u.rss >> 10, (int)threads_of(p).size());
     } else if (rest == "/io") {
         IO_COUNTERS io{};
@@ -1474,8 +1609,8 @@ static std::vector<std::string> list_dir(const std::string& gp) {
         FindClose(fh);
     }
     std::string prefix = gp == "/" ? "/" : gp + "/";
-    for (auto& kv : g_symlinks)
-        if (kv.first.compare(0, prefix.size(), prefix) == 0 && kv.first.find('/', prefix.size()) == std::string::npos)
+    for (auto& kv : g_symlinks.below(prefix))
+        if (kv.first.find('/', prefix.size()) == std::string::npos)
             names.insert("\12" + kv.first.substr(prefix.size())); // DT_LNK
     return {names.begin(), names.end()};
 }
@@ -1490,6 +1625,23 @@ static long long open_dir(const std::string& gp, bool cloexec) {
     return alloc_fd_locked(std::move(obj));
 }
 
+// Windows does not shorten a file that is mapped, as those in /dev/shm may be: it reads as zeros
+// from there on, but keeps its size.
+static long long set_file_size(HANDLE h, u64 size) {
+    FILE_END_OF_FILE_INFO e;
+    e.EndOfFile.QuadPart = (LONGLONG)size;
+    if (SetFileInformationByHandle(h, FileEndOfFileInfo, &e, sizeof e)) return 0;
+    DWORD err = GetLastError();
+    LARGE_INTEGER have;
+    if (err != ERROR_USER_MAPPED_FILE || !GetFileSizeEx(h, &have)) return win_errno(err);
+    std::vector<u8> zeros(65536);
+    for (u64 at = size, n; at < (u64)have.QuadPart; at += n) {
+        n = std::min<u64>(zeros.size(), (u64)have.QuadPart - at);
+        if (file_at(h, true, (u64)zeros.data(), n, at) != n) return -5;
+    }
+    return 0;
+}
+
 static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     const u64 O_CREAT_ = 0100, O_EXCL_ = 0200, O_TRUNC_ = 01000, O_APPEND_ = 02000, O_NONBLOCK_ = 04000,
               O_DIRECTORY_ = 0200000, O_NOFOLLOW_ = 0400000, O_CLOEXEC_ = 02000000;
@@ -1497,7 +1649,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     bool cloexec = (flags & O_CLOEXEC_) != 0;
     std::string gp;
     if (long long e = at_path(dirfd, path, !(flags & O_NOFOLLOW_) && !((flags & O_CREAT_) && (flags & O_EXCL_)), &gp)) return e;
-    if (g_symlinks.count(gp)) return (flags & O_EXCL_) ? -17 : -40;
+    if (g_symlinks.has(gp)) return (flags & O_EXCL_) ? -17 : -40;
     if (gp == "/dev/stdin") gp = "/dev/fd/0";
     if (gp == "/dev/stdout") gp = "/dev/fd/1";
     if (gp == "/dev/stderr") gp = "/dev/fd/2";
@@ -1554,7 +1706,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
             if ((flags & 3) != 0) set_mode(obj.h, m);
             else if (HANDLE w = ReOpenFile(obj.h, FILE_WRITE_EA, 7, 0); w != INVALID_HANDLE_VALUE) { set_mode(w, m); CloseHandle(w); }
         }
-        if ((flags & O_TRUNC_) && (flags & 3)) SetEndOfFile(obj.h);
+        if ((flags & O_TRUNC_) && (flags & 3)) set_file_size(obj.h, 0);
         track_desc(obj);
     }
     std::lock_guard<std::mutex> lk(g_fd_mu);
@@ -1644,7 +1796,79 @@ static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 
 
 #include "linux_net.inc"
 
+// ---- Futexes in shared memory ----
+static u64 new_shared_key() { return (u64)InterlockedIncrement64(&g_sh->next_key) << 40; } // ids of files have the top bit
+
+static HANDLE g_futex_ev[MAX_FUTEX_WAITS]; // this process's handles of the slots' events
+
+static HANDLE futex_event(int slot) {
+    HANDLE h = g_futex_ev[slot];
+    if (h) return h;
+    h = sig_event(-1 - slot, true);
+    if (HANDLE other = InterlockedCompareExchangePointer(&g_futex_ev[slot], h, nullptr)) { CloseHandle(h); return other; }
+    return h;
+}
+
+// Names the word at `addr` for all processes that map the memory; 0: it is private.
+static u64 shared_futex_key(u64 addr) {
+    std::lock_guard<std::mutex> lk(g_map_mu);
+    for (auto& v : g_shared_views) if (addr >= v.lo && addr < v.hi) return v.key + (addr - v.base);
+    return 0;
+}
+
+static long long shared_futex_wait(Ctx* c, volatile u32* word, u32 val, u64 key, u32 bits, DWORD timeout) {
+    int slot = 0;
+    while (slot < MAX_FUTEX_WAITS && InterlockedCompareExchange(&g_sh->futexes[slot].state, 1, 0)) slot++;
+    if (slot == MAX_FUTEX_WAITS) { Sleep(1); return 0; } // as if woken: the caller checks and comes back
+    for (LONG top; (top = g_sh->futex_top) <= slot;) InterlockedCompareExchange(&g_sh->futex_top, slot + 1, top);
+    FutexWait& f = g_sh->futexes[slot];
+    HANDLE hs[] = {futex_event(slot), c->wake_ev};
+    ResetEvent(hs[0]);
+    f.pid = (LONG)g_pid;
+    f.key = key;
+    f.bits = bits;
+    InterlockedExchange(&f.state, 2);
+    ULONGLONG end = GetTickCount64() + timeout;
+    long long r;
+    for (;;) {
+        // Looked at anew now and then: a process may have been killed before it could wake us.
+        if (*word != val) { r = -11; break; }
+        if (interrupted(c)) { r = -4; break; }
+        ULONGLONG now = GetTickCount64();
+        if (timeout != INFINITE && now >= end) { r = -110; break; }
+        DWORD ms = timeout == INFINITE ? 1000 : (DWORD)std::min<ULONGLONG>(end - now, 1000);
+        if (WaitForMultipleObjects(2, hs, FALSE, ms) == WAIT_OBJECT_0) { r = 0; break; }
+    }
+    if (r && InterlockedCompareExchange(&f.state, 1, 2) == 3) { // woken after all
+        WaitForSingleObject(hs[0], 1000);
+        r = 0;
+    }
+    InterlockedExchange(&f.state, 0);
+    return r;
+}
+
+static long long shared_futex_wake(u64 key, u32 count, u32 bits = ~0u) {
+    MemoryBarrier();
+    u32 n = 0;
+    for (LONG i = 0; i < g_sh->futex_top && n < count; i++) {
+        FutexWait& f = g_sh->futexes[i];
+        if (f.state != 2 || f.key != key || !(f.bits & bits)) continue;
+        ProcSlot* p = find_proc(f.pid);
+        bool gone = !p || p->state != 1;
+        if (InterlockedCompareExchange(&f.state, gone ? 0 : 3, 2) != 2 || gone) continue;
+        SetEvent(futex_event(i));
+        n++;
+    }
+    return n;
+}
+
 // ---- fork, execve, wait ----
+struct XlateLock { // for std::lock
+    void lock() { AcquireSRWLockExclusive(&g_xlate_lock); }
+    bool try_lock() { return TryAcquireSRWLockExclusive(&g_xlate_lock) != 0; }
+    void unlock() { ReleaseSRWLockExclusive(&g_xlate_lock); }
+};
+
 static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls) {
     static auto clone_fn = (RtlCloneUserProcessFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCloneUserProcess");
     if (!clone_fn) return -38;
@@ -1658,8 +1882,10 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     fflush(stderr);
     // No other thread may be inside one of our locks when the memory is copied.
     bool sockets = share_sockets(pid);
-    std::mutex* locks[] = {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu};
-    for (auto* m : locks) m->lock();
+    // Taken all at once: the translator and faults in guest memory take some of them in other orders.
+    XlateLock xlate;
+    std::unique_lock<std::mutex> sync(g_links_sync); // may wait for another process, so before the rest
+    std::lock(xlate, g_net_mu, g_child_mu, g_fd_mu, g_vm_mu, g_memfd_mu, g_threads_mu, g_sig_mu, g_map_mu, g_symlinks.mu);
     writeback_locked(0, ~0ull); // or both processes would write the same changes
     for (auto& kv : g_fds) {
         if (kv.second.h != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
@@ -1667,12 +1893,13 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         if (kv.second.section != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.section, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         if (kv.second.desc) InterlockedIncrement(&g_sh->descs[kv.second.desc].refs); // the child's
     }
-    AcquireSRWLockExclusive(&g_xlate_lock);
     RtlUserProcessInfo pi{};
     pi.len = sizeof pi;
     LONG st = clone_fn(2 /* inherit handles */, nullptr, nullptr, nullptr, &pi);
-    ReleaseSRWLockExclusive(&g_xlate_lock);
-    for (auto* m : locks) m->unlock();
+    xlate.unlock();
+    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu}) m->unlock();
+    g_symlinks.mu.unlock();
+    sync.unlock();
 
     if (st == STATUS_PROCESS_CLONED) {
         // The console handle in the process parameters is not inherited, and its number may mean
@@ -1691,10 +1918,15 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         c->tid = g_pid;
         c->tpending.store(0);
         c->net_pipe = nullptr;
+        c->io_ev = nullptr;
         c->wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         c->thread_slot = 0;
         c->futex_addr = nullptr;
         g_exec_ctx = nullptr;
+        g_old_main = nullptr;
+        g_stopped = false;
+        c->parked = false;
+        memset(g_futex_ev, 0, sizeof g_futex_ev); // not inherited
         c->clear_child_tid = (flags & 0x00200000) ? ctid : 0;
         if (stack) c->gpr[4] = stack;
         if (flags & 0x00080000) { c->fs_base = tls; TlsSetValue(g_tls_fs_slot, (LPVOID)tls); }
@@ -1852,7 +2084,7 @@ static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage
                 else st = 9; // it did not get to exit_proc, see check_children
                 g_child_utime += u;
                 g_child_stime += s;
-                if (p) { if (st == 9) unregister_threads(p->pid); InterlockedExchange(&p->state, 0); }
+                if (p) { if (st == 9) { unregister_threads(p->pid); free_futex_waits(p->pid); } InterlockedExchange(&p->state, 0); }
                 int pid = it->first;
                 CloseHandle(it->second);
                 g_children.erase(it);
@@ -2091,10 +2323,10 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
         std::string name = "\\\\.\\pipe\\x86dbt-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(serial++);
         FdObj r, w;
-        r.h = CreateNamedPipeA(name.c_str(), PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        r.h = CreateNamedPipeA(name.c_str(), PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, &sa);
         if (r.h == INVALID_HANDLE_VALUE) RET(-24);
-        w.h = CreateFileA(name.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &sa, OPEN_EXISTING, 0, nullptr);
+        w.h = CreateFileA(name.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &sa, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (w.h == INVALID_HANDLE_VALUE) { CloseHandle(r.h); RET(-24); }
         r.is_pipe = w.is_pipe = true;
         r.guest_path = w.guest_path = "pipe:[1]";
@@ -2153,9 +2385,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             if (v.old) return false;
             h = v.h;
         }
-        FILE_END_OF_FILE_INFO e;
-        e.EndOfFile.QuadPart = (LONGLONG)a1;
-        long long r = SetFileInformationByHandle(h, FileEndOfFileInfo, &e, sizeof e) ? 0 : win_errno();
+        long long r = set_file_size(h, a1);
         if (own) CloseHandle(h);
         RET(r);
     }
@@ -2195,7 +2425,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 83: case 258: { // mkdir, mkdirat
         std::string gp;
         if (long long e = nr == 83 ? at_path(-100, (const char*)a0, false, &gp) : at_path((int)a0, (const char*)a1, false, &gp)) RET(e);
-        if (g_symlinks.count(gp)) RET(-17);
+        if (g_symlinks.has(gp)) RET(-17);
         std::string hp = guest_to_host(gp);
         if (!CreateDirectoryA(hp.c_str(), nullptr)) RET(win_errno());
         set_up_new_dir(hp, (u32)(nr == 83 ? a1 : a2) & 07777 & ~g_umask);
@@ -2205,7 +2435,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         std::string gp;
         if (long long e = nr == 263 ? at_path((int)a0, (const char*)a1, false, &gp) : at_path(-100, (const char*)a0, false, &gp)) RET(e);
         bool dir = nr == 84 || (nr == 263 && (a2 & 0x200));
-        if (g_symlinks.count(gp)) {
+        if (g_symlinks.has(gp)) {
             if (dir) RET(-20);
             LinkEdit().del(gp);
             RET(0);
@@ -2223,8 +2453,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (long long e = nr == 86 ? at_path(-100, (const char*)a0, false, &f) : at_path((int)a0, (const char*)a1, (a4 & 0x400) != 0, &f)) RET(e);
         if (long long e = nr == 86 ? at_path(-100, (const char*)a1, false, &t) : at_path((int)a2, (const char*)a3, false, &t)) RET(e);
         if (path_exists(t)) RET(-17);
-        if (auto it = g_symlinks.find(f); it != g_symlinks.end()) { // another name for a symlink: a copy does
-            std::string target = it->second;
+        if (std::string target; g_symlinks.get(f, &target)) { // another name for a symlink: a copy does
             LinkEdit().set(t, target);
             RET(0);
         }
@@ -2258,9 +2487,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             if (it == g_fds.end()) RET(-2);
             target = it->second.is_tty ? "/dev/tty" : it->second.guest_path;
         } else {
-            auto it = g_symlinks.find(gp);
-            if (it == g_symlinks.end()) RET(path_exists(gp) ? -22 : -2);
-            target = it->second;
+            if (!g_symlinks.get(gp, &target)) RET(path_exists(gp) ? -22 : -2);
         }
         size_t n = std::min<size_t>(target.size(), len);
         memcpy((void*)buf, target.data(), n);
@@ -2360,8 +2587,13 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 61: RET(do_wait4(c, (int)a0, (u32*)a1, a2, a3));
     case 60: // exit ends the thread; the process lives until the last one is gone
         if (c != g_main_ctx) leave_thread(c);
-        c->sigmask = ~0ull; // signals go to the others
         for (;;) {
+            if (must_leave(c)) leave_thread(c);
+            // Signals go to the others, but stopping the process is still this thread's job.
+            u64 stops = 0;
+            for (int s = 19; s <= 22; s++) if (!g_sigactions[s].handler) stops |= 1ull << (s - 1);
+            c->sigmask = ~stops;
+            interrupted(c);
             { std::lock_guard<std::mutex> lk(g_threads_mu); if (g_threads.size() == 1) break; }
             if (c->clear_child_tid) { *(volatile u32*)c->clear_child_tid = 0; WakeByAddressAll((void*)c->clear_child_tid); c->clear_child_tid = 0; }
             WaitForSingleObject(c->wake_ev, 20);
@@ -2387,6 +2619,12 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     }
     case 202: { // futex: the waits, which signals must be able to end
         int op = (int)(a1 & 0x7F);
+        if (u64 key = (a1 & 0x80) ? 0 : shared_futex_key(a0)) { // not FUTEX_PRIVATE_FLAG
+            if (op == 0 || op == 9) RET(shared_futex_wait(c, (volatile u32*)a0, (u32)a2, key, op == 9 ? (u32)a5 : ~0u, futex_timeout(op, (a1 & 0x100) != 0, a3)));
+            if (op == 1 || op == 10) RET(shared_futex_wake(key, (u32)a2, op == 10 ? (u32)a5 : ~0u));
+            if (op == 4 && *(volatile u32*)a0 != (u32)a5) RET(-11);
+            if (op == 3 || op == 4) RET(shared_futex_wake(key, ~0u)); // requeue: they check and wait again
+        }
         if (op != 0 && op != 9) return false;
         c->futex_poked = false;
         c->futex_addr = (void*)a0;
@@ -2411,7 +2649,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(0);
     }
     case 128: { // rt_sigtimedwait: signals to this thread or the process
-        u64 set = *(u64*)a0 & ~(1ull << 8);
+        u64 set = *(u64*)a0 & ~UNBLOCKABLE;
         i64 end = a2 ? (i64)GetTickCount64() + ts_ms(a2) : -1;
         for (;;) {
             if (u64 hit = (c->tpending.load() | (u64)g_me->pending) & set) {
@@ -2436,6 +2674,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             else if (a0 == 1) c->sigmask &= ~set;
             else if (a0 == 2) c->sigmask = set;
             else RET(-22);
+            c->sigmask &= ~UNBLOCKABLE;
         }
         if (a2) *(u64*)a2 = old;
         RET(0);
@@ -2445,7 +2684,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (nr == 130) {
             c->saved_mask = c->sigmask;
             c->has_saved_mask = true;
-            c->sigmask = *(u64*)a0;
+            c->sigmask = *(u64*)a0 & ~UNBLOCKABLE;
         }
         while (!interrupted(c)) if (WaitForSingleObject(c->wake_ev, 1000) == WAIT_TIMEOUT) check_children();
         RET(-4);

@@ -72,6 +72,18 @@ static i64 wsa_errno(int e = WSAGetLastError()) {
     }
 }
 
+// Host sockets must not be inherited: a clone of this process would keep them open, and the
+// peer would never see the close. Forks hold g_net_mu.
+static SOCKET new_socket(int af, int type, int proto) {
+    return WSASocketW(af, type, proto, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+}
+static SOCKET accept_socket(SOCKET l, sockaddr* from, int* len) {
+    std::lock_guard<std::mutex> lk(g_net_mu);
+    SOCKET s = accept(l, from, len);
+    if (s != INVALID_SOCKET) SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    return s;
+}
+
 static int add_sock(SOCKET s, int family, bool dgram, int pid) {
     u_long one = 1;
     ioctlsocket(s, FIONBIO, &one);
@@ -167,13 +179,13 @@ static i64 host_pair(int pid, i64* second) {
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int n = sizeof a;
-    SOCKET l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), s = INVALID_SOCKET;
+    SOCKET l = new_socket(AF_INET, SOCK_STREAM, 0), c = new_socket(AF_INET, SOCK_STREAM, 0), s = INVALID_SOCKET;
     if (!bind(l, (sockaddr*)&a, sizeof a) && !listen(l, 1) && !getsockname(l, (sockaddr*)&a, &n) && !connect(c, (sockaddr*)&a, sizeof a)) {
         sockaddr_in me{}, peer{};
         n = sizeof me;
         getsockname(c, (sockaddr*)&me, &n);
         n = sizeof peer;
-        s = accept(l, (sockaddr*)&peer, &n);
+        s = accept_socket(l, (sockaddr*)&peer, &n);
         if (s != INVALID_SOCKET && peer.sin_port != me.sin_port) { closesocket(s); s = INVALID_SOCKET; }
     }
     closesocket(l);
@@ -213,7 +225,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         int af = fam == 2 ? AF_INET : fam == 10 ? AF_INET6 : fam == 1 ? AF_UNIX : -1;
         if (af < 0) return fail(-97);
         if (type != 1 && type != 2) return fail(-94);
-        SOCKET s = socket(af, type, (int)q.c);
+        SOCKET s = new_socket(af, type, (int)q.c);
         if (s == INVALID_SOCKET) return fail(wsa_errno());
         DWORD zero = 0;
         if (af == AF_INET6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&zero, sizeof zero); // dual-stack, as on Linux
@@ -281,7 +293,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         if (h->rd_shut) return fail(-22);
         sockaddr_storage ss{};
         int n = sizeof ss;
-        SOCKET c = accept(s, (sockaddr*)&ss, &n);
+        SOCKET c = accept_socket(s, (sockaddr*)&ss, &n);
         if (c == INVALID_SOCKET) return fail(wsa_errno());
         *raddr = guest_addr((u8*)&ss, n);
         return fail(add_sock(c, h->family, false, pid));

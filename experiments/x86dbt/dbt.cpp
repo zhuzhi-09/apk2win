@@ -36,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -107,6 +108,7 @@ struct alignas(64) Ctx {
     u64 shadow_top;       // initial shadow_rsp (points at 16B zero sentinel)
     HANDLE thread;              // this thread
     HANDLE wake_ev;             // ends its waits when a signal comes, see poke_thread
+    HANDLE io_ev;               // for its pipe reads and writes, see pipe_io
     std::atomic<bool> cancellable;   // in a pipe read or write that may be cancelled
     std::atomic<void*> futex_addr;   // what it waits on, if it does
     std::atomic<bool> futex_poked;
@@ -115,6 +117,7 @@ struct alignas(64) Ctx {
     std::atomic<u64> tpending;  // signals sent to this thread
     u64 saved_mask;             // sigmask from before rt_sigsuspend, for the handler's frame
     bool has_saved_mask;
+    std::atomic<bool> parked;   // the process is stopped, and so is this thread
     HANDLE net_pipe;            // to the process that owns the sockets
 };
 
@@ -209,6 +212,7 @@ static std::vector<PicSite*> g_pic_sites;
 static std::string g_exe_guest_path;
 static std::mutex g_threads_mu;
 static std::vector<Ctx*> g_threads;
+static Ctx* g_old_main = nullptr;   // see end_other_threads
 
 static void print_stats() {
     if (!g_stats) return;
@@ -248,17 +252,23 @@ static Ctx* alloc_ctx() {
     c->shadow_top = (u64)(sh + SHADOW_STACK_SIZE - 16);
     memset((void*)c->shadow_top, 0, 16); // sentinel {host=0, guest=0}
     c->wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    return c;
+}
+
+// Makes a thread known to the others, once its id, signal mask and handle are in place.
+static void publish_ctx(Ctx* c) {
     std::lock_guard<std::mutex> lk(g_threads_mu);
     g_threads.push_back(c);
-    return c;
 }
 
 static void free_ctx(Ctx* c) {
     {
         std::lock_guard<std::mutex> lk(g_threads_mu);
         g_threads.erase(std::remove(g_threads.begin(), g_threads.end(), c), g_threads.end());
+        if (c == g_old_main) return; // others may still look at it
     }
     if (c->wake_ev) CloseHandle(c->wake_ev);
+    if (c->io_ev) CloseHandle(c->io_ev);
     if (c->thread) CloseHandle(c->thread);
     if (c->net_pipe) CloseHandle(c->net_pipe);
     if (c->shadow_base) VirtualFree(c->shadow_base, 0, MEM_RELEASE);
@@ -1037,8 +1047,34 @@ static void invalidate_code_page(u64 page) {
 // ---- VFS & Rootfs ----
 static std::string g_rootfs;
 static std::string g_cwd = "/";
-static std::unordered_map<std::string, std::string> g_symlinks;
-static u64 g_links_read = 0; // how much of the symlink file g_symlinks reflects
+// Guest path of each symlink and its target. Threads resolve paths while others change links.
+struct LinkMap {
+    typedef std::pair<std::string, std::string> Link;
+    std::shared_mutex mu;
+    std::unordered_map<std::string, std::string> map;
+    bool get(const std::string& path, std::string* target) {
+        std::shared_lock<std::shared_mutex> lk(mu);
+        auto it = map.find(path);
+        if (it == map.end()) return false;
+        if (target) *target = it->second;
+        return true;
+    }
+    bool has(const std::string& path) { return get(path, nullptr); }
+    void set(const std::string& path, const std::string& target) { std::unique_lock<std::shared_mutex> lk(mu); map[path] = target; }
+    void erase(const std::string& path) { std::unique_lock<std::shared_mutex> lk(mu); map.erase(path); }
+    std::vector<Link> below(const std::string& prefix) { // sorted
+        std::vector<Link> v;
+        {
+            std::shared_lock<std::shared_mutex> lk(mu);
+            for (auto& kv : map) if (kv.first.compare(0, prefix.size(), prefix) == 0) v.push_back(kv);
+        }
+        std::sort(v.begin(), v.end());
+        return v;
+    }
+};
+static LinkMap g_symlinks;
+static std::mutex g_links_sync; // guards g_links_read: bringing the table up to date, or changing it
+static u64 g_links_read = 0;    // how much of the symlink file g_symlinks reflects
 
 // The file is a log: "path<TAB>target" makes a link, "path<TAB>" removes one. Returns the
 // number of lines.
@@ -1049,7 +1085,7 @@ static size_t apply_symlink_lines(const std::string& text) {
         size_t tab = text.find('\t', i), v_end = e > i && text[e - 1] == '\r' ? e - 1 : e;
         if (tab >= e) continue;
         if (v_end <= tab + 1) g_symlinks.erase(text.substr(i, tab - i));
-        else g_symlinks[text.substr(i, tab - i)] = text.substr(tab + 1, v_end - tab - 1);
+        else g_symlinks.set(text.substr(i, tab - i), text.substr(tab + 1, v_end - tab - 1));
     }
     return lines;
 }
@@ -1113,10 +1149,9 @@ static std::string resolve_guest_path(const std::string& raw, bool follow_last =
         i = j + 1;
         bool last = rest.find_first_not_of('/', j) == std::string::npos;
         if (last && !follow_last && j == rest.size()) break;
-        auto it = g_symlinks.find(out);
-        if (it == g_symlinks.end()) continue;
+        std::string next;
+        if (!g_symlinks.get(out, &next)) continue;
         if (++links > 40) break; // ELOOP: the caller finds a symlink where a file should be
-        std::string next = it->second;
         if (j < rest.size()) next += rest.substr(j);
         out.resize(!next.empty() && next[0] == '/' ? 0 : base);
         rest.swap(next);
@@ -1160,6 +1195,7 @@ struct FdObj {
     std::string guest_path;
     bool is_dir = false;
     bool is_std = false;
+    bool outside = false; // came with the session, also in copies: not one of our pipes
     bool is_devnull = false;
     bool is_memfd = false;
     bool is_vfile = false;
@@ -1189,7 +1225,7 @@ static void init_std_fds() {
         FdObj f;
         f.h = GetStdHandle(ids[i]);
         f.guest_path = names[i];
-        f.is_std = true;
+        f.is_std = f.outside = true;
         f.acc = i ? 1 : 0;
         DWORD mode;
         if (!f.h || f.h == INVALID_HANDLE_VALUE) { f.h = INVALID_HANDLE_VALUE; f.is_devnull = true; }
@@ -1685,12 +1721,12 @@ static int stat_by_name(const std::string& hp, LinuxStat64* st) {
 static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat64* st) {
     memset(st, 0, sizeof *st);
     std::string gp = resolve_guest_path(guest_path, follow_last);
-    if (!follow_last && g_symlinks.count(gp)) {
+    if (std::string target; !follow_last && g_symlinks.get(gp, &target)) {
         st->st_dev = 1;
         st->st_ino = fnv1a(gp);
         st->st_nlink = 1;
         st->st_mode = 0120777; // S_IFLNK
-        st->st_size = (i64)g_symlinks[gp].size();
+        st->st_size = (i64)target.size();
         st->st_blksize = 4096;
         return true;
     }
@@ -1740,6 +1776,26 @@ static DWORD WINAPI guest_thread_entry(LPVOID param) {
 }
 
 // ---- Linux x86_64 system calls ----
+// How long FUTEX_WAIT (0, relative) or FUTEX_WAIT_BITSET (9, a point in time) may take, in ms.
+static DWORD futex_timeout(int op, bool realtime, u64 timespec) {
+    if (!timespec) return INFINITE;
+    auto* ts = (const i64*)timespec;
+    i64 ms = ts[0] * 1000 + ts[1] / 1000000;
+    if (op == 9) {
+        if (realtime) {
+            FILETIME ft;
+            GetSystemTimePreciseAsFileTime(&ft);
+            ms -= (i64)(((((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) / 10000);
+        } else {
+            LARGE_INTEGER f, now;
+            QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&now);
+            ms -= (i64)(now.QuadPart * 1000 / f.QuadPart);
+        }
+    }
+    return (DWORD)std::clamp<i64>(ms, 0, 0x7FFFFFFF);
+}
+
 // From the CPU: the state of a generator in this process would be copied by fork.
 static void random_bytes(void* p, size_t n) {
     for (u8* b = (u8*)p; n;) {
@@ -2018,6 +2074,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= LAZY_MIN);
         bool shared = (flags & 0xF) == 1 || (flags & 0xF) == 3; // MAP_SHARED, MAP_SHARED_VALIDATE
         bool write_back = false;
+        HANDLE shm = nullptr;
         if (!anon) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
             auto it = g_fds.find(fd);
@@ -2026,9 +2083,20 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             bool file = !o.is_memfd && !o.is_std && o.h != INVALID_HANDLE_VALUE;
             if (file && (o.acc == 1 || (shared && (prot & 2) && o.acc != 2))) return L_EACCES;
             write_back = file && shared && o.acc == 2;
+            if (file && shared && in_shm(o.guest_path))
+                DuplicateHandle(GetCurrentProcess(), o.h, GetCurrentProcess(), &shm, 0, FALSE, DUPLICATE_SAME_ACCESS);
         }
         u64 base = 0;
         if (fixed) drop_shared(addr, addr + len, true);
+        if (shm) {
+            base = map_shm(shm, off, fixed ? addr : 0, len, prot, write_back, addr, map32);
+            CloseHandle(shm);
+            if (base) {
+                record_vma(base, base + len, prot, "", VMA_SHARED);
+                return (long long)base;
+            }
+            if (g_trace) fprintf(stderr, "[dbt] mapping of a file in /dev/shm is not shared (%lu)\n", GetLastError());
+        }
         if (anon && shared) {
             if (fixed) { remove_lazy_range(addr, addr + len); vm_decommit(addr, len); }
             base = map_shared_anon(fixed ? addr : 0, len, prot, lazy, addr, map32);
@@ -2318,6 +2386,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         memcpy(child->comm, c->comm, sizeof child->comm);
         register_thread(child, winid);
         child->thread = th;
+        publish_ctx(child);
         ResumeThread(th);
         return tid;
     }
@@ -2388,9 +2457,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             if (it == g_fds.end()) return L_ENOENT;
             target = it->second.guest_path;
         } else {
-            auto it = g_symlinks.find(gp);
-            if (it == g_symlinks.end()) return L_ENOENT;
-            target = it->second;
+            if (!g_symlinks.get(gp, &target)) return L_ENOENT;
         }
         size_t n = std::min<size_t>(target.size(), (size_t)a2);
         memcpy((void*)a1, target.data(), n);
@@ -2463,28 +2530,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool is_realtime = (a1 & 0x100) != 0; // FUTEX_CLOCK_REALTIME
         u32 val = (u32)a2;
         if (op == 0 || op == 9) { // FUTEX_WAIT (relative) / FUTEX_WAIT_BITSET (absolute)
-            DWORD timeout = INFINITE;
-            if (a3) {
-                auto* ts = (const i64*)a3;
-                i64 target_ms = ts[0] * 1000 + ts[1] / 1000000;
-                if (op == 9) {
-                    i64 now_ms = 0;
-                    if (is_realtime) {
-                        FILETIME ft; GetSystemTimePreciseAsFileTime(&ft);
-                        u64 t = (((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull;
-                        now_ms = (i64)(t / 10000);
-                    } else {
-                        static LARGE_INTEGER f;
-                        if (!f.QuadPart) QueryPerformanceFrequency(&f);
-                        LARGE_INTEGER cnt; QueryPerformanceCounter(&cnt);
-                        now_ms = (i64)(cnt.QuadPart * 1000 / f.QuadPart);
-                    }
-                    i64 delta = target_ms - now_ms;
-                    timeout = (delta <= 0) ? 0 : (DWORD)std::min<i64>(delta, 0x7FFFFFFF);
-                } else {
-                    timeout = (target_ms <= 0) ? 0 : (DWORD)std::min<i64>(target_ms, 0x7FFFFFFF);
-                }
-            }
+            DWORD timeout = futex_timeout(op, is_realtime, a3);
             if (!WaitOnAddress(uaddr, &val, 4, timeout)) {
                 return (GetLastError() == ERROR_TIMEOUT) ? -110 : L_EAGAIN;
             }
@@ -2671,6 +2717,12 @@ extern "C" u64 dispatch(Ctx* c) {
             if (!sig || g_sigactions[sig].handler <= 1 || (g_sigactions[sig].flags & 0x10000000)) { r[0] = nr; c->next_rip -= 2; }
         }
         if (u64 h = take_signal(c)) return h;
+        if (ret == -4 && (nr == 130 || nr == 34)) { // sigsuspend, pause: another thread took the signal
+            if (c->has_saved_mask) c->sigmask = c->saved_mask;
+            c->has_saved_mask = false;
+            r[0] = nr;
+            c->next_rip -= 2;
+        }
         return lookup_or_translate(c->next_rip);
     }
     case K_SIGDELIVER:
@@ -3001,6 +3053,7 @@ int main(int argc, char** argv) {
     // Main thread Ctx
     Ctx* main_ctx = alloc_ctx();
     main_ctx->tid = g_pid;
+    publish_ctx(main_ctx);
     int ci[4];
     __cpuidex(ci, 0xD, 0);
     if ((u64)ci[1] > 0xE000) die("xsave area too large (%d)", ci[1]);

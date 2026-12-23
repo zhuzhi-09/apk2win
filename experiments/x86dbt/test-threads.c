@@ -2,18 +2,22 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/futex.h>
+#include <poll.h>
 
 static int fails;
 #define CHECK(name, cond, ...) do { int ok_ = (cond); printf("%s %s", ok_ ? "[PASS]" : "[FAIL]", name); \
@@ -53,7 +57,220 @@ static void *busy_worker(void *a) { (void)a; volatile double x = 1; while (!stop
 static void *fork_worker(void *a) { long bad = 0; for (int i = 0; i < 8; i++) { pid_t p = fork(); if (!p) _exit(7); int st; if (waitpid(p, &st, 0) != p || WEXITSTATUS(st) != 7) bad++; } *(long *)a = bad; return 0; }
 static void *exec_worker(void *a) { (void)a; execl("/proc/self/exe", "t", "child", (char *)0); return 0; }
 
+// Cases that ended in a crash or hang once. Each runs in a child of its own, `rounds` times.
+static long since(struct timespec a) { struct timespec b; clock_gettime(CLOCK_MONOTONIC, &b); return (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000; }
+static void child_case(const char *name, void (*f)(void), int rounds, int limit_ms) {
+    int st = 0; long worst = 0;
+    for (int i = 0; i < rounds; i++) {
+        struct timespec a; clock_gettime(CLOCK_MONOTONIC, &a);
+        pid_t k = fork(), r = 0;
+        if (!k) { f(); _exit(1); }
+        while (!(r = waitpid(k, &st, WNOHANG)) && since(a) < limit_ms) ms(5);
+        long el = since(a);
+        if (el > worst) worst = el;
+        if (!r) { kill(k, SIGKILL); waitpid(k, NULL, 0); CHECK(name, 0, "round %d hangs", i); return; }
+        if (st) { CHECK(name, 0, "round %d: status %#x", i, st); return; }
+    }
+    CHECK(name, 1, "");
+    (void)worst;
+}
+static void *exec_true(void *a) { if (a) ms(*(int *)a); execl("/proc/self/exe", "t", "quiet", (char *)0); _exit(9); }
+static void block_usr1(void) { sigset_t s; sigemptyset(&s); sigaddset(&s, SIGUSR1); pthread_sigmask(SIG_BLOCK, &s, NULL); }
+static void exec_with_pending(void) {
+    pthread_t t; block_usr1(); stop = 0;
+    for (int i = 0; i < 4; i++) pthread_create(&t, NULL, in_sleep, NULL);
+    kill(getpid(), SIGUSR1);
+    pthread_create(&t, NULL, exec_true, NULL);
+    for (;;) pause();
+}
+static void exec_twice(void) {
+    pthread_t t; static int d = 20;
+    for (int i = 0; i < 4; i++) pthread_create(&t, NULL, exec_true, &d);
+    for (;;) pause();
+}
+static void exec_without_main(void) {
+    pthread_t t; static int d = 50;
+    pthread_create(&t, NULL, exec_true, &d);
+    syscall(SYS_exit, 0);
+}
+static void *kill_loop(void *a) { (void)a; while (!stop) kill(getpid(), SIGUSR1); return 0; }
+static void *nothing(void *a) { return a; }
+static void create_with_pending(void) { // SIGUSR1 is blocked everywhere: it must not end the process
+    pthread_t k[2], t; signal(SIGUSR1, SIG_DFL); block_usr1(); stop = 0;
+    for (int i = 0; i < 2; i++) pthread_create(&k[i], NULL, kill_loop, NULL);
+    for (int i = 0; i < 1500; i++) { pthread_create(&t, NULL, nothing, NULL); pthread_join(t, NULL); }
+    stop = 1;
+    for (int i = 0; i < 2; i++) pthread_join(k[i], NULL);
+    _exit(0);
+}
+static void *new_code(void *a) { // translates and drops code all the time
+    (void)a;
+    for (int i = 0; !stop; i++) {
+        unsigned char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        for (int k = 0; k < 3; k++) {
+            unsigned char code[] = {0xB8, (unsigned char)i, (unsigned char)k, 0, 0, 0xC3}; // mov eax, imm; ret
+            memcpy(p, code, sizeof code);
+            if (((int (*)(void))p)() != ((i & 255) | k << 8)) _exit(3);
+        }
+        munmap(p, 4096);
+    }
+    return 0;
+}
+static void fork_during_translation(void) {
+    pthread_t t[2]; stop = 0;
+    for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, new_code, NULL);
+    for (int i = 0; i < 120; i++) { pid_t p = fork(); int st; if (!p) _exit(0); waitpid(p, &st, 0); if (st) _exit(4); }
+    _exit(0);
+}
+static void *link_loop(void *a) {
+    char p[64]; snprintf(p, sizeof p, "/tmp/tl-%d-%ld", getpid(), (long)a);
+    while (!stop) { if (symlink("x", p)) break; if (unlink(p)) break; }
+    return 0;
+}
+static void stopped_without_locks(void) { // a stopped program must not keep others from changing links
+    pid_t k = fork();
+    if (!k) { pthread_t t; stop = 0; for (long i = 0; i < 4; i++) pthread_create(&t, NULL, link_loop, (void *)i); for (;;) pause(); }
+    int bad = 0;
+    for (int i = 0; i < 5; i++) {
+        ms(60); kill(k, SIGSTOP); ms(60);
+        pid_t w = fork();
+        if (!w) { _exit(symlink("x", "/tmp/tl-w") || unlink("/tmp/tl-w")); }
+        int st = 1, r = 0;
+        for (int n = 0; n < 200 && !(r = waitpid(w, &st, WNOHANG)); n++) ms(5);
+        bad |= !r || st;
+        kill(k, SIGCONT);
+        if (!r) waitpid(w, NULL, 0);
+    }
+    kill(k, SIGKILL); waitpid(k, NULL, 0);
+    for (int i = 0; i < 4; i++) { char p[64]; snprintf(p, sizeof p, "/tmp/tl-%d-%d", k, i); unlink(p); }
+    _exit(bad);
+}
+static void *suspender(void *a) { (void)a; sigset_t s; sigemptyset(&s); ready++; int r = sigsuspend(&s); done++; return (void *)(long)r; }
+static void suspend_one(void) { // one process signal ends one sigsuspend; the others wait on, with their mask
+    pthread_t t[4]; block_usr1(); done = ready = hits = 0;
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, suspender, NULL);
+    while (ready < 4) ms(1);
+    for (int i = 1; i <= 4; i++) {
+        ms(20); kill(getpid(), SIGUSR1);
+        for (int n = 0; n < 200 && done < i; n++) ms(5);
+        ms(20);
+        if (done != i || hits != i) { printf("  sent %d, handled %d, returned %d\n", i, hits, done); _exit(5); }
+    }
+    _exit(0);
+}
+// Locks in memory that processes share: wake-ups must cross from one to the other.
+struct shared { pthread_mutex_t mu; pthread_cond_t cv; int turn, count; };
+static int ping_pong(struct shared *s) {
+    pthread_mutexattr_t ma; pthread_condattr_t ca;
+    pthread_mutexattr_init(&ma); pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED); pthread_mutex_init(&s->mu, &ma);
+    pthread_condattr_init(&ca); pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED); pthread_cond_init(&s->cv, &ca);
+    s->turn = s->count = 0;
+    pid_t k = fork();
+    int me = !k;
+    for (int i = 0; i < 300; i++) {
+        pthread_mutex_lock(&s->mu);
+        while (s->turn != me) pthread_cond_wait(&s->cv, &s->mu);
+        s->turn = !me; s->count++;
+        pthread_cond_signal(&s->cv);
+        pthread_mutex_unlock(&s->mu);
+    }
+    if (!k) _exit(0);
+    int st = 1; waitpid(k, &st, 0);
+    return st || s->count != 600;
+}
+static void shared_anon(void) {
+    struct shared *s = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    _exit(ping_pong(s));
+}
+static void shared_file(void) { // as shm_open does it
+    int fd = open("/dev/shm/test-threads", O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 || ftruncate(fd, 100)) _exit(6);
+    struct shared *s = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), *u;
+    if (s == MAP_FAILED || unlink("/dev/shm/test-threads") || !access("/dev/shm/test-threads", F_OK)) _exit(7);
+    u = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0); // the same memory at another address
+    close(fd);
+    if (ping_pong(s)) _exit(8);
+    _exit(u->count != 600);
+}
+static int pp[2];
+static void *big_read(void *a) { char *b = malloc(1 << 17); (void)a; ready = 1; result = read(pp[0], b, 1 << 17); done++; return 0; }
+static void pipe_with_waiting_reader(void) { // it must be in nobody's way
+    pthread_t t; char b[3000] = {0}; ready = done = 0;
+    if (pipe2(pp, O_NONBLOCK)) _exit(6);
+    fcntl(pp[0], F_SETFL, 0);
+    pthread_create(&t, NULL, big_read, NULL);
+    while (!ready) ms(1);
+    ms(50);
+    struct pollfd p[2] = {{pp[0], POLLIN, 0}, {pp[1], POLLOUT, 0}};
+    if (poll(p, 2, 0) != 1 || p[1].revents != POLLOUT) { printf("  poll: %x %x\n", p[0].revents, p[1].revents); _exit(7); }
+    if (write(pp[1], b, sizeof b) != sizeof b) { printf("  write: errno %d\n", errno); _exit(8); }
+    pthread_join(t, NULL);
+    if (result != sizeof b) _exit(9);
+    int n = 0; // full now: not writable until something is read
+    while (write(pp[1], b, sizeof b) > 0) n++;
+    if (n < 10 || errno != EAGAIN || poll(p, 2, 0) != 1 || p[0].revents != POLLIN) _exit(10);
+    close(pp[0]);
+    signal(SIGPIPE, SIG_IGN);
+    if (poll(p + 1, 1, 0) != 1 || !(p[1].revents & POLLERR) || write(pp[1], b, 1) != -1 || errno != EPIPE) _exit(11);
+    _exit(0);
+}
+// SIGSTOP cannot be blocked, stops the thread that raises it at once, and SIGCONT is never lost.
+static int *flag;
+static void *raiser(void *a) { (void)a; syscall(SYS_tgkill, getpid(), gettid(), SIGSTOP); *flag = 1; return 0; }
+static int stopped(pid_t k) { int st = 0, r = 0; for (int n = 0; n < 200 && !(r = waitpid(k, &st, WUNTRACED | WNOHANG)); n++) ms(5); return r == k && WIFSTOPPED(st); }
+static int ended(pid_t k) { int st = 1, r = 0; for (int n = 0; n < 400 && !(r = waitpid(k, &st, WNOHANG)); n++) ms(5); if (!r) { kill(k, SIGKILL); waitpid(k, NULL, 0); } return r == k && !st; }
+static void stops(void) {
+    flag = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_t t; pid_t k = fork();
+    if (!k) { pthread_create(&t, NULL, raiser, NULL); pthread_join(t, NULL); _exit(0); }
+    if (!stopped(k) || *flag) _exit(6);
+    kill(k, SIGCONT);
+    if (!ended(k) || !*flag) _exit(7);
+    if (!(k = fork())) { unsigned long all = ~0ul; syscall(SYS_rt_sigprocmask, SIG_SETMASK, &all, NULL, 8); ms(150); _exit(0); }
+    ms(50); kill(k, SIGSTOP);
+    if (!stopped(k)) _exit(8);
+    kill(k, SIGCONT);
+    if (!ended(k)) _exit(9);
+    for (int i = 0; i < 24; i++) { // around an execve from a thread
+        if (!(k = fork())) { static int d = 10; stop = 0; pthread_create(&t, NULL, in_loop, NULL); pthread_create(&t, NULL, exec_true, &d); for (;;) pause(); }
+        ms(5 + i % 12 * 2); kill(k, SIGSTOP); ms(i % 3 * 8); kill(k, SIGCONT);
+        if (!ended(k)) { printf("  round %d stays stopped\n", i); _exit(10); }
+    }
+    _exit(0);
+}
+static void pipe_with_two_readers(void) {
+    int p[2]; pid_t k[2]; static char b[65536];
+    if (pipe(p)) _exit(6);
+    for (int i = 0; i < 2; i++) if (!(k[i] = fork())) { close(p[1]); while (read(p[0], b, sizeof b) > 0) {} _exit(0); }
+    fcntl(p[1], F_SETFL, O_NONBLOCK);
+    for (int i = 0; i < 400; i++) {
+        struct pollfd w = {p[1], POLLOUT, 0};
+        if (poll(&w, 1, 1000) != 1 || (write(p[1], b, 60000) < 0 && errno != EAGAIN)) { printf("  round %d: the pipe stays full\n", i); _exit(7); }
+    }
+    char *big = mmap(NULL, 300ul << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); // not touched yet
+    fcntl(p[1], F_SETFL, 0);
+    if (write(p[1], big + (5 << 20), 4096) != 4096) _exit(8);
+    close(p[1]);
+    _exit(!ended(k[0]) || !ended(k[1]));
+}
+// Run as the first process of a session, which owns the sockets.
+static int sockets_close(void) {
+    int s[2]; char c;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, s)) return 1;
+    pid_t k = fork(); // any child: it must not keep the connection open
+    if (!k) { close(s[0]); close(s[1]); ms(1500); _exit(0); }
+    struct timeval tv = {1, 0};
+    setsockopt(s[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ms(50); close(s[0]);
+    long r = read(s[1], &c, 1);
+    CHECK("a closed socket reaches the peer", r == 0, "read %ld errno %d", r, errno);
+    kill(k, SIGKILL); waitpid(k, NULL, 0);
+    return fails;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "quiet")) return 0;
+    if (argc > 1 && !strcmp(argv[1], "sockets")) return sockets_close();
     if (argc > 1) { // after execve from a thread
         printf("exec %d %d\n", getpid() == gettid(), count_tasks());
         return 0;
@@ -117,6 +334,18 @@ int main(int argc, char **argv) {
     if (!(k = fork())) { pthread_create(&t, NULL, in_loop, NULL); kill(getpid(), SIGTERM); for (;;) pause(); }
     int st = 0; waitpid(k, &st, 0);
     CHECK("a fatal signal ends all threads", WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM, "%#x", st);
+    child_case("execve from a thread, signal pending", exec_with_pending, 8, 3000);
+    child_case("four threads call execve at once", exec_twice, 8, 3000);
+    child_case("execve after the main thread is gone", exec_without_main, 4, 3000);
+    child_case("blocked signals while threads start", create_with_pending, 2, 15000);
+    child_case("fork while others translate code", fork_during_translation, 3, 15000);
+    child_case("a stopped program holds no lock", stopped_without_locks, 1, 15000);
+    child_case("sigsuspend in several threads", suspend_one, 3, 5000);
+    child_case("a pipe with a waiting reader", pipe_with_waiting_reader, 3, 3000);
+    child_case("a pipe with two waiting readers", pipe_with_two_readers, 2, 5000);
+    child_case("stopping and continuing", stops, 1, 15000);
+    child_case("mutex and condition in shared memory", shared_anon, 3, 5000);
+    child_case("the same in a file in /dev/shm", shared_file, 3, 5000);
     printf(fails ? "%d FAILED\n" : "ALL THREAD TESTS PASSED\n", fails);
     return fails != 0;
 }

@@ -15,7 +15,8 @@ struct SharedFileMap {
 
 // A MAP_SHARED|MAP_ANONYMOUS mapping: a view of a pagefile section, which clones inherit.
 // [lo, hi) is what munmap has left of [base, end); Windows can only unmap the view as a whole.
-struct SharedView { u64 base, end, lo, hi; };
+// `key` + offset names a byte of the memory in all processes, for futexes.
+struct SharedView { u64 base, end, lo, hi, key; };
 
 static std::mutex g_map_mu; // guards both lists
 static std::vector<SharedFileMap> g_file_maps;
@@ -230,28 +231,49 @@ static bool clear_range(u64 addr, u64 end) {
     return true;
 }
 
-// Maps shared anonymous memory at `fixed`, or where there is room. 0: not possible.
-static u64 map_shared_anon(u64 fixed, u64 len, u64 prot, bool lazy, u64 hint, bool map32) {
+// Maps a section at `fixed`, or where there is room, and closes it. 0: not possible.
+// `bytes`: how much of the last page the section has.
+static u64 map_view(HANDLE sec, u64 off, u64 bytes, DWORD access, u64 fixed, u64 len, u64 prot, bool lazy, u64 hint, bool map32, u64 key) {
     u64 at = fixed;
-    if (fixed) {
-        if (!clear_range(fixed, fixed + len)) return 0;
-    } else {
+    bool ok = sec != nullptr;
+    if (ok && fixed) ok = clear_range(fixed, fixed + len);
+    else if (ok) {
         at = vm_alloc_range(len, 0, false, hint, map32);
-        if (!at) return 0;
-        VirtualFree((void*)at, 0, MEM_RELEASE);
+        ok = at != 0;
+        if (ok) VirtualFree((void*)at, 0, MEM_RELEASE);
     }
-    // Lazy memory is committed page by page on first use, for all processes sharing it.
-    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | (lazy ? SEC_RESERVE : 0),
-                                    (DWORD)(len >> 32), (DWORD)len, nullptr);
-    if (!sec) return 0;
-    void* v = MapViewOfFileEx(sec, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, 0, 0, len, (void*)at);
-    CloseHandle(sec); // the views keep the section
+    void* v = ok ? MapViewOfFileEx(sec, access, (DWORD)(off >> 32), (DWORD)off, bytes, (void*)at) : nullptr;
+    if (sec) CloseHandle(sec); // the views keep the section
     if (!v) return 0;
     DWORD old;
     if (!lazy) VirtualProtect(v, len, win_prot(prot), &old);
     std::lock_guard<std::mutex> lk(g_map_mu);
-    g_shared_views.push_back({at, at + len, at, at + len});
+    g_shared_views.push_back({at, at + len, at, at + len, key});
     return at;
+}
+
+static u64 new_shared_key();
+
+static u64 map_shared_anon(u64 fixed, u64 len, u64 prot, bool lazy, u64 hint, bool map32) {
+    // Lazy memory is committed page by page on first use, for all processes sharing it.
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | (lazy ? SEC_RESERVE : 0),
+                                    (DWORD)(len >> 32), (DWORD)len, nullptr);
+    return map_view(sec, 0, len, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, fixed, len, prot, lazy, hint, map32, new_shared_key());
+}
+
+// ---- /dev/shm ----
+// Programs share memory through files there (shm_open, sem_open, Python's multiprocessing), so
+// these are mapped for real. Other files are not: Windows refuses to shorten a mapped file.
+static bool in_shm(const std::string& gp) { return gp.compare(0, 9, "/dev/shm/") == 0; }
+
+static u64 map_shm(HANDLE h, u64 off, u64 fixed, u64 len, u64 prot, bool writable, u64 hint, bool map32) {
+    BY_HANDLE_FILE_INFORMATION bi;
+    if ((off & 0xFFFF) || (prot & 4) || !GetFileInformationByHandle(h, &bi)) return 0;
+    u64 size = ((u64)bi.nFileSizeHigh << 32) | bi.nFileSizeLow;
+    if (off + len > ((size + 0xFFF) & ~0xFFFull)) return 0; // a view cannot reach past the end
+    HANDLE sec = CreateFileMappingA(h, nullptr, writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, nullptr);
+    u64 key = ((((u64)bi.nFileIndexHigh << 32) | bi.nFileIndexLow) * 0x9E3779B97F4A7C15ull) | (1ull << 63);
+    return map_view(sec, off, std::min(len, size - off), writable ? FILE_MAP_WRITE : FILE_MAP_READ, fixed, len, prot, false, hint, map32, key + off);
 }
 
 // ---- munmap, mremap, madvise ----

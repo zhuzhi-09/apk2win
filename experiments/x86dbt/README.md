@@ -128,10 +128,17 @@ Processes (`linux_proc.inc`):
 - What a cloned process lacks, and what is done about it: the console connection (attach on
   first use, 2 ms), `CreatePipe` (named pipes instead), the current directory handle
   (absolute paths, directory moved away from the rootfs).
+- Pipes are asynchronous Windows pipes: on a synchronous one a waiting read blocks even a look at
+  the pipe from another thread. A read waits with 0 bytes first, because Windows takes the size
+  of a waiting read off the room that writers see.
+- A stopped process is not suspended. Each thread stops itself where it holds no lock.
 
 Memory shared between processes (`linux_mem.inc`): anonymous shared memory is a view of a
 pagefile section. A `MAP_SHARED` file mapping is a copy whose changed pages go to the file on
 msync, munmap, fork, execve and exit; two mappings do not see each other's writes before that.
+Files in `/dev/shm` are the exception and really shared, which `shm_open`, `sem_open` and Python's
+`multiprocessing` need. `WaitOnAddress` works within one process only, so futexes in shared memory
+go through a table that all processes see.
 
 - Winsock does not work in a cloned process either. The first process of a session owns all
   host sockets and the others reach it through a named pipe (`linux_net.inc`).

@@ -1883,11 +1883,39 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
   - 线程不能用 `ExitThread` 结束（会跑 DLL 清理代码），要用 `TerminateThread` 结束自己。
 - apt 换成 JAIST 镜像，原配置备份在 rootfs 的 `/etc/apt/ubuntu.sources.orig`。
 
-**进行中：独立复查**
-- 工作流 `wf_6a16ccec-bdc`，两个代理：读代码找竞态、用真实多线程程序压测。
-- 读代码的代理已初步复现：某种时机下从线程 `execve` 崩溃；两个线程同时 `execve`、主线程先退出时可能卡住（超过 18 秒，待确认）。
-- 收到结果后：修复，把能稳定复现的加进 `test-threads.c`，跑 `experiments/x86dbt/regress.ps1`，提交。
+**独立复查和修复**
+两个代理复查（一个读代码找竞态，一个跑真实多线程程序），问题都有复现，已全部修复。新测试在旧程序上确认会失败。
+
+| 问题 | 原因 | 修法 |
+|---|---|---|
+| 多线程程序启动子进程，约 10 次卡死 1 次 | `fork` 与翻译器加锁顺序相反 | `do_fork` 用 `std::lock` 一次拿齐所有锁，拿不齐就全放开重来 |
+| 从线程 `execve` 时崩溃 | 旧主线程的 `Ctx` 已释放，仍被引用 | 主线程身份先移交，旧 `Ctx` 等其他线程都走了再释放（`g_old_main`） |
+| 两个线程同时 `execve`、主线程先退出后 `execve`，卡 30 秒 | 互相等待 | 只有第一个成功，其余线程退出；主线程的退出循环也检查 `must_leave` |
+| 创建线程时收到已屏蔽的信号，进程被杀 | 新线程登记时信号屏蔽字还没设置 | 设置完再登记（`publish_ctx`） |
+| `SIGSTOP` 后其他程序也卡住 | 线程被挂起时可能拿着跨进程的锁 | 不再挂起，线程在安全点自己停（`park`） |
+| 关闭套接字后对方收不到 | 克隆进程继承了 Windows 套接字 | 套接字不可继承 |
+| `asyncio` 子进程卡死、CPU 占满 | Windows 上等待中的读会占用管道的写配额，非阻塞写看到的是"已满" | 先用 0 字节读等数据，再按实际数量读 |
+| `multiprocessing.Pool` 退出时卡死 | 同步句柄上有读在等时，别的线程查询该管道也被堵住 | 客体管道改为异步句柄（`pipe_io`） |
+| `multiprocessing` 的锁、队列不可用 | 没有 `/dev/shm`；futex 只在进程内有效 | `/dev/shm` 里的文件真正共享映射；共享内存里的 futex 走 `Shared::futexes` |
+| 符号链接表被多线程无锁读写 | 自查发现，没有实际撞见过 | `LinkMap` 加锁 |
+
+修完后又做了第二轮复查，再修：`execve` 期间丢失 `SIGCONT`、`SIGSTOP` 能被屏蔽、线程 `raise(SIGSTOP)` 后还会多跑一段、两个读者同时等一个管道时写者卡住、非阻塞读被别的读者抢走数据后卡住、写未触碰过的大块内存报 `EFAULT`、标准输出接 Windows 程序时 `poll` 一直说不可写、`/dev/shm` 文件映射后不能截短、`ps` 不显示 T 状态。
+
+- 测试：`test-threads.c`（26 项）、`test-pthread.py`（9 项，含 `multiprocessing` 和 `asyncio`），另有 `test-threads sockets` 作为第一个进程单独跑。完整 `regress.ps1` 通过，约 1 分钟，性能不变。
+- 复查发现但没修的少见情况：
+  - `/dev/shm`：先映射后 `ftruncate`、偏移不是 64 KB 的倍数、带 `PROT_EXEC` 或固定到预留区中间时，映射退回私有副本（只有 `--trace` 会提示）；`mremap` 不能放大；映射期间截短后内容清零但文件大小不变。
+  - `FUTEX_WAKE_OP` 对共享内存无效。
+  - 标准输入来自 Windows 程序且一个进程正在读它时，另一个进程对它 `poll` 会等到读结束。
+
+**未解决：arm64 动态基准偶发失败（老问题）**
+- `berberis_program_runner_arm64 bench-aarch64-dyn` 偶尔段错误或卡死，`regress.ps1` 第 5 步因此偶尔失败。实测：改动前的 `b9f5565` 24 次里 1 次，这次提交的版本 24 次里 2 次（样本小，不能说变差或没变）。Ubuntu 侧没见过。
+- 怀疑翻译代码失效的处理：
+  - `mprotect`/`munmap`/`mmap` 不加锁就读写 `g_translated_pages`、`g_checked_ro_pages`。
+  - 只读映射（在 `g_checked_ro_pages` 里）被 `munmap` 后，它的翻译块不会失效，地址复用时会跑旧代码。
+  - 写保护触发的异常会覆盖栈下 128 字节红区。
+- 前一条的加锁改法试过，39 次里失败 10 次，反而更多，原因没查清，没有采用；改动存在 `git stash`（`jit-invalidation experiment`）。
 
 **之后**
 - 建议先试安卓 16 的 zygote：多线程 ART 里克隆进程还没验证过。
+- 用户试过 `chroot`，这个系统调用还没有。
 - Ubuntu 可选项：把翻译结果缓存到磁盘（启动一个程序约 27 ms，多半花在重新翻译系统库上）；伪终端 `/dev/ptmx`。
