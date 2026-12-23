@@ -124,7 +124,7 @@ static void write_properties() {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
         size_t eq = line.find('=');
         if (line.empty() || line[0] == '#' || eq == std::string::npos) continue;
-        props.emplace(line.substr(0, eq), line.substr(eq + 1)); // of ro.* the first one counts
+        props[line.substr(0, eq)] = line.substr(eq + 1); // a later partition overrides an earlier one
       }
     }
     if (props.empty()) return; // not Android
@@ -139,7 +139,7 @@ static void write_properties() {
         {"dalvik.vm.heapgrowthlimit", "192m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
         {"apexd.status", "ready"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
         // Graphics: everything through Vulkan, buffers from minigbm, composed on the CPU.
-        {"hwservicemanager.disabled", "true"}, {"sys.use_memfd", "true"}, {"ro.hardware.vulkan", "x86dbt"}, {"ro.hardware.egl", "angle"}, {"ro.hardware.gralloc", "minigbm"},
+        {"hwservicemanager.disabled", "true"}, {"sys.use_memfd", "true"}, {"bpf.progs_loaded", "1"}, {"ro.hardware.vulkan", "x86dbt"}, {"ro.hardware.egl", "angle"}, {"ro.hardware.gralloc", "minigbm"},
         {"ro.vendor.hwcomposer.mode", "client"}, {"ro.vendor.hwcomposer.display_finder_mode", "drm"},
     };
     for (auto& m : more) props.emplace(m[0], m[1]);
