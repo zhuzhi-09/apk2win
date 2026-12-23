@@ -2024,3 +2024,10 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 坑：minigbm 把行宽对齐到 64 像素，SwiftShader 不支持，所以从 binder 里的 `allocate2` 请求取真实宽度（`note_buffer_width`）；合成器要用 `ro.vendor.hwcomposer.mode=client`；栅栏必须是真的文件描述符，不能给 -1；`vkBindImageMemory2` 会带 `VkNativeBufferANDROID`。
 - 自定义系统调用：`0x7747` 调 Vulkan，`0x7748` 查函数，`0x7749` 取下一条 `ctl.*` 请求，`0x774A` 建栅栏。
 
+**下一步（从这里接着做）：`system_server`**
+- 第一次试跑：`android-init servicemanager wait:servicemanager.ready vendor.graphics.allocator vendor.hwcomposer-3 surfaceflinger installd zygote`。`system_server` 已进入 `SystemServer`，45 秒内走到 `ReadingSystemConfig`。日志存在 `D:\claude-work\ss-first.txt`。
+- 第一个障碍：`installd` 一启动就空指针崩溃（SIGSEGV，地址 0），`system_server` 会等它。
+- 预计之后还要：`keystore2`、`apexd`（或替身）、`vold`、`netd`、`statsd`、`suspend_control`、health HAL、`audioserver`、`idmap2d` 等，按日志里"Waited for service"逐个补。
+- 会话临时目录 `D:\claude-work\temp\claude\s\087324269232\scratchpad` 里的脚本：`b.sh` 编译 dbt.exe，`ai.sh` 编译 android-init，`icd.sh` 编译 Vulkan 驱动，`lc.sh` 重写 ld.config，`sf.sh` 只跑图形，`ss.sh <秒>` 跑整个系统（日志 `ss.txt`，画面 `shot.bmp`），`png.py` 转 PNG。
+- 还没回归：图形这批改动之后只跑过 binder 测试，完整的 `regress.ps1 -Busy` 要补跑。
+
