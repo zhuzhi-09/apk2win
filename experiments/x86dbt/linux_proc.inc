@@ -1453,6 +1453,17 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         r[0] = u / 10000000; r[1] = u % 10000000 / 10; r[2] = s / 10000000; r[3] = s % 10000000 / 10;
         RET(0);
     }
+    case 97: case 302: { // getrlimit, prlimit64
+        u64 out = nr == 97 ? a1 : a3, res = nr == 97 ? a0 : a1;
+        if (out) {
+            u64* v = (u64*)out;
+            v[0] = v[1] = ~0ull;
+            if (res == 3) v[0] = 8 << 20;                 // RLIMIT_STACK
+            if (res == 7) { v[0] = 1024; v[1] = 1 << 20; } // RLIMIT_NOFILE: programs close all of them
+            if (res == 4) v[0] = 0;                       // RLIMIT_CORE
+        }
+        RET(0);
+    }
     case 99: { // sysinfo
         MEMORYSTATUSEX ms{sizeof ms};
         GlobalMemoryStatusEx(&ms);

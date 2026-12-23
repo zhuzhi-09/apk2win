@@ -137,6 +137,14 @@ if (Test-Path $ubuntu) {
     $rU = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '/tmp/ubuntu-test.sh')
     if (($rU.Lines -join "`n") -notmatch 'ALL UBUNTU TESTS PASSED') { throw "Ubuntu tests failed`n$($rU.Lines -join "`n")" }
     Write-Host "  PASS: $(@($rU.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks"
+    # Sockets and shared mappings, started from bash so that it runs in a cloned process.
+    . (Join-Path $here '..\..\tools\env.ps1')
+    & "$($A2W.Llvm)\bin\clang.exe" --target=x86_64-linux-android30 "--sysroot=$($A2W.Llvm)\sysroot" -O1 -static -o (Join-Path $ubuntu 'tmp\net_mmap') (Join-Path $here '..\..\tools\guest-tests\net_mmap.c')
+    if ($LASTEXITCODE -ne 0) { throw "compile net_mmap failed ($LASTEXITCODE)" }
+    $rN = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '-c', '/tmp/net_mmap; true')
+    Remove-Item (Join-Path $ubuntu 'tmp\net_mmap')
+    if (($rN.Lines -join "`n") -notmatch 'ALL GUEST TESTS PASSED') { throw "network/mapping tests failed`n$($rN.Lines -join "`n")" }
+    Write-Host "  PASS: $(@($rN.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) network and mapping checks"
 } else {
     Write-Host "[6/6] Skipped: no ubuntu-rootfs-amd64 (tools\fetch-ubuntu.ps1 -Arch amd64)"
 }
