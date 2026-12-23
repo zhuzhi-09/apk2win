@@ -11,7 +11,11 @@
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <afunix.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <io.h>
 #include <fcntl.h>
 
@@ -34,6 +38,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <memory>
 #include <climits>
 #include <set>
 
@@ -42,6 +47,9 @@
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+
 typedef int16_t i16;
 typedef int32_t i32;
 typedef int64_t i64;
@@ -98,6 +106,7 @@ struct alignas(64) Ctx {
     std::atomic<u64> tpending;  // signals sent to this thread
     u64 saved_mask;             // sigmask from before rt_sigsuspend, for the handler's frame
     bool has_saved_mask;
+    HANDLE net_pipe;            // to the process that owns the sockets
 };
 
 static const size_t SHADOW_STACK_SIZE = 256ull << 10;
@@ -242,6 +251,7 @@ static void free_ctx(Ctx* c) {
         g_threads.erase(std::remove(g_threads.begin(), g_threads.end(), c), g_threads.end());
     }
     if (c->sigwait_ev) CloseHandle(c->sigwait_ev);
+    if (c->net_pipe) CloseHandle(c->net_pipe);
     if (c->shadow_base) VirtualFree(c->shadow_base, 0, MEM_RELEASE);
     VirtualFree(c, 0, MEM_RELEASE);
 }
@@ -1095,6 +1105,9 @@ static std::string host_name_to_guest(std::string n) {
 }
 
 // ---- FD table ----
+struct NetSock;
+struct EpollSet;
+struct EventFd { std::mutex mu; u64 count = 0; bool semaphore = false; };
 struct FdObj {
     HANDLE h = INVALID_HANDLE_VALUE;
     HANDLE section = INVALID_HANDLE_VALUE; // for memfd_create (pagefile-backed Section)
@@ -1111,6 +1124,9 @@ struct FdObj {
     bool is_tty = false, is_pipe = false, is_zero = false, is_random = false;
     bool append = false, nonblock = false;
     u32 acc = 0;                           // O_ACCMODE bits
+    std::shared_ptr<NetSock> net;
+    std::shared_ptr<EpollSet> ep;
+    std::shared_ptr<EventFd> ev;
     std::string vdata;
     size_t vpos = 0;
     bool cloexec = false;
@@ -2831,6 +2847,7 @@ int main(int argc, char** argv) {
     _xsave64((void*)main_ctx->xsave_ptr, ~0ull);
     bind_thread_ctx(main_ctx);
 
+    if (!g_rootfs.empty()) write_resolv_conf();
     g_main_ctx = main_ctx;
     start_process_threads();
     start_program(main_ctx, g_rootfs.empty() ? args[0] : resolve_guest_path(args[0], true), args[0], args, env);

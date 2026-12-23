@@ -1,0 +1,876 @@
+// Sockets, epoll and eventfd. Included by linux_proc.inc.
+//
+// Winsock does not work in a cloned process: its handles are valid there, the library's own
+// state is not. So the first process of the session, which was started normally, owns every
+// host socket. It runs net_exec() directly; the others send it their requests through a named
+// pipe. A guest process holds one reference per socket, however many descriptors it has.
+// Everything on the host side is non-blocking; waiting happens in slices of at most 20 ms on
+// the guest's side, where signals can end it.
+
+enum NetOp : u32 {
+    N_HELLO, N_SOCKET, N_PAIR, N_CLOSE, N_SHARE, N_BIND, N_CONNECT, N_LISTEN, N_ACCEPT, N_NAME, N_PEER,
+    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL,
+};
+struct NetReq { u32 op; i32 id; i64 a, b, c; u32 addr_len, data_len; };
+struct NetRep { i64 ret, extra; u32 addr_len, data_len; };
+struct NetPoll { i32 id; i16 events, revents; };
+typedef std::vector<u8> Bytes;
+
+static const size_t NET_MAX_IO = 1 << 20;
+// Linux poll bits (the Windows headers define other values under the usual names).
+enum { POLLIN_ = 1, POLLOUT_ = 4, POLLERR_ = 8, POLLHUP_ = 0x10, POLLRDHUP_ = 0x2000 };
+
+// ---- Host side (first process only) ----
+struct HostSock {
+    SOCKET s = INVALID_SOCKET;
+    int family = 2;
+    bool dgram = false, listening = false, rd_shut = false, wr_shut = false, reuse = false;
+    int refs = 0;
+};
+static std::mutex g_net_mu;                             // guards the maps, not the calls
+static std::map<int, std::shared_ptr<HostSock>> g_socks;
+static std::map<int, std::multiset<int>> g_sock_owners; // guest pid -> ids it holds
+static std::map<int, int> g_net_conns;                  // guest pid -> open connections
+static int g_next_sock = 1;
+
+static i64 wsa_errno(int e = WSAGetLastError()) {
+    switch (e) {
+    case 0: return 0;
+    case WSAEINTR: return -4;
+    case WSAEBADF: case WSAENOTSOCK: return -88;
+    case WSAEACCES: return -13;
+    case WSAEFAULT: return -14;
+    case WSAEINVAL: return -22;
+    case WSAEMFILE: return -24;
+    case WSAEWOULDBLOCK: return -11;
+    case WSAEINPROGRESS: return -115;
+    case WSAEALREADY: return -114;
+    case WSAEDESTADDRREQ: return -89;
+    case WSAEMSGSIZE: return -90;
+    case WSAEPROTOTYPE: return -91;
+    case WSAENOPROTOOPT: return -92;
+    case WSAEPROTONOSUPPORT: return -93;
+    case WSAESOCKTNOSUPPORT: return -94;
+    case WSAEOPNOTSUPP: return -95;
+    case WSAEAFNOSUPPORT: return -97;
+    case WSAEADDRINUSE: return -98;
+    case WSAEADDRNOTAVAIL: return -99;
+    case WSAENETDOWN: return -100;
+    case WSAENETUNREACH: return -101;
+    case WSAENETRESET: return -102;
+    case WSAECONNABORTED: return -103;
+    case WSAECONNRESET: return -104;
+    case WSAENOBUFS: return -105;
+    case WSAEISCONN: return -106;
+    case WSAENOTCONN: return -107;
+    case WSAESHUTDOWN: return -32;
+    case WSAETIMEDOUT: return -110;
+    case WSAECONNREFUSED: return -111;
+    case WSAEHOSTDOWN: return -112;
+    case WSAEHOSTUNREACH: return -113;
+    default: return -5;
+    }
+}
+
+static int add_sock(SOCKET s, int family, bool dgram, int pid) {
+    u_long one = 1;
+    ioctlsocket(s, FIONBIO, &one);
+    auto h = std::make_shared<HostSock>();
+    h->s = s; h->family = family; h->dgram = dgram; h->refs = 1;
+    std::lock_guard<std::mutex> lk(g_net_mu);
+    int id = g_next_sock++;
+    g_socks[id] = h;
+    g_sock_owners[pid].insert(id);
+    return id;
+}
+
+static void drop_ref_locked(int id) {
+    auto it = g_socks.find(id);
+    if (it == g_socks.end() || --it->second->refs > 0) return;
+    closesocket(it->second->s);
+    g_socks.erase(it);
+}
+
+static void release_owner(int pid) {
+    std::lock_guard<std::mutex> lk(g_net_mu);
+    auto it = g_sock_owners.find(pid);
+    if (it == g_sock_owners.end()) return;
+    for (int id : it->second) drop_ref_locked(id);
+    g_sock_owners.erase(it);
+}
+
+// When the session ends, so that peers see an orderly close.
+static void close_host_sockets() {
+    if (!g_net_mu.try_lock()) return;
+    for (auto& kv : g_socks) closesocket(kv.second->s);
+    g_net_mu.unlock();
+}
+
+// Guest socket address <-> host. AF_INET6 has another number and AF_UNIX paths are host paths.
+static bool host_addr(const Bytes& g, Bytes* h) {
+    *h = g;
+    if (g.size() < 2) return false;
+    u16 fam = *(const u16*)g.data();
+    if (fam == 2) { if (g.size() < 16) return false; h->resize(16); }
+    else if (fam == 10) { h->resize(28); *(u16*)h->data() = AF_INET6; }
+    else if (fam == 1) {
+        std::string p((const char*)g.data() + 2, g.size() - 2);
+        p = guest_to_host(p.substr(0, p.find('\0')));
+        if (p.size() > 107) return false;
+        h->assign(110, 0);
+        *(u16*)h->data() = 1;
+        memcpy(h->data() + 2, p.data(), p.size());
+    }
+    return true;
+}
+
+static Bytes guest_addr(const u8* h, int len) {
+    Bytes g(h, h + std::max(len, 0));
+    if (len >= 2 && *(u16*)h == AF_INET6) *(u16*)g.data() = 10;
+    if (len >= 2 && *(u16*)h == 1) g.resize(2);
+    return g;
+}
+
+static int host_poll(const HostSock& h, int events) {
+    int r = h.rd_shut ? (POLLIN_ | POLLRDHUP_) : 0;
+    WSAPOLLFD p{h.s, POLLRDNORM | POLLWRNORM, 0};
+    if (WSAPoll(&p, 1, 0) > 0) {
+        if (p.revents & (POLLRDNORM | POLLRDBAND)) r |= POLLIN_;
+        if (p.revents & POLLWRNORM) r |= POLLOUT_;
+        if (p.revents & POLLERR) r |= POLLERR_ | POLLIN_ | POLLOUT_;
+        if (p.revents & POLLHUP) {
+            // The peer finished sending. Linux says HUP only when both directions are closed.
+            r |= POLLIN_ | POLLRDHUP_;
+            if ((p.revents & POLLERR) || h.wr_shut) r |= POLLHUP_;
+        }
+    }
+    return r & (events | POLLERR_ | POLLHUP_);
+}
+
+// Linux (level, option) -> Windows; false: accepted and ignored.
+static bool map_opt(i64 level, i64 opt, int* l, int* o) {
+    static const int t[][4] = {
+        {1, 2, SOL_SOCKET, SO_REUSEADDR}, {1, 3, SOL_SOCKET, SO_TYPE}, {1, 4, SOL_SOCKET, SO_ERROR},
+        {1, 6, SOL_SOCKET, SO_BROADCAST}, {1, 7, SOL_SOCKET, SO_SNDBUF}, {1, 8, SOL_SOCKET, SO_RCVBUF},
+        {1, 9, SOL_SOCKET, SO_KEEPALIVE}, {1, 13, SOL_SOCKET, SO_LINGER}, {6, 1, IPPROTO_TCP, TCP_NODELAY},
+        {6, 4, IPPROTO_TCP, TCP_KEEPIDLE}, {6, 5, IPPROTO_TCP, TCP_KEEPINTVL}, {6, 6, IPPROTO_TCP, TCP_KEEPCNT},
+        {0, 2, IPPROTO_IP, IP_TTL}, {0, 1, IPPROTO_IP, IP_TOS}, {41, 26, IPPROTO_IPV6, IPV6_V6ONLY},
+        {41, 16, IPPROTO_IPV6, IPV6_UNICAST_HOPS},
+    };
+    for (auto& r : t) if (r[0] == level && r[1] == opt) { *l = r[2]; *o = r[3]; return true; }
+    return false;
+}
+
+static i64 host_pair(int pid, i64* second) {
+    // A connected loopback pair; the accepted peer must be our own connection.
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int n = sizeof a;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), s = INVALID_SOCKET;
+    if (!bind(l, (sockaddr*)&a, sizeof a) && !listen(l, 1) && !getsockname(l, (sockaddr*)&a, &n) && !connect(c, (sockaddr*)&a, sizeof a)) {
+        sockaddr_in me{}, peer{};
+        n = sizeof me;
+        getsockname(c, (sockaddr*)&me, &n);
+        n = sizeof peer;
+        s = accept(l, (sockaddr*)&peer, &n);
+        if (s != INVALID_SOCKET && peer.sin_port != me.sin_port) { closesocket(s); s = INVALID_SOCKET; }
+    }
+    closesocket(l);
+    if (s == INVALID_SOCKET) { closesocket(c); return -105; }
+    BOOL one = TRUE;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof one);
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof one);
+    *second = add_sock(s, 1, false, pid);
+    return add_sock(c, 1, false, pid);
+}
+
+// Carries out one request for guest process `pid`.
+static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes& data, Bytes* raddr, Bytes* rdata) {
+    NetRep r{};
+    static std::once_flag once;
+    std::call_once(once, [] { WSADATA d; WSAStartup(MAKEWORD(2, 2), &d); });
+    auto fail = [&](i64 e) { r.ret = e; return r; };
+    std::shared_ptr<HostSock> h;
+    if (q.op == N_CLOSE) {
+        std::lock_guard<std::mutex> lk(g_net_mu);
+        auto& own = g_sock_owners[pid];
+        auto it = own.find(q.id);
+        if (it != own.end()) { own.erase(it); drop_ref_locked(q.id); }
+        return r;
+    }
+    if (q.op == N_SHARE) { // process a is about to be cloned from pid and will hold these too
+        std::lock_guard<std::mutex> lk(g_net_mu);
+        for (size_t i = 0; i + 4 <= data.size(); i += 4) {
+            int id = *(const i32*)(data.data() + i);
+            auto it = g_socks.find(id);
+            if (it != g_socks.end()) { it->second->refs++; g_sock_owners[(int)q.a].insert(id); }
+        }
+        return r;
+    }
+    if (q.op == N_SOCKET) {
+        int fam = (int)q.a, type = (int)q.b;
+        int af = fam == 2 ? AF_INET : fam == 10 ? AF_INET6 : fam == 1 ? AF_UNIX : -1;
+        if (af < 0) return fail(-97);
+        if (type != 1 && type != 2) return fail(-94);
+        SOCKET s = socket(af, type, (int)q.c);
+        if (s == INVALID_SOCKET) return fail(wsa_errno());
+        DWORD zero = 0;
+        if (af == AF_INET6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&zero, sizeof zero); // dual-stack, as on Linux
+        return fail(add_sock(s, fam, type == 2, pid));
+    }
+    if (q.op == N_PAIR) { r.ret = host_pair(pid, &r.extra); return r; }
+    if (q.op == N_POLL) {
+        *rdata = data;
+        auto* p = (NetPoll*)rdata->data();
+        size_t n = rdata->size() / sizeof(NetPoll);
+        std::vector<std::shared_ptr<HostSock>> hs(n);
+        {
+            std::lock_guard<std::mutex> lk(g_net_mu);
+            for (size_t i = 0; i < n; i++) { auto it = g_socks.find(p[i].id); if (it != g_socks.end()) hs[i] = it->second; }
+        }
+        for (int round = 0; round < 2; round++) {
+            for (size_t i = 0; i < n; i++) {
+                p[i].revents = (i16)(hs[i] ? host_poll(*hs[i], p[i].events) : 0x20);
+                r.ret += p[i].revents != 0;
+            }
+            if (r.ret || round || q.a <= 0) break;
+            std::vector<WSAPOLLFD> w;
+            for (size_t i = 0; i < n; i++) if (hs[i]) {
+                SHORT ev = (SHORT)(((p[i].events & (POLLIN_ | POLLRDHUP_)) ? POLLRDNORM : 0) | ((p[i].events & POLLOUT_) ? POLLWRNORM : 0));
+                w.push_back({hs[i]->s, ev, 0});
+            }
+            WSAPoll(w.data(), (ULONG)w.size(), (INT)q.a);
+        }
+        return r;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_net_mu);
+        auto it = g_socks.find(q.id);
+        if (it == g_socks.end()) return fail(-9);
+        h = it->second;
+    }
+    SOCKET s = h->s;
+    // Windows reports "port unreachable" on UDP as a reset; Linux only on connected sockets,
+    // as a refused connection. False: ignore it and call again.
+    auto real_error = [&](i64* e) {
+        int w = WSAGetLastError();
+        if (h->dgram && w == WSAECONNRESET) {
+            sockaddr_storage ss;
+            int n = sizeof ss;
+            if (getpeername(s, (sockaddr*)&ss, &n)) return false;
+            w = WSAECONNREFUSED;
+        }
+        *e = wsa_errno(w);
+        return true;
+    };
+    Bytes ha;
+    switch (q.op) {
+    case N_BIND: case N_CONNECT: {
+        if (addr.size() >= 2 && *(const u16*)addr.data() == 0 && q.op == N_CONNECT) return r; // AF_UNSPEC
+        if (!host_addr(addr, &ha)) return fail(-22);
+        int e = q.op == N_BIND ? bind(s, (sockaddr*)ha.data(), (int)ha.size()) : connect(s, (sockaddr*)ha.data(), (int)ha.size());
+        if (e) { i64 x = wsa_errno(); return fail(q.op == N_CONNECT && x == -11 ? -115 : x); }
+        return r;
+    }
+    case N_LISTEN:
+        if (listen(s, (int)q.a)) return fail(wsa_errno());
+        h->listening = true;
+        return r;
+    case N_ACCEPT: {
+        if (h->rd_shut) return fail(-22);
+        sockaddr_storage ss{};
+        int n = sizeof ss;
+        SOCKET c = accept(s, (sockaddr*)&ss, &n);
+        if (c == INVALID_SOCKET) return fail(wsa_errno());
+        *raddr = guest_addr((u8*)&ss, n);
+        return fail(add_sock(c, h->family, false, pid));
+    }
+    case N_NAME: case N_PEER: {
+        sockaddr_storage ss{};
+        int n = sizeof ss;
+        if (q.op == N_NAME ? getsockname(s, (sockaddr*)&ss, &n) : getpeername(s, (sockaddr*)&ss, &n)) {
+            if (q.op == N_PEER || WSAGetLastError() != WSAEINVAL) return fail(wsa_errno());
+            raddr->assign(h->family == 10 ? 28 : h->family == 1 ? 2 : 16, 0); // not bound yet: the wildcard address
+            *(u16*)raddr->data() = (u16)h->family;
+            return r;
+        }
+        *raddr = h->family == 1 ? Bytes{1, 0} : guest_addr((u8*)&ss, n);
+        return r;
+    }
+    case N_SHUTDOWN:
+        if (q.a < 0 || q.a > 2) return fail(-22);
+        if (shutdown(s, (int)q.a) && !h->listening) return fail(wsa_errno());
+        if (q.a != 1) h->rd_shut = true;
+        if (q.a != 0) h->wr_shut = true;
+        return r;
+    case N_SETOPT: {
+        int l, o;
+        if (q.a == 1 && q.b == 2 && !h->dgram) {
+            // Rebinding a port in TIME_WAIT works on Windows anyway; its SO_REUSEADDR would
+            // let two programs listen on one port.
+            h->reuse = data.size() >= 4 && *(const u32*)data.data();
+            return r;
+        }
+        if (!map_opt(q.a, q.b, &l, &o)) return r;
+        if (o == SO_LINGER && l == SOL_SOCKET && data.size() >= 8) {
+            linger li{(u_short)((const u32*)data.data())[0], (u_short)((const u32*)data.data())[1]};
+            setsockopt(s, l, o, (char*)&li, sizeof li);
+        } else setsockopt(s, l, o, (const char*)data.data(), (int)data.size());
+        return r; // what Windows refuses is not worth failing a connection over
+    }
+    case N_GETOPT: {
+        rdata->assign(64, 0);
+        u32* v = (u32*)rdata->data();
+        int l, o, n = 64;
+        if (q.a == 1 && q.b == 2 && !h->dgram) *v = h->reuse, n = 4;
+        else if (q.a == 1 && q.b == 30) *v = h->listening, n = 4;
+        else if (q.a == 1 && q.b == 38) *v = h->family == 1 ? 0 : h->dgram ? 17 : 6, n = 4;
+        else if (q.a == 1 && q.b == 39) *v = (u32)h->family, n = 4;
+        else if (map_opt(q.a, q.b, &l, &o)) {
+            if (getsockopt(s, l, o, (char*)v, &n)) return fail(wsa_errno());
+            n = std::max(n, 4);
+            if (l == SOL_SOCKET && o == SO_ERROR) *v = (u32)-wsa_errno((int)*v);
+            if (l == SOL_SOCKET && o == SO_LINGER) { linger li; memcpy(&li, v, sizeof li); v[0] = li.l_onoff; v[1] = li.l_linger; n = 8; }
+        } else n = 4;
+        rdata->resize(n);
+        return r;
+    }
+    case N_SEND: {
+        if (!addr.empty() && !host_addr(addr, &ha)) return fail(-22);
+        for (;;) {
+            int n = ha.empty() || !h->dgram ? send(s, (const char*)data.data(), (int)data.size(), (int)(q.a & 1))
+                                            : sendto(s, (const char*)data.data(), (int)data.size(), (int)(q.a & 1), (sockaddr*)ha.data(), (int)ha.size());
+            if (n >= 0) return fail(n);
+            i64 e;
+            if (real_error(&e)) return fail(e);
+        }
+    }
+    case N_RECV: {
+        rdata->resize((size_t)std::min<i64>(q.b, NET_MAX_IO));
+        for (;;) {
+            sockaddr_storage ss{};
+            int al = sizeof ss;
+            int n = recvfrom(s, (char*)rdata->data(), (int)rdata->size(), (int)(q.a & 3), (sockaddr*)&ss, &al);
+            if (n < 0) {
+                int w = WSAGetLastError();
+                if (w == WSAEMSGSIZE) n = (int)rdata->size(); // Linux truncates datagrams
+                else if (w == WSAESHUTDOWN) n = 0;
+                else {
+                    i64 e;
+                    WSASetLastError(w);
+                    if (!real_error(&e)) continue;
+                    rdata->clear();
+                    return fail(e);
+                }
+            }
+            rdata->resize(n);
+            if (h->dgram) *raddr = guest_addr((u8*)&ss, al);
+            return fail(n);
+        }
+    }
+    case N_AVAIL: {
+        u_long n = 0;
+        if (ioctlsocket(s, FIONREAD, &n)) return fail(wsa_errno());
+        return fail((i64)n);
+    }
+    }
+    return fail(-22);
+}
+
+static bool read_all(HANDLE h, void* p, size_t n) {
+    for (u8* b = (u8*)p; n;) {
+        DWORD k = 0;
+        if (!ReadFile(h, b, (DWORD)n, &k, nullptr) || !k) return false;
+        b += k; n -= k;
+    }
+    return true;
+}
+
+static bool write_all(HANDLE h, const Bytes& v) {
+    DWORD k = 0;
+    return WriteFile(h, v.data(), (DWORD)v.size(), &k, nullptr) && k == v.size();
+}
+
+template <class H> static Bytes pack(const H& head, const Bytes& a, const Bytes& d) {
+    Bytes m((const u8*)&head, (const u8*)&head + sizeof head);
+    m.insert(m.end(), a.begin(), a.end());
+    m.insert(m.end(), d.begin(), d.end());
+    return m;
+}
+
+static std::string net_pipe_name() { return "\\\\.\\pipe\\x86dbt-net-" + std::to_string(g_root_winpid); }
+
+static DWORD WINAPI net_client(LPVOID arg) {
+    HANDLE pipe = (HANDLE)arg;
+    int pid = 0;
+    NetReq q;
+    while (read_all(pipe, &q, sizeof q)) {
+        Bytes a(q.addr_len), d(q.data_len), ra, rd;
+        if (!read_all(pipe, a.data(), a.size()) || !read_all(pipe, d.data(), d.size())) break;
+        NetRep r{};
+        if (q.op == N_HELLO) {
+            pid = q.id;
+            std::lock_guard<std::mutex> lk(g_net_mu);
+            g_net_conns[pid]++;
+        } else r = net_exec(pid, q, a, d, &ra, &rd);
+        r.addr_len = (u32)ra.size();
+        r.data_len = (u32)rd.size();
+        if (!write_all(pipe, pack(r, ra, rd))) break;
+    }
+    CloseHandle(pipe);
+    bool last = false;
+    if (pid) {
+        std::lock_guard<std::mutex> lk(g_net_mu);
+        last = --g_net_conns[pid] == 0;
+        if (last) g_net_conns.erase(pid);
+    }
+    if (last) release_owner(pid);
+    return 0;
+}
+
+static DWORD WINAPI net_server(LPVOID first) {
+    for (HANDLE pipe = (HANDLE)first;;) {
+        if (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
+            HANDLE t = CreateThread(nullptr, 256 << 10, net_client, pipe, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+            if (t) CloseHandle(t); else CloseHandle(pipe);
+        } else CloseHandle(pipe);
+        pipe = CreateNamedPipeA(net_pipe_name().c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                PIPE_UNLIMITED_INSTANCES, 1 << 16, 1 << 16, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) return 1;
+    }
+}
+
+static void start_net_server() {
+    HANDLE pipe = CreateNamedPipeA(net_pipe_name().c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, 1 << 16, 1 << 16, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) return;
+    if (HANDLE t = CreateThread(nullptr, 64 << 10, net_server, pipe, 0, nullptr)) CloseHandle(t);
+}
+
+// ---- Guest side ----
+static bool in_first_process() { return GetCurrentProcessId() == g_root_winpid; }
+
+// Performs a request, in this process or through the pipe (one connection per thread).
+static NetRep net_call(NetReq q, const Bytes& addr = {}, const Bytes& data = {}, Bytes* raddr = nullptr, Bytes* rdata = nullptr) {
+    Bytes ra, rd;
+    q.addr_len = (u32)addr.size();
+    q.data_len = (u32)data.size();
+    NetRep r{};
+    if (in_first_process()) r = net_exec((int)g_pid, q, addr, data, &ra, &rd);
+    else {
+        Ctx* c = (Ctx*)TlsGetValue(g_tls_ctx_slot);
+        NetRep lost{-100, 0, 0, 0}; // ENETDOWN
+        auto rpc = [&](const Bytes& m) {
+            if (!write_all(c->net_pipe, m) || !read_all(c->net_pipe, &r, sizeof r)) return false;
+            ra.resize(r.addr_len);
+            rd.resize(r.data_len);
+            return read_all(c->net_pipe, ra.data(), ra.size()) && read_all(c->net_pipe, rd.data(), rd.size());
+        };
+        if (!c->net_pipe) {
+            for (int i = 0; i < 100; i++) {
+                HANDLE h = CreateFileA(net_pipe_name().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (h != INVALID_HANDLE_VALUE) { c->net_pipe = h; break; }
+                Sleep(1); // the next instance is not up yet
+            }
+            NetReq hello{N_HELLO, (i32)g_pid};
+            if (!c->net_pipe || !rpc(pack(hello, {}, {}))) return lost;
+        }
+        if (!rpc(pack(q, addr, data))) return lost;
+    }
+    if (raddr) raddr->swap(ra);
+    if (rdata) rdata->swap(rd);
+    return r;
+}
+
+struct NetSock { // one guest process's reference to a host socket
+    int id = 0, family = 2;
+    bool dgram = false;
+    i64 rcv_ms = -1, snd_ms = -1; // SO_RCVTIMEO, SO_SNDTIMEO
+    ~NetSock() { if (id) net_call({N_CLOSE, id}); }
+};
+struct EpollSet { std::map<int, std::pair<u32, u64>> watch; }; // fd -> events, data
+
+struct PollItem { int fd; int events; int revents; };
+
+// One look at all items, waiting up to `slice` ms if nothing is ready.
+static int poll_round(std::vector<PollItem>& items, int slice) {
+    int n = 0;
+    std::vector<size_t> net;
+    Bytes req;
+    for (size_t i = 0; i < items.size(); i++) {
+        std::shared_ptr<NetSock> s;
+        {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find(items[i].fd);
+            if (it != g_fds.end()) s = it->second.net;
+        }
+        if (s && s->id) {
+            NetPoll p{s->id, (i16)items[i].events, 0};
+            req.insert(req.end(), (u8*)&p, (u8*)&p + sizeof p);
+            net.push_back(i);
+            continue;
+        }
+        items[i].revents = poll_fd(items[i].fd, items[i].events);
+        n += items[i].revents != 0;
+    }
+    if (net.empty()) {
+        if (!n && slice) WaitForSingleObject(g_wake_ev, std::min(slice, 5));
+        return n;
+    }
+    Bytes out;
+    bool only_net = net.size() == items.size();
+    net_call({N_POLL, 0, n ? 0 : std::min(slice, only_net ? 20 : 5)}, {}, req, nullptr, &out);
+    for (size_t k = 0; k < net.size() && (k + 1) * sizeof(NetPoll) <= out.size(); k++) {
+        items[net[k]].revents = ((NetPoll*)out.data())[k].revents;
+        n += items[net[k]].revents != 0;
+    }
+    return n;
+}
+
+static long long poll_items(Ctx* c, std::vector<PollItem>& items, i64 timeout_ms) {
+    i64 end = timeout_ms < 0 ? -1 : (i64)GetTickCount64() + timeout_ms;
+    for (bool first = true;; first = false) {
+        i64 left = end < 0 ? 20 : end - (i64)GetTickCount64();
+        if (int n = poll_round(items, first ? 0 : (int)std::clamp<i64>(left, 0, 20))) return n;
+        if (interrupted(c)) return -4;
+        if (end >= 0 && left <= 0) return 0;
+    }
+}
+
+static long long net_wait(Ctx* c, const NetSock& s, int events, i64 timeout_ms) {
+    i64 end = timeout_ms < 0 ? -1 : (i64)GetTickCount64() + timeout_ms;
+    NetPoll p{s.id, (i16)events, 0};
+    for (;;) {
+        if (interrupted(c)) return -4;
+        i64 left = end < 0 ? 20 : end - (i64)GetTickCount64();
+        if (left <= 0) return -11;
+        if (net_call({N_POLL, 0, std::min<i64>(left, 20)}, {}, Bytes((u8*)&p, (u8*)&p + sizeof p)).ret) return 0;
+    }
+}
+
+static long long net_recv(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblock, u64 len, u64 flags, Bytes* data, Bytes* from) {
+    nonblock |= (flags & 0x40) != 0; // MSG_DONTWAIT
+    bool all = (flags & 0x100) && !nonblock && !s->dgram && !(flags & 2); // MSG_WAITALL, MSG_PEEK
+    data->clear();
+    for (;;) {
+        Bytes part;
+        long long n = net_call({N_RECV, s->id, (i64)(flags & 3), (i64)(len - data->size())}, {}, {}, from, &part).ret;
+        if (n == -11 && !nonblock) {
+            if (long long e = net_wait(c, *s, 1, s->rcv_ms)) return data->empty() ? e : (long long)data->size();
+            continue;
+        }
+        if (n < 0) return data->empty() ? n : (long long)data->size();
+        data->insert(data->end(), part.begin(), part.end());
+        if (!all || !n || data->size() >= len) return (long long)data->size();
+    }
+}
+
+static long long net_send(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblock, const Bytes& data, u64 flags, const Bytes& to) {
+    nonblock |= (flags & 0x40) != 0;
+    size_t done = 0;
+    do {
+        size_t k = s->dgram ? data.size() : std::min(data.size() - done, NET_MAX_IO);
+        long long n = net_call({N_SEND, s->id, (i64)(flags & 1)}, to, Bytes(data.begin() + done, data.begin() + done + k)).ret;
+        if (n == -11 && !nonblock) {
+            if (long long e = net_wait(c, *s, 4, s->snd_ms)) return done ? (long long)done : e;
+            continue;
+        }
+        if (n < 0) {
+            if (done) return (long long)done;
+            if (n == -32 && !(flags & 0x4000)) c->tpending.fetch_or(1ull << 12); // SIGPIPE unless MSG_NOSIGNAL
+            return n;
+        }
+        done += (size_t)n;
+        if (nonblock || s->dgram) break;
+    } while (done < data.size());
+    return (long long)done;
+}
+
+static Bytes guest_bytes(u64 p, u64 n) { return p && n ? Bytes((u8*)p, (u8*)p + n) : Bytes(); }
+
+static void put_addr(const Bytes& a, u64 addr, u64 lenp) {
+    if (!addr || !lenp) return;
+    memcpy((void*)addr, a.data(), std::min<size_t>(a.size(), *(u32*)lenp));
+    *(u32*)lenp = (u32)a.size();
+}
+
+struct GuestMsg { u64 name; u32 namelen, pad; u64 iov, iovlen, control, controllen; u32 flags, pad2; };
+
+static int add_net_fd(int id, int family, bool dgram, u64 type) {
+    FdObj o;
+    o.net = std::make_shared<NetSock>();
+    o.net->id = id; o.net->family = family; o.net->dgram = dgram;
+    o.guest_path = "socket:[" + std::to_string(id) + "]";
+    o.acc = 2;
+    o.nonblock = (type & 04000) != 0;
+    o.cloexec = (type & 02000000) != 0;
+    std::lock_guard<std::mutex> lk(g_fd_mu);
+    return alloc_fd_locked(std::move(o));
+}
+
+// A closed descriptor leaves every epoll set.
+static void forget_epoll_locked(int fd) {
+    for (auto& kv : g_fds) if (kv.second.ep) kv.second.ep->watch.erase(fd);
+}
+
+static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long long* ret) {
+#define RET(x) do { *ret = (long long)(x); return true; } while (0)
+    std::shared_ptr<NetSock> s;
+    std::shared_ptr<EpollSet> ep;
+    bool nb = false;
+    if ((nr >= 42 && nr <= 55 && nr != 53) || nr == 288 || nr == 299 || nr == 307 || nr == 232 || nr == 233 || nr == 281) {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find((int)a0);
+        if (it == g_fds.end()) RET(-9);
+        s = it->second.net;
+        ep = it->second.ep;
+        nb = it->second.nonblock;
+        if (nr >= 232 && nr <= 281) { if (!ep) RET(-22); }
+        else if (!s) { if (it->second.is_logd) return false; RET(-88); }
+    }
+    switch (nr) {
+    case 41: { // socket
+        static const bool android = GetFileAttributesA(guest_to_host("/system/bin").c_str()) != INVALID_FILE_ATTRIBUTES;
+        int type = (int)(a1 & 0xF);
+        if (a0 == 1 && android) return false; // logd
+        if (a0 == 1 && type != 1) type = 1;   // Windows has only stream AF_UNIX sockets
+        long long id = net_call({N_SOCKET, 0, (i64)a0, type, a0 == 1 ? 0 : (i64)a2}).ret;
+        RET(id < 0 ? id : add_net_fd((int)id, (int)a0, type == 2, a1));
+    }
+    case 53: { // socketpair
+        if (a0 != 1) RET(-95);
+        NetRep r = net_call({N_PAIR});
+        if (r.ret < 0) RET(r.ret);
+        ((i32*)a3)[0] = add_net_fd((int)r.ret, 1, false, a1);
+        ((i32*)a3)[1] = add_net_fd((int)r.extra, 1, false, a1);
+        RET(0);
+    }
+    case 42: case 49: { // connect, bind
+        Bytes a = guest_bytes(a1, a2);
+        if (s->family == 1 && a.size() > 2) {
+            std::string p((char*)a.data() + 2, a.size() - 2), gp;
+            if (!p[0]) RET(nr == 42 ? -111 : -22); // abstract names
+            if (long long e = at_path(-100, p.c_str(), true, &gp)) RET(e);
+            if (nr == 42 && !path_exists(gp)) RET(-2);
+            if (nr == 49 && path_exists(gp)) RET(-98);
+            a.assign(2, 0);
+            a[0] = 1;
+            a.insert(a.end(), gp.begin(), gp.end());
+            a.push_back(0);
+        }
+        long long r = net_call({nr == 42 ? N_CONNECT : N_BIND, s->id}, a).ret;
+        if (r != -115 || nb) RET(r);
+        if (long long e = net_wait(c, *s, 4, s->snd_ms)) RET(e == -11 ? -115 : e);
+        Bytes v;
+        net_call({N_GETOPT, s->id, 1, 4}, {}, {}, nullptr, &v);
+        RET(v.size() >= 4 ? -(long long)*(i32*)v.data() : 0);
+    }
+    case 43: case 288: // accept, accept4
+        for (;;) {
+            Bytes from;
+            long long id = net_call({N_ACCEPT, s->id}, {}, {}, &from).ret;
+            if (id == -11 && !nb) { if (long long e = net_wait(c, *s, 1, s->rcv_ms)) RET(e); continue; }
+            if (id < 0) RET(id);
+            put_addr(from, a1, a2);
+            RET(add_net_fd((int)id, s->family, false, nr == 288 ? a3 : 0));
+        }
+    case 50: RET(net_call({N_LISTEN, s->id, (i64)(i32)a1}).ret);
+    case 48: RET(net_call({N_SHUTDOWN, s->id, (i64)(i32)a1}).ret);
+    case 51: case 52: { // getsockname, getpeername
+        Bytes a;
+        long long r = net_call({nr == 51 ? N_NAME : N_PEER, s->id}, {}, {}, &a).ret;
+        if (!r) put_addr(a, a1, a2);
+        RET(r);
+    }
+    case 44: RET(net_send(c, s, nb, guest_bytes(a1, a2), a3, guest_bytes(a4, a5))); // sendto
+    case 45: { // recvfrom
+        Bytes d, from;
+        long long n = net_recv(c, s, nb, a2, a3, &d, &from);
+        if (n < 0) RET(n);
+        memcpy((void*)a1, d.data(), d.size());
+        put_addr(from, a4, a5);
+        RET(n);
+    }
+    case 46: case 307: { // sendmsg, sendmmsg
+        u64 cnt = nr == 46 ? 1 : a2, flags = nr == 46 ? a2 : a3;
+        for (u64 i = 0; i < cnt; i++) {
+            auto* m = (GuestMsg*)(a1 + i * 64);
+            Bytes d;
+            for (u64 k = 0; k < m->iovlen; k++) { u64* v = (u64*)(m->iov + k * 16); d.insert(d.end(), (u8*)v[0], (u8*)v[0] + v[1]); }
+            long long n = net_send(c, s, nb || i, d, flags, guest_bytes(m->name, m->namelen));
+            if (nr == 46) RET(n);
+            if (n < 0) RET(i ? (long long)i : n);
+            *(u32*)(a1 + i * 64 + 56) = (u32)n;
+        }
+        RET(cnt);
+    }
+    case 47: case 299: { // recvmsg, recvmmsg
+        u64 cnt = nr == 47 ? 1 : a2, flags = nr == 47 ? a2 : a3;
+        for (u64 i = 0; i < cnt; i++) {
+            auto* m = (GuestMsg*)(a1 + i * 64);
+            u64 total = 0;
+            for (u64 k = 0; k < m->iovlen; k++) total += ((u64*)(m->iov + k * 16))[1];
+            Bytes d, from;
+            long long n = net_recv(c, s, nb || i, total, flags, &d, &from);
+            if (n < 0) RET(i ? (long long)i : n);
+            size_t off = 0;
+            for (u64 k = 0; k < m->iovlen && off < d.size(); k++) {
+                u64* v = (u64*)(m->iov + k * 16);
+                size_t x = std::min<size_t>(v[1], d.size() - off);
+                memcpy((void*)v[0], d.data() + off, x);
+                off += x;
+            }
+            if (m->name) { memcpy((void*)m->name, from.data(), std::min<size_t>(from.size(), m->namelen)); m->namelen = (u32)from.size(); }
+            m->controllen = 0;
+            m->flags = 0;
+            if (nr == 47) RET(n);
+            *(u32*)(a1 + i * 64 + 56) = (u32)n;
+        }
+        RET(cnt);
+    }
+    case 54: // setsockopt
+        if (a1 == 1 && (a2 == 20 || a2 == 21)) { // SO_RCVTIMEO, SO_SNDTIMEO
+            i64* tv = (i64*)a3;
+            i64 ms = tv[0] * 1000 + (tv[1] + 999) / 1000;
+            (a2 == 20 ? s->rcv_ms : s->snd_ms) = ms > 0 ? ms : -1;
+            RET(0);
+        }
+        RET(net_call({N_SETOPT, s->id, (i64)a1, (i64)a2}, {}, guest_bytes(a3, a4)).ret);
+    case 55: { // getsockopt
+        Bytes v;
+        long long r = 0;
+        if (a1 == 1 && (a2 == 20 || a2 == 21)) {
+            i64 ms = std::max<i64>(0, a2 == 20 ? s->rcv_ms : s->snd_ms), tv[2] = {ms / 1000, ms % 1000 * 1000};
+            v.assign((u8*)tv, (u8*)tv + 16);
+        } else r = net_call({N_GETOPT, s->id, (i64)a1, (i64)a2}, {}, {}, nullptr, &v).ret;
+        if (r) RET(r);
+        u32 n = std::min<u32>(*(u32*)a4, (u32)v.size());
+        memcpy((void*)a3, v.data(), n);
+        *(u32*)a4 = n;
+        RET(0);
+    }
+    case 7: case 271: { // poll, ppoll
+        struct Pfd { i32 fd; i16 ev, rev; };
+        auto* p = (Pfd*)a0;
+        std::vector<PollItem> items(a1);
+        for (u64 i = 0; i < a1; i++) items[i] = {p[i].fd, p[i].ev, 0};
+        long long n = poll_items(c, items, nr == 7 ? (i64)(i32)a2 : a2 ? ts_ms(a2) : -1);
+        if (n >= 0) for (u64 i = 0; i < a1; i++) p[i].rev = (i16)items[i].revents;
+        RET(n);
+    }
+    case 23: case 270: { // select, pselect6
+        i64 ms = !a4 ? -1 : nr == 270 ? ts_ms(a4) : ((i64*)a4)[0] * 1000 + ((i64*)a4)[1] / 1000;
+        u64 sets[3] = {a1, a2, a3};
+        std::vector<PollItem> items;
+        for (int fd = 0; fd < (int)a0; fd++) {
+            int ev = 0;
+            for (int k = 0; k < 2; k++) if (sets[k] && ((u64*)sets[k])[fd / 64] >> (fd % 64) & 1) ev |= k ? 4 : 1;
+            if (ev) items.push_back({fd, ev, 0});
+        }
+        long long n = poll_items(c, items, ms);
+        if (n < 0) RET(n);
+        for (auto& i : items) if (i.revents & 0x20) RET(-9);
+        for (u64 p : sets) if (p) memset((void*)p, 0, (a0 + 63) / 64 * 8);
+        n = 0;
+        for (auto& i : items) for (int k = 0; k < 2; k++)
+            if ((i.events & (k ? 4 : 1)) && (i.revents & (k ? 0xC : 0x19))) { ((u64*)sets[k])[i.fd / 64] |= 1ull << (i.fd % 64); n++; }
+        RET(n);
+    }
+    case 213: case 291: { // epoll_create, epoll_create1
+        FdObj o;
+        o.ep = std::make_shared<EpollSet>();
+        o.guest_path = "anon_inode:[eventpoll]";
+        o.cloexec = nr == 291 && (a0 & 02000000);
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        RET(alloc_fd_locked(std::move(o)));
+    }
+    case 233: { // epoll_ctl(epfd, op, fd, event); struct epoll_event is packed
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        int fd = (int)a2;
+        if (!g_fds.count(fd)) RET(-9);
+        bool have = ep->watch.count(fd) != 0;
+        if (a1 == 2) { if (!have) RET(-2); ep->watch.erase(fd); RET(0); }
+        if (a1 == 1 && have) RET(-17);
+        if (a1 == 3 && !have) RET(-2);
+        u64 data;
+        memcpy(&data, (void*)(a3 + 4), 8);
+        ep->watch[fd] = {*(u32*)a3, data};
+        RET(0);
+    }
+    case 232: case 281: { // epoll_wait, epoll_pwait
+        if ((i32)a2 <= 0) RET(-22);
+        i64 end = (i32)a3 < 0 ? -1 : (i64)GetTickCount64() + (i32)a3;
+        for (bool first = true;; first = false) {
+            std::vector<PollItem> items;
+            {
+                std::lock_guard<std::mutex> lk(g_fd_mu); // read afresh: other threads may change the set
+                for (auto& kv : ep->watch) if (kv.second.first != (1u << 30)) items.push_back({kv.first, (int)(kv.second.first & 0x2005), 0});
+            }
+            i64 left = end < 0 ? 20 : end - (i64)GetTickCount64();
+            if (poll_round(items, first ? 0 : (int)std::clamp<i64>(left, 0, 20))) {
+                int n = 0;
+                std::lock_guard<std::mutex> lk(g_fd_mu);
+                for (auto& i : items) {
+                    auto w = ep->watch.find(i.fd);
+                    if (!i.revents || w == ep->watch.end() || n >= (i32)a2) continue;
+                    u8* e = (u8*)a1 + n++ * 12;
+                    *(u32*)e = (u32)i.revents;
+                    memcpy(e + 4, &w->second.second, 8);
+                    if (w->second.first & (1u << 30)) w->second.first = 1u << 30; // EPOLLONESHOT: off until re-armed
+                }
+                if (n) RET(n);
+            }
+            if (interrupted(c)) RET(-4);
+            if (end >= 0 && left <= 0) RET(0);
+        }
+    }
+    case 284: case 290: { // eventfd, eventfd2
+        FdObj o;
+        o.ev = std::make_shared<EventFd>();
+        o.ev->count = (u32)a0;
+        u64 fl = nr == 290 ? a1 : 0;
+        o.ev->semaphore = (fl & 1) != 0;
+        o.nonblock = (fl & 04000) != 0;
+        o.cloexec = (fl & 02000000) != 0;
+        o.acc = 2;
+        o.guest_path = "anon_inode:[eventfd]";
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        RET(alloc_fd_locked(std::move(o)));
+    }
+    }
+    return false;
+#undef RET
+}
+
+// Before a fork: the child will hold our sockets as well.
+static bool share_sockets(int child) {
+    Bytes ids;
+    {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        std::set<NetSock*> seen;
+        for (auto& kv : g_fds) if (NetSock* s = kv.second.net.get()) if (s->id && seen.insert(s).second) ids.insert(ids.end(), (u8*)&s->id, (u8*)&s->id + 4);
+    }
+    if (ids.empty()) return false;
+    net_call({N_SHARE, 0, child}, {}, ids);
+    return true;
+}
+
+// Name servers for the guest: Windows' own, unless resolv.conf has something of the user's.
+static void write_resolv_conf() {
+    std::string gp = resolve_guest_path("/etc/resolv.conf"), path = guest_to_host(gp), head = "# Written by x86dbt from the Windows settings\n";
+    if (GetFileAttributesA(guest_to_host("/etc/apt").c_str()) == INVALID_FILE_ATTRIBUTES) return; // Android
+    std::ifstream f(path, std::ios::binary);
+    std::string old((std::istreambuf_iterator<char>(f)), {});
+    f.close();
+    if (!old.empty() && old.compare(0, head.size(), head) != 0) return;
+    ULONG n = 0;
+    GetNetworkParams(nullptr, &n);
+    Bytes buf(n + 1);
+    auto* fi = (FIXED_INFO*)buf.data();
+    std::string text = head;
+    if (GetNetworkParams(fi, &n) == ERROR_SUCCESS)
+        for (IP_ADDR_STRING* a = &fi->DnsServerList; a; a = a->Next)
+            if (a->IpAddress.String[0]) text += "nameserver " + std::string(a->IpAddress.String) + "\n";
+    if (text != old) std::ofstream(path, std::ios::binary) << text;
+}

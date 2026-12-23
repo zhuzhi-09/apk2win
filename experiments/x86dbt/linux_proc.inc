@@ -85,11 +85,14 @@ static void cpu_times(i64* u, i64* s) {
     *s = (i64)(((u64)k.dwHighDateTime << 32) | k.dwLowDateTime);
 }
 
+static void close_host_sockets();
+
 // Ends this process with a wait(2) status.
 [[noreturn]] static void exit_proc(int status) {
     fflush(stdout);
     print_stats();
     if (GetCurrentProcessId() == g_root_winpid) {
+        close_host_sockets();
         if (g_con_in != INVALID_HANDLE_VALUE) { SetConsoleMode(g_con_in, g_con_in_mode); SetConsoleCP(g_con_cp); }
         if (g_con_out != INVALID_HANDLE_VALUE) { SetConsoleMode(g_con_out, g_con_out_mode); SetConsoleOutputCP(g_con_ocp); }
     }
@@ -233,6 +236,8 @@ static BOOL WINAPI on_console_ctrl(DWORD type) {
     return TRUE;
 }
 
+static void start_net_server();
+
 // ---- Terminal ----
 static bool open_console() {
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, FALSE};
@@ -284,6 +289,7 @@ static void init_session() {
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
         AssignProcessToJobObject(job, GetCurrentProcess());
     }
+    start_net_server();
     tio(0) = 0x0500; tio(1) = 0x0005; tio(2) = 0x00BF; tio(3) = 0x8A3B;
     static const u8 cc[19] = {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0};
     memcpy(g_sh->termios + 17, cc, sizeof cc);
@@ -398,7 +404,12 @@ static long long rename_path(const std::string& from, const std::string& to) {
     return 0;
 }
 
-struct FdView { HANDLE h, hw; bool tty, pipe, append, nonblock, null, zero, random, dir, old; };
+struct FdView {
+    HANDLE h, hw;
+    bool tty, pipe, append, nonblock, null, zero, random, dir, old;
+    std::shared_ptr<NetSock> net;
+    std::shared_ptr<EventFd> ev;
+};
 
 // What read/write/poll need, without copying the whole FdObj. `old`: sys() handles it.
 static bool fd_view(int fd, FdView* v) {
@@ -413,7 +424,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd};
+          o.is_vfile || o.is_memfd || o.is_logd, o.net, o.ev};
     return true;
 }
 
@@ -526,6 +537,10 @@ static int poll_fd(int fd, int events) {
     if (fd < 0) return 0;
     if (!fd_view(fd, &v)) return 0x20; // POLLNVAL
     int r = events & 4;                // POLLOUT
+    if (v.ev) {
+        std::lock_guard<std::mutex> lk(v.ev->mu);
+        return r | (v.ev->count ? events & 1 : 0);
+    }
     if (v.pipe) {
         DWORD avail = 0;
         if (!PeekNamedPipe(v.h, nullptr, 0, nullptr, &avail, nullptr)) {
@@ -539,18 +554,6 @@ static int poll_fd(int fd, int events) {
         return r;
     }
     return r | (events & 1);
-}
-
-// Runs `ready` until it returns non-zero, the time is over (0) or a signal comes (-EINTR).
-template <class F> static long long wait_for(Ctx* c, i64 timeout_ms, F ready) {
-    i64 end = timeout_ms < 0 ? -1 : (i64)GetTickCount64() + timeout_ms;
-    for (int round = 0;; round++) {
-        if (long long r = ready()) return r;
-        if (interrupted(c)) return -4;
-        i64 left = end < 0 ? 5 : end - (i64)GetTickCount64();
-        if (end >= 0 && left <= 0) return 0;
-        WaitForSingleObject(g_wake_ev, (DWORD)std::min<i64>(left, round < 50 ? 1 : 5));
-    }
 }
 
 static i64 ts_ms(u64 p) { return ((i64*)p)[0] * 1000 + (((i64*)p)[1] + 999999) / 1000000; }
@@ -677,7 +680,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
                 if (it == g_fds.end()) return -9;
                 const FdObj& s = it->second;
                 o.h = s.h; o.guest_path = s.guest_path; o.is_tty = s.is_tty; o.is_pipe = s.is_pipe; o.is_dir = s.is_dir;
-                o.is_devnull = s.is_devnull || s.is_zero || s.is_random; o.is_vfile = s.is_vfile; o.is_memfd = s.is_memfd; o.memfd_size = s.memfd_size;
+                o.is_devnull = s.is_devnull || s.is_zero || s.is_random; o.is_vfile = s.is_vfile; o.is_memfd = s.is_memfd; o.memfd_size = s.memfd_size; o.net = s.net;
             }
         }
         memset(st, 0, sizeof *st);
@@ -685,6 +688,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         st->st_blksize = 4096;
         if (o.is_tty) { st->st_mode = 0020620; st->st_rdev = 0x8800; st->st_ino = 3; return 0; }
         if (o.is_devnull) { st->st_mode = 0020666; st->st_rdev = 0x103; st->st_ino = 4; return 0; }
+        if (o.net) { st->st_mode = 0140777; st->st_ino = 5; return 0; }
         if (o.is_pipe) { st->st_mode = 0010600; st->st_ino = (u64)o.h; return 0; }
         if (o.is_vfile) { st->st_mode = 0100444; return 0; }
         if (o.is_memfd) { st->st_mode = 0100600; st->st_size = (i64)o.memfd_size; return 0; }
@@ -728,6 +732,8 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
 
 static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 100) + 116444736000000000ull; }
 
+#include "linux_net.inc"
+
 // ---- fork, execve, wait ----
 static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls) {
     static auto clone_fn = (RtlCloneUserProcessFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCloneUserProcess");
@@ -738,7 +744,8 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     fflush(stdout);
     fflush(stderr);
     // No other thread may be inside one of our locks when the memory is copied.
-    std::mutex* locks[] = {&g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu};
+    bool sockets = share_sockets(pid);
+    std::mutex* locks[] = {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu};
     for (auto* m : locks) m->lock();
     for (auto& kv : g_fds) {
         if (kv.second.h != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
@@ -763,6 +770,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         g_con_stale = g_con_in != INVALID_HANDLE_VALUE;
         c->tid = g_pid;
         c->tpending.store(0);
+        c->net_pipe = nullptr;
         c->sigwait_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         c->clear_child_tid = (flags & 0x00200000) ? ctid : 0;
         if (stack) c->gpr[4] = stack;
@@ -771,6 +779,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         st_blocks = 0; st_guest_bytes = 0; st_host_bytes = 0; st_syscalls = 0; st_xlate_ticks = 0;
         for (auto& e : st_exits) e = 0;
         start_process_threads();
+        if (sockets) net_call({N_SHARE}); // connect: what this process holds goes when it ends
         return 0;
     }
     if (st < 0) {
@@ -931,6 +940,7 @@ static long long do_kill(int pid, int sig) {
 static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long long* ret) {
     (void)a5;
     struct Iov { u64 base, len; };
+    if (net_sys(c, nr, a0, a1, a2, a3, a4, a5, ret)) return true;
 #define RET(x) do { *ret = (long long)(x); return true; } while (0)
     switch (nr) {
     case 0: case 19: case 1: case 20: case 18: { // read, readv, write, writev, pwrite64
@@ -953,6 +963,36 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         Iov* iov = nr < 2 ? &one : (Iov*)a1;
         u64 cnt = nr < 2 ? 1 : a2;
         if (rd && v.dir) RET(-21);
+        if (v.net) {
+            Bytes d, from;
+            if (!rd) {
+                for (u64 i = 0; i < cnt; i++) d.insert(d.end(), (u8*)iov[i].base, (u8*)iov[i].base + iov[i].len);
+                RET(net_send(c, v.net, v.nonblock, d, 0, {}));
+            }
+            u64 total = 0, off = 0;
+            for (u64 i = 0; i < cnt; i++) total += iov[i].len;
+            long long n = net_recv(c, v.net, v.nonblock, total, 0, &d, &from);
+            for (u64 i = 0; i < cnt && off < d.size(); i++) {
+                u64 k = std::min<u64>(iov[i].len, d.size() - off);
+                memcpy((void*)iov[i].base, d.data() + off, k);
+                off += k;
+            }
+            RET(n);
+        }
+        if (v.ev) {
+            if (cnt != 1 || iov[0].len < 8) RET(-22);
+            u64* val = (u64*)iov[0].base;
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lk(v.ev->mu);
+                    if (!rd) { v.ev->count += *val; RET(8); }
+                    if (v.ev->count) { *val = v.ev->semaphore ? 1 : v.ev->count; v.ev->count -= *val; RET(8); }
+                }
+                if (v.nonblock) RET(-11);
+                if (interrupted(c)) RET(-4);
+                Sleep(1);
+            }
+        }
         long long tot = 0;
         for (u64 i = 0; i < cnt; i++) {
             long long r;
@@ -991,6 +1031,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (it == g_fds.end()) RET(-9);
         close_obj(it->second);
         g_fds.erase(it);
+        forget_epoll_locked((int)a0);
         RET(0);
     }
     case 436: { // close_range
@@ -999,6 +1040,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             if ((u64)it->first < a0 || (u64)it->first > a1) { ++it; continue; }
             if (a2 & 4) { it->second.cloexec = true; ++it; continue; }
             close_obj(it->second);
+            forget_epoll_locked(it->first);
             it = g_fds.erase(it);
         }
         RET(0);
@@ -1027,41 +1069,20 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         LinuxStat64 st;
         RET(nr == 21 ? file_stat(-100, (const char*)a0, 0, &st) : file_stat((int)a0, (const char*)a1, 0, &st));
     }
-    case 7: case 271: { // poll, ppoll
-        struct Pfd { i32 fd; i16 ev, rev; };
-        auto* p = (Pfd*)a0;
-        i64 ms = nr == 7 ? (i32)a2 : a2 ? ts_ms(a2) : -1;
-        RET(wait_for(c, ms, [&]() -> long long {
-            int n = 0;
-            for (u64 i = 0; i < a1; i++) { p[i].rev = (i16)poll_fd(p[i].fd, p[i].ev); n += p[i].rev != 0; }
-            return n;
-        }));
-    }
-    case 23: case 270: { // select, pselect6
-        i64 ms = !a4 ? -1 : nr == 270 ? ts_ms(a4) : ((i64*)a4)[0] * 1000 + ((i64*)a4)[1] / 1000;
-        u64 words = (a0 + 63) / 64;
-        std::vector<u64> in[3];
-        u64 sets[3] = {a1, a2, a3};
-        for (int k = 0; k < 3; k++) if (sets[k]) in[k].assign((u64*)sets[k], (u64*)sets[k] + words);
-        long long r = wait_for(c, ms, [&]() -> long long {
-            int n = 0;
-            for (int k = 0; k < 3; k++) if (sets[k]) {
-                std::vector<u64> out(words);
-                for (u64 fd = 0; k < 2 && fd < a0; fd++)
-                    if (in[k][fd / 64] >> (fd % 64) & 1) {
-                        int rev = poll_fd((int)fd, k ? 4 : 1);
-                        if (rev & (k ? 4 : 0x11)) { out[fd / 64] |= 1ull << (fd % 64); n++; }
-                    }
-                memcpy((void*)sets[k], out.data(), words * 8);
-            }
-            return n;
-        });
-        RET(r);
-    }
     case 16: { // ioctl
         FdView v;
         if (!fd_view((int)a0, &v)) RET(-9);
         if (a1 == 0x541B && v.pipe) { DWORD n = 0; PeekNamedPipe(v.h, nullptr, 0, nullptr, &n, nullptr); *(u32*)a2 = n; RET(0); }
+        if (a1 == 0x5421) { // FIONBIO
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            g_fds[(int)a0].nonblock = *(i32*)a2 != 0;
+            RET(0);
+        }
+        if (v.net && a1 == 0x541B) {
+            long long n = net_call({N_AVAIL, v.net->id}).ret;
+            if (n >= 0) *(i32*)a2 = (i32)n;
+            RET(n < 0 ? n : 0);
+        }
         if (!v.tty) RET(-25);
         switch (a1) {
         case 0x5401: memcpy((void*)a2, g_sh->termios, 36); RET(0);
@@ -1114,7 +1135,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (nr == 32) RET(alloc_fd_locked(std::move(n)));
         n.cloexec = nr == 292 && (a2 & 02000000);
         auto old = g_fds.find(dst);
-        if (old != g_fds.end()) close_obj(old->second);
+        if (old != g_fds.end()) { close_obj(old->second); forget_epoll_locked(dst); }
         g_fds[dst] = std::move(n);
         RET(dst);
     }
@@ -1454,10 +1475,6 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (a0 == 15) { strncpy(g_comm, (const char*)a1, 15); RET(0); }
         if (a0 == 16) { memcpy((void*)a1, g_comm, 16); RET(0); }
         return false;
-    case 41:
-        if (a0 == 1) return false;
-        RET(-97); // no network yet
-    case 42: { FdView v; if (fd_view((int)a0, &v) && !v.old) RET(-88); return false; }
     }
     return false;
 #undef RET
