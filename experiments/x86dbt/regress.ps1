@@ -5,7 +5,9 @@
 #   4. Android 16 dalvikvm64 HelloArt (interpreter + ART JIT)
 #   6. Ubuntu x86_64 shell (fork, exec, signals, pipes, files)
 #   5. Digitalis Berberis (bench-aarch64-musl; plus bench-aarch64-dyn when rootfs matches 36.1 QPR2)
+param([switch]$Busy) # the PC has other work: run behind it, and do not judge the speed
 $ErrorActionPreference = 'Stop'
+if ($Busy) { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' }
 $here = $PSScriptRoot
 $out = Join-Path $here 'out'
 $dbt = Join-Path $out 'dbt.exe'
@@ -52,7 +54,7 @@ for ($run = 1; $run -le 5; $run++) {
     $ratio = [math]::Round($db.Total / $nat.Total, 3)
     if ($ratio -gt $maxRatio) { $maxRatio = $ratio }
     Write-Host ("  run {0}/5: dbt={1:F1} ms  ratio={2:F2}x" -f $run, $db.Total, $ratio)
-    if ($ratio -gt 1.30) { throw "performance regression on run $run`: dbt/native = ${ratio}x (> 1.30x)" }
+    if ($ratio -gt 1.30 -and -not $Busy) { throw "performance regression on run $run`: dbt/native = ${ratio}x (> 1.30x)" }
 }
 Write-Host ("  PASS: all 5 runs <= 1.30x native (worst={0:F2}x)" -f $maxRatio)
 
@@ -172,7 +174,7 @@ if (Test-Path $ubuntu) {
     & "$($A2W.Llvm)\bin\clang.exe" --target=x86_64-linux-android30 "--sysroot=$($A2W.Llvm)\sysroot" -O1 -static -o (Join-Path $ubuntu 'tmp\test-threads') (Join-Path $here 'test-threads.c')
     if ($LASTEXITCODE -ne 0) { throw "compile test-threads failed ($LASTEXITCODE)" }
     Copy-Item (Join-Path $here 'test-pthread.py') (Join-Path $ubuntu 'tmp\test-pthread.py') -Force
-    $rT = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '-c', 'timeout 60 /tmp/test-threads; ! which python3 >/dev/null || timeout 30 python3 /tmp/test-pthread.py; true')
+    $rT = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '-c', 'timeout 90 /tmp/test-threads; ! which python3 >/dev/null || timeout 30 python3 /tmp/test-pthread.py; true')
     $rS = Run-Capture $dbt @('--rootfs', $ubuntu, '/tmp/test-threads', 'sockets') # as the first process, which owns the sockets
     Remove-Item (Join-Path $ubuntu 'tmp\test-threads'), (Join-Path $ubuntu 'tmp\test-pthread.py')
     $rT.Lines += $rS.Lines

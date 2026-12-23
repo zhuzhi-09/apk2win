@@ -1929,7 +1929,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     // Taken all at once: the translator and faults in guest memory take some of them in other orders.
     XlateLock xlate;
     std::unique_lock<std::mutex> sync(g_links_sync); // may wait for another process, so before the rest
-    std::lock(xlate, g_net_mu, g_child_mu, g_fd_mu, g_vm_mu, g_memfd_mu, g_threads_mu, g_sig_mu, g_map_mu, g_symlinks.mu);
+    std::lock(xlate, g_net_mu, g_child_mu, g_fd_mu, g_vm_mu, g_memfd_mu, g_threads_mu, g_sig_mu, g_map_mu, g_view_mu, g_hole_mu, g_renew_mu, g_symlinks.mu);
     writeback_locked(0, ~0ull); // or both processes would write the same changes
     for (auto& kv : g_fds) {
         if (kv.second.h != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
@@ -1941,7 +1941,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     pi.len = sizeof pi;
     LONG st = clone_fn(2 /* inherit handles */, nullptr, nullptr, nullptr, &pi);
     xlate.unlock();
-    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu}) m->unlock();
+    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu}) m->unlock();
     g_symlinks.mu.unlock();
     sync.unlock();
 
@@ -2072,10 +2072,11 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
         writeback_locked(0, ~0ull);
         g_file_maps.clear();
         g_shared_views.clear(); // unmapped with everything else
+        g_file_views.clear();
     }
     AcquireSRWLockExclusive(&g_xlate_lock);
     release_guest_memory();
-    g_slabs.clear(); g_blocks.clear(); g_host_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
+    g_slabs.clear(); g_slab_holes.clear(); g_blocks.clear(); g_host_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
     g_translated_pages.clear(); g_checked_ro_pages.clear(); g_rw_to_rx_pages.clear();
     for (PicSite* ps : g_pic_sites) delete ps;
     g_pic_sites.clear();

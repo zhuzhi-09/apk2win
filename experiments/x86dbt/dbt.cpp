@@ -181,6 +181,8 @@ struct CodeSlab {
 static const u64 SLAB_SIZE = 32ull << 20;    // 32 MiB reserved per nearby slab
 static const u64 SLAB_COMMIT_CHUNK = 256ull << 10; // commit lazily in 256 KiB chunks
 static std::vector<CodeSlab> g_slabs;
+static std::mutex g_hole_mu;
+static std::vector<u64> g_slab_holes; // address space kept for slabs next to big reservations of the guest
 static u8* thunk_mem = nullptr;
 static u64 THUNK = 0, ENTER = 0;
 static ZydisDecoder decoder;
@@ -358,6 +360,13 @@ static CodeSlab& get_slab_for(u64 guest) {
     }
     u64 anchor = guest & ~0x1FFFFFFull; // 32 MiB aligned
     u8* mem = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_hole_mu);
+        for (auto it = g_slab_holes.begin(); it != g_slab_holes.end() && !mem; ++it) {
+            i64 dist = (i64)*it - (i64)guest;
+            if (dist > -(i64)0x50000000 && dist < (i64)0x50000000) { mem = (u8*)*it; g_slab_holes.erase(it); break; }
+        }
+    }
     for (i64 step = 1; step <= 40 && !mem; step++) {
         for (int sign : {1, -1}) {
             i64 cand = (i64)anchor + sign * step * (i64)SLAB_SIZE;
@@ -366,6 +375,8 @@ static CodeSlab& get_slab_for(u64 guest) {
             if (mem) break;
         }
     }
+    // No room near: any slab will do, only that instructions with RIP-relative operands get longer.
+    for (auto& s : g_slabs) if (!mem && s.end - s.cur >= 16384) { ensure_slab_committed(s, 16384); return s; }
     if (!mem) mem = (u8*)VirtualAlloc(nullptr, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     if (!mem) die("VirtualAlloc reserve code slab near %llx failed (%lu)", (unsigned long long)guest, GetLastError());
     if (!VirtualAlloc(mem, SLAB_COMMIT_CHUNK, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
@@ -1388,7 +1399,9 @@ static DWORD win_prot(u64 prot) {
 static bool protect_pages(u64 addr, u64 len, u64 prot) {
     DWORD old;
     if (VirtualProtect((void*)addr, len, win_prot(prot), &old)) return true;
-    return (prot & 2) && VirtualProtect((void*)addr, len, (prot & 4) ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY, &old);
+    if ((prot & 2) && VirtualProtect((void*)addr, len, (prot & 4) ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY, &old)) return true;
+    // Nor do views of files take the right to execute, which only the guest's translation needs.
+    return (prot & 4) && VirtualProtect((void*)addr, len, (prot & 2) ? PAGE_WRITECOPY : PAGE_READONLY, &old);
 }
 
 static bool vm_commit(u64 addr, u64 len, u64 prot) {
@@ -1475,6 +1488,13 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
             return (u64)p;
         }
     }
+    auto hole = [] { // libraries before and behind a big reservation have to find a slab in reach
+        std::lock_guard<std::mutex> hk(g_hole_mu);
+        for (int i = 0; i < 2 && g_slab_holes.size() < 64; i++, g_mmap_cursor += SLAB_SIZE)
+            if (VirtualAlloc((void*)g_mmap_cursor, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS)) g_slab_holes.push_back(g_mmap_cursor);
+    };
+    bool big = sz >= (256ull << 20);
+    if (big) hole();
     for (int pass = 0; pass < 2; pass++) {
         while (g_mmap_cursor + sz <= MMAP_MAX_ADDR) {
             u64 cand = g_mmap_cursor;
@@ -1487,6 +1507,7 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
                         return 0;
                     }
                 }
+                if (big) hole();
                 return (u64)p;
             }
         }
@@ -2116,7 +2137,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= LAZY_MIN);
         bool shared = (flags & 0xF) == 1 || (flags & 0xF) == 3; // MAP_SHARED, MAP_SHARED_VALIDATE
         bool write_back = false;
-        HANDLE shm = nullptr;
+        HANDLE shm = nullptr, image = nullptr;
         std::shared_ptr<BinderFile> binder;
         if (!anon) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
@@ -2127,11 +2148,30 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             bool file = !o.is_memfd && !o.is_std && o.h != INVALID_HANDLE_VALUE;
             if (file && (o.acc == 1 || (shared && (prot & 2) && o.acc != 2))) return L_EACCES;
             write_back = file && shared && o.acc == 2;
+            if (file && !write_back && len >= 0x4000 && shared_file(o.guest_path)) image = o.h;
             if (file && shared && in_shm(o.guest_path))
                 DuplicateHandle(GetCurrentProcess(), o.h, GetCurrentProcess(), &shm, 0, FALSE, DUPLICATE_SAME_ACCESS);
         }
         u64 base = 0;
         if (fixed) drop_shared(addr, addr + len, true);
+        if (LARGE_INTEGER size; image && !(off & 0xFFF) && GetFileSizeEx(image, &size) && (u64)size.QuadPart > off) {
+            // The page that the file ends in, and what is behind, is private memory as before.
+            u64 full = std::min(len, ((u64)size.QuadPart - off) & ~0xFFFull), at = addr;
+            if (full >= 0x4000) {
+                if (!fixed && !(at = vm_alloc_range(len, 0, false, addr, map32))) return L_ENOMEM;
+                if (fixed) { remove_lazy_range(at, at + len); vm_decommit(at, len); if (full < len) carve(at, at + len); }
+                if (map_file_view(image, at, at + full, off, prot, !fixed && (prot & 2) && full >= (1 << 20))) {
+                    if (full < len) {
+                        if (!vm_commit(at + full, len - full, 3)) return L_ENOMEM;
+                        file_at(image, false, at + full, len - full, off + full);
+                        vm_commit(at + full, len - full, prot);
+                    }
+                    record_vma(at, at + len, prot, "", shared ? VMA_SHARED : VMA_FILE);
+                    return (long long)at;
+                }
+                if (!fixed) VirtualFree((void*)at, 0, MEM_RELEASE);
+            }
+        }
         if (binder) return binder_mmap(c, *binder, fixed ? addr : 0, len, addr);
         if (shm) {
             base = map_shm(shm, off, fixed ? addr : 0, len, prot, write_back, addr, map32);
@@ -2168,6 +2208,9 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 add_lazy_region(addr, addr + len, prot);
                 base = addr;
             } else {
+                // Small ones in a huge reservation, which is a heap, are not worth it.
+                MEMORY_BASIC_INFORMATION room{};
+                if (!anon || len >= 0x10000 || (VirtualQuery((void*)addr, &room, sizeof room) && room.State == MEM_RESERVE && room.RegionSize < LAZY_MIN)) carve(addr, addr + len);
                 if (!vm_commit(addr, len, anon ? prot : (prot | 2))) return L_ENOMEM;
                 base = addr;
                 // Views of a memfd cannot be decommitted.
@@ -2282,6 +2325,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         drop_code_range(a0, a0 + len);
         remove_lazy_range(a0, a0 + len);
         if (!(a2 & 1)) writeback(a0, a0 + len); // not readable later
+        protect_file_views(a0, a0 + len, a2);
         protect_vma(a0, a0 + len, a2);
         if (a2 != 0 && len >= LAZY_MIN) { // what is in use changes now, the rest is committed on first use
             for_regions(a0, a0 + len, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
@@ -2291,6 +2335,9 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             add_lazy_region(a0, a0 + len, a2);
             return 0;
         }
+        if (!a2 && len >= WATCH_MIN) drop_unwritten(a0, a0 + len);
+        MEMORY_BASIC_INFORMATION mi;
+        if (a2 && len >= 0x10000 && VirtualQuery((void*)a0, &mi, sizeof mi) && mi.State == MEM_RESERVE && (u64)mi.BaseAddress + mi.RegionSize >= a0 + len) carve(a0, a0 + len);
         return vm_commit(a0, len, a2) ? 0 : L_ENOMEM;
     }
     case 11: return guest_munmap(a0, a1);
@@ -2847,11 +2894,11 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
             invalidate_code_page(page, true);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
-        // Or another thread wrote to it as well and was faster.
-        MEMORY_BASIC_INFORMATION mi;
-        if (VirtualQuery((void*)addr, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE))
-            return EXCEPTION_CONTINUE_EXECUTION;
+        if (file_view_fault(addr)) return EXCEPTION_CONTINUE_EXECUTION;
     }
+
+    // Another thread just made it writable, or has it cleared by madvise at this moment.
+    if (code == EXCEPTION_ACCESS_VIOLATION && wait_for_renewal(ep->ExceptionRecord->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
 
     // 1b. Demand-page commit for lazy MAP_NORESERVE / large anonymous reservations
     if (code == EXCEPTION_ACCESS_VIOLATION) {

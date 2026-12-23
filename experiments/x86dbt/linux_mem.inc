@@ -152,6 +152,181 @@ template <class F> static void for_regions(u64 addr, u64 end, F f) {
     }
 }
 
+// ---- Private file mappings ----
+// System files are mapped for real, copy on write, so that all processes have them in memory once.
+// With placeholders Windows takes any page as address and file offset, not only multiples of 64 KB,
+// and clones inherit the views. Elsewhere files are read into private memory: Windows does not
+// shorten a file that is mapped, and programs do that to their own.
+struct FileView {
+    u64 base, end, off;
+    std::shared_ptr<void> section; // inherited: a clone may have to split the view
+    u64 prot;
+    bool changed;                  // may have pages of its own, or different protections
+};
+static std::mutex g_view_mu;
+static std::vector<FileView> g_file_views;
+static const u64 COW_CHUNK = 64 << 10;
+
+static bool shared_file(const std::string& gp) {
+    return gp.compare(0, 8, "/system/") == 0 || gp.compare(0, 6, "/apex/") == 0 || gp.compare(0, 5, "/usr/") == 0;
+}
+
+typedef void*(WINAPI* VirtualAlloc2Fn)(HANDLE, void*, SIZE_T, ULONG, ULONG, void*, ULONG);
+typedef void*(WINAPI* MapView3Fn)(HANDLE, HANDLE, void*, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+typedef BOOL(WINAPI* UnmapView2Fn)(HANDLE, void*, ULONG);
+template <class F> static F kernel_fn(const char* name) { return (F)GetProcAddress(GetModuleHandleA("kernelbase.dll"), name); }
+static const VirtualAlloc2Fn virtual_alloc2 = kernel_fn<VirtualAlloc2Fn>("VirtualAlloc2");
+static const MapView3Fn map_view3 = kernel_fn<MapView3Fn>("MapViewOfFile3");
+static const UnmapView2Fn unmap_view2 = kernel_fn<UnmapView2Fn>("UnmapViewOfFile2");
+
+static bool fill_placeholder(u64 at, u64 end, ULONG more = 0) { // with an ordinary reservation
+    return at >= end || virtual_alloc2(GetCurrentProcess(), (void*)at, end - at, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | more, PAGE_NOACCESS, nullptr, 0);
+}
+static bool map_placeholder(const FileView& v, u64 at, u64 end) {
+    if (at >= end) return true;
+    void* p = map_view3(v.section.get(), GetCurrentProcess(), (void*)at, v.off + (at - v.base), end - at, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0);
+    if (!p) { fill_placeholder(at, end); return false; }
+    if (v.prot != 1) protect_pages(at, end - at, v.prot);
+    return true;
+}
+
+// Turns [addr, end), part of one reservation without anything in use around it, into a placeholder.
+static bool claim_placeholder(u64 addr, u64 end) {
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery((void*)addr, &mi, sizeof mi) || (mi.State != MEM_FREE && mi.Type != MEM_PRIVATE)) return false;
+    bool free = mi.State == MEM_FREE;
+    u64 a0 = free ? addr & ~0xFFFFull : (u64)mi.AllocationBase, a1 = free ? (end + 0xFFFF) & ~0xFFFFull : a0;
+    if (free) {
+        if (!virtual_alloc2(GetCurrentProcess(), (void*)a0, a1 - a0, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0)) return false;
+    } else for (; VirtualQuery((void*)a1, &mi, sizeof mi) && mi.State != MEM_FREE && (u64)mi.AllocationBase == a0; a1 = (u64)mi.BaseAddress + mi.RegionSize)
+        if (mi.State == MEM_COMMIT && ((u64)mi.BaseAddress < addr || (u64)mi.BaseAddress + mi.RegionSize > end)) return false;
+    if (end > a1) return false;
+    if (!free && !VirtualFree((void*)a0, a1 - a0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) { // it did not come from a placeholder
+        if ((a0 & 0xFFFF) || !VirtualFree((void*)a0, 0, MEM_RELEASE)) return false;
+        if (!virtual_alloc2(GetCurrentProcess(), (void*)a0, a1 - a0, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0)) die("lost the reservation at %llx (%lu)", (unsigned long long)a0, GetLastError());
+    }
+    if (a0 < addr) VirtualFree((void*)a0, addr - a0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+    if (end < a1) VirtualFree((void*)addr, end - addr, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+    fill_placeholder(a0, addr);
+    fill_placeholder(end, a1);
+    return true;
+}
+
+// Gives [addr, end) a reservation of its own if nothing around it is in use, so that what is
+// about to be there does not keep a file from being mapped next to it.
+// Whatever is in the range is lost.
+static const u64 WATCH_MIN = 16 << 20; // Windows keeps track of the pages written to, see drop_unwritten
+static void carve(u64 addr, u64 end) {
+    if (!virtual_alloc2 || !map_view3) return;
+    std::lock_guard<std::mutex> lk(g_view_mu);
+    if (claim_placeholder(addr, end)) fill_placeholder(addr, end, end - addr >= WATCH_MIN ? MEM_WRITE_WATCH : 0);
+}
+
+// The range loses all access. ART sets the unused rest of a heap aside like this: pages that were
+// never written to need no memory until it comes back.
+static void drop_unwritten(u64 addr, u64 end) {
+    for_regions(addr, end, [](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
+        if (mi.State != MEM_COMMIT || mi.Type != MEM_PRIVATE) return;
+        ULONG_PTR n = (e - s) / 4096;
+        std::vector<void*> written(n);
+        DWORD page;
+        if (GetWriteWatch(0, (void*)s, e - s, written.data(), &n, &page)) return; // not watched
+        written.resize(n);
+        written.push_back((void*)e);
+        for (void* w : written) {
+            if ((u64)w > s) VirtualFree((void*)s, (u64)w - s, MEM_DECOMMIT);
+            s = (u64)w + 4096;
+        }
+    });
+}
+
+// Maps [off, off + end - addr) of a file, all of it inside the file. `late`: pages become writable
+// when they are first written to, since Windows sets memory aside for all that are writable.
+static bool map_file_view(HANDLE h, u64 addr, u64 end, u64 off, u64 prot, bool late) {
+    if (!virtual_alloc2 || !map_view3 || !unmap_view2) return false;
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE sec = CreateFileMappingA(h, &sa, PAGE_WRITECOPY, 0, 0, nullptr);
+    if (!sec) return false;
+    FileView v{addr, end, off, std::shared_ptr<void>(sec, [](void* p) { CloseHandle(p); }), prot, (prot & 2) != 0};
+    std::lock_guard<std::mutex> lk(g_view_mu);
+    if (!claim_placeholder(addr, end)) return false;
+    FileView first = v;
+    if (late) first.prot = 1;
+    if (!map_placeholder(first, addr, end)) return false;
+    g_file_views.push_back(std::move(v));
+    return true;
+}
+
+// A write to a page of a `late` view that the guest may write to.
+static bool file_view_fault(u64 addr) {
+    std::lock_guard<std::mutex> lk(g_view_mu);
+    for (auto& v : g_file_views) {
+        if (addr < v.base || addr >= v.end) continue;
+        if (!(v.prot & 2)) return false;
+        u64 s = std::max(v.base, addr & ~(COW_CHUNK - 1)), e = std::min(v.end, (addr & ~(COW_CHUNK - 1)) + COW_CHUNK);
+        drop_code_range(s, e);
+        v.changed = true;
+        return protect_pages(s, e - s, v.prot);
+    }
+    return false;
+}
+static void protect_file_views(u64 addr, u64 end, u64 prot) { // mprotect
+    std::lock_guard<std::mutex> lk(g_view_mu);
+    for (auto& v : g_file_views) {
+        if (v.end <= addr || v.base >= end) continue;
+        if ((prot & 2) || addr > v.base || end < v.end) v.changed = true;
+        if (addr <= v.base && end >= v.end) v.prot = prot;
+    }
+}
+
+// Ends the views in [addr, end), which is reserved memory afterwards. What is left of a view on
+// either side stays, as private memory if it was changed.
+static void drop_file_views(u64 addr, u64 end) {
+    std::lock_guard<std::mutex> lk(g_view_mu);
+    std::vector<FileView> kept;
+    for (size_t i = 0; i < g_file_views.size();) {
+        FileView v = g_file_views[i];
+        if (v.end <= addr || v.base >= end) { i++; continue; }
+        g_file_views.erase(g_file_views.begin() + i);
+        u64 s = std::max(v.base, addr), e = std::min(v.end, end);
+        struct Part { u64 at; DWORD prot; std::vector<u8> data; };
+        std::vector<Part> parts;
+        if (v.changed) {
+            auto save = [&](u64 a, u64 b) {
+                for_regions(a, b, [&](u64 p, u64 q, const MEMORY_BASIC_INFORMATION& mi) {
+                    DWORD old;
+                    if (mi.Protect & PAGE_NOACCESS) VirtualProtect((void*)p, q - p, PAGE_READONLY, &old);
+                    parts.push_back({p, mi.Protect, std::vector<u8>((u8*)p, (u8*)q)});
+                });
+            };
+            save(v.base, s);
+            save(e, v.end);
+        }
+        unmap_view2(GetCurrentProcess(), (void*)v.base, MEM_PRESERVE_PLACEHOLDER);
+        if (v.changed) {
+            fill_placeholder(v.base, v.end);
+            for (auto& p : parts) {
+                VirtualAlloc((void*)p.at, p.data.size(), MEM_COMMIT, PAGE_READWRITE);
+                memcpy((void*)p.at, p.data.data(), p.data.size());
+                DWORD old, prot = p.prot == PAGE_WRITECOPY ? PAGE_READWRITE : p.prot;
+                VirtualProtect((void*)p.at, p.data.size(), prot, &old);
+            }
+            continue;
+        }
+        if (v.base < s) VirtualFree((void*)v.base, s - v.base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+        if (e < v.end) VirtualFree((void*)s, e - s, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+        fill_placeholder(s, e);
+        for (auto [a, b] : {std::pair<u64, u64>{v.base, s}, {e, v.end}}) {
+            if (a >= b) continue;
+            if (!map_placeholder(v, a, b)) die("cannot keep a part of a file mapping at %llx (%lu)", (unsigned long long)a, GetLastError());
+            FileView k = v;
+            k.base = a; k.end = b; k.off = v.off + (a - v.base);
+            kept.push_back(std::move(k));
+        }
+    }
+    for (auto& k : kept) g_file_views.push_back(std::move(k));
+}
+
 static void reserve_free(u64 addr, u64 end) {
     for_regions(addr, end, [](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
         u64 base = s & ~0xFFFFull;
@@ -197,6 +372,8 @@ static void make_private(const SharedView& v) {
 
 // Ends shared mappings in [addr, end): munmap, or a new mapping on top (`reuse`).
 static void drop_shared(u64 addr, u64 end, bool reuse) {
+    drop_code_range(addr, end);
+    drop_file_views(addr, end);
     std::lock_guard<std::mutex> lk(g_map_mu);
     writeback_locked(addr, end);
     take_file_maps(addr, end);
@@ -363,6 +540,13 @@ static long long guest_mremap(u64 old_addr, u64 old_size, u64 new_size, u64 flag
 
 // MADV_DONTNEED: private anonymous memory reads as zeros afterwards. Shared memory and file
 // mappings keep their content, which is what Linux would show again.
+static std::mutex g_renew_mu; // held while memory is not there for a moment: other threads that touch it wait
+static bool wait_for_renewal(u64 addr) {
+    std::lock_guard<std::mutex> lk(g_renew_mu);
+    MEMORY_BASIC_INFORMATION mi;
+    return VirtualQuery((void*)addr, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE);
+}
+
 static void zero_anonymous(u64 addr, u64 end) {
     struct Range { u64 s, e, prot; };
     std::vector<Range> rs;
@@ -383,6 +567,12 @@ static void zero_anonymous(u64 addr, u64 end) {
             if (mi.State != MEM_COMMIT || mi.Type != MEM_PRIVATE || (mi.Protect & PAGE_GUARD)) return;
             bool writable = mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE;
             DWORD old;
+            if (e - s >= 0x10000) { // new pages instead, which are not in memory yet
+                std::lock_guard<std::mutex> lk(g_renew_mu);
+                VirtualFree((void*)s, e - s, MEM_DECOMMIT);
+                if (!VirtualAlloc((void*)s, e - s, MEM_COMMIT, mi.Protect)) die("out of memory in madvise");
+                return;
+            }
             if (!writable) VirtualProtect((void*)s, e - s, PAGE_READWRITE, &old);
             memset((void*)s, 0, e - s);
             if (!writable) VirtualProtect((void*)s, e - s, win_prot(r.prot), &old);

@@ -142,6 +142,9 @@ go through a table that all processes see.
 
 - Winsock does not work in a cloned process either. The first process of a session owns all
   host sockets and the others reach it through a named pipe (`linux_net.inc`).
+- Private mappings of system files are real copy-on-write views, shared by all processes
+  (`map_file_view`). Placeholders allow page-granular addresses and offsets. Other files are read
+  into private memory, because Windows does not let anybody shorten a mapped file.
 - Page faults must be rare in guest code: Windows writes the exception record right below rsp,
   over the 128-byte red zone of the System V ABI. So memory is committed up front, except for
   very large reservations.

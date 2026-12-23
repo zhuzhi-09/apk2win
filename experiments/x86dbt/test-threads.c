@@ -146,6 +146,46 @@ static void private_memfd(void) { // two private mappings and the file are three
     if (a[70000] != 'a' || a[9] != 'a' || b[5] != 'a' || b[9] != 'a' || c[5] != 'a' || d[5] != 'a' || d[70000] != 'a') { printf("  private writes are seen elsewhere\n"); _exit(8); }
     _exit(a[5] != 'A' || b[70000] != 'B' || c[9] != 'C' || e[1] != 'D');
 }
+// Files below /usr are mapped for real, copy on write. `f` is what the file has.
+static int same(const char *a, const char *b, long n) { return !memcmp(a, b, n); }
+static void private_file(void) {
+    int fd = open("/usr/bin/bash", O_RDONLY); long size = lseek(fd, 0, SEEK_END), full = size & ~4095L, n = full + 4096;
+    char *f = malloc(size), *x, *y;
+    if (fd < 0 || size < 1 << 20 || pread(fd, f, size, 0) != size) _exit(6);
+    char *a = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0), *b = mmap(NULL, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (!same(a, f, size) || !same(b, f, size) || a[size] || a[n - 1]) _exit(7); // zeros behind the end
+    a[5000]++; a[size - 1]++; a[700000]++;
+    if (!same(b, f, size) || a[5000] != (char)(f[5000] + 1) || !same(a + 5001, f + 5001, 600000)) _exit(8);
+    // The child has the changes, and its own ones are its own.
+    pid_t k = fork(); int st = 1;
+    if (!k) { if (a[700000] != (char)(f[700000] + 1)) _exit(1); a[700000] = 1; a[900000] = 2; mprotect(b, n, PROT_READ | PROT_WRITE); b[1] = 3; _exit(munmap(b + 4096, 8192) || b[1] != 3 || !same(b + 12288, f + 12288, 100000)); }
+    waitpid(k, &st, 0);
+    if (st || a[700000] != (char)(f[700000] + 1) || a[900000] != f[900000] || !same(b, f, size)) _exit(9);
+    // As a loader does it: the whole file, then parts over it at offsets that are not multiples of 64 KB.
+    y = mmap(NULL, 0x40000, PROT_READ, MAP_PRIVATE, fd, 0);
+    x = mmap(y + 0x7000, 0x9000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0x23000);
+    char *z = mmap(y + 0x20000, 0x5000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+    if (x != y + 0x7000 || z != y + 0x20000 || !same(y, f, 0x7000) || !same(x, f + 0x23000, 0x9000) || !same(y + 0x10000, f + 0x10000, 0x10000) || z[0] || z[0x4FFF] || !same(y + 0x25000, f + 0x25000, 0x1B000)) _exit(10);
+    x[3] = 9; z[7] = 8;
+    if (munmap(y + 0x9000, 0x2000) || x[3] != 9 || !same(x + 0x4000, f + 0x27000, 0x5000)) _exit(11);
+    if (mprotect(y, 0x7000, PROT_NONE) || mprotect(y, 0x7000, PROT_READ | PROT_WRITE) || !same(y, f, 0x7000)) _exit(12);
+    // Memory given back reads as zeros, also while another thread writes to it.
+    char *h = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(h, 7, 1 << 20);
+    madvise(h, 1 << 20, MADV_DONTNEED);
+    for (int i = 0; i < 1 << 20; i += 997) if (h[i]) _exit(13);
+    _exit(0);
+}
+static char *arena;
+static void *arena_writer(void *a) { long n = 0; while (!stop) { arena[(n++ * 4099) & 0xFFFFF] = 1; (void)*(volatile char *)&arena[(n * 8191) & 0xFFFFF]; } return a; }
+static void renew_while_used(void) {
+    pthread_t t[3]; stop = 0;
+    arena = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 3; i++) pthread_create(&t[i], NULL, arena_writer, NULL);
+    for (int i = 0; i < 2000; i++) madvise(arena, 1 << 20, MADV_DONTNEED);
+    stop = 1; for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    _exit(0);
+}
 static void *link_loop(void *a) {
     char p[64]; snprintf(p, sizeof p, "/tmp/tl-%d-%ld", getpid(), (long)a);
     while (!stop) { if (symlink("x", p)) break; if (unlink(p)) break; }
@@ -373,6 +413,8 @@ int main(int argc, char **argv) {
     child_case("fork while others translate code", fork_during_translation, 3, 15000);
     child_case("changed code that crosses a page", code_across_pages, 1, 3000);
     child_case("private mappings of a memfd", private_memfd, 1, 3000);
+    child_case("private mappings of a system file", private_file, 2, 5000);
+    child_case("memory given back while in use", renew_while_used, 1, 15000);
     child_case("a stopped program holds no lock", stopped_without_locks, 1, 15000);
     child_case("sigsuspend in several threads", suspend_one, 3, 5000);
     child_case("a pipe with a waiting reader", pipe_with_waiting_reader, 3, 3000);
