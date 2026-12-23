@@ -133,7 +133,15 @@ Memory shared between processes (`linux_mem.inc`): anonymous shared memory is a 
 pagefile section. A `MAP_SHARED` file mapping is a copy whose changed pages go to the file on
 msync, munmap, fork, execve and exit; two mappings do not see each other's writes before that.
 
-Not there yet: job-control stops (Ctrl+Z), file modes and owners.
+- Winsock does not work in a cloned process either. The first process of a session owns all
+  host sockets and the others reach it through a named pipe (`linux_net.inc`).
+- Page faults must be rare in guest code: Windows writes the exception record right below rsp,
+  over the 128-byte red zone of the System V ABI. So memory is committed up front, except for
+  very large reservations.
+
+`apt install` works. Not there yet: pseudo terminals (`/dev/ptmx`, so no tmux or ssh server, and
+apt prints "Can not write log"), file owners, `EPOLLET` (treated as level-triggered), multicast,
+abstract Unix sockets and passing descriptors over them.
 
 ## Rootfs
 

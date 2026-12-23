@@ -1860,3 +1860,13 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
   - 控制台读取不能取消，要先等到有按键再读，否则 Ctrl+C 要等下一个键才生效。
 - 还没有：网络（所以不能 `apt install`）、共享文件映射写回、Ctrl+Z、文件权限位。
 - 回归 `experiments/x86dbt/regress.ps1` 共 6 项，第 6 项是 Ubuntu 的 39 个检查。
+
+## M3.64 x86_64 Ubuntu 可以日常用：网络、apt、作业控制、权限（2026-12-23）
+
+- 网络（`linux_net.inc`）：Winsock 在克隆进程里不能用，所以所有宿主 socket 由会话的第一个进程持有，其余进程通过命名管道请它代办。支持 TCP/UDP、epoll、eventfd、流式 Unix socket。`resolv.conf` 为空时按 Windows 的 DNS 设置自动写。
+- `apt update`、`apt install` 可用，装过 jq、python3、less、file。
+- 内存（`linux_mem.inc`）：共享文件映射写回、跨 fork 的匿名共享内存、uid/gid 跟踪。
+- 作业控制（Ctrl+Z、fg、bg）、文件权限位、硬链接、flock/fcntl 锁、`/proc/<pid>`（ps、top）、NTFS 不允许的文件名、新建目录区分大小写。
+- 一个影响面很大的坑：客体代码里发生缺页时，Windows 把异常信息写在 rsp 正下方，会冲掉 System V ABI 的 128 字节红区。liblzma 因此崩溃。现在内存一次提交，只有特别大的预留区才按需提交。安卓路线同样受益。
+- 还没有：伪终端（`/dev/ptmx`，所以 apt 会提示 Can not write log）、文件属主、边沿触发 epoll。
+- 回归：`regress.ps1` 六项，其中 Ubuntu 55 项、网络与内存 31 项；`test-mem.ps1` 另有 43 项，单独运行。
