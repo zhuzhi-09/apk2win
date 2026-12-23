@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::fb::FbState;
@@ -159,15 +159,17 @@ extern "system" {
 
 #[derive(Clone)]
 pub struct TtyState {
-    pub termios: [u8; 60],
+    /// Linux ARM64 kernel `struct termios` (`asm-generic/termbits.h`):
+    /// c_iflag(4) + c_oflag(4) + c_cflag(4) + c_lflag(4) + c_line(1) + c_cc[19](19) = 36 bytes.
+    pub termios: [u8; 36],
     pub fg_pgid: i32,
     pub is_console: bool,
     pub last_was_cr: bool,
 }
 
 impl TtyState {
-    fn new(is_console: bool) -> Self {
-        let mut t = [0u8; 60];
+    pub fn default_termios() -> [u8; 36] {
+        let mut t = [0u8; 36];
         let c_iflag: u32 = 0x0500; // ICRNL | IXON
         let c_oflag: u32 = 0x0005; // OPOST | ONLCR
         let c_cflag: u32 = 0x00bf; // B38400 | CS8 | CREAD
@@ -190,10 +192,12 @@ impl TtyState {
         t[17 + 12] = 18; // VREPRINT
         t[17 + 14] = 23; // VWERASE
         t[17 + 15] = 22; // VLNEXT
-        t[52..56].copy_from_slice(&38400u32.to_le_bytes());
-        t[56..60].copy_from_slice(&38400u32.to_le_bytes());
+        t
+    }
+
+    fn new(is_console: bool) -> Self {
         TtyState {
-            termios: t,
+            termios: Self::default_termios(),
             fg_pgid: 100,
             is_console,
             last_was_cr: false,
@@ -824,7 +828,8 @@ impl TimerFdState {
 pub struct EpollEntry {
     pub events: u32,
     pub data: u64,
-    pub fd: Arc<Mutex<OpenFd>>,
+    /// Weak: watching a file does not keep it open.
+    pub fd: Weak<Mutex<OpenFd>>,
 }
 
 #[derive(Default)]
@@ -899,6 +904,8 @@ pub enum OpenFd {
         state: Arc<FbState>,
         nonblock: bool,
     },
+    /// An AF_INET/AF_INET6 socket on a host Winsock socket (see `inet`).
+    Inet(Arc<super::inet::InetSock>),
 }
 
 impl OpenFd {
@@ -906,7 +913,6 @@ impl OpenFd {
         let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         let is_console = super::get_console_mode(h).is_some();
         let tty = TtyState::new(is_console);
-        tty.apply_console_mode();
         OpenFd::ConsoleIn(tty)
     }
 
@@ -1014,6 +1020,7 @@ impl OpenFd {
             OpenFd::Epoll(_) => "anon_inode:[eventpoll]",
             OpenFd::Binder(b) => &b.path,
             OpenFd::Wkfb { .. } => "/dev/wkfb",
+            OpenFd::Inet(_) => "socket:[inet]",
         }
     }
 
@@ -1096,6 +1103,7 @@ impl OpenFd {
             OpenFd::PipeWrite(_, _) => Err(-9), // EBADF
             OpenFd::UnixSocket { .. } => Err(-11), // EAGAIN
             OpenFd::SockPair(end, nb) => end.recv(*nb, false, buf, &|| false),
+            OpenFd::Inet(s) => s.read(buf, &|| false),
             OpenFd::EventFd(ev) => ev.read(buf),
             OpenFd::TimerFd(tm) => tm.read(buf),
             OpenFd::Wkfb { state, nonblock } => state.read(*nonblock, buf),
@@ -1119,12 +1127,14 @@ impl OpenFd {
             TimerFd(Arc<TimerFdState>),
             Console(bool, bool), // (is_console, icrnl)
             Wkfb(Arc<FbState>, bool),
+            Inet(Arc<super::inet::InetSock>),
         }
         let detached = {
             let g = fd_arc.lock().unwrap();
             match &*g {
                 OpenFd::PipeRead(end, nb) => Some(DetachedRead::Pipe(end.0.clone(), *nb)),
                 OpenFd::SockPair(end, nb) => Some(DetachedRead::Sock(end.share(), *nb)),
+                OpenFd::Inet(s) => Some(DetachedRead::Inet(s.clone())),
                 OpenFd::EventFd(ev) => Some(DetachedRead::EventFd(ev.clone())),
                 OpenFd::TimerFd(tm) => Some(DetachedRead::TimerFd(tm.clone())),
                 OpenFd::Wkfb { state, nonblock } => {
@@ -1141,6 +1151,7 @@ impl OpenFd {
                 state.read_pipe_interruptible(nb, buf, should_wake)
             }
             Some(DetachedRead::Sock(end, nb)) => end.recv(nb, false, buf, should_wake),
+            Some(DetachedRead::Inet(s)) => s.read(buf, should_wake),
             Some(DetachedRead::EventFd(ev)) => ev.read_interruptible(buf, should_wake),
             Some(DetachedRead::TimerFd(tm)) => tm.read_interruptible(buf, should_wake),
             Some(DetachedRead::Wkfb(state, nb)) => state.read_interruptible(nb, buf, should_wake),
@@ -1204,12 +1215,14 @@ impl OpenFd {
             Sock(SockRef, bool),
             EventFd(Arc<EventFdState>),
             Wkfb(Arc<FbState>),
+            Inet(Arc<super::inet::InetSock>),
         }
         let detached = {
             let g = fd_arc.lock().unwrap();
             match &*g {
                 OpenFd::PipeWrite(end, _) => Some(DetachedWrite::Pipe(end.0.clone())),
                 OpenFd::SockPair(end, nb) => Some(DetachedWrite::Sock(end.share(), *nb)),
+                OpenFd::Inet(s) => Some(DetachedWrite::Inet(s.clone())),
                 OpenFd::EventFd(ev) => Some(DetachedWrite::EventFd(ev.clone())),
                 OpenFd::Wkfb { state, .. } => Some(DetachedWrite::Wkfb(state.clone())),
                 _ => None,
@@ -1218,6 +1231,7 @@ impl OpenFd {
         match detached {
             Some(DetachedWrite::Pipe(state)) => state.write_pipe(data),
             Some(DetachedWrite::Sock(end, nb)) => end.send(nb, data, should_wake),
+            Some(DetachedWrite::Inet(s)) => s.write(data, should_wake),
             Some(DetachedWrite::EventFd(ev)) => ev.write_interruptible(data, should_wake),
             Some(DetachedWrite::Wkfb(state)) => state.write(data),
             None => fd_arc.lock().unwrap().write(data),
@@ -1267,6 +1281,7 @@ impl OpenFd {
             OpenFd::PipeRead(_, _) => Err(-9),
             OpenFd::PipeWrite(end, _nonblock) => end.0.write_pipe(data),
             OpenFd::SockPair(end, nb) => end.send(*nb, data, &|| false),
+            OpenFd::Inet(s) => s.write(data, &|| false),
             OpenFd::UnixSocket {
                 connected_logd,
                 trace,
@@ -1377,6 +1392,7 @@ impl OpenFd {
                 }
             }
             OpenFd::SockPair(end, _) => rev |= end.poll(events),
+            OpenFd::Inet(s) => rev |= s.poll(events),
             OpenFd::EventFd(ev) => {
                 let g = ev.inner.lock().unwrap();
                 if g.count > 0 && (events & POLLIN) != 0 {

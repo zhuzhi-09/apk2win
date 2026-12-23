@@ -10,6 +10,7 @@ pub mod fb;
 pub mod fd;
 pub mod gpu;
 pub mod hoststack;
+pub mod inet;
 pub mod process;
 pub mod props;
 pub mod snapshot;
@@ -47,6 +48,24 @@ extern "system" {
     fn SetConsoleCP(cp: u32) -> i32;
     fn GetConsoleOutputCP() -> u32;
     fn SetConsoleOutputCP(cp: u32) -> i32;
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    if ctrl_type != CTRL_C_EVENT && ctrl_type != CTRL_BREAK_EVENT {
+        return 0;
+    }
+    let Some(kernel) = PROC_KERNEL.get() else {
+        return 0;
+    };
+    kernel.deliver_console_sigint();
+    1
 }
 
 /// Restores Windows console modes and codepages when `wkernel` exits.
@@ -98,6 +117,8 @@ impl ConsoleGuard {
                 );
             }
 
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+
             ConsoleGuard {
                 in_h,
                 in_mode,
@@ -115,6 +136,7 @@ impl ConsoleGuard {
 impl Drop for ConsoleGuard {
     fn drop(&mut self) {
         unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
             if let Some(m) = self.in_mode {
                 let _ = SetConsoleMode(self.in_h, m);
             }
@@ -168,6 +190,8 @@ pub struct Kernel {
     pub boot_time: Instant,
     pub trace: bool,
     pub next_pid: AtomicI32,
+    /// Foreground process group of the controlling console (`TIOCGPGRP`/`TIOCSPGRP`).
+    pub fg_pgid: AtomicI32,
     pub procs: Mutex<HashMap<i32, ProcRecord>>,
     pub proc_cv: Condvar,
     /// Arguments handed to a process restored from a snapshot, read back by the guest
@@ -201,6 +225,7 @@ impl Kernel {
             boot_time: now.checked_sub(uptime).unwrap_or(now),
             trace,
             next_pid: AtomicI32::new(100),
+            fg_pgid: AtomicI32::new(100),
             procs: Mutex::new(HashMap::new()),
             proc_cv: Condvar::new(),
             restore_args: Mutex::new(HashMap::new()),
@@ -276,7 +301,72 @@ impl Kernel {
         }
     }
 
+    /// Delivers `SIGINT` (2) to the console foreground process group (called from
+    /// `SetConsoleCtrlHandler` on Ctrl+C / Ctrl+Break so foreground commands like
+    /// `apt install` are interrupted instead of killing `wkernel.exe`).
+    pub fn deliver_console_sigint(&self) {
+        let fg = self.fg_pgid.load(Ordering::Relaxed);
+        let live: Vec<(i32, i32, Arc<process::SharedProc>)> = {
+            let procs = self.procs.lock().unwrap();
+            procs
+                .iter()
+                .filter_map(|(&pid, rec)| {
+                    if rec.exited.is_some() {
+                        return None;
+                    }
+                    let p = rec.live_proc.as_ref()?.upgrade()?;
+                    let pgid = p.pgid.load(Ordering::Relaxed);
+                    Some((pid, pgid, p))
+                })
+                .collect()
+        };
+        if live.is_empty() {
+            return;
+        }
+        let mut targets: Vec<Arc<process::SharedProc>> = live
+            .iter()
+            .filter(|(_, pgid, _)| *pgid == fg)
+            .map(|(_, _, p)| p.clone())
+            .collect();
+        if targets.is_empty() {
+            // Fallback: interrupt live child processes if fg_pgid is stale, else all live procs.
+            targets = live
+                .iter()
+                .filter(|(pid, _, _)| *pid != 100)
+                .map(|(_, _, p)| p.clone())
+                .collect();
+            if targets.is_empty() {
+                targets = live.into_iter().map(|(_, _, p)| p).collect();
+            }
+        }
+        for p in targets {
+            let tctrls: Vec<_> = {
+                let threads = p.threads.lock().unwrap();
+                if let Some(main_tc) = threads.get(&p.pid) {
+                    vec![main_tc.clone()]
+                } else {
+                    threads.values().cloned().collect()
+                }
+            };
+            for tc in tctrls {
+                let mut g = tc.lock().unwrap();
+                g.pending_signals.push_back(2); // SIGINT
+                if let Some(w) = g.active_waiter.as_ref() {
+                    w.wake();
+                }
+                if let Some(preempt) = g.preempter.as_ref() {
+                    preempt();
+                }
+            }
+        }
+        self.proc_cv.notify_all();
+    }
+
     pub fn mark_exited(&self, pid: i32, code: i32) {
+        let live = self.procs.lock().unwrap().get(&pid).and_then(|r| r.live_proc.as_ref()?.upgrade());
+        if let Some(p) = live {
+            p.vm.lock().unwrap().writeback(0, u64::MAX);
+        }
         self.fb.process_exited(pid);
         let devs: Vec<Arc<binder::BinderDevice>> =
             self.binder_devs.lock().unwrap().values().cloned().collect();
@@ -571,9 +661,7 @@ pub fn run_cli(cfg: CliConfig) -> i32 {
         }
     };
 
-    if process::sample_pc_on() || process::pc_dump_on() {
-        let _ = PROC_KERNEL.set(kernel.clone());
-    }
+    let _ = PROC_KERNEL.set(kernel.clone());
     *kernel.zygote_snap.lock().unwrap() = cfg.zygote.clone();
     let pid = kernel.alloc_pid();
     let mut fds = FdTable::new();
@@ -650,9 +738,7 @@ fn run_restored(cfg: CliConfig, snap: &std::path::Path) -> i32 {
             return 1;
         }
     };
-    if process::sample_pc_on() || process::pc_dump_on() {
-        let _ = PROC_KERNEL.set(kernel.clone());
-    }
+    let _ = PROC_KERNEL.set(kernel.clone());
     let mut thread = match snapshot::restore(kernel.clone(), snap) {
         Ok(t) => t,
         Err(e) => {

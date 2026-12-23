@@ -1813,3 +1813,36 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 **arm64 性能重测**
 - 动态链接的 `bench-aarch64-dyn`（真实应用的情况）合计 449–464 ms，同机的 wkernel/dynarmic 是 500–515 ms，大致持平、略快。之前记录的 663 ms 没有复现，原因未查。
+
+## M3.62 wkernel 联网：AF_INET/AF_INET6、控制台信号、共享文件映射写回（2026-12-23）
+
+另一个会话写好但一直没提交的改动，检查、修正后提交。
+
+**内容**
+- `inet.rs`：客体 TCP/UDP socket 映射到宿主 Winsock。宿主 socket 一律非阻塞，阻塞语义在我们这边等待。
+- 控制台：Ctrl+C 发 SIGINT 给前台进程组，不再直接杀掉 wkernel；`termios` 改为内核的 36 字节布局（原来写 60 字节，会越界写客体栈）；`setpgid` 支持指定进程。
+- `MAP_SHARED` 的可写文件映射写回文件（apt 的包缓存靠它）。映射是文件的一份副本。
+
+**检查时修掉的问题**（都先用 `tools/guest-tests` 复现）
+- 映射写回：
+  - 进程退出、execve 时没有写回；fork 的子进程、mremap 之后丢失写回记录；mprotect 后来加的写权限不算。
+  - 原来按路径重新打开文件，文件改名后会写进同名的另一个文件。现在持有自己的句柄。
+  - 原来整段写回，会盖掉别处写入的内容。现在按页比较哈希，只写改过的页。
+- socket：
+  - `SO_RCVTIMEO`/`SO_SNDTIMEO` 被忽略，带超时的读会永远等下去。
+  - 对方半关闭时误报 `POLLHUP`；`SO_REUSEADDR` 会让两个程序监听同一端口；`MSG_WAITALL` 不等满；UDP 的端口不可达错误、`SHUT_RD` 后的读、绑定前的 `getsockname` 等返回值与 Linux 不一致。
+- epoll（原有问题，联网后才要紧）：
+  - 监视中的 fd 被 `close()` 后连接不断开，同号的新 fd 注册报 EEXIST。现在 epoll 只持弱引用。
+  - 支持 `EPOLLONESHOT` 和 `EPOLLRDHUP`；等待期间能看到其他线程对集合的修改。
+
+**已知限制**
+- 安卓侧还不能解析域名：bionic 的 `getaddrinfo` 要问 netd 的 `dnsproxyd`，wkernel 没有实现，所以安卓应用实际还上不了网。Ubuntu 一侧正常，但 rootfs 的 `/etc/resolv.conf` 是空的，要自己写 `nameserver`。
+- `EPOLLET` 仍按水平触发处理：功能对，但监视可写事件时会空转。
+- 同一文件的两个映射在写回之前互相看不到修改。
+- 组播、原始套接字、`recvmmsg` 不支持。
+
+**验证**
+- `tools/guest-tests/run.ps1`：31 项全过，约 5 秒，不需要外网。
+- Ubuntu：DNS 解析加外网 HTTP 请求；`apt-cache gencaches`。
+- 单元测试、demo、acttest、常驻模式设置页、Breezy 首帧。
+- Ctrl+C 没有在真控制台里试过。

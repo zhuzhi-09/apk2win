@@ -24,7 +24,7 @@ use super::fd::{
 use super::binder;
 use super::gpu;
 use super::process::{
-    GuestSigAction, GuestThread, BRK_MAX_ADDR, MMAP_MAX_ADDR, MMAP_MIN_ADDR,
+    FileWriteback, GuestSigAction, GuestThread, BRK_MAX_ADDR, MMAP_MAX_ADDR, MMAP_MIN_ADDR,
 };
 use super::vfs::{fnv1a_64, io_to_errno, normalize_lexical, parent_of, ResolvedKind};
 
@@ -417,6 +417,7 @@ fn stat_open_fd(fd_entry: &FdEntry) -> (u32, u64, u64, u32, i64, i64) {
         OpenFd::PipeRead(_, _) | OpenFd::PipeWrite(_, _) => (0o010600, 0, 9999, 1, 1700000000, 0),
         OpenFd::UnixSocket { .. } => (0o140777, 0, 8888, 1, 1700000000, 0),
         OpenFd::SockPair(..) => (0o140777, 0, 8889, 1, 1700000000, 0),
+        OpenFd::Inet(_) => (0o140777, 0, 8890, 1, 1700000000, 0),
         OpenFd::EventFd(_) | OpenFd::TimerFd(_) | OpenFd::Epoll(_) => {
             (0o100600, 0, fnv1a_64(g.guest_path()), 1, 1700000000, 0)
         }
@@ -706,6 +707,10 @@ fn handle_in_ns(t: &mut GuestThread, resume_pc: u64, nr: u64, mut a: [u64; 6]) -
 }
 
 fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> SyscallOutcome {
+    // AF_INET/AF_INET6 descriptors have their own socket, read/write and ioctl handling.
+    if let Some(out) = super::inet::syscall(t, nr, a) {
+        return out;
+    }
     match nr {
         // The xattr family (setxattr 5 .. fremovexattr 16). The host filesystem keeps no
         // extended attributes: get -> ENODATA, list -> empty, set/remove -> EOPNOTSUPP,
@@ -819,7 +824,13 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                         Err(_) => return SyscallOutcome::Continue(-14),
                     };
                     let mut ep = ep_arc.lock().unwrap();
-                    let exists = ep.entries.contains_key(&target_fd);
+                    // An entry goes when its last descriptor is closed; the number may be
+                    // in use for another file by now.
+                    let exists = ep
+                        .entries
+                        .get(&target_fd)
+                        .and_then(|e| e.fd.upgrade())
+                        .is_some_and(|f| Arc::ptr_eq(&f, &target_entry.fd));
                     if op == EPOLL_CTL_ADD && exists {
                         return SyscallOutcome::Continue(-17);
                     }
@@ -831,7 +842,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                         EpollEntry {
                             events,
                             data,
-                            fd: target_entry.fd,
+                            fd: Arc::downgrade(&target_entry.fd),
                         },
                     );
                     SyscallOutcome::Continue(0)
@@ -865,51 +876,39 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     _ => return SyscallOutcome::Continue(-22),
                 }
             };
-            let watched: Vec<(u32, u64, Arc<Mutex<OpenFd>>)> = {
-                let ep = ep_arc.lock().unwrap();
-                ep.entries
-                    .values()
-                    .map(|e| (e.events, e.data, e.fd.clone()))
-                    .collect()
-            };
-            if watched.is_empty() {
-                if timeout_ms > 0 {
-                    let check = t.make_interrupt_check();
-                    let dur = Duration::from_millis(timeout_ms as u64);
-                    let dl = Instant::now() + dur;
-                    let interrupted = t.unlocked(|| {
-                        while Instant::now() < dl {
-                            if check() {
-                                return true;
-                            }
-                            let step = (dl - Instant::now()).min(Duration::from_millis(20));
-                            if !step.is_zero() {
-                                std::thread::sleep(step);
-                            }
-                        }
-                        false
-                    });
-                    if interrupted {
-                        return SyscallOutcome::Continue(-4);
-                    }
-                }
-                return SyscallOutcome::Continue(0);
-            }
-            let poll_list: Vec<(Arc<Mutex<OpenFd>>, i16)> = watched
-                .iter()
-                .map(|(ev, _, fd_arc)| {
-                    let mut mask = 0i16;
-                    if (*ev & 1) != 0 {
-                        mask |= POLLIN;
-                    }
-                    if (*ev & 4) != 0 {
-                        mask |= POLLOUT;
-                    }
-                    (fd_arc.clone(), mask)
-                })
-                .collect();
+            const EPOLLONESHOT: u32 = 1 << 30;
             let check = t.make_interrupt_check();
-            let revents = match t.unlocked(|| wait_poll_interruptible(&poll_list, timeout_ms as i64, &check)) {
+            let deadline = (timeout_ms >= 0)
+                .then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+            // The set is read afresh on every round and nothing is held in between: other
+            // threads may change it, and closing a watched descriptor must really close it.
+            let waited = t.unlocked(|| loop {
+                let (nums, list): (Vec<(i32, u64)>, Vec<_>) = {
+                    let mut ep = ep_arc.lock().unwrap();
+                    ep.entries.retain(|_, e| e.fd.strong_count() > 0);
+                    ep.entries
+                        .iter()
+                        .filter(|(_, e)| e.events != EPOLLONESHOT) // reported, not re-armed
+                        .filter_map(|(&n, e)| {
+                            let mask = (e.events & 0x2005) as i16; // EPOLLIN | EPOLLOUT | EPOLLRDHUP
+                            Some(((n, e.data), (e.fd.upgrade()?, mask)))
+                        })
+                        .unzip()
+                };
+                let revents = wait_poll_interruptible(&list, 0, &check)?;
+                if revents.iter().any(|&r| r != 0) {
+                    return Ok((nums, revents));
+                }
+                drop(list);
+                if check() {
+                    return Err(-4);
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Ok((nums, revents));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            });
+            let (watched, revents) = match waited {
                 Ok(v) => v,
                 Err(e) => return SyscallOutcome::Continue(e),
             };
@@ -929,6 +928,11 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     || t.cpu.write_u64(base + 8, data_u64).is_err()
                 {
                     return SyscallOutcome::Continue(-14);
+                }
+                if let Some(e) = ep_arc.lock().unwrap().entries.get_mut(&watched[i].0) {
+                    if e.events & EPOLLONESHOT != 0 {
+                        e.events = EPOLLONESHOT;
+                    }
                 }
                 ready += 1;
             }
@@ -1024,6 +1028,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                                 OpenFd::SockPair(_, nb) => {
                                     0o2 | if *nb { O_NONBLOCK } else { 0 }
                                 }
+                                OpenFd::Inet(s) => super::inet::getfl(s) as u32,
                                 _ => 0,
                             };
                             SyscallOutcome::Continue(fl as i64)
@@ -1047,6 +1052,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                                 OpenFd::TimerFd(tm) => tm.inner.lock().unwrap().nonblock = nb,
                                 OpenFd::Wkfb { nonblock, .. } => *nonblock = nb,
                                 OpenFd::SockPair(_, b) => *b = nb,
+                                OpenFd::Inet(s) => s.nonblock.store(nb, std::sync::atomic::Ordering::Relaxed),
                                 _ => {}
                             }
                             SyscallOutcome::Continue(0)
@@ -1101,7 +1107,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     if !tty.is_console {
                         return SyscallOutcome::Continue(-25);
                     }
-                    let mut buf = [0u8; 60];
+                    let mut buf = [0u8; 36];
                     if t.cpu.read(arg, &mut buf).is_err() {
                         return SyscallOutcome::Continue(-14);
                     }
@@ -1133,7 +1139,9 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     if !tty.is_console {
                         return SyscallOutcome::Continue(-25);
                     }
-                    let _ = t.cpu.write_u32(arg, tty.fg_pgid as u32);
+                    let fg = t.proc.kernel.fg_pgid.load(Ordering::Relaxed);
+                    tty.fg_pgid = fg;
+                    let _ = t.cpu.write_u32(arg, fg as u32);
                     SyscallOutcome::Continue(0)
                 }
                 (OpenFd::ConsoleIn(tty), TIOCSPGRP) => {
@@ -1142,6 +1150,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     }
                     if let Ok(v) = t.cpu.read_u32(arg) {
                         tty.fg_pgid = v as i32;
+                        t.proc.kernel.fg_pgid.store(v as i32, Ordering::Relaxed);
                     }
                     SyscallOutcome::Continue(0)
                 }
@@ -1149,8 +1158,53 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
                         return SyscallOutcome::Continue(-25);
                     }
-                    if let OpenFd::ConsoleIn(tty) = OpenFd::console_in() {
-                        let _ = t.cpu.write(arg, &tty.termios);
+                    drop(g);
+                    let mut termios = super::fd::TtyState::default_termios();
+                    if let Some(in_e) = t.proc.fds.lock().unwrap().get(0).cloned() {
+                        if let OpenFd::ConsoleIn(tty) = &*in_e.fd.lock().unwrap() {
+                            termios = tty.termios;
+                        }
+                    }
+                    let _ = t.cpu.write(arg, &termios);
+                    SyscallOutcome::Continue(0)
+                }
+                (OpenFd::ConsoleOut { .. }, TCSETS | TCSETSW | TCSETSF) => {
+                    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                        return SyscallOutcome::Continue(-25);
+                    }
+                    drop(g);
+                    let mut buf = [0u8; 36];
+                    if t.cpu.read(arg, &mut buf).is_err() {
+                        return SyscallOutcome::Continue(-14);
+                    }
+                    if let Some(in_e) = t.proc.fds.lock().unwrap().get(0).cloned() {
+                        if let OpenFd::ConsoleIn(tty) = &mut *in_e.fd.lock().unwrap() {
+                            tty.termios = buf;
+                            tty.apply_console_mode();
+                        }
+                    }
+                    SyscallOutcome::Continue(0)
+                }
+                (OpenFd::ConsoleOut { .. }, TIOCSWINSZ) => {
+                    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                        return SyscallOutcome::Continue(-25);
+                    }
+                    SyscallOutcome::Continue(0)
+                }
+                (OpenFd::ConsoleOut { .. }, TIOCGPGRP) => {
+                    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                        return SyscallOutcome::Continue(-25);
+                    }
+                    let fg = t.proc.kernel.fg_pgid.load(Ordering::Relaxed) as u32;
+                    let _ = t.cpu.write_u32(arg, fg);
+                    SyscallOutcome::Continue(0)
+                }
+                (OpenFd::ConsoleOut { .. }, TIOCSPGRP) => {
+                    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                        return SyscallOutcome::Continue(-25);
+                    }
+                    if let Ok(v) = t.cpu.read_u32(arg) {
+                        t.proc.kernel.fg_pgid.store(v as i32, Ordering::Relaxed);
                     }
                     SyscallOutcome::Continue(0)
                 }
@@ -2824,12 +2878,25 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
 
         // setpgid(154) / getpgid(155) / getsid(156) / setsid(157)
         154 => {
-            let pgid = a[1] as i32;
-            t.proc.pgid.store(
-                if pgid == 0 { t.proc.pid } else { pgid },
-                Ordering::Relaxed,
-            );
-            SyscallOutcome::Continue(0)
+            let req_pid = a[0] as i32;
+            let req_pgid = a[1] as i32;
+            let target_pid = if req_pid == 0 { t.proc.pid } else { req_pid };
+            let new_pgid = if req_pgid == 0 { target_pid } else { req_pgid };
+            if target_pid == t.proc.pid {
+                t.proc.pgid.store(new_pgid, Ordering::Relaxed);
+            }
+            let mut procs = t.proc.kernel.procs.lock().unwrap();
+            if let Some(rec) = procs.get_mut(&target_pid) {
+                rec.pgid = new_pgid;
+                if let Some(p) = rec.live_proc.as_ref().and_then(|w| w.upgrade()) {
+                    p.pgid.store(new_pgid, Ordering::Relaxed);
+                }
+                SyscallOutcome::Continue(0)
+            } else if target_pid == t.proc.pid {
+                SyscallOutcome::Continue(0)
+            } else {
+                SyscallOutcome::Continue(-3)
+            }
         }
         155 | 156 => SyscallOutcome::Continue(t.proc.pgid.load(Ordering::Relaxed) as i64),
         157 => {
@@ -3049,6 +3116,9 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
 
         // socket(domain, type, protocol)
         198 => {
+            if let Some(out) = super::inet::create(t, a[0], a[1], a[2]) {
+                return out;
+            }
             let (domain, sock_type) = (a[0] as i32, a[1] as u32);
             if domain == 1 {
                 let cloexec = (sock_type & 0o2000000) != 0;
@@ -3298,6 +3368,16 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             SyscallOutcome::Continue(cur as i64)
         }
 
+        // msync(addr, len, flags): shared file mappings are copies, written back here.
+        227 => {
+            let (addr, len) = (a[0], page_up(a[1]));
+            if (addr & 0xfff) != 0 {
+                return SyscallOutcome::Continue(-22);
+            }
+            t.proc.vm.lock().unwrap().writeback(addr, addr.saturating_add(len));
+            SyscallOutcome::Continue(0)
+        }
+
         // munmap(addr, len)
         215 => {
             let (addr, len) = (a[0], page_up(a[1]));
@@ -3306,6 +3386,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             }
             let res = {
                 let mut vm = t.proc.vm.lock().unwrap();
+                vm.drop_writeback(addr, addr + len);
                 vm.unmap_range(addr, len)
             };
             match res {
@@ -3350,6 +3431,10 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 } else {
                     None
                 };
+                vm.drop_writeback(req_new_addr, req_new_addr + new_size);
+                if new_size < old_size {
+                    vm.drop_writeback(old_addr + new_size, old_addr + old_size);
+                }
                 if vm
                     .map_range_allow_overlap(req_new_addr, new_size, 7, "[mremap]")
                     .is_err()
@@ -3369,6 +3454,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                         p += c as u64;
                     }
                 }
+                vm.move_writeback(old_addr, old_size, req_new_addr, new_size);
                 let _ = vm.protect_range(req_new_addr, new_size, orig_prot);
                 if (flags & MREMAP_DONTUNMAP) == 0 && old_size > 0 {
                     let old_end = old_addr.saturating_add(old_size);
@@ -3391,6 +3477,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
 
             if new_size <= old_size {
                 if new_size < old_size {
+                    vm.drop_writeback(old_addr + new_size, old_addr + old_size);
                     let _ = vm.unmap_range(old_addr + new_size, old_size - new_size);
                 }
                 drop(vm);
@@ -3415,6 +3502,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                     let _ = vm.space.write(old_addr + old_size + p, &zeros[..c]);
                     p += c as u64;
                 }
+                vm.move_writeback(old_addr, old_size, old_addr, new_size);
                 let _ = vm.protect_range(old_addr + old_size, new_size - old_size, orig_prot);
                 drop(vm);
                 t.proc.refresh_proc_snapshots();
@@ -3436,6 +3524,7 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             if let Ok(bytes) = vm.space.read_vec(old_addr, old_size as usize) {
                 let _ = vm.space.write(new_addr, &bytes);
             }
+            vm.move_writeback(old_addr, old_size, new_addr, new_size);
             let _ = vm.protect_range(new_addr, new_size, orig_prot);
             if (flags & MREMAP_DONTUNMAP) == 0 {
                 let _ = vm.unmap_range(old_addr, old_size);
@@ -3623,12 +3712,17 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
                 Zero,
                 Bytes(Vec<u8>),
             }
+            let mut wb_file: Option<fs::File> = None;
             let fill = if is_anon {
                 Fill::Zero
             } else if let Some(e) = t.proc.fds.lock().unwrap().get(fd).cloned() {
                 let mut g = e.fd.lock().unwrap();
                 match &mut *g {
                     OpenFd::HostFile(h) => {
+                        // Not only for PROT_WRITE: mprotect may add it later.
+                        if is_shared && h.access == 2 {
+                            wb_file = fs::OpenOptions::new().read(true).write(true).open(&h.host_path).ok();
+                        }
                         let cur = h.file.stream_position().unwrap_or(0);
                         let _ = h.file.seek(SeekFrom::Start(off));
                         let mut buf = vec![0u8; len as usize];
@@ -3663,8 +3757,12 @@ fn handle_inner(t: &mut GuestThread, resume_pc: u64, nr: u64, a: [u64; 6]) -> Sy
             // the /proc snapshots (the refresh takes the `vm` lock itself).
             {
                 let mut vm = t.proc.vm.lock().unwrap();
+                vm.drop_writeback(addr, addr + len);
                 if vm.map_range_allow_overlap(addr, len, 7, &label).is_err() {
                     return SyscallOutcome::Continue(-12);
+                }
+                if let (Some(file), Fill::Bytes(data)) = (wb_file.take(), &fill) {
+                    vm.file_wb.push(FileWriteback::new(addr, off, Arc::new(file), data));
                 }
                 if !is_anon {
                     vm.vmas.set_file_off(addr, addr + len, off);

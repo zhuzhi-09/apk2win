@@ -345,9 +345,161 @@ pub struct VmState {
     pub vmas: VmaTable,
     pub brk_base: u64,
     pub brk_cur: u64,
+    /// `MAP_SHARED` mappings of host files opened for writing (see [`FileWriteback`]).
+    pub file_wb: Vec<FileWriteback>,
+}
+
+/// A `MAP_SHARED` mapping of a host file opened for writing. The mapping holds a copy of
+/// the file; pages the guest changed reach the file on msync, munmap, fork, execve and exit
+/// (apt builds its package cache this way). Two mappings of a file do not see each other's
+/// writes before that.
+#[derive(Clone)]
+pub struct FileWriteback {
+    pub start: u64,
+    pub end: u64,
+    pub off: u64,
+    /// Its own handle: the path may be renamed or replaced while the mapping lives.
+    pub file: Arc<std::fs::File>,
+    /// Hash of each page as last read from or written to the file, so that untouched pages
+    /// do not overwrite what others wrote there.
+    pub pages: Vec<u64>,
+}
+
+impl FileWriteback {
+    /// `data`: the mapped bytes, a whole number of pages.
+    pub fn new(start: u64, off: u64, file: Arc<std::fs::File>, data: &[u8]) -> Self {
+        FileWriteback {
+            start,
+            end: start + data.len() as u64,
+            off,
+            file,
+            pages: data.chunks(4096).map(page_hash).collect(),
+        }
+    }
+
+    /// The part of the mapping that lies in [s, e), which must overlap it.
+    fn slice(&self, s: u64, e: u64) -> Self {
+        let (s, e) = (s.max(self.start), e.min(self.end));
+        let first = ((s - self.start) / 4096) as usize;
+        let n = ((e - s) / 4096) as usize;
+        FileWriteback {
+            start: s,
+            end: e,
+            off: self.off + (s - self.start),
+            file: self.file.clone(),
+            pages: self.pages[first..first + n].to_vec(),
+        }
+    }
+}
+
+fn page_hash(page: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(page);
+    h.finish()
 }
 
 impl VmState {
+    /// Writes the pages of [addr, end) the guest changed back to the files mapped shared
+    /// there (never past the end of the file, as on Linux).
+    pub fn writeback(&mut self, addr: u64, end: u64) {
+        use std::os::windows::fs::FileExt;
+        let space = &self.space;
+        for w in &mut self.file_wb {
+            let (s, e) = (w.start.max(addr), w.end.min(end));
+            if s >= e {
+                continue;
+            }
+            let flen = w.file.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut page = [0u8; 4096];
+            for i in ((s - w.start) / 4096)..((e - w.start).div_ceil(4096)) {
+                let foff = w.off + i * 4096;
+                if foff >= flen {
+                    break;
+                }
+                if space.read(w.start + i * 4096, &mut page).is_err() {
+                    continue;
+                }
+                let h = page_hash(&page);
+                if h == w.pages[i as usize] {
+                    continue;
+                }
+                let mut left = &page[..(flen - foff).min(4096) as usize];
+                let mut at = foff;
+                while !left.is_empty() {
+                    match w.file.seek_write(left, at) {
+                        Ok(n) if n > 0 => {
+                            left = &left[n..];
+                            at += n as u64;
+                        }
+                        _ => break,
+                    }
+                }
+                if left.is_empty() {
+                    w.pages[i as usize] = h;
+                }
+            }
+        }
+    }
+
+    /// Writes back and forgets the shared file mappings in [addr, end) (munmap, or a new
+    /// mapping on top).
+    pub fn drop_writeback(&mut self, addr: u64, end: u64) {
+        self.writeback(addr, end);
+        self.take_writeback(addr, end);
+    }
+
+    /// Removes the shared file mappings in [addr, end) and returns them.
+    fn take_writeback(&mut self, addr: u64, end: u64) -> Vec<FileWriteback> {
+        let mut taken = Vec::new();
+        for w in std::mem::take(&mut self.file_wb) {
+            if w.end <= addr || w.start >= end {
+                self.file_wb.push(w);
+                continue;
+            }
+            if w.start < addr {
+                self.file_wb.push(w.slice(w.start, addr));
+            }
+            if w.end > end {
+                self.file_wb.push(w.slice(end, w.end));
+            }
+            taken.push(w.slice(addr, end));
+        }
+        taken
+    }
+
+    /// mremap moved or grew [old, old + old_size) to [new, new + new_size), which is mapped
+    /// and still writable: the shared file mappings follow, and the grown part shows the file.
+    /// The cut-off tail of a shrinking mremap must have been dropped before.
+    pub fn move_writeback(&mut self, old: u64, old_size: u64, new: u64, new_size: u64) {
+        use std::os::windows::fs::FileExt;
+        for mut w in self.take_writeback(old, old + old_size) {
+            let at_end = w.end == old + old_size;
+            w.start = w.start - old + new;
+            w.end = w.end - old + new;
+            if at_end {
+                let mut foff = w.off + (w.end - w.start);
+                while w.end < new + new_size {
+                    let mut page = [0u8; 4096];
+                    let mut n = 0;
+                    while n < page.len() {
+                        match w.file.seek_read(&mut page[n..], foff + n as u64) {
+                            Ok(k) if k > 0 => n += k,
+                            _ => break,
+                        }
+                    }
+                    if n > 0 {
+                        let _ = self.space.write(w.end, &page);
+                    }
+                    w.pages.push(page_hash(&page));
+                    w.end += 4096;
+                    foff += 4096;
+                }
+            }
+            self.file_wb.push(w);
+        }
+    }
+
     pub fn map_range_allow_overlap(
         &mut self,
         addr: u64,
@@ -881,6 +1033,7 @@ impl GuestThread {
             vmas: VmaTable::default(),
             brk_base: 0,
             brk_cur: 0,
+            file_wb: Vec::new(),
         };
         let prog = init.argv[0].clone();
         let img = elf::load_program(
@@ -989,6 +1142,7 @@ impl GuestThread {
             vmas: VmaTable::default(),
             brk_base: 0,
             brk_cur: 0,
+            file_wb: Vec::new(),
         };
         let cwd = self.proc.cwd.lock().unwrap().clone();
         match elf::load_program(
@@ -1013,6 +1167,7 @@ impl GuestThread {
                 }
                 {
                     let mut vm = self.proc.vm.lock().unwrap();
+                    vm.writeback(0, u64::MAX);
                     *vm = new_vm;
                 }
                 self.cpu = new_cpu;
@@ -1150,11 +1305,13 @@ impl GuestThread {
         let child_space = child_cpu.space_handle();
         let child_preempter = child_cpu.preempter();
 
-        let (child_vmas, child_brk_base, child_brk_cur) = if share_vm {
+        let (child_vmas, child_brk_base, child_brk_cur, child_file_wb) = if share_vm {
             let vm = self.proc.vm.lock().unwrap();
-            (vm.vmas.clone(), vm.brk_base, vm.brk_cur)
+            (vm.vmas.clone(), vm.brk_base, vm.brk_cur, Vec::new())
         } else {
-            let vm = self.proc.vm.lock().unwrap();
+            let mut vm = self.proc.vm.lock().unwrap();
+            // The child then writes back only what it changes itself.
+            vm.writeback(0, u64::MAX);
             let mut buf = vec![0u8; 64 * 1024];
             for vma in &vm.vmas.list {
                 if !vma.committed {
@@ -1184,7 +1341,7 @@ impl GuestThread {
                         .map_err(|_| -12i64)?;
                 }
             }
-            (vm.vmas.clone(), vm.brk_base, vm.brk_cur)
+            (vm.vmas.clone(), vm.brk_base, vm.brk_cur, vm.file_wb.clone())
         };
 
         let child_pid = self.proc.kernel.alloc_pid();
@@ -1220,6 +1377,7 @@ impl GuestThread {
             vmas: child_vmas,
             brk_base: child_brk_base,
             brk_cur: child_brk_cur,
+            file_wb: child_file_wb,
         };
         let maps_snapshot = Arc::new(Mutex::new(child_vm.vmas.format_maps()));
         let child_fds = self.proc.fds.lock().unwrap().clone();

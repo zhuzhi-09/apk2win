@@ -316,7 +316,7 @@ impl Ids {
         self.files.insert(k, id);
         self.file_list.push(f.clone());
         let nested: Vec<Arc<Mutex<OpenFd>>> = match &*f.lock().unwrap() {
-            OpenFd::Epoll(ep) => ep.lock().unwrap().entries.values().map(|e| e.fd.clone()).collect(),
+            OpenFd::Epoll(ep) => ep.lock().unwrap().entries.values().filter_map(|e| e.fd.upgrade()).collect(),
             OpenFd::Memfd(m) => {
                 if let Some(sh) = m.lock().unwrap().mapping.as_ref() {
                     self.shm(sh);
@@ -647,13 +647,14 @@ fn write_file<T: Write>(
         }
         OpenFd::Epoll(ep) => {
             w.u8(13)?;
-            let g = ep.lock().unwrap();
+            let mut g = ep.lock().unwrap();
+            g.entries.retain(|_, e| e.fd.strong_count() > 0);
             w.u32(g.entries.len() as u32)?;
             for (fd, e) in &g.entries {
                 w.i32(*fd)?;
                 w.u32(e.events)?;
                 w.u64(e.data)?;
-                w.u32(ids.files[&(Arc::as_ptr(&e.fd) as usize)])?;
+                w.u32(ids.files[&(e.fd.as_ptr() as usize)])?;
             }
             Ok(())
         }
@@ -703,6 +704,10 @@ fn write_file<T: Write>(
         OpenFd::SockPair(..) => Err(std::io::Error::new(
             std::io::ErrorKind::Other,
             "socketpair cannot be snapshotted",
+        )),
+        OpenFd::Inet(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "an inet socket cannot be snapshotted",
         )),
     }
 }
@@ -906,6 +911,7 @@ fn restore_impl(
         vmas,
         brk_base,
         brk_cur,
+        file_wb: Vec::new(),
     };
 
     // Files.
@@ -1141,7 +1147,7 @@ fn restore_impl(
                     .get(fid as usize)
                     .cloned()
                     .ok_or("snapshot corrupt: epoll target")?;
-                eg.entries.insert(fd, EpollEntry { events, data, fd: f });
+                eg.entries.insert(fd, EpollEntry { events, data, fd: Arc::downgrade(&f) });
             }
         }
     }
