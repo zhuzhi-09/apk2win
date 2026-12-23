@@ -2038,3 +2038,9 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 日志里大量 `Unknown class service_manager`：SELinux 类映射缺这一项（`/sys/fs/selinux/class/`），只是刷屏，但应补上。
 - 45 至 60 秒的整机试跑：`ss.sh 60`。图形批次之后完整回归仍未跑。
 
+**进度（05:55）：`apexservice` 解决，`system_server` 走到 `PackageManagerService` 首次扫描。**
+- 原版 `apexd` 能用：它是按需服务，没人用就退出；`android-init` 现在处理 `ctl.interface_start`，有人等哪个接口就启动 `.rc` 里声明它的服务。
+- 整机启动列表（`D:\claude-work\ss.sh`）：servicemanager、allocator、hwcomposer-3、surfaceflinger、system_suspend、light、health、keymint、sensors、keystore2、gatekeeperd、vold、netd、gpu、idmap2d、installd、zygote。
+- 仍崩溃：`netd`（要 `/sys/fs/bpf/netd_shared/*`，即 eBPF）、`vendor.sensors-hal-multihal`（要模拟器的 qemu 管道）。前者 `system_server` 的网络服务会等，要做替身或模拟 bpf；后者可不启动。
+- fs-verity 的 ioctl 返回"不支持"，只是警告。
+
