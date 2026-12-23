@@ -181,6 +181,11 @@ int main(int argc, char **argv) {
         {"ANDROID_ART_ROOT", "/apex/com.android.art"}, {"ANDROID_I18N_ROOT", "/apex/com.android.i18n"}, {"ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"}, {"EXTERNAL_STORAGE", "/sdcard"},
         {"PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"}};
     for (unsigned i = 0; i < sizeof env / sizeof *env; i++) setenv(env[i][0], env[i][1], 1);
+    setenv("ASEC_MOUNTPOINT", "/mnt/asec", 1);
+    FILE *f = fopen("/init.environ.rc", "r");
+    char line[512], key[128], val[256];
+    while (f && fgets(line, sizeof line, f)) if (sscanf(line, " export %127s %255s", key, val) == 2) setenv(key, val, 1);
+    if (f) fclose(f);
     class_paths();
     read_rc("/system/etc/init/hw/init.rc");
     read_rc("/system/etc/init/hw/init.zygote64.rc");

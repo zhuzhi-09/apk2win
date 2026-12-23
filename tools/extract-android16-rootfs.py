@@ -361,6 +361,7 @@ def main() -> None:
         "/system/apex",
         "/system/usr",
         "/system/build.prop",
+        "/init.environ.rc",
         "/system/app",
         "/system/priv-app",
         "/system/media",

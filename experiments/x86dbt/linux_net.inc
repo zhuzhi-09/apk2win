@@ -692,14 +692,14 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
     std::shared_ptr<NetSock> s;
     std::shared_ptr<EpollSet> ep;
     bool nb = false;
-    if ((nr >= 42 && nr <= 55 && nr != 53) || nr == 288 || nr == 299 || nr == 307 || nr == 232 || nr == 233 || nr == 281) {
+    if ((nr >= 42 && nr <= 55 && nr != 53) || nr == 288 || nr == 299 || nr == 307 || nr == 232 || nr == 233 || nr == 281 || nr == 441) {
         std::lock_guard<std::mutex> lk(g_fd_mu);
         auto it = g_fds.find((int)a0);
         if (it == g_fds.end()) RET(-9);
         s = it->second.net;
         ep = it->second.ep;
         nb = it->second.nonblock;
-        if (nr >= 232 && nr <= 281) { if (!ep) RET(-22); }
+        if ((nr >= 232 && nr <= 281) || nr == 441) { if (!ep) RET(-22); }
         else if (!s) { if (it->second.is_logd) return false; RET(-88); }
     }
     if (s && s->silent) {
@@ -892,7 +892,9 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         ep->watch[fd] = {*(u32*)a3, data};
         RET(0);
     }
+    case 441: // epoll_pwait2: the time is a timespec
     case 232: case 281: { // epoll_wait, epoll_pwait
+        if (nr == 441) a3 = a3 ? (u64)std::min<i64>(ts_ms(a3), 0x7FFFFFFF) : ~0ull;
         if ((i32)a2 <= 0) RET(-22);
         i64 end = (i32)a3 < 0 ? -1 : (i64)GetTickCount64() + (i32)a3;
         for (bool first = true;; first = false) {
