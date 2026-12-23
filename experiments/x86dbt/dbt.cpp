@@ -16,6 +16,7 @@
 #include <afunix.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <psapi.h>
 #include <io.h>
 #include <fcntl.h>
 #include <sddl.h>
@@ -1790,11 +1791,49 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
         return true;
     }
     if (gp == "/proc/cpuinfo") {
-        out = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: x86_64\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand avx2 bmi1 bmi2\n\n";
+        int id[4];
+        char vendor[13] = {}, model[49] = {};
+        __cpuid(id, 0);
+        memcpy(vendor, &id[1], 4); memcpy(vendor + 4, &id[3], 4); memcpy(vendor + 8, &id[2], 4);
+        for (int k = 0; k < 3; k++) { __cpuid(id, 0x80000002 + k); memcpy(model + k * 16, id, 16); }
+        std::string name = model;
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        __cpuid(id, 1);
+        int family = (id[0] >> 8 & 15) + (id[0] >> 20 & 255), mod = (id[0] >> 4 & 15) | (id[0] >> 12 & 0xF0);
+        DWORD mhz = 0, sz = sizeof mhz;
+        RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz", RRF_RT_REG_DWORD, nullptr, &mhz, &sz);
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        for (DWORD n = 0; n < si.dwNumberOfProcessors; n++) {
+            char buf[512];
+            snprintf(buf, sizeof buf,
+                     "processor\t: %lu\nvendor_id\t: %s\ncpu family\t: %d\nmodel\t\t: %d\nmodel name\t: %s\nstepping\t: %d\n"
+                     "cpu MHz\t\t: %lu.000\nphysical id\t: 0\nsiblings\t: %lu\ncore id\t\t: %lu\ncpu cores\t: %lu\n",
+                     n, vendor, family, mod, name.c_str(), id[0] & 15, mhz, si.dwNumberOfProcessors, n, si.dwNumberOfProcessors);
+            out += buf;
+            out += "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand avx2 bmi1 bmi2\n\n";
+        }
         return true;
     }
     if (gp == "/proc/meminfo") {
-        out = "MemTotal:        8388608 kB\nMemFree:         4194304 kB\nMemAvailable:    4194304 kB\n";
+        MEMORYSTATUSEX m{sizeof m};
+        GlobalMemoryStatusEx(&m);
+        u64 total = m.ullTotalPhys >> 10, avail = m.ullAvailPhys >> 10;
+        u64 page_file[2] = {}; // size and use, in pages
+        K32EnumPageFilesA([](LPVOID ctx, PENUM_PAGE_FILE_INFORMATION f, LPCSTR) -> BOOL {
+            ((u64*)ctx)[0] += f->TotalSize;
+            ((u64*)ctx)[1] += f->TotalInUse;
+            return TRUE;
+        }, page_file);
+        u64 swap = page_file[0] * 4, swap_free = (page_file[0] - page_file[1]) * 4;
+        char buf[512];
+        snprintf(buf, sizeof buf,
+                 "MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\nBuffers:               0 kB\n"
+                 "Cached:                0 kB\nSwapCached:            0 kB\nSwapTotal:      %8llu kB\nSwapFree:       %8llu kB\n"
+                 "Shmem:                 0 kB\nSReclaimable:          0 kB\n",
+                 (unsigned long long)total, (unsigned long long)avail, (unsigned long long)avail,
+                 (unsigned long long)swap, (unsigned long long)swap_free);
+        out = buf;
         return true;
     }
     if (gp == "/proc/uptime") { out = std::to_string(GetTickCount64() / 1000) + ".00 0.00\n"; return true; }
@@ -2285,7 +2324,8 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         memset(u, 0, sizeof *u);
         strcpy(u->s, "Linux");
         strcpy(u->n, "localhost");
-        strcpy(u->r, "6.6.30-android16-wkernel");
+        static const bool android = GetFileAttributesA(guest_to_host("/system/bin").c_str()) != INVALID_FILE_ATTRIBUTES;
+        strcpy(u->r, android ? "6.6.30-android16-wkernel" : "6.6.30-x86dbt");
         strcpy(u->v, "#1 SMP PREEMPT");
         strcpy(u->m, "x86_64");
         strcpy(u->d, "localdomain");
