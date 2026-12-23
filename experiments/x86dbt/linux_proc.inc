@@ -78,8 +78,25 @@ struct RtlUserProcessInfo { ULONG len; HANDLE process, thread; HANDLE cid[2]; u8
 typedef LONG(NTAPI* RtlCloneUserProcessFn)(ULONG, void*, void*, HANDLE, RtlUserProcessInfo*);
 static const LONG STATUS_PROCESS_CLONED = 0x129;
 
-static std::string sig_event_name(int pid) {
-    return "Local\\x86dbt-" + std::to_string(g_root_winpid) + "-" + std::to_string(pid);
+// The event that tells process `pid` to look at its signals. CreateEvent and OpenEvent look
+// names up below a directory handle that a cloned process lacks, so this gives the full path.
+static HANDLE sig_event(int pid, bool create) {
+    struct UStr { USHORT len, max; wchar_t* p; };
+    struct ObjAttr { ULONG len; HANDLE root; UStr* name; ULONG flags; void *sd, *qos; };
+    typedef LONG(NTAPI* CreateFn)(HANDLE*, ACCESS_MASK, ObjAttr*, int, BOOLEAN);
+    typedef LONG(NTAPI* OpenFn)(HANDLE*, ACCESS_MASK, ObjAttr*);
+    static HMODULE nt = GetModuleHandleA("ntdll.dll");
+    static auto create_fn = (CreateFn)GetProcAddress(nt, "NtCreateEvent");
+    static auto open_fn = (OpenFn)GetProcAddress(nt, "NtOpenEvent");
+    static DWORD session = [] { DWORD id = 0; ProcessIdToSessionId(GetCurrentProcessId(), &id); return id; }();
+    wchar_t path[128];
+    int n = session ? swprintf(path, 128, L"\\Sessions\\%lu\\BaseNamedObjects\\x86dbt-%lu-%d", session, g_root_winpid, pid)
+                    : swprintf(path, 128, L"\\BaseNamedObjects\\x86dbt-%lu-%d", g_root_winpid, pid);
+    UStr name{(USHORT)(n * 2), (USHORT)(n * 2 + 2), path};
+    ObjAttr oa{sizeof oa, nullptr, &name, 0x40 | (create ? 0x80u : 0u), nullptr, nullptr}; // case-insensitive, open if there
+    HANDLE h = nullptr;
+    LONG st = create ? create_fn(&h, EVENT_ALL_ACCESS, &oa, 1 /* auto-reset */, TRUE) : open_fn(&h, EVENT_MODIFY_STATE, &oa);
+    return st >= 0 ? h : nullptr;
 }
 
 static ProcSlot* find_proc(int pid) {
@@ -127,7 +144,7 @@ static void post_signal(ProcSlot* p, int sig) {
     if (sig_default_stops(sig)) InterlockedAnd64(&p->pending, ~(1ll << 17));
     InterlockedOr64(&p->pending, 1ll << (sig - 1));
     if (p == g_me) { SetEvent(g_sig_ev); return; }
-    HANDLE e = OpenEventA(EVENT_MODIFY_STATE, FALSE, sig_event_name(p->pid).c_str());
+    HANDLE e = sig_event(p->pid, false);
     if (e) { SetEvent(e); CloseHandle(e); }
 }
 
@@ -299,7 +316,8 @@ static DWORD WINAPI signal_watcher(LPVOID) {
 
 static void start_process_threads() {
     g_main_winid = GetCurrentThreadId();
-    g_sig_ev = CreateEventA(nullptr, FALSE, TRUE, sig_event_name((int)g_pid).c_str()); // set: look once
+    g_sig_ev = sig_event((int)g_pid, true); // starts set: look once
+    if (!g_sig_ev) die("cannot create the signal event of process %llu", (unsigned long long)g_pid);
     g_wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
     HANDLE t = CreateThread(nullptr, 64 << 10, signal_watcher, nullptr, 0, nullptr);

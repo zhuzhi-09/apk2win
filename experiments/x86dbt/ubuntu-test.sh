@@ -61,5 +61,6 @@ t "names that differ in case" "low UP" bash -c 'mkdir C; cd C; echo low > cc; ec
 t "odd names" "3" bash -c 'mkdir O; cd O; touch "a?b" "c*d" "e|f"; ls | wc -l'
 t "ps" "1" bash -c 'ps -e | grep -c " ps$"'
 t "large read" "20000000" bash -c 'head -c 20000000 /dev/zero > z; dd if=z bs=32M 2>/dev/null | wc -c'
+t "waiting costs no CPU" "idle" bash -c 'TIMEFORMAT="%U %S"; x=$( { time (sleep 1 & sleep 1 & sleep 1 & wait); } 2>&1 ); set -- ${x//./}; [ $((10#$1 + 10#$2)) -lt 700 ] && echo idle || echo "busy $x"'
 cd /; rm -rf /tmp/w
 [ $fails = 0 ] && echo "ALL UBUNTU TESTS PASSED"
