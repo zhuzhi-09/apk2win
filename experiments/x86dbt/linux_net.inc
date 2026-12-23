@@ -9,7 +9,7 @@
 
 enum NetOp : u32 {
     N_HELLO, N_SOCKET, N_PAIR, N_CLOSE, N_SHARE, N_BIND, N_CONNECT, N_LISTEN, N_ACCEPT, N_NAME, N_PEER,
-    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL,
+    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS,
 };
 struct NetReq { u32 op; i32 id; i64 a, b, c; u32 addr_len, data_len; };
 struct NetRep { i64 ret, extra; u32 addr_len, data_len; };
@@ -225,6 +225,11 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
             auto it = g_socks.find(id);
             if (it != g_socks.end()) { it->second->refs++; g_sock_owners[(int)q.a].insert(id); }
         }
+        return r;
+    }
+    if (q.op == N_PASS) { // on its way to another process, see linux_binder.inc
+        std::lock_guard<std::mutex> lk(g_net_mu);
+        if (auto it = g_socks.find(q.id); it != g_socks.end()) { it->second->refs++; g_sock_owners[-1].insert(q.id); }
         return r;
     }
     if (q.op == N_SOCKET) {
@@ -523,6 +528,9 @@ struct NetSock { // one guest process's reference to a host socket
     bool dgram = false;
     i64 rcv_ms = -1, snd_ms = -1; // SO_RCVTIMEO, SO_SNDTIMEO
     std::string path;             // AF_UNIX: where it was bound
+    bool props = false;           // connected to Android's property service, which is set_property()
+    Bytes request;
+    i32 result = -1;
     ~NetSock() { if (id) net_call({N_CLOSE, id}); }
 };
 struct EpollSet { std::map<int, std::pair<u32, u64>> watch; }; // fd -> events, data
@@ -533,13 +541,17 @@ struct PollItem { int fd; int events; int revents; };
 static int poll_round(std::vector<PollItem>& items, int slice) {
     int n = 0;
     std::vector<size_t> net;
+    std::vector<HANDLE> hs{cur_ctx()->wake_ev};
     Bytes req;
     for (size_t i = 0; i < items.size(); i++) {
         std::shared_ptr<NetSock> s;
         {
             std::lock_guard<std::mutex> lk(g_fd_mu);
             auto it = g_fds.find(items[i].fd);
-            if (it != g_fds.end()) s = it->second.net;
+            if (it != g_fds.end()) {
+                s = it->second.net;
+                if (it->second.binder && hs.size() < MAXIMUM_WAIT_OBJECTS) hs.push_back(binder_event(*it->second.binder));
+            }
         }
         if (s && s->id) {
             NetPoll p{s->id, (i16)items[i].events, 0};
@@ -551,7 +563,10 @@ static int poll_round(std::vector<PollItem>& items, int slice) {
         n += items[i].revents != 0;
     }
     if (net.empty()) {
-        if (!n && slice) WaitForSingleObject(cur_ctx()->wake_ev, std::min(slice, 5));
+        if (!n && slice) {
+            DWORD k = WaitForMultipleObjects((DWORD)hs.size(), hs.data(), FALSE, std::min(slice, 5)) - WAIT_OBJECT_0;
+            if (k && k < hs.size()) SetEvent(hs[k]); // for the next look, which takes it
+        }
         return n;
     }
     Bytes out;
@@ -589,6 +604,7 @@ static long long net_recv(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblo
     nonblock |= (flags & 0x40) != 0; // MSG_DONTWAIT
     bool all = (flags & 0x100) && !nonblock && !s->dgram && !(flags & 2); // MSG_WAITALL, MSG_PEEK
     data->clear();
+    if (s->props) { data->assign((u8*)&s->result, (u8*)&s->result + std::min<u64>(len, 4)); return (long long)data->size(); }
     for (;;) {
         Bytes part;
         long long n = net_call({N_RECV, s->id, (i64)(flags & 3), (i64)(len - data->size())}, {}, {}, from, &part).ret;
@@ -602,7 +618,26 @@ static long long net_recv(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblo
     }
 }
 
+// PROP_MSG_SETPROP2: a command, then name and value with their lengths. Answered with 0.
+static long long property_request(NetSock& s, const Bytes& data) {
+    s.request.insert(s.request.end(), data.begin(), data.end());
+    const Bytes& m = s.request;
+    std::string part[2];
+    size_t at = 4;
+    for (auto& p : part) {
+        if (m.size() < at + 4) return (long long)data.size();
+        u32 n = *(const u32*)(m.data() + at);
+        if (m.size() < at + 4 + n) return (long long)data.size();
+        p.assign((const char*)m.data() + at + 4, n);
+        at += 4 + n;
+    }
+    s.result = *(const u32*)m.data() == 0x00020001 && set_property(part[0], part[1]) ? 0 : 0x18;
+    s.request.clear();
+    return (long long)data.size();
+}
+
 static long long net_send(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblock, const Bytes& data, u64 flags, const Bytes& to) {
+    if (s->props) return property_request(*s, data);
     nonblock |= (flags & 0x40) != 0;
     size_t done = 0;
     do {
@@ -688,6 +723,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             std::string p((char*)a.data() + 2, a.size() - 2), gp;
             if (!p[0]) RET(nr == 42 ? -111 : -22); // abstract names
             if (long long e = at_path(-100, p.c_str(), true, &gp)) RET(e);
+            if (nr == 42 && gp == "/dev/socket/property_service" && is_android()) { s->props = true; RET(0); }
             if (nr == 42 && !path_exists(gp)) RET(-2);
             if (nr == 49 && path_exists(gp)) RET(-98);
             a.assign(2, 0);
@@ -862,6 +898,39 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             if (interrupted(c)) RET(-4);
             if (end >= 0 && left <= 0) RET(0);
         }
+    }
+    case 283: { // timerfd_create
+        FdObj o;
+        o.timer = std::make_shared<TimerFd>();
+        o.timer->realtime = a0 == 0;
+        o.nonblock = (a1 & 04000) != 0;
+        o.cloexec = (a1 & 02000000) != 0;
+        o.guest_path = "anon_inode:[timerfd]";
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        RET(alloc_fd_locked(std::move(o)));
+    }
+    case 286: case 287: { // timerfd_settime(fd, flags, new, old), timerfd_gettime(fd, cur)
+        std::shared_ptr<TimerFd> t;
+        {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find((int)a0);
+            if (it == g_fds.end()) RET(-9);
+            t = it->second.timer;
+        }
+        if (!t) RET(-22);
+        std::lock_guard<std::mutex> lk(t->mu);
+        i64 now = (i64)GetTickCount64();
+        if (i64* old = (i64*)(nr == 286 ? a3 : a1)) {
+            i64 left = t->at ? std::max<i64>(t->at - now, 1) : 0;
+            old[0] = t->every / 1000; old[1] = t->every % 1000 * 1000000; old[2] = left / 1000; old[3] = left % 1000 * 1000000;
+        }
+        if (nr == 286) {
+            i64 first = ts_ms(a2 + 16);
+            t->every = ts_ms(a2);
+            if (first && (a1 & 1)) { i64 clock[2]; sys(c, 228, t->realtime ? 0 : 1, (u64)clock, 0, 0, 0, 0); first = std::max<i64>(first - ts_ms((u64)clock), 1); }
+            t->at = first ? now + first : 0;
+        }
+        RET(0);
     }
     case 284: case 290: { // eventfd, eventfd2
         FdObj o;

@@ -120,6 +120,7 @@ struct alignas(64) Ctx {
     bool has_saved_mask;
     std::atomic<bool> parked;   // the process is stopped, and so is this thread
     HANDLE net_pipe;            // to the process that owns the sockets
+    struct BinderConn* binder[3]; // to the driver, see linux_binder.inc
 };
 
 static const size_t SHADOW_STACK_SIZE = 256ull << 10;
@@ -262,12 +263,15 @@ static void publish_ctx(Ctx* c) {
     g_threads.push_back(c);
 }
 
+static void close_binder_conns(Ctx* c);
+
 static void free_ctx(Ctx* c) {
     {
         std::lock_guard<std::mutex> lk(g_threads_mu);
         g_threads.erase(std::remove(g_threads.begin(), g_threads.end(), c), g_threads.end());
         if (c == g_old_main) return; // others may still look at it
     }
+    close_binder_conns(c);
     if (c->wake_ev) CloseHandle(c->wake_ev);
     if (c->io_ev) CloseHandle(c->io_ev);
     if (c->thread) CloseHandle(c->thread);
@@ -1217,6 +1221,8 @@ static std::string host_name_to_guest(std::string n) {
 struct NetSock;
 struct EpollSet;
 struct EventFd { std::mutex mu; u64 count = 0; bool semaphore = false; };
+struct BinderFile;
+struct TimerFd { std::mutex mu; i64 at = 0, every = 0; bool realtime = false; }; // GetTickCount64 of the next expiry, 0 = off
 struct FdObj {
     HANDLE h = INVALID_HANDLE_VALUE;
     HANDLE section = INVALID_HANDLE_VALUE; // for memfd_create (pagefile-backed Section)
@@ -1237,6 +1243,8 @@ struct FdObj {
     std::shared_ptr<NetSock> net;
     std::shared_ptr<EpollSet> ep;
     std::shared_ptr<EventFd> ev;
+    std::shared_ptr<BinderFile> binder;
+    std::shared_ptr<TimerFd> timer;
     int desc = 0;                          // slot of the open file description, see flock
     std::string vdata;
     size_t vpos = 0;
@@ -2109,11 +2117,13 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool shared = (flags & 0xF) == 1 || (flags & 0xF) == 3; // MAP_SHARED, MAP_SHARED_VALIDATE
         bool write_back = false;
         HANDLE shm = nullptr;
+        std::shared_ptr<BinderFile> binder;
         if (!anon) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
             auto it = g_fds.find(fd);
             if (it == g_fds.end()) return L_EBADF;
             const FdObj& o = it->second;
+            binder = o.binder;
             bool file = !o.is_memfd && !o.is_std && o.h != INVALID_HANDLE_VALUE;
             if (file && (o.acc == 1 || (shared && (prot & 2) && o.acc != 2))) return L_EACCES;
             write_back = file && shared && o.acc == 2;
@@ -2122,6 +2132,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         }
         u64 base = 0;
         if (fixed) drop_shared(addr, addr + len, true);
+        if (binder) return binder_mmap(c, *binder, fixed ? addr : 0, len, addr);
         if (shm) {
             base = map_shm(shm, off, fixed ? addr : 0, len, prot, write_back, addr, map32);
             CloseHandle(shm);
@@ -2250,6 +2261,10 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                     g_memfd_views.push_back({obj.section, (u64)view, len, off, prot});
                 }
                 return (long long)(u64)view;
+            }
+            if (obj.is_vfile && vm_commit(base, len, 3)) {
+                if (off < obj.vdata.size()) memcpy((void*)base, obj.vdata.data() + off, std::min<u64>(len, obj.vdata.size() - off));
+                vm_commit(base, len, prot);
             }
             if (obj.h != INVALID_HANDLE_VALUE) {
                 if (!vm_commit(base, len, 3)) return L_ENOMEM;
@@ -2533,7 +2548,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     case 137: case 138: { // statfs / fstatfs
         u64* sf = (u64*)a1;
         memset(sf, 0, 120);
-        sf[0] = 0xEF53;   // EXT4_SUPER_MAGIC
+        sf[0] = nr == 137 && !strncmp((const char*)a0, "/sys/fs/selinux", 15) ? 0xF97CFF8C : 0xEF53; // SELINUX_MAGIC, EXT4_SUPER_MAGIC
         sf[1] = 4096;     // f_bsize
         ULARGE_INTEGER avail{}, total{}; // apt looks at this before it installs
         GetDiskFreeSpaceExA(g_rootfs.empty() ? nullptr : g_rootfs.c_str(), &avail, &total, nullptr);

@@ -1953,3 +1953,28 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 **下一步：binder**
 - wkernel 有 Rust 实现（`native/src/wkernel/binder.rs`，单进程内），x86dbt 每个客体进程是独立的 Windows 进程，需要跨进程的版本。
 - 顺序：binder → `servicemanager` → `system_server` → 画面、输入、声音。
+
+## M3.67 安卓 16：跨进程 binder（2026-12-24）
+
+**结论：原版 `servicemanager`、`service`、`libbinder` 能在我们的 binder 上互相调用。** zygote 孵化的应用跑到 `ActivityThread.attach`，向 `servicemanager` 要活动管理服务，得到"没有"后退出，因为 `system_server` 还没启动。
+
+**做法**（`linux_binder.inc`，规则照 Linux 的 `binder.c`）
+- 会话的第一个进程当驱动，保存所有节点、引用、事务和缓冲区。每个客体线程一条管道，每次打开设备另有一条管道，断开即表示进程死亡。
+- 接收方映射的是一块共享内存，驱动用 `ReadProcessMemory` 直接从发送方读入，数据只复制一次。
+- 文件描述符：文件、管道、memfd 的句柄经驱动转交；套接字按编号转交引用。eventfd、epoll、timerfd 不能传。
+- `poll` 用事件通知，空闲时不轮询驱动。
+- 坑：线程只有在进来时手上没有自己的事，才能取整个进程的活。否则死亡通知会被普通线程取走，随它退出而丢失。
+
+**测试**：`test-binder.c`（19 项，用安卓自己的 `libbinder_ndk`）：嵌套回调、单向调用保序、传管道和共享内存、400 KB 数据、数据过大报错、并发、引用计数、死亡通知。连跑 10 次（含三路并行）全过。
+
+**性能**：驱动一次往返约 20 微秒，一次完整调用约 150–320 微秒，主要是线程唤醒。以后可以改成共享内存加事件，省掉管道。
+
+**同时补的**
+- `setprop`：连接 `/dev/socket/property_service` 时由 `set_property()` 直接改共享的属性区，等待属性的进程会被唤醒。`ctl.*` 只当作成功，不会真的启停服务。
+- `timerfd`；宽容模式的 SELinux 文件（`selinux_file`）；`/dev/binder`、`hwbinder`、`vndbinder`。
+
+**还没有**
+- `BC_TRANSACTION_SG` 的缓冲区对象（`PTR`/`FDA`，HIDL 用），冻结通知，单向调用刷屏检测。
+- 用 `sendmsg` 在 AF_UNIX 套接字上传文件描述符（zygote 与 system_server 之间也用到），可复用 `pack_fd`/`unpack_fd`。
+
+**下一步**：先降内存（系统文件改为真正的共享映射，见 M3.66 的"注意"），再启动 `system_server`。

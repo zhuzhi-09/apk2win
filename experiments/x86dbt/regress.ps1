@@ -103,18 +103,24 @@ if (Test-Path $rootfs) {
     # A forked ART goes on working; then Android's own zygote preloads the framework and makes an app process.
     $tmp = Join-Path $rootfs 'data\local\tmp'
     if (Test-Path (Join-Path $out 'zygotetest.jar')) {
-        foreach ($f in 'zygotetest.jar', 'libzygotetest.so', 'zygote-init') { Copy-Item (Join-Path $out $f) $tmp -Force }
+        foreach ($f in 'zygotetest.jar', 'libzygotetest.so', 'zygote-init', 'test-binder') { Copy-Item (Join-Path $out $f) $tmp -Force }
         $rZ = Run-Capture $dbt @('--rootfs', $rootfs, '/apex/com.android.art/bin/dalvikvm64', "-Xbootclasspath:$bcp", '-Xnoimage-dex2oat', '-Xzygote', '-cp', '/data/local/tmp/zygotetest.jar', 'ZygoteTest', '/data/local/tmp/libzygotetest.so')
         if ($rZ.Code -ne 0 -or ($rZ.Lines -join "`n") -notmatch 'ALL ZYGOTE TESTS PASSED') { throw "ZygoteTest failed (rc=$($rZ.Code))`n$($rZ.Lines -join "`n")" }
         Write-Host "  PASS [forked ART]: $(@($rZ.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks"
+        # Android's own service manager and libbinder over our driver.
+        $rB = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', '/system/bin/servicemanager & sleep 0.5; timeout 40 /data/local/tmp/test-binder; service list')
+        $bl = $rB.Lines -join "`n"
+        if ($bl -notmatch 'ALL BINDER TESTS PASSED' -or $bl -notmatch 'manager: \[android\.os\.IServiceManager\]') { throw "binder tests failed`n$bl" }
+        Write-Host "  PASS [binder]: $(@($rB.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks,$(($rB.Lines | Where-Object { $_ -match 'us per call' }) -replace '^\s*', ' ')"
         New-Item -ItemType Directory -Force (Join-Path $rootfs 'data\system\environ') | Out-Null
         $rC = Run-Capture $dbt @('--rootfs', $rootfs, '/apex/com.android.sdkext/bin/derive_classpath', '/data/system/environ/classpath')
         if ($rC.Code -ne 0) { throw "derive_classpath failed`n$($rC.Lines -join "`n")" }
         $ask = '--runtime-args --setuid=10057 --setgid=10057 --runtime-flags=0 --mount-external-default --target-sdk-version=36 --nice-name=com.test.app --seinfo=default:targetSdkVersion=36 --instruction-set=x86_64 --app-data-dir=/data/user/0/com.test.app --package-name=com.test.app android.app.ActivityThread'
-        $rZ = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', "timeout 40 /data/local/tmp/zygote-init /data/system/environ/classpath & /data/local/tmp/zygote-init ask $ask; sleep 1")
+        $rZ = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', "/system/bin/servicemanager & timeout 40 /data/local/tmp/zygote-init /data/system/environ/classpath & /data/local/tmp/zygote-init ask $ask; sleep 2")
         $zl = $rZ.Lines -join "`n"
-        if ($zl -notmatch 'zygote answered: pid \d+' -or $zl -notmatch 'created for com\.test\.app') { throw "zygote failed`n$zl" }
-        Write-Host "  PASS [app_process64 --zygote]: $(($rZ.Lines | Where-Object { $_ -match 'ZygotePreload took' }) -replace '.*took', 'preload took'); an app process was forked"
+        if ($zl -notmatch 'zygote answered: pid \d+' -or $zl -notmatch 'created for com\.test\.app' -or $zl -notmatch 'at android\.app\.ActivityThread\.attach') # there is no activity service to attach to
+        { throw "zygote failed`n$zl" }
+        Write-Host "  PASS [app_process64 --zygote]: $(($rZ.Lines | Where-Object { $_ -match 'ZygotePreload took' }) -replace '.*took', 'preload took'); an app got as far as asking for the activity service"
     }
 
     Write-Host "[5/6] Digitalis Berberis arm64 runner..."

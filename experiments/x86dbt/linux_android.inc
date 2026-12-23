@@ -1,57 +1,114 @@
 // What Android's init sets up before the zygote starts. Included by linux_proc.inc.
 
+// ---- SELinux ----
+// Enabled, as Android insists, but permissive and without classes: then everything is allowed.
+static bool selinux_file(const std::string& gp, std::string& out) {
+    if (gp.size() > 13 && gp.compare(0, 6, "/proc/") == 0 && gp.compare(gp.size() - 13, 13, "/attr/current") == 0) out = std::string("u:r:su:s0", 10);
+    else if (gp.compare(0, 16, "/sys/fs/selinux/") != 0 || GetFileAttributesA(guest_to_host("/system/bin").c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    else if (gp == "/sys/fs/selinux/status") { u32 s[5] = {1, 0, 0, 1, 0}; out.assign((char*)s, sizeof s); } // version, sequence, enforcing, policy loads, deny_unknown
+    else if (gp == "/sys/fs/selinux/enforce" || gp == "/sys/fs/selinux/deny_unknown") out = "0";
+    else if (gp == "/sys/fs/selinux/policyvers") out = "33";
+    else if (gp == "/sys/fs/selinux/context") out = ""; // written to: is this a valid context?
+    else return false;
+    return true;
+}
+
 // ---- System properties ----
 // /dev/__properties__ as one file (bionic's ContextsPreSplit): a tree by the parts of the names,
 // siblings in a binary tree ordered by length, then bytes.
+// Readers look at it without a lock, so the order of the writes matters.
+static const u32 PROP_AREA_SIZE = 512 << 10;
 struct PropArea {
-    std::vector<u8> d = std::vector<u8>(256 << 10); // 128 bytes of header, then the data
-    u32 used = 24 + 92;                             // the root node, and bionic's backup of a value
+    u8* d; // 128 bytes of header: bytes used, serial, magic, version; then the data
     struct Node { u32 len, prop, left, right, children; };
-    u32* word(u32 off, int i) { return (u32*)(d.data() + 128 + off) + i; }
+    volatile u32* word(u32 off, int i) { return (volatile u32*)(d + 128 + off) + i; }
+    u32& used() { return *(u32*)d; }
+    void init() {
+        u32* h = (u32*)d;
+        h[0] = 24 + 92; // the root node, and bionic's backup of a value that is being changed
+        h[1] = 0; h[2] = 0x504F5250; h[3] = 0xFC6ED0AB;
+    }
     u32 alloc(size_t n) {
-        u32 at = used;
-        used += (u32)((n + 3) & ~3ull);
-        if (128 + used > d.size()) d.resize(d.size() * 2);
+        n = (n + 3) & ~3ull;
+        if (128 + used() + n > PROP_AREA_SIZE) return 0;
+        u32 at = used();
+        used() += (u32)n;
         return at;
     }
-    void set(const std::string& name, const std::string& value) {
+    // Returns where the entry is (0: no room); `changed`: it was there and has a new serial.
+    u32 set(const std::string& name, const std::string& value, bool* changed = nullptr) {
         u32 node = 0;
         for (size_t i = 0, e; i <= name.size(); i = e + 1) {
             e = std::min(name.find('.', i), name.size());
             std::string part = name.substr(i, e - i);
-            u32 from = node;
+            u32 from = node, next;
             int link = 4;
-            for (u32 next; (next = *word(from, link)) != 0; from = next) {
+            for (; (next = *word(from, link)) != 0; from = next) {
                 u32 len = *word(next, 0);
-                int c = part.size() != len ? (part.size() < len ? -1 : 1) : memcmp(part.data(), word(next, 5), len);
-                if (!c) { from = 0; node = next; break; }
+                int c = part.size() != len ? (part.size() < len ? -1 : 1) : memcmp(part.data(), (void*)word(next, 5), len);
+                if (!c) break;
                 link = c < 0 ? 2 : 3;
             }
-            if (*word(from, link) && !from) continue; // found
-            u32 n = alloc(sizeof(Node) + part.size() + 1);
-            *word(n, 0) = (u32)part.size();
-            memcpy(word(n, 5), part.data(), part.size());
-            *word(from, link) = n;
-            node = n;
+            if (!next) {
+                if (!(next = alloc(sizeof(Node) + part.size() + 1))) return 0;
+                *word(next, 0) = (u32)part.size();
+                memcpy((void*)word(next, 5), part.data(), part.size());
+                *word(from, link) = next;
+            }
+            node = next;
+        }
+        if (u32 at = *word(node, 1)) {
+            if (name.compare(0, 3, "ro.") == 0) return 0; // set once
+            if (value.size() >= 92 || (*word(at, 0) >> 16 & 1)) return 0;
+            u32 serial = *word(at, 0);
+            memcpy((void*)word(24, 0), (void*)word(at, 1), 92);
+            *word(at, 0) = serial | 1; // dirty: readers take the copy
+            memset((void*)word(at, 1), 0, 92);
+            memcpy((void*)word(at, 1), value.data(), value.size());
+            *word(at, 0) = (u32)value.size() << 24 | (((serial | 1) + 1) & 0xFFFFFF);
+            if (changed) *changed = true;
+            return at;
         }
         static const char LONG[] = "Must use __system_property_read_callback() to read";
         bool big = value.size() >= 92;
-        u32 at = alloc(96 + name.size() + 1);
+        u32 at = alloc(96 + name.size() + 1), v = big ? alloc(value.size() + 1) : 0;
+        if (!at || (big && !v)) return 0;
         *word(at, 0) = big ? (u32)(sizeof LONG - 1) << 24 | 1u << 16 : (u32)value.size() << 24;
-        memcpy(word(at, 1), big ? LONG : value.data(), big ? sizeof LONG : value.size());
-        memcpy(word(at, 24), name.data(), name.size());
-        if (big) {
-            u32 v = alloc(value.size() + 1);
-            memcpy(word(v, 0), value.data(), value.size());
-            *word(at, 15) = v - at;
-        }
+        memcpy((void*)word(at, 1), big ? LONG : value.data(), big ? sizeof LONG : value.size());
+        memcpy((void*)word(at, 24), name.data(), name.size());
+        if (big) { memcpy((void*)word(v, 0), value.data(), value.size()); *word(at, 15) = v - at; }
         *word(node, 1) = at;
-    }
-    void finish() {
-        u32* h = (u32*)d.data();
-        h[0] = used; h[1] = 0; h[2] = 0x504F5250; h[3] = 0xFC6ED0AB;
+        return at;
     }
 };
+static long long shared_futex_wake(u64 key, u32 count, u32 bits);
+static const char PROP_FILE[] = "/dev/__properties__";
+
+// What init's property service does: any process may ask for a property to be set. True: done.
+static bool set_property(const std::string& name, const std::string& value) {
+    if (g_trace) fprintf(stderr, "[dbt] setprop %s=%s\n", name.c_str(), value.c_str());
+    if (name.compare(0, 4, "ctl.") == 0) return true; // there is no init to start or stop services
+    static PropArea area{};
+    static u64 key = 0;
+    while (InterlockedCompareExchange(&g_sh->prop_mu, 1, 0)) SwitchToThread();
+    if (!area.d) {
+        HANDLE h = CreateFileA(guest_to_host(PROP_FILE).c_str(), GENERIC_READ | GENERIC_WRITE, 7, nullptr, OPEN_EXISTING, 0, nullptr);
+        BY_HANDLE_FILE_INFORMATION bi;
+        if (h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &bi)) {
+            key = file_key(bi);
+            if (HANDLE sec = CreateFileMappingA(h, nullptr, PAGE_READWRITE, 0, 0, nullptr)) { area.d = (u8*)MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0); CloseHandle(sec); }
+        }
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    bool changed = false;
+    u32 at = area.d ? area.set(name, value, &changed) : 0;
+    if (at) ((volatile u32*)area.d)[1]++;
+    InterlockedExchange(&g_sh->prop_mu, 0);
+    if (!at) return false;
+    if (changed) shared_futex_wake(key + 128 + at, ~0u, ~0u);
+    shared_futex_wake(key + 4, ~0u, ~0u); // whoever waits for any change
+    return true;
+}
 
 static void write_properties() {
     std::ifstream f(guest_to_host("/system/build.prop"), std::ios::binary);
@@ -72,17 +129,18 @@ static void write_properties() {
         {"ro.vndk.version", ""}, {"ro.sf.lcd_density", "240"}, {"ro.opengles.version", "196610"}, {"ro.kernel.version", "6.6"},
         {"ro.zygote.disable_gl_preload", "1"}, {"ro.config.low_ram", "false"}, {"dalvik.vm.heapsize", "512m"},
         {"dalvik.vm.heapgrowthlimit", "192m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
-        {"apexd.status", "ready"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
+        {"apexd.status", "ready"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
     };
     for (auto& m : more) props.emplace(m[0], m[1]);
-    PropArea a;
+    std::vector<u8> mem(PROP_AREA_SIZE);
+    PropArea a{mem.data()};
+    a.init();
     for (auto& kv : props) a.set(kv.first, kv.second);
-    a.finish();
-    std::string path = guest_to_host("/dev/__properties__");
+    std::string path = guest_to_host(PROP_FILE);
     CreateDirectoryA(guest_to_host("/dev").c_str(), nullptr);
     HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 7, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "[dbt] cannot write %s (%lu)\n", path.c_str(), GetLastError()); return; }
-    file_at(h, true, (u64)a.d.data(), a.d.size(), 0);
+    file_at(h, true, (u64)mem.data(), mem.size(), 0);
     set_mode(h, 0100444);
     CloseHandle(h);
 }

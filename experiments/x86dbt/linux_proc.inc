@@ -63,6 +63,7 @@ struct Shared {
     volatile LONG flock_mu;
     FileDesc descs[MAX_DESCS];
     volatile LONG64 next_key;  // see SharedView
+    volatile LONG prop_mu;     // writers of the Android properties
     volatile LONG futex_top;   // one past the highest slot used
     FutexWait futexes[MAX_FUTEX_WAITS];
 };
@@ -609,6 +610,8 @@ static DWORD WINAPI suspend_key_watcher(LPVOID) {
 }
 static void open_links();
 static void set_up_shm(bool first);
+static bool is_android();
+static void start_binder_server();
 
 static void init_session() {
     open_links();
@@ -628,6 +631,7 @@ static void init_session() {
         AssignProcessToJobObject(job, GetCurrentProcess());
     }
     start_net_server();
+    if (is_android()) start_binder_server();
     if (HANDLE t = CreateThread(nullptr, 64 << 10, load_sampler, nullptr, 0, nullptr)) CloseHandle(t);
     tio(0) = 0x0500; tio(1) = 0x0005; tio(2) = 0x00BF; tio(3) = 0x8A3B;
     static const u8 cc[19] = {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0};
@@ -927,7 +931,14 @@ struct FdView {
     bool tty, pipe, append, nonblock, null, zero, random, dir, old, outside;
     std::shared_ptr<NetSock> net;
     std::shared_ptr<EventFd> ev;
+    std::shared_ptr<BinderFile> binder;
+    std::shared_ptr<TimerFd> timer;
 };
+
+static bool binder_has_work(Ctx* c, BinderFile& f);
+static HANDLE binder_event(BinderFile& f);
+static int binder_device(const std::string& gp);
+static std::shared_ptr<BinderFile> binder_open(int dev);
 
 // What read/write/poll need, without copying the whole FdObj. `old`: sys() handles it.
 static bool fd_view(int fd, FdView* v) {
@@ -944,7 +955,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer};
     return true;
 }
 
@@ -1173,6 +1184,11 @@ static int poll_fd(int fd, int events) {
     if (v.ev) {
         std::lock_guard<std::mutex> lk(v.ev->mu);
         return r | (v.ev->count ? events & 1 : 0);
+    }
+    if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
+    if (v.timer) {
+        std::lock_guard<std::mutex> lk(v.timer->mu);
+        return v.timer->at && (i64)GetTickCount64() >= v.timer->at ? events & 1 : 0;
     }
     if (v.pipe) {
         DWORD avail = 0;
@@ -1696,7 +1712,10 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     else if (gp == "/dev/tty") {
         if (g_con_in == INVALID_HANDLE_VALUE || g_con_out == INVALID_HANDLE_VALUE) return -6; // ENXIO
         obj.is_tty = true;
-    } else if (gp.compare(0, 15, "/sys/fs/cgroup/") == 0 && !path_exists(gp) && path_exists(gp.substr(0, gp.rfind('/')))) {
+    } else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
+        if (!(obj.binder = binder_open(dev))) return -12;
+    } else if (selinux_file(gp, obj.vdata)) (flags & 3 ? obj.is_devnull : obj.is_vfile) = true; // any context will do
+    else if (gp.compare(0, 15, "/sys/fs/cgroup/") == 0 && !path_exists(gp) && path_exists(gp.substr(0, gp.rfind('/')))) {
         // The control files that a cgroup has. There is nothing to control: writes are accepted.
         std::string file = gp.substr(gp.rfind('/') + 1);
         if (file.find('.') == std::string::npos) return -2;
@@ -1780,7 +1799,12 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         st->st_mode = 0020620; st->st_rdev = 0x8800; st->st_ino = 3;
         return 0;
     }
-    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random") {
+    if (std::string v; selinux_file(gp, v)) {
+        memset(st, 0, sizeof *st);
+        st->st_mode = 0100666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; st->st_size = (i64)v.size();
+        return 0;
+    }
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || (binder_device(gp) >= 0 && is_android())) {
         memset(st, 0, sizeof *st);
         st->st_mode = 0020666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
         return 0;
@@ -1814,6 +1838,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
 static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 100) + 116444736000000000ull; }
 
 #include "linux_net.inc"
+#include "linux_binder.inc"
 
 // ---- Futexes in shared memory ----
 static u64 new_shared_key() { return (u64)InterlockedIncrement64(&g_sh->next_key) << 40; } // ids of files have the top bit
@@ -1866,7 +1891,7 @@ static long long shared_futex_wait(Ctx* c, volatile u32* word, u32 val, u64 key,
     return r;
 }
 
-static long long shared_futex_wake(u64 key, u32 count, u32 bits = ~0u) {
+static long long shared_futex_wake(u64 key, u32 count, u32 bits) {
     MemoryBarrier();
     u32 n = 0;
     for (LONG i = 0; i < g_sh->futex_top && n < count; i++) {
@@ -1938,6 +1963,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         c->tpending.store(0);
         c->net_pipe = nullptr;
         c->io_ev = nullptr;
+        memset(c->binder, 0, sizeof c->binder); // the parent's
         c->wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         c->thread_slot = 0;
         c->futex_addr = nullptr;
@@ -2194,6 +2220,24 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             }
             RET(n);
         }
+        if (v.timer) {
+            if (!rd || iov[0].len < 8) RET(-22);
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lk(v.timer->mu);
+                    i64 now = (i64)GetTickCount64(), &at = v.timer->at;
+                    if (at && now >= at) {
+                        i64 n = v.timer->every ? 1 + (now - at) / v.timer->every : 1;
+                        at = v.timer->every ? at + n * v.timer->every : 0;
+                        *(i64*)iov[0].base = n;
+                        RET(8);
+                    }
+                }
+                if (v.nonblock) RET(-11);
+                if (interrupted(c)) RET(-4);
+                WaitForSingleObject(c->wake_ev, 5);
+            }
+        }
         if (v.ev) {
             if (cnt != 1 || iov[0].len < 8) RET(-22);
             u64* val = (u64*)iov[0].base;
@@ -2298,6 +2342,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 16: { // ioctl
         FdView v;
         if (!fd_view((int)a0, &v)) RET(-9);
+        if (v.binder) RET(binder_ioctl(c, *v.binder, v.nonblock, (u32)a1, a2));
         if (a1 == 0x541B && v.pipe) { DWORD n = 0; PeekNamedPipe(v.h, nullptr, 0, nullptr, &n, nullptr); *(u32*)a2 = n; RET(0); }
         if (a1 == 0x5421) { // FIONBIO
             std::lock_guard<std::mutex> lk(g_fd_mu);
@@ -2661,7 +2706,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             if (op == 0 || op == 9) RET(shared_futex_wait(c, (volatile u32*)a0, (u32)a2, key, op == 9 ? (u32)a5 : ~0u, futex_timeout(op, (a1 & 0x100) != 0, a3)));
             if (op == 1 || op == 10) RET(shared_futex_wake(key, (u32)a2, op == 10 ? (u32)a5 : ~0u));
             if (op == 4 && *(volatile u32*)a0 != (u32)a5) RET(-11);
-            if (op == 3 || op == 4) RET(shared_futex_wake(key, ~0u)); // requeue: they check and wait again
+            if (op == 3 || op == 4) RET(shared_futex_wake(key, ~0u, ~0u)); // requeue: they check and wait again
         }
         if (op != 0 && op != 9) return false;
         c->futex_poked = false;

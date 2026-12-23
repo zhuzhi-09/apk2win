@@ -273,14 +273,18 @@ static u64 map_shared_anon(u64 fixed, u64 len, u64 prot, bool lazy, u64 hint, bo
 // these are mapped for real. Other files are not: Windows refuses to shorten a mapped file.
 static bool in_shm(const std::string& gp) { return gp.compare(0, 9, "/dev/shm/") == 0 || gp == "/dev/__properties__"; }
 
+// Names a byte of a mapped file in all processes, see SharedView.
+static u64 file_key(const BY_HANDLE_FILE_INFORMATION& bi) {
+    return ((((u64)bi.nFileIndexHigh << 32) | bi.nFileIndexLow) * 0x9E3779B97F4A7C15ull) | (1ull << 63);
+}
+
 static u64 map_shm(HANDLE h, u64 off, u64 fixed, u64 len, u64 prot, bool writable, u64 hint, bool map32) {
     BY_HANDLE_FILE_INFORMATION bi;
     if ((off & 0xFFFF) || (prot & 4) || !GetFileInformationByHandle(h, &bi)) return 0;
     u64 size = ((u64)bi.nFileSizeHigh << 32) | bi.nFileSizeLow;
     if (off + len > ((size + 0xFFF) & ~0xFFFull)) return 0; // a view cannot reach past the end
     HANDLE sec = CreateFileMappingA(h, nullptr, writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, nullptr);
-    u64 key = ((((u64)bi.nFileIndexHigh << 32) | bi.nFileIndexLow) * 0x9E3779B97F4A7C15ull) | (1ull << 63);
-    return map_view(sec, off, std::min(len, size - off), writable ? FILE_MAP_WRITE : FILE_MAP_READ, fixed, len, prot, false, hint, map32, key + off);
+    return map_view(sec, off, std::min(len, size - off), writable ? FILE_MAP_WRITE : FILE_MAP_READ, fixed, len, prot, false, hint, map32, file_key(bi) + off);
 }
 
 // ---- munmap, mremap, madvise ----

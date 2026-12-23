@@ -153,8 +153,10 @@ abstract Unix sockets and passing descriptors over them.
 ## Android 16 zygote
 
 `app_process64 --zygote` boots from Google's boot image, preloads the framework in 0.7 s and forks
-app processes on request, about 60 ms each until framework code runs. They stop at `/dev/binder`,
-which does not exist yet. `zygote-init.c` stands in for init and, with `ask`, for system_server;
+app processes on request, about 60 ms each until framework code runs. Binder works between
+processes (`linux_binder.inc`): the first process of the session is the driver, and Android's own
+`servicemanager` runs on it. Apps get as far as asking for the activity service, which needs
+`system_server`. `zygote-init.c` stands in for init and, with `ask`, for system_server;
 `linux_android.inc` writes the system properties. `regress.ps1` runs both this and `ZygoteTest.java`.
 
 ## Rootfs
