@@ -1114,9 +1114,45 @@ static ProcSlot* proc_of(const std::string& gp, std::string* rest) {
     size_t end = std::min(gp.find('/', 6), gp.size());
     std::string id = gp.substr(6, end - 6);
     *rest = gp.substr(end);
-    if (id == "self") return g_me;
-    if (id.empty() || id.size() > 9 || id.find_first_not_of("0123456789") != std::string::npos) return nullptr;
-    return find_proc(atoi(id.c_str()));
+    ProcSlot* p = nullptr;
+    if (id == "self") p = g_me;
+    else if (!id.empty() && id.size() <= 9 && id.find_first_not_of("0123456789") == std::string::npos) p = find_proc(atoi(id.c_str()));
+    if (p) { // only the main thread is known: task/<pid>/x is the same as x
+        std::string main_task = "/task/" + std::to_string(p->pid);
+        if (rest->compare(0, main_task.size(), main_task) == 0 && (rest->size() == main_task.size() || (*rest)[main_task.size()] == '/'))
+            rest->erase(0, main_task.size());
+    }
+    return p;
+}
+
+static DWORD cpu_count() {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors;
+}
+
+// Directories that exist only here; the entries carry their d_type in front, like FdObj's.
+static bool virtual_dir(const std::string& gp, std::vector<std::string>* names) {
+    static const std::string cpus = "/sys/devices/system/cpu";
+    std::vector<std::string> v = {"\4.", "\4.."};
+    std::string rest;
+    if (ProcSlot* p = proc_of(gp, &rest)) {
+        if (rest.empty())
+            for (const char* n : {"\10cmdline", "\10comm", "\12cwd", "\12exe", "\4fd", "\10io", "\12root", "\10stat", "\10statm", "\10status", "\4task"}) v.push_back(n);
+        else if (rest == "/task") v.push_back("\4" + std::to_string(p->pid));
+        else if (rest == "/fd" && p == g_me) {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            for (auto& kv : g_fds) v.push_back("\12" + std::to_string(kv.first));
+        } else return false;
+    } else if (gp == cpus) { // htop counts the CPUs here
+        for (DWORD i = 0; i < cpu_count(); i++) v.push_back("\4cpu" + std::to_string(i));
+        for (const char* n : {"\10online", "\10possible", "\10present"}) v.push_back(n);
+    } else if (gp.compare(0, cpus.size() + 4, cpus + "/cpu") == 0 && gp.size() > cpus.size() + 4 &&
+               gp.find_first_not_of("0123456789", cpus.size() + 4) == std::string::npos && (DWORD)atoi(gp.c_str() + cpus.size() + 4) < cpu_count()) {
+        v.push_back("\10online");
+    } else return false;
+    if (names) names->swap(v);
+    return true;
 }
 
 static void publish_name(const std::vector<std::string>& args) {
@@ -1214,6 +1250,9 @@ static bool proc_file(const std::string& gp, std::string& out) {
         out = buf;
         return true;
     }
+    static const std::string cpu_dir = "/sys/devices/system/cpu/cpu";
+    if (gp.compare(0, cpu_dir.size(), cpu_dir) == 0 && gp.size() > 7 && gp.compare(gp.size() - 7, 7, "/online") == 0 &&
+        virtual_dir(gp.substr(0, gp.size() - 7), nullptr)) { out = "1\n"; return true; }
     std::string rest;
     ProcSlot* p = proc_of(gp, &rest);
     if (!p) return false;
@@ -1234,6 +1273,14 @@ static bool proc_file(const std::string& gp, std::string& out) {
         snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nThreads:\t1\n",
                  n.comm, g_umask, zombie ? "Z (zombie)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, p->pid, p->ppid,
                  (unsigned long long)u.size >> 10, (unsigned long long)u.rss >> 10);
+    } else if (rest == "/io") {
+        IO_COUNTERS io{};
+        if (HANDLE h = p->state == 1 && p->winpid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p->winpid) : nullptr) {
+            GetProcessIoCounters(h, &io);
+            CloseHandle(h);
+        }
+        snprintf(buf, sizeof buf, "rchar: %llu\nwchar: %llu\nsyscr: %llu\nsyscw: %llu\nread_bytes: %llu\nwrite_bytes: %llu\ncancelled_write_bytes: 0\n",
+                 io.ReadTransferCount, io.WriteTransferCount, io.ReadOperationCount, io.WriteOperationCount, io.ReadTransferCount, io.WriteTransferCount);
     } else if (rest == "/comm") {
         snprintf(buf, sizeof buf, "%.15s\n", n.comm);
     } else if (rest == "/cmdline") {
@@ -1252,9 +1299,7 @@ static void refresh_vfile(FdObj& o) {
 
 static std::vector<std::string> list_dir(const std::string& gp) {
     std::set<std::string> names;
-    std::string rest;
-    if (ProcSlot* p = proc_of(gp, &rest); p && rest.empty())
-        return {"\4.", "\4..", "\10cmdline", "\10comm", "\12exe", "\10stat", "\10statm", "\10status"};
+    if (std::vector<std::string> v; virtual_dir(gp, &v)) return v;
     if (gp == "/proc") for (auto& p : g_sh->procs) if (p.state) names.insert("\4" + std::to_string(p.pid));
     WIN32_FIND_DATAA fd;
     HANDLE fh = FindFirstFileA((guest_to_host(gp) + "\\*").c_str(), &fd);
@@ -1297,8 +1342,8 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     std::string self = "/proc/" + std::to_string(g_pid) + "/";
     if (gp.compare(0, self.size(), self) == 0) gp = "/proc/self/" + gp.substr(self.size());
     std::string rest;
+    if (virtual_dir(gp, nullptr)) return (flags & 3) ? -21 : open_dir(gp, cloexec);
     if (ProcSlot* p = proc_of(gp, &rest)) {
-        if (rest.empty()) return open_dir(gp, cloexec);
         if (rest == "/exe") gp = g_sh->names[p - g_sh->procs].exe;
     }
     int from = -1;
@@ -1371,6 +1416,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         memset(st, 0, sizeof *st);
         st->st_nlink = 1;
         st->st_blksize = 4096;
+        if (o.is_dir && virtual_dir(o.guest_path, nullptr)) { st->st_mode = 0040555; st->st_ino = fnv1a(o.guest_path); return 0; }
         if (o.is_tty) { st->st_mode = 0020620; st->st_rdev = 0x8800; st->st_ino = 3; return 0; }
         if (o.is_devnull) { st->st_mode = 0020666; st->st_rdev = 0x103; st->st_ino = 4; return 0; }
         if (o.net) { st->st_mode = 0140777; st->st_ino = 5; return 0; }
@@ -1407,10 +1453,11 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         return 0;
     }
     std::string rest;
-    if (ProcSlot* p = proc_of(gp, &rest); p && (rest.empty() || rest == "/exe")) {
-        if (rest.empty() || (at_flags & 0x100)) {
+    bool vdir = virtual_dir(gp, nullptr);
+    if (ProcSlot* p = proc_of(gp, &rest); vdir || (p && rest == "/exe")) {
+        if (vdir || (at_flags & 0x100)) {
             memset(st, 0, sizeof *st);
-            st->st_mode = rest.empty() ? 0040555 : 0120777; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
+            st->st_mode = vdir ? 0040555 : 0120777; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
             return 0;
         }
         gp = g_sh->names[p - g_sh->procs].exe;
