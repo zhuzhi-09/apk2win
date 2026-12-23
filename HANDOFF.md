@@ -2055,3 +2055,9 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 下一步：用 `tombstoned`（已在 `ss.sh` 里）取 `system_server` 的 Java 栈：`X='sh:sleep 45; kill -3 $(pidof system_server); sleep 8; cat /data/anr/trace_*' bash ss.sh 62`。
 - 已知：跟踪运行里主线程每秒醒一次又继续等（Java 的 `wait(超时)`），第一个 `system_server` 最后退出，zygote 重启了整套服务，像是看门狗所为。
 
+**进度（06:20）：包管理的"卡死"已解决，下一个障碍是 APEX 列表为空。**
+- 原因：`ro.cp_system_other_odex` 应由 system_ext 的 0 覆盖 system 的 1（`write_properties` 原来是先到先得，已改成后面的分区覆盖前面的），否则等 `sys.cppreopt=finished` 100 秒。
+- memfd 的 `pread/pwrite/readv/writev` 和 `ftruncate` 保留内容已补，`test-unix` 全过；`tombstoned` 能用，可以取 Java 栈：`X='sh:sleep 42; for p in $(ps -A -o PID,NAME | grep app_process | while read a b; do echo $a; done); do kill -3 $p; done; sleep 9; cat /data/anr/trace_*' bash ss.sh 62`。
+- 现在：`PackageManagerService` 抛 `There must be exactly one permissions manager; found []`。推测（未验证）：权限控制器在 `com.android.permission` 这个 APEX 里，而原版 `apexd` 没有激活任何 APEX，返回空列表，所以 `/apex/*/priv-app` 没被扫描。办法：写替身 `apexservice`，按 `/apex/*/apex_manifest.pb` 回答 `getActivePackages`/`getAllPackages`，并生成 `/apex/apex-info-list.xml`。
+- `bpf.progs_loaded=1` 试过，会让 `gpuservice` 崩溃，已撤回。`dbt.exe` 需要用 `b.sh` 重编。
+
