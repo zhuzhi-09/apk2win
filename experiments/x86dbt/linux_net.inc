@@ -459,7 +459,7 @@ static NetRep net_call(NetReq q, const Bytes& addr = {}, const Bytes& data = {},
     NetRep r{};
     if (in_first_process()) r = net_exec((int)g_pid, q, addr, data, &ra, &rd);
     else {
-        Ctx* c = (Ctx*)TlsGetValue(g_tls_ctx_slot);
+        Ctx* c = cur_ctx();
         NetRep lost{-100, 0, 0, 0}; // ENETDOWN
         auto rpc = [&](const Bytes& m) {
             if (!write_all(c->net_pipe, m) || !read_all(c->net_pipe, &r, sizeof r)) return false;
@@ -515,7 +515,7 @@ static int poll_round(std::vector<PollItem>& items, int slice) {
         n += items[i].revents != 0;
     }
     if (net.empty()) {
-        if (!n && slice) WaitForSingleObject(g_wake_ev, std::min(slice, 5));
+        if (!n && slice) WaitForSingleObject(cur_ctx()->wake_ev, std::min(slice, 5));
         return n;
     }
     Bytes out;

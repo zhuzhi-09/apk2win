@@ -105,8 +105,13 @@ struct alignas(64) Ctx {
     u64 table_gen;        // generation counter for JIT invalidation
     u8* shadow_base;      // per-thread shadow return stack (256 KiB, bottom 4K guard)
     u64 shadow_top;       // initial shadow_rsp (points at 16B zero sentinel)
-    HANDLE sigwait_ev;    // wakeup event for rt_sigtimedwait <- tgkill
-    std::atomic<int> sigwait_sig;
+    HANDLE thread;              // this thread
+    HANDLE wake_ev;             // ends its waits when a signal comes, see poke_thread
+    std::atomic<bool> cancellable;   // in a pipe read or write that may be cancelled
+    std::atomic<void*> futex_addr;   // what it waits on, if it does
+    std::atomic<bool> futex_poked;
+    int thread_slot;            // in Shared::threads, 0 for the main thread
+    char comm[16];
     std::atomic<u64> tpending;  // signals sent to this thread
     u64 saved_mask;             // sigmask from before rt_sigsuspend, for the handler's frame
     bool has_saved_mask;
@@ -242,8 +247,7 @@ static Ctx* alloc_ctx() {
     c->shadow_base = sh;
     c->shadow_top = (u64)(sh + SHADOW_STACK_SIZE - 16);
     memset((void*)c->shadow_top, 0, 16); // sentinel {host=0, guest=0}
-    c->sigwait_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-    c->sigwait_sig.store(0);
+    c->wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     std::lock_guard<std::mutex> lk(g_threads_mu);
     g_threads.push_back(c);
     return c;
@@ -254,7 +258,8 @@ static void free_ctx(Ctx* c) {
         std::lock_guard<std::mutex> lk(g_threads_mu);
         g_threads.erase(std::remove(g_threads.begin(), g_threads.end(), c), g_threads.end());
     }
-    if (c->sigwait_ev) CloseHandle(c->sigwait_ev);
+    if (c->wake_ev) CloseHandle(c->wake_ev);
+    if (c->thread) CloseHandle(c->thread);
     if (c->net_pipe) CloseHandle(c->net_pipe);
     if (c->shadow_base) VirtualFree(c->shadow_base, 0, MEM_RELEASE);
     VirtualFree(c, 0, MEM_RELEASE);
@@ -1466,7 +1471,8 @@ struct LinuxRtSigFrame {
 
 static u64 g_xsave_size = 0;
 
-static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err, bool async) {
+// `sender`: process that sent the signal, negative if to this thread, 0 for a fault.
+static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err, int sender) {
     GuestSigAction sa;
     {
         std::lock_guard<std::mutex> lk(g_sig_mu);
@@ -1547,8 +1553,8 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
     c->has_saved_mask = false;
 
     frame->info.si_signo = sig;
-    frame->info.si_code = async ? 0 : 1; // SI_USER, SEGV_MAPERR
-    frame->info.si_addr = fault_addr;
+    frame->info.si_code = sender > 0 ? 0 : sender < 0 ? -6 : 1; // SI_USER, SI_TKILL, SEGV_MAPERR
+    frame->info.si_addr = sender ? (u64)abs(sender) : fault_addr; // si_pid and si_uid share its place
 
     if (!(sa.flags & SA_NODEFER)) c->sigmask |= (1ull << (sig - 1));
     c->sigmask |= sa.mask;
@@ -1902,6 +1908,7 @@ static long long handle_openat(int dirfd, const char* path, u64 flags, u64 mode)
 }
 
 static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
+static void register_thread(Ctx* c, DWORD winid);
 static void start_program(Ctx* c, const std::string& guest_path, const std::string& execfn,
                           const std::vector<std::string>& args, const std::vector<std::string>& env);
 #include "linux_proc.inc"
@@ -2304,19 +2311,15 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         if (flags & 0x01000000) *(u32*)ctid = (u32)child->tid; // CLONE_CHILD_SETTID
         if (flags & 0x00200000) child->clear_child_tid = ctid; // CLONE_CHILD_CLEARTID
         auto* ts = new ThreadStart{child, c->next_rip};
-        HANDLE th = CreateThread(nullptr, 0, guest_thread_entry, ts, 0, nullptr);
+        DWORD winid = 0;
+        HANDLE th = CreateThread(nullptr, 0, guest_thread_entry, ts, CREATE_SUSPENDED, &winid);
         if (!th) { delete ts; free_ctx(child); return L_EAGAIN; }
-        CloseHandle(th);
-        return (long long)child->tid;
-    }
-    case 60: { // exit (single thread)
-        if (c->clear_child_tid) {
-            *(volatile u32*)c->clear_child_tid = 0;
-            WakeByAddressAll((void*)c->clear_child_tid);
-        }
-        if (c->tid == g_pid) { fflush(stdout); print_stats(); ExitProcess((UINT)a0); }
-        free_ctx(c);
-        ExitThread((DWORD)a0);
+        long long tid = (long long)child->tid; // the thread may be gone once it runs
+        memcpy(child->comm, c->comm, sizeof child->comm);
+        register_thread(child, winid);
+        child->thread = th;
+        ResumeThread(th);
+        return tid;
     }
     case 63: { // uname
         struct Uts { char s[65], n[65], r[65], v[65], m[65], d[65]; };
@@ -2408,20 +2411,6 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     }
     case 102: case 104: case 107: case 108: return 0; // get[e]uid/gid
     case 110: return 1; // getppid
-    case 128: { // rt_sigtimedwait (Signal Catcher blocks here waiting for SIGQUIT/SIGUSR1)
-        DWORD ms = INFINITE;
-        if (a2) {
-            auto* ts = (const i64*)a2;
-            ms = (DWORD)std::max<i64>(0, ts[0] * 1000 + ts[1] / 1000000);
-        }
-        DWORD wr = WaitForSingleObject(c->sigwait_ev, ms);
-        if (wr == WAIT_OBJECT_0) {
-            int sig = c->sigwait_sig.exchange(0);
-            if (a1 && sig) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; }
-            return sig ? sig : -4;
-        }
-        return L_EAGAIN;
-    }
     case 131: { // sigaltstack
         if (a1) {
             auto* old = (LinuxStackT*)a1;
@@ -2554,19 +2543,6 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         fflush(stdout);
         print_stats();
         ExitProcess((UINT)a0);
-    case 234: { // tgkill(tgid, tid, sig)
-        u64 target_tid = a1;
-        int sig = (int)a2;
-        std::lock_guard<std::mutex> lk(g_threads_mu);
-        for (Ctx* tc : g_threads) {
-            if (tc->tid == target_tid) {
-                tc->sigwait_sig.store(sig);
-                if (tc->sigwait_ev) SetEvent(tc->sigwait_ev);
-                return 0;
-            }
-        }
-        return -3; // ESRCH
-    }
     case 257: return handle_openat((int)a0, (const char*)a1, a2, a3); // openat
     case 262: { // newfstatat
         std::string p((const char*)a1 ? (const char*)a1 : "");
@@ -2687,7 +2663,8 @@ extern "C" u64 dispatch(Ctx* c) {
         r[0] = (u64)ret;
         r[1] = c->next_rip;
         r[11] = c->rflags;
-        if (ret == -4 && (nr == 0 || nr == 1 || nr == 19 || nr == 20 || nr == 61)) {
+        // A futex wait starts over only if it has no relative time limit.
+        if (ret == -4 && (nr == 0 || nr == 1 || nr == 19 || nr == 20 || nr == 61 || (nr == 202 && (!r[10] || (r[6] & 0x7F) == 9)))) {
             // Interrupted: go again unless a handler without SA_RESTART runs.
             u64 p = deliverable(c);
             int sig = p ? (int)_tzcnt_u64(p) + 1 : 0;
@@ -2697,7 +2674,7 @@ extern "C" u64 dispatch(Ctx* c) {
         return lookup_or_translate(c->next_rip);
     }
     case K_SIGDELIVER:
-        return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, false);
+        return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, 0);
     case K_ASYNC: {
         u64 h = take_signal(c);
         return h ? h : lookup_or_translate(c->next_rip);

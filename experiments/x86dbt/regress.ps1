@@ -145,6 +145,15 @@ if (Test-Path $ubuntu) {
     Remove-Item (Join-Path $ubuntu 'tmp\net_mmap')
     if (($rN.Lines -join "`n") -notmatch 'ALL GUEST TESTS PASSED') { throw "network/mapping tests failed`n$($rN.Lines -join "`n")" }
     Write-Host "  PASS: $(@($rN.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) network and mapping checks"
+    # Signals to threads, /proc/<pid>/task, fork and execve from threads.
+    & "$($A2W.Llvm)\bin\clang.exe" --target=x86_64-linux-android30 "--sysroot=$($A2W.Llvm)\sysroot" -O1 -static -o (Join-Path $ubuntu 'tmp\test-threads') (Join-Path $here 'test-threads.c')
+    if ($LASTEXITCODE -ne 0) { throw "compile test-threads failed ($LASTEXITCODE)" }
+    Copy-Item (Join-Path $here 'test-pthread.py') (Join-Path $ubuntu 'tmp\test-pthread.py') -Force
+    $rT = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '-c', 'timeout 30 /tmp/test-threads; ! which python3 >/dev/null || timeout 15 python3 /tmp/test-pthread.py; true')
+    Remove-Item (Join-Path $ubuntu 'tmp\test-threads'), (Join-Path $ubuntu 'tmp\test-pthread.py')
+    $tl = $rT.Lines -join "`n"
+    if ($tl -notmatch 'ALL THREAD TESTS PASSED' -or $tl -match '\[FAIL\]') { throw "thread tests failed`n$tl" }
+    Write-Host "  PASS: $(@($rT.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) thread checks"
 } else {
     Write-Host "[6/6] Skipped: no ubuntu-rootfs-amd64 (tools\fetch-ubuntu.ps1 -Arch amd64)"
 }

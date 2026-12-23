@@ -13,12 +13,21 @@ struct ProcSlot {
     i32 pid, ppid, pgid, sid;
     i32 status;                // wait(2) status
     volatile LONG64 pending;   // signals sent to the process
+    volatile LONG sender;      // who sent the last one
     i64 utime, stime;          // 100 ns, with waited-for children; valid in state 2
     volatile LONG stop;        // 0 running, else the signal that stopped it
     volatile LONG stop_news;   // 1 stopped, 2 continued: not yet reported by wait4
     volatile LONG no_zombies;  // SIGCHLD ignored or SA_NOCLDWAIT: children vanish at once
     volatile DWORD winpid;     // 0 until the process is up
+    volatile DWORD main_winid; // Windows id of the main thread
 };
+struct ThreadSlot {            // every thread but the main ones, for /proc/<pid>/task
+    volatile LONG pid;         // 0 free, -1 being filled in
+    i32 tid;
+    DWORD winid;
+    char comm[16];
+};
+static const int MAX_THREADS = 8192;
 static const int MAX_PROCS = 1024;
 struct ProcName {              // for /proc/<pid>
     char comm[16], exe[128];
@@ -40,6 +49,8 @@ struct Shared {
     LONG tty_len;              // terminal input that was read but not used yet; shared, so that
     char tty_buf[16384];       // a program finds what the shell read ahead
     ProcSlot procs[MAX_PROCS];
+    volatile LONG thread_top;  // one past the highest slot used
+    ThreadSlot threads[MAX_THREADS];
     ProcName names[MAX_PROCS]; // same index as procs
     volatile LONG desc_hint, desc_top; // next slot to try, one past the highest used
     volatile LONG flock_mu;
@@ -49,8 +60,6 @@ static Shared* g_sh = nullptr;
 static ProcSlot* g_me = nullptr;
 static DWORD g_root_winpid = 0;
 static HANDLE g_sig_ev = nullptr;    // named; set by whoever sends this process a signal
-static HANDLE g_wake_ev = nullptr;   // ends blocking calls of the main thread
-static HANDLE g_main_thread = nullptr;
 static Ctx* g_main_ctx = nullptr;
 static std::mutex g_child_mu;
 static std::map<int, HANDLE> g_children;
@@ -58,7 +67,7 @@ static i64 g_child_utime = 0, g_child_stime = 0;
 static std::atomic<i64> g_alarm_at{0};   // GetTickCount64 of the next SIGALRM, 0 = none
 static std::atomic<i64> g_alarm_every{0};
 static u32 g_umask = 022;
-static char g_comm[16] = "dbt";
+static char g_comm[16] = "dbt"; // of the program, see publish_name
 struct LinkLog {               // shared by all sessions on one rootfs
     volatile LONG64 size;      // valid bytes of the symlink file
     u64 base;                  // its size when `tail` was empty
@@ -71,7 +80,7 @@ static DWORD g_con_in_mode = 0, g_con_out_mode = 0;
 static HANDLE g_con_in = INVALID_HANDLE_VALUE, g_con_out = INVALID_HANDLE_VALUE;
 static UINT g_con_cp = 0, g_con_ocp = 0;
 static volatile bool g_stopped = false; // the main thread waits for SIGCONT
-static DWORD g_main_winid = 0;
+static std::atomic<Ctx*> g_exec_ctx{nullptr}; // it is in execve: the other threads have to go
 static bool g_con_stale = false;     // cloned: the console does not know this process yet
 
 static const long long EXEC_DONE = LLONG_MIN;  // from execve: the registers are the new program's
@@ -110,10 +119,30 @@ static ProcSlot* new_proc(int pid, int ppid, int pgid, int sid) {
     for (auto& p : g_sh->procs) {
         if (InterlockedCompareExchange(&p.state, 1, 0)) continue;
         p.pid = pid; p.ppid = ppid; p.pgid = pgid; p.sid = sid;
-        p.status = 0; p.pending = 0; p.stop = 0; p.stop_news = 0; p.no_zombies = 0; p.winpid = 0; p.utime = p.stime = 0;
+        p.status = 0; p.pending = 0; p.stop = 0; p.stop_news = 0; p.no_zombies = 0; p.winpid = p.main_winid = 0; p.utime = p.stime = 0;
         return &p;
     }
     return nullptr;
+}
+
+static Ctx* cur_ctx() { return (Ctx*)TlsGetValue(g_tls_ctx_slot); }
+
+static void register_thread(Ctx* c, DWORD winid) {
+    for (int i = 1; i < MAX_THREADS; i++) {
+        ThreadSlot& t = g_sh->threads[i];
+        if (t.pid || InterlockedCompareExchange(&t.pid, -1, 0)) continue;
+        t.tid = (i32)c->tid;
+        t.winid = winid;
+        memcpy(t.comm, c->comm, sizeof t.comm);
+        for (LONG top; (top = g_sh->thread_top) <= i;) InterlockedCompareExchange(&g_sh->thread_top, i + 1, top);
+        InterlockedExchange(&t.pid, (LONG)g_pid);
+        c->thread_slot = i;
+        return;
+    }
+}
+
+static void unregister_threads(int pid) { // of a process that is gone
+    for (LONG i = 1; i < g_sh->thread_top; i++) InterlockedCompareExchange(&g_sh->threads[i].pid, 0, pid);
 }
 
 static bool sig_default_ignored(int s) { return s == 17 || s == 18 || s == 23 || s == 28; }
@@ -144,6 +173,7 @@ struct TtyBuf {
 static void post_signal(ProcSlot* p, int sig) {
     if (sig == 18) InterlockedAnd64(&p->pending, ~(0xFll << 18)); // SIGCONT and the stop signals cancel each other
     if (sig_default_stops(sig)) InterlockedAnd64(&p->pending, ~(1ll << 17));
+    p->sender = g_me->pid;
     InterlockedOr64(&p->pending, 1ll << (sig - 1));
     if (p == g_me) { SetEvent(g_sig_ev); return; }
     HANDLE e = sig_event(p->pid, false);
@@ -172,6 +202,7 @@ static void drop_file_locks();
         if (g_con_out != INVALID_HANDLE_VALUE) { SetConsoleMode(g_con_out, g_con_out_mode); SetConsoleOutputCP(g_con_ocp); }
     }
     if (g_me) {
+        unregister_threads(g_me->pid);
         for (auto& p : g_sh->procs) // the slot may be getting a new owner this moment
             if (p.state && InterlockedCompareExchange((volatile LONG*)&p.ppid, 1, g_me->pid) == g_me->pid && p.state == 2) p.state = 0;
         i64 u, s;
@@ -193,66 +224,132 @@ static void drop_file_locks();
     for (;;) Sleep(INFINITE);
 }
 
-static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err, bool async);
+static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err, int sender);
+
+// Signals sent to the process go to the main thread, or if that blocks them to any other that
+// does not. Only the main thread looks at the ones that stop or do nothing.
+static u64 process_signals(Ctx* c) {
+    u64 p = (u64)g_me->pending;
+    if (c == g_main_ctx || !p) return p;
+    u64 out = 0;
+    for (p &= g_main_ctx->sigmask; p; p &= p - 1) {
+        int sig = (int)_tzcnt_u64(p) + 1;
+        u64 h = g_sigactions[sig].handler;
+        if (h > 1 || (h == 0 && !sig_default_ignored(sig) && !sig_default_stops(sig))) out |= 1ull << (sig - 1);
+    }
+    return out;
+}
 
 static u64 deliverable(Ctx* c) {
-    u64 p = c->tpending.load();
-    if (c == g_main_ctx) p |= (u64)g_me->pending;
-    return p & (~c->sigmask | (1ull << 8));
+    return (c->tpending.load() | process_signals(c)) & (~c->sigmask | (1ull << 8));
+}
+
+// Takes one pending signal off the list; false if another thread was faster.
+static bool claim_signal(Ctx* c, int sig, int* sender = nullptr) {
+    u64 bit = 1ull << (sig - 1);
+    if (sender) *sender = -(int)g_pid;
+    if (c->tpending.fetch_and(~bit) & bit) return true;
+    if (sender) *sender = g_me->sender ? (int)g_me->sender : 1;
+    return (process_signals(c) & bit) && ((u64)InterlockedAnd64(&g_me->pending, ~(LONG64)bit) & bit);
+}
+
+// SIGSTOP and friends stop all threads. They may hold any lock but g_threads_mu meanwhile.
+static void hold_other_threads(bool hold) {
+    std::lock_guard<std::mutex> lk(g_threads_mu);
+    for (Ctx* t : g_threads) if (t != g_main_ctx && t->thread) { if (hold) SuspendThread(t->thread); else ResumeThread(t->thread); }
 }
 
 // The default action of SIGTSTP and friends: the main thread waits here for SIGCONT.
 static void stop_here(int sig) {
     ProcSlot* parent = find_proc(g_me->ppid);
-    g_stopped = true;
     InterlockedExchange(&g_me->stop, sig);
     InterlockedExchange(&g_me->stop_news, 1);
     if (parent) post_signal(parent, 17);
-    while (!(g_me->pending & (1ll << 17))) WaitForSingleObject(g_wake_ev, 100); // SIGKILL: the watcher ends us
+    hold_other_threads(true);
+    g_stopped = true;
+    while (!(g_me->pending & (1ll << 17))) WaitForSingleObject(g_main_ctx->wake_ev, 100); // SIGKILL: the watcher ends us
+    g_stopped = false;
+    hold_other_threads(false);
     if (g_sigactions[18].handler <= 1) InterlockedAnd64(&g_me->pending, ~(1ll << 17));
     InterlockedExchange(&g_me->stop, 0);
     InterlockedExchange(&g_me->stop_news, 2);
-    g_stopped = false;
     if (parent) post_signal(parent, 17);
 }
 
-// Whether a pending signal would interrupt a blocking call (ignored ones are dropped).
+static bool must_leave(Ctx* c) { // for another thread's execve
+    Ctx* e = g_exec_ctx.load();
+    return e && e != c;
+}
+
+// Whether a pending signal would interrupt a blocking call (ignored ones are dropped). Called
+// by the thread itself and by the signal watcher.
 static bool interrupted(Ctx* c) {
-    u64 p = deliverable(c);
-    while (p) {
+    if (must_leave(c)) return true;
+    for (u64 p = deliverable(c); p; p &= p - 1) {
         int sig = (int)_tzcnt_u64(p) + 1;
-        p &= p - 1;
         u64 h = g_sigactions[sig].handler;
-        bool stops = h == 0 && sig_default_stops(sig);
-        if (stops && c == g_main_ctx && GetCurrentThreadId() == g_main_winid) {
-            c->tpending.fetch_and(~(1ull << (sig - 1)));
-            InterlockedAnd64(&g_me->pending, ~(1ll << (sig - 1)));
-            stop_here(sig); // the call this one is in goes on afterwards
-            p = deliverable(c);
-            continue;
+        if (h == 0 && sig_default_stops(sig)) {
+            if (c != g_main_ctx) { // stopping is the main thread's job
+                if (claim_signal(c, sig)) post_signal(g_me, sig);
+                continue;
+            }
+            if (cur_ctx() != c) return true;
+            if (claim_signal(c, sig)) stop_here(sig); // the call this one is in goes on afterwards
+            return interrupted(c);
         }
         if (h > 1 || (h == 0 && !sig_default_ignored(sig))) return true;
-        c->tpending.fetch_and(~(1ull << (sig - 1)));
-        if (c == g_main_ctx) InterlockedAnd64(&g_me->pending, ~(1ll << (sig - 1)));
+        claim_signal(c, sig);
     }
     return false;
+}
+
+// Ends the calling guest thread, which is not the last one.
+[[noreturn]] static void leave_thread(Ctx* c) {
+    if (c->clear_child_tid) {
+        *(volatile u32*)c->clear_child_tid = 0;
+        WakeByAddressAll((void*)c->clear_child_tid);
+    }
+    if (c->thread_slot) InterlockedExchange(&g_sh->threads[c->thread_slot].pid, 0);
+    free_ctx(c);
+    // The thread-detach code of DLLs does not expect to run in a cloned process.
+    if (GetCurrentProcessId() != g_root_winpid) TerminateThread(GetCurrentThread(), 0);
+    ExitThread(0);
 }
 
 // Before going back to guest code at c->next_rip: runs what pending signals ask for.
 // Returns the host address of a handler, or 0.
 static u64 take_signal(Ctx* c) {
+    if (must_leave(c)) leave_thread(c);
     while (u64 p = deliverable(c)) {
         int sig = (int)_tzcnt_u64(p) + 1;
-        u64 bit = 1ull << (sig - 1);
-        c->tpending.fetch_and(~bit);
-        if (c == g_main_ctx) InterlockedAnd64(&g_me->pending, ~(LONG64)bit);
+        int sender;
+        if (!claim_signal(c, sig, &sender)) continue;
         u64 h = g_sigactions[sig].handler;
         if (h == 1 || (h == 0 && sig_default_ignored(sig))) continue;
-        if (h == 0 && sig_default_stops(sig)) { if (c == g_main_ctx) stop_here(sig); continue; }
+        if (h == 0 && sig_default_stops(sig)) { if (c == g_main_ctx) stop_here(sig); else post_signal(g_me, sig); continue; }
         if (h == 0) exit_proc(sig);
-        return deliver_signal_frame(c, sig, 0, c->next_rip, 0, true);
+        return deliver_signal_frame(c, sig, 0, c->next_rip, 0, sender);
     }
     return 0;
+}
+
+// Before execve: ends the other threads. The caller becomes the main thread.
+static void end_other_threads(Ctx* c) {
+    auto alone = [] { std::lock_guard<std::mutex> lk(g_threads_mu); return g_threads.size() == 1; };
+    if (!alone()) {
+        g_exec_ctx = c;
+        SetEvent(g_sig_ev);
+        for (int i = 0; i < 2000 && !alone(); i++) Sleep(1);
+        std::lock_guard<std::mutex> lk(g_threads_mu);
+        for (Ctx* t : g_threads) if (t != c && t->thread) TerminateThread(t->thread, 0); // stuck in a host call
+        g_threads.assign(1, c);
+        unregister_threads((int)g_pid);
+        g_exec_ctx = nullptr;
+    }
+    c->thread_slot = 0;
+    c->tid = g_pid;
+    g_main_ctx = c;
+    g_me->main_winid = GetCurrentThreadId();
 }
 
 // A child that died without saying so (killed from outside, out of memory) gets its status and
@@ -267,15 +364,21 @@ static void check_children() {
     }
 }
 
-// Gets the main thread to look at its pending signals: out of a blocking host call, or out
-// of translated code at a point where all guest registers are in place.
-static void poke_main_thread() {
-    CancelSynchronousIo(g_main_thread);
-    SetEvent(g_wake_ev);
-    if (SuspendThread(g_main_thread) == (DWORD)-1) return;
+// Gets a thread to look at its pending signals: out of a blocking host call, or out of
+// translated code at a point where all guest registers are in place. Needs g_threads_mu.
+static void poke_thread(Ctx* c) {
+    if (!c->thread) return;
+    if (c->cancellable) CancelSynchronousIo(c->thread);
+    SetEvent(c->wake_ev);
+    if (void* at = c->futex_addr.load()) {
+        c->futex_poked = true;
+        WakeByAddressAll(at);
+    }
+    if (SuspendThread(c->thread) == (DWORD)-1) return;
+    // It may hold the heap lock now: nothing here may allocate.
     CONTEXT ctx;
     ctx.ContextFlags = CONTEXT_CONTROL;
-    if (GetThreadContext(g_main_thread, &ctx) && TryAcquireSRWLockShared(&g_xlate_lock)) {
+    if (GetThreadContext(c->thread, &ctx) && TryAcquireSRWLockShared(&g_xlate_lock)) {
         u64 pc = ctx.Rip;
         auto it = g_host_blocks.upper_bound(pc);
         if (it != g_host_blocks.begin()) {
@@ -283,21 +386,21 @@ static void poke_main_thread() {
             if (pc >= bi.host_start && pc < bi.host_end) {
                 for (const auto& im : bi.insns) {
                     if (im.host_off != pc - bi.host_start) continue;
-                    g_main_ctx->next_rip = bi.guest_start + im.guest_off;
-                    g_main_ctx->site = 0;
-                    g_main_ctx->kind = K_ASYNC;
+                    c->next_rip = bi.guest_start + im.guest_off;
+                    c->site = 0;
+                    c->kind = K_ASYNC;
                     ctx.Rip = THUNK;
-                    SetThreadContext(g_main_thread, &ctx);
+                    SetThreadContext(c->thread, &ctx);
                     break;
                 }
             }
         }
         ReleaseSRWLockShared(&g_xlate_lock);
     }
-    ResumeThread(g_main_thread);
+    ResumeThread(c->thread);
 }
 
-// One per process: acts on incoming signals while the main thread is busy or blocked.
+// One per process: acts on incoming signals while the guest's threads are busy or blocked.
 static DWORD WINAPI signal_watcher(LPVOID) {
     for (;;) {
         DWORD wait = INFINITE;
@@ -309,30 +412,39 @@ static DWORD WINAPI signal_watcher(LPVOID) {
             InterlockedOr64(&g_me->pending, 1ll << 13); // SIGALRM
         }
         for (int round = 0;; round++) {
-            if (g_me->pending & (1ll << 8)) exit_proc(9);
-            if (g_stopped) { SetEvent(g_wake_ev); break; }
-            if (!interrupted(g_main_ctx)) break;
-            u64 p = deliverable(g_main_ctx);
-            bool fatal = false;
-            int sig = 0;
-            for (u64 q = p; q; q &= q - 1) {
-                sig = (int)_tzcnt_u64(q) + 1;
-                if (g_sigactions[sig].handler == 0 && !sig_default_ignored(sig) && !sig_default_stops(sig)) { fatal = true; break; }
+            if (g_me->pending & (1ll << 8)) {
+                if (g_stopped) hold_other_threads(false); // they may hold locks that ending needs
+                exit_proc(9);
             }
-            if (fatal) exit_proc(sig);
-            poke_main_thread();
+            if (g_stopped) { SetEvent(g_main_ctx->wake_ev); break; }
+            bool busy = false;
+            int fatal = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_threads_mu);
+                for (Ctx* c : g_threads) {
+                    if (!interrupted(c)) continue;
+                    for (u64 q = deliverable(c); q; q &= q - 1) {
+                        int sig = (int)_tzcnt_u64(q) + 1;
+                        if (g_sigactions[sig].handler == 0 && !sig_default_ignored(sig) && !sig_default_stops(sig)) fatal = sig;
+                    }
+                    if (fatal) break;
+                    poke_thread(c);
+                    busy = true;
+                }
+            }
+            if (fatal) exit_proc(fatal);
+            if (!busy) break;
             Sleep(round < 20 ? 1 : 10);
         }
     }
 }
 
-static void start_process_threads() {
-    g_main_winid = GetCurrentThreadId();
+static void start_process_threads() { // called on the main thread
     g_me->winpid = GetCurrentProcessId();
+    g_me->main_winid = GetCurrentThreadId();
     g_sig_ev = sig_event((int)g_pid, true); // starts set: look once
     if (!g_sig_ev) die("cannot create the signal event of process %llu", (unsigned long long)g_pid);
-    g_wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_ctx->thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
     HANDLE t = CreateThread(nullptr, 64 << 10, signal_watcher, nullptr, 0, nullptr);
     if (t) CloseHandle(t);
 }
@@ -780,7 +892,7 @@ static long long read_tty(Ctx* c, u64 buf, u64 len, bool nonblock) {
         if (nonblock && !(canon ? tty_has_line() : tty_has_key())) return -11;
         // A console read cannot be cancelled, so only start one when there is something.
         if (!tty_has_key()) {
-            HANDLE hs[] = {g_wake_ev, g_con_in};
+            HANDLE hs[] = {c->wake_ev, g_con_in};
             WaitForMultipleObjects(2, hs, FALSE, 1000);
             continue;
         }
@@ -794,7 +906,7 @@ static long long read_tty(Ctx* c, u64 buf, u64 len, bool nonblock) {
             BOOL ok = ReadConsoleW(g_con_in, w, 4096, &n, &ctl);
             if (!ok || GetLastError() == ERROR_OPERATION_ABORTED || !n) {
                 // Ctrl+C or a signal: it arrives in a moment.
-                WaitForSingleObject(g_wake_ev, 20);
+                WaitForSingleObject(c->wake_ev, 20);
                 continue;
             }
             DWORD k = 0;
@@ -816,7 +928,7 @@ static long long read_tty(Ctx* c, u64 buf, u64 len, bool nonblock) {
             char u[256];
             DWORD n = 0;
             if (!ReadFile(g_con_in, u, sizeof u, &n, nullptr) || !n) {
-                WaitForSingleObject(g_wake_ev, 20);
+                WaitForSingleObject(c->wake_ev, 20);
                 continue;
             }
             TtyBuf b;
@@ -849,8 +961,11 @@ static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     for (;;) {
         if (v.pipe && interrupted(c)) return -4;
         DWORD n = 0;
-        if (ReadFile(v.h, (void*)buf, (DWORD)std::min<u64>(len, 1 << 30), &n, nullptr)) return n;
+        c->cancellable = v.pipe;
+        BOOL ok = ReadFile(v.h, (void*)buf, (DWORD)std::min<u64>(len, 1 << 30), &n, nullptr);
         DWORD e = GetLastError();
+        c->cancellable = false;
+        if (ok) return n;
         if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) return 0;
         if (e != ERROR_OPERATION_ABORTED || interrupted(c)) return win_errno(e);
     }
@@ -875,8 +990,12 @@ static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, u64 buf, u64 len) {
             if (!small) want = std::max<u64>(info.write_avail, 1);
         }
         DWORD n = 0;
-        if (!WriteFile(h, (void*)(buf + done), (DWORD)want, &n, nullptr)) {
-            long long e = win_errno();
+        c->cancellable = true;
+        BOOL ok = WriteFile(h, (void*)(buf + done), (DWORD)want, &n, nullptr);
+        DWORD err = GetLastError();
+        c->cancellable = false;
+        if (!ok) {
+            long long e = win_errno(err);
             if (e == -4 && !interrupted(c)) continue;
             if (done) return (long long)done;
             if (e == -32) c->tpending.fetch_or(1ull << 12); // SIGPIPE
@@ -935,7 +1054,7 @@ template <class F> static long long wait_for(Ctx* c, i64 timeout_ms, F ready) {
         if (interrupted(c)) return -4;
         i64 left = end < 0 ? 5 : end - (i64)GetTickCount64();
         if (end >= 0 && left <= 0) return 0;
-        WaitForSingleObject(g_wake_ev, (DWORD)std::min<i64>(left, round < 50 ? 1 : 5));
+        WaitForSingleObject(c->wake_ev, (DWORD)std::min<i64>(left, round < 50 ? 1 : 5));
     }
 }
 
@@ -952,7 +1071,7 @@ static long long do_sleep(Ctx* c, i64 ms, u64 rem = 0) {
             return -4;
         }
         if (now >= end) return 0;
-        WaitForSingleObject(g_wake_ev, (DWORD)std::min<ULONGLONG>(end - now, 1000000));
+        WaitForSingleObject(c->wake_ev, (DWORD)std::min<ULONGLONG>(end - now, 1000000));
     }
 }
 
@@ -1109,7 +1228,13 @@ static long long do_fcntl_lock(Ctx* c, int fd, u64 cmd, u64 arg) {
 }
 
 // ---- /proc/<pid> ----
-static ProcSlot* proc_of(const std::string& gp, std::string* rest) {
+// Which thread a path below /proc/<pid>/task means.
+struct TaskRef {
+    bool task = false;             // one thread, not the whole process
+    ThreadSlot* thread = nullptr;  // null: the main thread
+};
+
+static ProcSlot* proc_of(const std::string& gp, std::string* rest, TaskRef* ref = nullptr) {
     if (gp.compare(0, 6, "/proc/") != 0) return nullptr;
     size_t end = std::min(gp.find('/', 6), gp.size());
     std::string id = gp.substr(6, end - 6);
@@ -1117,12 +1242,33 @@ static ProcSlot* proc_of(const std::string& gp, std::string* rest) {
     ProcSlot* p = nullptr;
     if (id == "self") p = g_me;
     else if (!id.empty() && id.size() <= 9 && id.find_first_not_of("0123456789") == std::string::npos) p = find_proc(atoi(id.c_str()));
-    if (p) { // only the main thread is known: task/<pid>/x is the same as x
-        std::string main_task = "/task/" + std::to_string(p->pid);
-        if (rest->compare(0, main_task.size(), main_task) == 0 && (rest->size() == main_task.size() || (*rest)[main_task.size()] == '/'))
-            rest->erase(0, main_task.size());
+    if (!p || rest->compare(0, 6, "/task/") != 0) return p;
+    // task/<tid>/x looks like x of the process
+    size_t stop = std::min(rest->find('/', 6), rest->size());
+    std::string tid = rest->substr(6, stop - 6);
+    if (tid.empty() || tid.size() > 9 || tid.find_first_not_of("0123456789") != std::string::npos) return p;
+    int want = atoi(tid.c_str());
+    ThreadSlot* found = nullptr;
+    if (want != p->pid) {
+        for (LONG i = 1; i < g_sh->thread_top && !found; i++)
+            if (g_sh->threads[i].pid == p->pid && g_sh->threads[i].tid == want) found = &g_sh->threads[i];
+        if (!found) return p; // no such file
     }
+    if (ref) *ref = {true, found};
+    rest->erase(0, stop);
     return p;
+}
+
+static std::vector<int> threads_of(const ProcSlot* p) {
+    std::vector<int> v{p->pid};
+    for (LONG i = 1; i < g_sh->thread_top; i++) if (g_sh->threads[i].pid == p->pid) v.push_back(g_sh->threads[i].tid);
+    return v;
+}
+
+static void set_thread_name(Ctx* c, const char* name) {
+    strncpy(c->comm, name, 15);
+    if (c->thread_slot) memcpy(g_sh->threads[c->thread_slot].comm, c->comm, 16);
+    else memcpy(g_sh->names[g_me - g_sh->procs].comm, c->comm, 16);
 }
 
 static DWORD cpu_count() {
@@ -1139,7 +1285,7 @@ static bool virtual_dir(const std::string& gp, std::vector<std::string>* names) 
     if (ProcSlot* p = proc_of(gp, &rest)) {
         if (rest.empty())
             for (const char* n : {"\10cmdline", "\10comm", "\12cwd", "\12exe", "\4fd", "\10io", "\12root", "\10stat", "\10statm", "\10status", "\4task"}) v.push_back(n);
-        else if (rest == "/task") v.push_back("\4" + std::to_string(p->pid));
+        else if (rest == "/task") for (int tid : threads_of(p)) v.push_back("\4" + std::to_string(tid));
         else if (rest == "/fd" && p == g_me) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
             for (auto& kv : g_fds) v.push_back("\12" + std::to_string(kv.first));
@@ -1158,6 +1304,7 @@ static bool virtual_dir(const std::string& gp, std::vector<std::string>* names) 
 static void publish_name(const std::vector<std::string>& args) {
     ProcName& n = g_sh->names[g_me - g_sh->procs];
     memcpy(n.comm, g_comm, sizeof n.comm);
+    memcpy(g_main_ctx->comm, g_comm, sizeof g_comm);
     snprintf(n.exe, sizeof n.exe, "%s", g_exe_guest_path.c_str());
     std::string all;
     for (auto& a : args) all.append(a.c_str(), a.size() + 1);
@@ -1254,25 +1401,40 @@ static bool proc_file(const std::string& gp, std::string& out) {
     if (gp.compare(0, cpu_dir.size(), cpu_dir) == 0 && gp.size() > 7 && gp.compare(gp.size() - 7, 7, "/online") == 0 &&
         virtual_dir(gp.substr(0, gp.size() - 7), nullptr)) { out = "1\n"; return true; }
     std::string rest;
-    ProcSlot* p = proc_of(gp, &rest);
+    TaskRef ref;
+    ProcSlot* p = proc_of(gp, &rest, &ref);
     if (!p) return false;
+    int id = ref.thread ? ref.thread->tid : p->pid;
+    const char* comm = ref.thread ? ref.thread->comm : g_sh->names[p - g_sh->procs].comm;
     const ProcName& n = g_sh->names[p - g_sh->procs];
     bool zombie = p->state == 2;
     char buf[1024];
     ProcUsage u;
-    if (rest == "/stat" || rest == "/statm" || rest == "/status") u = proc_usage(p);
+    if (rest == "/stat" || rest == "/statm" || rest == "/status") {
+        u = proc_usage(p);
+        if (ref.task) if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, ref.thread ? ref.thread->winid : p->main_winid)) {
+            FILETIME c, e, k, us;
+            if (GetThreadTimes(h, &c, &e, &k, &us)) {
+                auto val = [](FILETIME t) { return (i64)(((u64)t.dwHighDateTime << 32) | t.dwLowDateTime); };
+                u.utime = val(us);
+                u.stime = val(k);
+                u.start = std::max<i64>(0, (val(c) - boot_time()) / 100000);
+            }
+            CloseHandle(h);
+        }
+    }
     if (rest == "/stat") {
         // Field 28 is startstack, which bionic looks up in /proc/self/maps.
-        snprintf(buf, sizeof buf, "%d (%.15s) %c %d %d %d 34816 %ld 4194304 100 0 0 0 %lld %lld 0 0 20 0 1 0 %lld %llu %llu 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                 p->pid, n.comm, zombie ? 'Z' : p == g_me ? 'R' : 'S', p->ppid, p->pgid, p->sid, g_sh->fg_pgid,
-                 (long long)u.utime / 100000, (long long)u.stime / 100000, (long long)u.start, (unsigned long long)u.size,
+        snprintf(buf, sizeof buf, "%d (%.15s) %c %d %d %d 34816 %ld 4194304 100 0 0 0 %lld %lld 0 0 20 0 %d 0 %lld %llu %llu 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                 id, comm, zombie ? 'Z' : p == g_me ? 'R' : 'S', p->ppid, p->pgid, p->sid, g_sh->fg_pgid,
+                 (long long)u.utime / 100000, (long long)u.stime / 100000, (int)threads_of(p).size(), (long long)u.start, (unsigned long long)u.size,
                  (unsigned long long)u.rss / 4096, (unsigned long long)(STACK_TOP - 4096));
     } else if (rest == "/statm") {
         snprintf(buf, sizeof buf, "%llu %llu 0 0 0 %llu 0\n", (unsigned long long)u.size / 4096, (unsigned long long)u.rss / 4096, (unsigned long long)u.size / 4096);
     } else if (rest == "/status") {
-        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nThreads:\t1\n",
-                 n.comm, g_umask, zombie ? "Z (zombie)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, p->pid, p->ppid,
-                 (unsigned long long)u.size >> 10, (unsigned long long)u.rss >> 10);
+        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nThreads:\t%d\n",
+                 comm, g_umask, zombie ? "Z (zombie)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, id, p->ppid,
+                 (unsigned long long)u.size >> 10, (unsigned long long)u.rss >> 10, (int)threads_of(p).size());
     } else if (rest == "/io") {
         IO_COUNTERS io{};
         if (HANDLE h = p->state == 1 && p->winpid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p->winpid) : nullptr) {
@@ -1282,7 +1444,7 @@ static bool proc_file(const std::string& gp, std::string& out) {
         snprintf(buf, sizeof buf, "rchar: %llu\nwchar: %llu\nsyscr: %llu\nsyscw: %llu\nread_bytes: %llu\nwrite_bytes: %llu\ncancelled_write_bytes: 0\n",
                  io.ReadTransferCount, io.WriteTransferCount, io.ReadOperationCount, io.WriteOperationCount, io.ReadTransferCount, io.WriteTransferCount);
     } else if (rest == "/comm") {
-        snprintf(buf, sizeof buf, "%.15s\n", n.comm);
+        snprintf(buf, sizeof buf, "%.15s\n", comm);
     } else if (rest == "/cmdline") {
         out.assign(n.cmd, zombie ? 0 : n.cmd_len);
         return true;
@@ -1491,6 +1653,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     if (!slot) return -11;
     LONG parent_no_zombies = g_me->no_zombies;
     g_sh->names[slot - g_sh->procs] = g_sh->names[g_me - g_sh->procs];
+    memcpy(g_sh->names[slot - g_sh->procs].comm, c->comm, 16);
     fflush(stdout);
     fflush(stderr);
     // No other thread may be inside one of our locks when the memory is copied.
@@ -1528,7 +1691,10 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         c->tid = g_pid;
         c->tpending.store(0);
         c->net_pipe = nullptr;
-        c->sigwait_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        c->wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        c->thread_slot = 0;
+        c->futex_addr = nullptr;
+        g_exec_ctx = nullptr;
         c->clear_child_tid = (flags & 0x00200000) ? ctid : 0;
         if (stack) c->gpr[4] = stack;
         if (flags & 0x00080000) { c->fs_base = tls; TlsSetValue(g_tls_fs_slot, (LPVOID)tls); }
@@ -1574,6 +1740,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     for (; argv && *argv; argv++) av.push_back(*argv);
     for (; envp && *envp; envp++) ev.push_back(*envp);
     std::string execfn = path;
+    if (std::string rest; ProcSlot* p = proc_of(gp, &rest)) if (rest == "/exe") gp = g_sh->names[p - g_sh->procs].exe;
     for (int depth = 0;; depth++) {
         std::string hp = guest_to_host(gp);
         DWORD attr = GetFileAttributesA(hp.c_str());
@@ -1609,6 +1776,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     }
 
     // From here on there is no way back.
+    end_other_threads(c);
     {
         std::lock_guard<std::mutex> lk(g_fd_mu);
         for (auto it = g_fds.begin(); it != g_fds.end();) {
@@ -1651,7 +1819,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
 
 static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage) {
     for (;;) {
-        std::vector<HANDLE> hs{g_wake_ev};
+        std::vector<HANDLE> hs{c->wake_ev};
         {
             std::lock_guard<std::mutex> lk(g_child_mu);
             for (auto it = g_children.begin(); it != g_children.end(); ++it) {
@@ -1684,7 +1852,7 @@ static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage
                 else st = 9; // it did not get to exit_proc, see check_children
                 g_child_utime += u;
                 g_child_stime += s;
-                if (p) InterlockedExchange(&p->state, 0);
+                if (p) { if (st == 9) unregister_threads(p->pid); InterlockedExchange(&p->state, 0); }
                 int pid = it->first;
                 CloseHandle(it->second);
                 g_children.erase(it);
@@ -1728,6 +1896,18 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 0: case 19: case 1: case 20: case 18: { // read, readv, write, writev, pwrite64
         FdView v;
         if (!fd_view((int)a0, &v)) RET(-9);
+        if (v.old && nr == 1) { // pthread_setname_np writes /proc/self/task/<tid>/comm
+            std::string path, rest;
+            { std::lock_guard<std::mutex> lk(g_fd_mu); FdObj& o = g_fds[(int)a0]; if (o.is_vfile) path = o.guest_path; }
+            TaskRef ref;
+            if (!path.empty() && proc_of(path, &rest, &ref) == g_me && rest == "/comm") {
+                std::string name((const char*)a1, (size_t)std::min<u64>(a2, 15));
+                while (!name.empty() && name.back() == '\n') name.pop_back();
+                std::lock_guard<std::mutex> lk(g_threads_mu);
+                for (Ctx* t : g_threads) if (t->tid == (ref.thread ? (u64)ref.thread->tid : g_pid)) set_thread_name(t, name.c_str());
+                RET(a2);
+            }
+        }
         if (v.old) return false;
         if (nr == 18) {
             OVERLAPPED ov{};
@@ -2178,15 +2358,47 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 435: RET(-38); // clone3: callers fall back to clone
     case 59: RET(do_execve(c, (const char*)a0, (char**)a1, (char**)a2));
     case 61: RET(do_wait4(c, (int)a0, (u32*)a1, a2, a3));
-    case 60: if (c != g_main_ctx) return false; [[fallthrough]];
+    case 60: // exit ends the thread; the process lives until the last one is gone
+        if (c != g_main_ctx) leave_thread(c);
+        c->sigmask = ~0ull; // signals go to the others
+        for (;;) {
+            { std::lock_guard<std::mutex> lk(g_threads_mu); if (g_threads.size() == 1) break; }
+            if (c->clear_child_tid) { *(volatile u32*)c->clear_child_tid = 0; WakeByAddressAll((void*)c->clear_child_tid); c->clear_child_tid = 0; }
+            WaitForSingleObject(c->wake_ev, 20);
+        }
+        [[fallthrough]];
     case 231: exit_proc((int)(a0 & 0xFF) << 8);
     case 62: RET(do_kill((int)a0, (int)a1));
-    case 200: case 234: { // tkill, tgkill
-        u64 tid = nr == 200 ? a0 : a1;
-        int sig = (int)(nr == 200 ? a1 : a2);
+    case 129: RET(do_kill((int)a0, (int)a1)); // rt_sigqueueinfo
+    case 200: case 234: case 297: { // tkill, tgkill, rt_tgsigqueueinfo
+        int tid = (int)(nr == 200 ? a0 : a1), sig = (int)(nr == 200 ? a1 : a2);
         if (sig < 0 || sig > 64) RET(-22);
-        if (tid == c->tid) { if (sig) c->tpending.fetch_or(1ull << (sig - 1)); RET(0); }
-        return nr == 234 ? false : (*ret = -3, true);
+        if (nr == 200 || a0 == g_pid) {
+            std::lock_guard<std::mutex> lk(g_threads_mu);
+            for (Ctx* t : g_threads) {
+                if (t->tid != (u64)tid) continue;
+                if (sig) t->tpending.fetch_or(1ull << (sig - 1));
+                if (sig && t != c) SetEvent(g_sig_ev);
+                RET(0);
+            }
+        }
+        if (find_proc(tid) && tid != (int)g_pid) RET(do_kill(tid, sig)); // the main thread of another process
+        RET(-3);
+    }
+    case 202: { // futex: the waits, which signals must be able to end
+        int op = (int)(a1 & 0x7F);
+        if (op != 0 && op != 9) return false;
+        c->futex_poked = false;
+        c->futex_addr = (void*)a0;
+        if (interrupted(c)) { c->futex_addr = nullptr; RET(-4); }
+        static thread_local bool inside = false;
+        if (inside) return false;
+        inside = true;
+        long long r = sys(c, nr, a0, a1, a2, a3, a4, a5);
+        inside = false;
+        c->futex_addr = nullptr;
+        if (r == 0 && c->futex_poked && interrupted(c)) r = -4;
+        RET(r);
     }
     case 13: { // rt_sigaction
         int sig = (int)a0;
@@ -2198,27 +2410,22 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (a1 && sig == 17) g_me->no_zombies = g_sigactions[17].handler == 1 || (g_sigactions[17].flags & 2);
         RET(0);
     }
-    case 128: { // rt_sigtimedwait: signals to the main thread or the process
-        if (c != g_main_ctx) return false;
+    case 128: { // rt_sigtimedwait: signals to this thread or the process
         u64 set = *(u64*)a0 & ~(1ull << 8);
         i64 end = a2 ? (i64)GetTickCount64() + ts_ms(a2) : -1;
         for (;;) {
             if (u64 hit = (c->tpending.load() | (u64)g_me->pending) & set) {
                 int sig = (int)_tzcnt_u64(hit) + 1;
-                c->tpending.fetch_and(~(1ull << (sig - 1)));
-                InterlockedAnd64(&g_me->pending, ~(1ll << (sig - 1)));
-                if (a1) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; }
-                RET(sig);
-            }
-            if (int sig = c->sigwait_sig.exchange(0)) { // tgkill from another thread
-                if (a1) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; }
+                u64 bit = 1ull << (sig - 1);
+                bool own = (c->tpending.fetch_and(~bit) & bit) != 0;
+                if (!own && !((u64)InterlockedAnd64(&g_me->pending, ~(LONG64)bit) & bit)) continue;
+                if (a1) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; ((i32*)a1)[2] = own ? -6 : 0; ((i32*)a1)[4] = own ? (i32)g_pid : g_me->sender; }
                 RET(sig);
             }
             if (interrupted(c)) RET(-4);
             i64 left = end < 0 ? 20 : end - (i64)GetTickCount64();
             if (left <= 0) RET(-11);
-            HANDLE hs[] = {g_wake_ev, c->sigwait_ev};
-            WaitForMultipleObjects(2, hs, FALSE, (DWORD)std::min<i64>(left, 20));
+            WaitForSingleObject(c->wake_ev, (DWORD)std::min<i64>(left, 20));
         }
     }
     case 14: { // rt_sigprocmask
@@ -2240,7 +2447,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             c->has_saved_mask = true;
             c->sigmask = *(u64*)a0;
         }
-        while (!interrupted(c)) if (WaitForSingleObject(g_wake_ev, 1000) == WAIT_TIMEOUT) check_children();
+        while (!interrupted(c)) if (WaitForSingleObject(c->wake_ev, 1000) == WAIT_TIMEOUT) check_children();
         RET(-4);
     }
     case 35: RET(do_sleep(c, ts_ms(a0), a1));
@@ -2346,8 +2553,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     }
     case 229: if (a1) { ((i64*)a1)[0] = 0; ((i64*)a1)[1] = 1; } RET(0); // clock_getres
     case 157: // prctl
-        if (a0 == 15) { strncpy(g_comm, (const char*)a1, 15); if (c == g_main_ctx) memcpy(g_sh->names[g_me - g_sh->procs].comm, g_comm, 16); RET(0); }
-        if (a0 == 16) { memcpy((void*)a1, g_comm, 16); RET(0); }
+        if (a0 == 15) { set_thread_name(c, (const char*)a1); RET(0); }
+        if (a0 == 16) { memcpy((void*)a1, c->comm, 16); RET(0); }
         return false;
     }
     return false;
