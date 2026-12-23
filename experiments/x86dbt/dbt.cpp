@@ -1187,6 +1187,11 @@ static void record_vma(u64 start, u64 end, u64 prot, const std::string& label) {
     g_simple_vmas.swap(out);
 }
 // Lazy demand-paged anonymous reservations (e.g. Berberis 48 GiB MAP_NORESERVE table, ART heap).
+// Only for sizes that cannot be committed up front: a page fault in guest code makes Windows
+// write its exception record right below rsp, over the 128-byte red zone where leaf functions
+// of the System V ABI keep data (liblzma's match finder broke this way).
+static const u64 LAZY_MIN = 256ull << 20;
+static const u64 LAZY_CHUNK = 1ull << 20; // committed per fault, to have few of them
 struct LazyRegion { u64 start, end, prot; };
 static std::vector<LazyRegion> g_lazy_regions;
 
@@ -1207,10 +1212,10 @@ static void remove_lazy_range(u64 start, u64 end) {
     g_lazy_regions.swap(out);
 }
 
-static bool lookup_lazy_prot(u64 addr, u64* out_prot) {
+static bool lookup_lazy_prot(u64 addr, u64* out_prot, u64* start, u64* end) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
     for (const auto& r : g_lazy_regions) {
-        if (addr >= r.start && addr < r.end) { *out_prot = r.prot; return true; }
+        if (addr >= r.start && addr < r.end) { *out_prot = r.prot; *start = r.start; *end = r.end; return true; }
     }
     return false;
 }
@@ -1811,7 +1816,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool anon = (flags & 0x20) != 0;
         bool map32 = (flags & 0x40) != 0; // MAP_32BIT
         bool noreserve = (flags & 0x4000) != 0;
-        bool lazy = anon && prot != 0 && (noreserve || len >= (16ull << 20));
+        bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= LAZY_MIN);
         u64 base = 0;
         if (fixed) {
             for (u64 pg = addr & ~0xFFFull; pg < addr + len; pg += 4096) {
@@ -1946,7 +1951,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         }
         remove_lazy_range(a0, a0 + len);
         record_vma(a0, a0 + len, a2, "");
-        if (a2 != 0 && len >= (16ull << 20)) {
+        if (a2 != 0 && len >= LAZY_MIN) {
             add_lazy_region(a0, a0 + len, a2);
             return 0;
         }
@@ -2590,12 +2595,16 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
     // 1b. Demand-page commit for lazy MAP_NORESERVE / large anonymous reservations
     if (code == EXCEPTION_ACCESS_VIOLATION) {
         u64 addr = ep->ExceptionRecord->ExceptionInformation[1];
-        u64 lprot = 0;
-        if (lookup_lazy_prot(addr, &lprot)) {
+        u64 lprot = 0, lstart = 0, lend = 0;
+        if (lookup_lazy_prot(addr, &lprot, &lstart, &lend)) {
             bool is_write = (ep->ExceptionRecord->ExceptionInformation[0] == 1);
             if (!is_write || (lprot & 2)) {
                 u64 page = addr & ~0xFFFull;
-                if (VirtualAlloc((void*)page, 4096, MEM_COMMIT, win_prot(lprot))) {
+                u64 from = std::max(page & ~(LAZY_CHUNK - 1), lstart), to = std::min((page & ~(LAZY_CHUNK - 1)) + LAZY_CHUNK, lend);
+                MEMORY_BASIC_INFORMATION mi;
+                bool fresh = VirtualQuery((void*)from, &mi, sizeof mi) && mi.State == MEM_RESERVE && (u64)mi.BaseAddress + mi.RegionSize >= to;
+                if ((fresh && VirtualAlloc((void*)from, to - from, MEM_COMMIT, win_prot(lprot))) ||
+                    VirtualAlloc((void*)page, 4096, MEM_COMMIT, win_prot(lprot))) {
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
             }
@@ -2727,12 +2736,9 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
         at_base = interp_elf.bias;
     }
 
-    // Initial stack: the top is committed, the rest when the guest gets there.
-    const u64 top_commit = 512 << 10;
-    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - STACK_SIZE), STACK_SIZE, MEM_RESERVE, PAGE_NOACCESS);
-    if (!stack || !VirtualAlloc(stack + STACK_SIZE - top_commit, top_commit, MEM_COMMIT, PAGE_READWRITE))
-        die("cannot map guest stack (%lu)", GetLastError());
-    add_lazy_region((u64)stack, STACK_TOP - top_commit, 3);
+    // Initial stack, committed in full: Windows cannot deliver a fault on a stack that is not there.
+    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - STACK_SIZE), STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!stack) die("cannot map guest stack (%lu)", GetLastError());
     u8* sp = stack + STACK_SIZE;
     auto push_str = [&](const char* s) { size_t n = strlen(s) + 1; sp -= n; memcpy(sp, s, n); return (u64)sp; };
     std::vector<u64> av, ev;
