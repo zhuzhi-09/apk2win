@@ -202,6 +202,13 @@ def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict) -> 
             payload = inner_zf.read("apex_payload.img")
             print(f"[apex] Extracting {fname} -> /apex/{cname} ({len(payload)/(1024*1024):.1f} MiB)")
             extract_ext4_stream(io.BytesIO(payload), 0, out_root, f"/apex/{cname}", symlinks)
+            # The package manager parses the module file itself; apex-service.c names it.
+            keep = os.path.join(out_root, "system", "apex", cname + ".apex")
+            if inner_buf:
+                with open(keep, "wb") as f:
+                    f.write(inner_buf.getvalue())
+            elif os.path.abspath(keep) != os.path.abspath(fpath):
+                shutil.copyfile(fpath, keep)
         finally:
             if inner_zf is not zf:
                 inner_zf.close()
@@ -394,7 +401,8 @@ def main() -> None:
             fpath = os.path.join(apex_dir, fname)
             if (fname.endswith(".apex") or fname.endswith(".capex")) and os.path.isfile(fpath):
                 extract_apex_file(fpath, fname, args.out, symlinks)
-                os.remove(fpath)
+                if not os.path.isdir(os.path.join(args.out, "apex", fname[:-5])) or not fname.endswith(".apex"):
+                    os.remove(fpath) # another file name than the module's
             elif os.path.isdir(fpath):
                 shutil.rmtree(fpath)
 

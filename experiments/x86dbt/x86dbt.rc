@@ -1,0 +1,6 @@
+# Read after Android's own files, so these take the place of services of the same name.
+service apexd /vendor/bin/x86dbt-apexd
+    interface aidl apexservice
+    user root
+    group system
+    disabled
