@@ -1,20 +1,19 @@
 # Builds a2w_native.dll (the arm64 emulation layer) with cargo.
-# The toolchains live outside PATH on this machine; override the locations with env vars if needed.
+# The toolchains live outside PATH on this machine; their locations are in tools\paths.json.
 #   .\native\build.ps1            release build
 #   .\native\build.ps1 test       run the tests
 
 $ErrorActionPreference = 'Stop'
-function Get-Setting($name, $default) { if (Test-Path "env:$name") { (Get-Item "env:$name").Value } else { $default } }
+. (Join-Path $PSScriptRoot '..\tools\env.ps1')
 
-$tools = Get-Setting 'A2W_TOOLS' 'G:\tools'
-$ndk = Get-Setting 'A2W_NDK' 'G:\android-sdk\ndk\30.0.16248370'
-$msvc = Get-Setting 'A2W_MSVC' 'D:\BuildTools\VC\Tools\MSVC\14.44.35207'
-$kits = Get-Setting 'A2W_WINSDK' 'D:\Windows Kits\10'
-$kitsVer = Get-Setting 'A2W_WINSDK_VERSION' '10.0.22621.0'
+$tools = $A2W.Tools
+$msvc = $A2W.Msvc
+$kits = $A2W.WinSdk
+$kitsVer = $A2W.WinSdkVersion
 # The dynarmic JIT backend is built from source (git clone --recursive azahar-emu/dynarmic) and
 # needs Boost headers. Build without it: .\native\build.ps1 --no-default-features
-$env:A2W_DYNARMIC_SRC = Get-Setting 'A2W_DYNARMIC_SRC' "$tools\src\dynarmic"
-$env:A2W_BOOST = Get-Setting 'A2W_BOOST' "$tools\src\boost"
+$env:A2W_DYNARMIC_SRC = $A2W.Dynarmic
+$env:A2W_BOOST = $A2W.Boost
 
 # Local patches to the dynarmic checkout (native\dynarmic\patches\*.patch), applied once.
 if (Test-Path "$env:A2W_DYNARMIC_SRC\.git") {
@@ -30,7 +29,7 @@ if (Test-Path "$env:A2W_DYNARMIC_SRC\.git") {
 
 $env:RUSTUP_HOME = "$tools\rustup"
 $env:CARGO_HOME = "$tools\cargo"
-$llvm = "$ndk\toolchains\llvm\prebuilt\windows-x86_64"
+$llvm = $A2W.Llvm
 # unicorn-engine-sys (only with --features unicorn) runs bindgen, which needs libclang: the NDK ships one.
 $env:LIBCLANG_PATH = "$llvm\bin"
 $clangVer = (Get-ChildItem "$llvm\lib\clang" | Select-Object -First 1).Name

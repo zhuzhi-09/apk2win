@@ -150,7 +150,7 @@ public final class RootFs implements AutoCloseable {
         p.waitFor();
         String want = dir.toAbsolutePath().toString().toLowerCase(Locale.ROOT);
         for (String line : out.split("\\R")) {
-            // Format: "R:\: => G:\apk2win\rootfs"
+            // Format: "R:\: => D:\Developing\apk2win\rootfs"
             int arrow = line.indexOf("=>");
             if (arrow < 2) continue;
             String target = line.substring(arrow + 2).trim().toLowerCase(Locale.ROOT);

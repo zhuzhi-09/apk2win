@@ -2,8 +2,8 @@
 # run-apk.ps1 preloads it into every Android process (LD_PRELOAD).
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$ndk = if ($env:A2W_NDK) { $env:A2W_NDK } else { 'G:\android-sdk\ndk\30.0.16248370' }
-$bin = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin'
+. (Join-Path $PSScriptRoot 'env.ps1')
+$bin = Join-Path $A2W.Llvm 'bin'
 $cc = Join-Path $bin 'clang.exe'
 $src = Join-Path $root 'native\guest\wkgfx.c'
 $out = Join-Path $root 'android-rootfs\system\lib64\libwkgfx.so'

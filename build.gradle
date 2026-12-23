@@ -6,7 +6,7 @@ plugins {
 group = 'apk2win'
 version = '0.1.0'
 
-def androidSdk = System.getenv('ANDROID_HOME') ?: 'D:/DevTools/android-sdk'
+def androidSdk = System.getenv('ANDROID_HOME') ?: new groovy.json.JsonSlurper().parse(file('tools/paths.json')).devtools + '/android-sdk'
 
 repositories {
     mavenCentral()

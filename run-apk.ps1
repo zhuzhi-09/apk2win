@@ -45,7 +45,8 @@ if ($Apk -and -not $Apk.StartsWith('/')) {
     $pkg = $null
     $detectedAct = $null
     $aapt2 = $null
-    foreach ($sdkRoot in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, 'D:\DevTools\android-sdk')) {
+    . (Join-Path $root 'tools\env.ps1')
+    foreach ($sdkRoot in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, $A2W.Sdk)) {
         if ($sdkRoot -and (Test-Path -LiteralPath (Join-Path $sdkRoot 'build-tools'))) {
             $foundAapt = Get-ChildItem (Join-Path $sdkRoot 'build-tools') -Recurse -Filter 'aapt2.exe' -ErrorAction SilentlyContinue |
                 Select-Object -Last 1 -ExpandProperty FullName

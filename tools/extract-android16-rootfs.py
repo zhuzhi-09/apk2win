@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Extract AOSP Android 16 (API 36) x86_64 system.img + APEX/CAPEX + Digitalis prebuilts into android-rootfs-x86_64/."""
+"""Extract Android 16 (API 36.1) x86_64 system.img + APEX/CAPEX + Digitalis prebuilts into android-rootfs-x86_64/."""
 
 import argparse
+import glob
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import sys
 import zipfile
 
+import a2w_paths
 import ext4
 
 EXT4_SUPER_MAGIC = 0xEF53
@@ -174,6 +177,12 @@ def canonical_apex_name(fname: str, zf: zipfile.ZipFile) -> str:
     for suf in (".capex", ".apex", ".release", ".debug", ".bootstrap"):
         if base.endswith(suf):
             base = base[: -len(suf)]
+    # The google_apis image ships Google's builds of the modules (com.google.android.art,
+    # com.google.android.tzdata6); they mount under the AOSP name, like the AOSP builds.
+    if base.startswith("com.google.android."):
+        base = "com.android." + base[len("com.google.android."):]
+        if re.fullmatch(r"com\.android\.tzdata\d+", base):
+            base = "com.android.tzdata"
     return base
 
 
@@ -198,6 +207,52 @@ def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict, wan
                 inner_zf.close()
 
 
+# Google's closed-source ARM translator and the arm guest libraries it uses. We only run
+# Digitalis, which brings its own complete set, so none of this may stay in the rootfs.
+GOOGLE_TRANSLATION_FILES = (
+    "system/lib64/libndk_translation*",
+    "system/lib64/arm64",
+    "system/lib/arm",
+    "system/bin/ndk_translation*",
+    "system/bin/arm64",
+    "system/bin/arm",
+    "system/etc/init/ndk_translation*",
+    "system/etc/binfmt_misc/arm*",
+    "system/etc/ld.config.arm*.txt",
+    "system/etc/cpuinfo.arm*.txt",
+)
+NATIVE_BRIDGE_PROPS = {
+    # From vendor_digitalis_prebuilts/digitalis-prebuilts.mk
+    "ro.dalvik.vm.native.bridge": "libberberis_arm64.so",
+    "ro.dalvik.vm.isa.arm64": "x86_64",
+    "ro.enable.native.bridge.exec": "1",
+}
+
+
+def remove_google_translation(out_root: str) -> None:
+    count = 0
+    for pattern in GOOGLE_TRANSLATION_FILES:
+        for path in glob.glob(os.path.join(out_root, *pattern.split("/"))):
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+            count += 1
+    print(f"[bridge] Removed {count} libndk_translation files/directories")
+
+
+def set_native_bridge_props(out_root: str) -> None:
+    """Point build.prop at Digitalis: ro.* properties keep their first value, so replace them."""
+    path = os.path.join(out_root, "system", "build.prop")
+    drop = re.compile(r"(ro\.dalvik\.vm\.native\.bridge|ro\.dalvik\.vm\.isa\.arm(64)?|ro\.enable\.native\.bridge\.exec|ro\.berberis\.\w+)\??=")
+    with open(path, encoding="utf-8", newline="") as f:
+        lines = [ln for ln in f.read().splitlines() if not drop.match(ln.lstrip("#")) and "libndk_translation" not in ln]
+    lines.append("# ARM64 native bridge: Digitalis (tools/extract-android16-rootfs.py)")
+    lines += [f"{k}={v}" for k, v in NATIVE_BRIDGE_PROPS.items()]
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def overlay_digitalis(digitalis_dir: str, out_root: str) -> None:
     src_sys = os.path.join(digitalis_dir, "system")
     if not os.path.isdir(src_sys):
@@ -210,17 +265,7 @@ def overlay_digitalis(digitalis_dir: str, out_root: str) -> None:
         for fn in files:
             shutil.copy2(os.path.join(root, fn), os.path.join(dst_dir, fn))
             count += 1
-    # Record Digitalis native-bridge properties from digitalis-prebuilts.mk
-    prop_path = os.path.join(out_root, "system", "etc", "digitalis.prop")
-    os.makedirs(os.path.dirname(prop_path), exist_ok=True)
-    with open(prop_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(
-            "# From vendor_digitalis_prebuilts/digitalis-prebuilts.mk\n"
-            "ro.dalvik.vm.native.bridge=libberberis_arm64.so\n"
-            "ro.dalvik.vm.isa.arm64=x86_64\n"
-            "ro.enable.native.bridge.exec=1\n"
-        )
-    print(f"[digitalis] Overlaid {count} prebuilt artifacts + system/etc/digitalis.prop")
+    print(f"[digitalis] Overlaid {count} prebuilt artifacts")
 
 
 def write_linkerconfig(out_root: str) -> None:
@@ -275,9 +320,9 @@ def write_linkerconfig(out_root: str) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--system-img", default=r"D:\DevTools\dl\sysimg36\system.img")
-    ap.add_argument("--digitalis-dir", default=r"D:\DevTools\dl\digitalis-16arm64_qpr2")
-    ap.add_argument("--out", default=r"G:\apk2win\android-rootfs-x86_64")
+    ap.add_argument("--system-img", default=os.path.join(a2w_paths.DL, "sysimg36", "system.img"))
+    ap.add_argument("--digitalis-dir", default=os.path.join(a2w_paths.DL, "digitalis-16arm64_qpr2"))
+    ap.add_argument("--out", default=os.path.join(a2w_paths.REPO, "android-rootfs-x86_64"))
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -323,6 +368,10 @@ def main() -> None:
             elif os.path.isdir(fpath):
                 shutil.rmtree(fpath)
 
+    missing = [w for w in wanted_apexes if not os.path.isdir(os.path.join(args.out, "apex", w))]
+    if missing:
+        raise SystemExit(f"[apex] missing from the image: {', '.join(missing)}")
+
     # Ensure standard runtime symlinks
     if (
         "/system/bin/linker64" not in symlinks
@@ -337,7 +386,9 @@ def main() -> None:
     ):
         symlinks["/system/bin/dalvikvm64"] = "/apex/com.android.art/bin/dalvikvm64"
 
+    remove_google_translation(args.out)
     overlay_digitalis(args.digitalis_dir, args.out)
+    set_native_bridge_props(args.out)
     write_linkerconfig(args.out)
 
     for d in (

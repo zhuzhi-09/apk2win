@@ -142,7 +142,7 @@ final class Home {
         if (!Files.isRegularFile(stubs)) {
             String sdk = System.getenv("ANDROID_HOME");
             if (sdk == null) sdk = System.getenv("ANDROID_SDK_ROOT");
-            if (sdk == null) sdk = "D:/DevTools/android-sdk";
+            if (sdk == null) sdk = "E:/DevTools/android-sdk";
             Path src = Paths.get(sdk, "platforms", "android-35", "android.jar");
             if (!Files.isRegularFile(src)) throw new IOException("missing " + stubs + " and no SDK at " + src);
             Files.copy(src, stubs);

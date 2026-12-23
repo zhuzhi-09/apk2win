@@ -65,9 +65,9 @@ if (Test-Path $rootfs) {
 
     Write-Host "[3/5] test_features (dlopen, threads, SIGSEGV, JIT, gs:)..."
     $tfBin = Join-Path $rootfs 'data\local\tmp\test_features'
-    $ndk = 'G:\android-sdk\ndk\30.0.16248370'
-    $clang = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe"
-    $sysroot = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot"
+    . (Join-Path $here '..\..\tools\env.ps1')
+    $clang = "$($A2W.Llvm)\bin\clang.exe"
+    $sysroot = "$($A2W.Llvm)\sysroot"
     & $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -o $tfBin (Join-Path $here 'test_features.c') -ldl
     if ($LASTEXITCODE -ne 0) { throw "compile test_features failed ($LASTEXITCODE)" }
     $rTf = Run-Capture $dbt @('--stats', '--rootfs', $rootfs, '/data/local/tmp/test_features')

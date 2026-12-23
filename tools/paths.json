@@ -1,0 +1,9 @@
+{
+  "devtools": "E:\\DevTools",
+  "msvc": "E:\\BuildTools\\VC\\Tools\\MSVC\\14.44.35207",
+  "winsdk": "E:\\Windows Kits\\10",
+  "winsdk_version": "10.0.22621.0",
+  "ndk_version": "30.0.16248370",
+  "build_tools": "35.0.0",
+  "platform": "android-35"
+}

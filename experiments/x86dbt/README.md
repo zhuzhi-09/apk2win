@@ -53,6 +53,27 @@ dual-mapped `memfd` `JitCodeCache`, and VEH write-protection invalidation.
 
 ## 3. ARM64 translation: Digitalis (Berberis) + x86dbt vs wkernel/dynarmic (same binary)
 
+### Dynamic arm64, the case real apps hit
+
+`bench-aarch64-dyn` (libc proxied to the x86_64 one by Digitalis) against the static bionic
+build under wkernel, same machine and session, 2026-12-23. Range of 5 runs (3 for dynarmic):
+
+| phase  | wkernel / dynarmic (static bionic) | Berberis + x86dbt (dynamic bionic) |
+|--------|-------------------:|------------------:|
+| sieve  | 28.5–28.9 ms | 21.5–22.0 ms |
+| calls  | 177–189 ms | 111–115 ms |
+| qsort  | 55.6–57.4 ms | 93.6–96.2 ms |
+| memory | 40.4–43.5 ms | 27.9–28.9 ms |
+| hash   | 95.4–104 ms | 70.6–83.6 ms |
+| tls    | 101–102 ms | 119–121 ms |
+| total  | **500–515 ms** | **449–464 ms** |
+
+So arm64 app code runs at about the speed it has today: compute and calls are faster, `qsort`
+(proxied libc calling back into arm64 code) and TLS are slower. An earlier run of the same test
+gave 663 ms; the cause of the difference was not looked into.
+
+### Static musl, same binary on both sides
+
 Same static arm64 binary (`bench-aarch64-musl`, compiled without Scudo ARM64 TBI pointer
 tagging) run under both translators:
 
@@ -71,18 +92,27 @@ Measured overhead breakdown on `bench-aarch64-musl` under Berberis + x86dbt:
   down to **47,087 blocks (208.6 ms)**.
 - `jit_inval`: **1,130** invalidations taking **108.0 ms** (~95 µs/inval, dominated by linear
   64K `TABLE` scan per invalidation; startup/first-rep only, zero steady-state cost).
-- **Dynamic arm64 (`bench-aarch64-dyn`) finding**: on the current Android 16 base (`36.0`,
-  `x86_64-36_r02.zip`) rootfs, Digitalis `16arm64_qpr2` (`36.1`) crashes in `arm64/linker64`
-  (`ScopedTrace`, `si_addr=0xfab`) due to a real AOSP 36.0 vs 36.1 QPR2 ABI mismatch:
-  `offsetof(pthread_internal_t, bionic_tls)` is `0x2f8` in `36.0` x86_64 `linker64`
-  (`__init_bionic_tls_ptrs+0xf`), while `16arm64_qpr2` `arm64/linker64` reads `0x300`
-  (`__libc_init_main_thread_late+0x1c`). Dynamic arm64 benchmarking with Digitalis's proxied
-  `libc` requires an Android 16 QPR2 (`android-36.1`) rootfs.
+- **Digitalis `16arm64_qpr2` needs an Android 16 QPR2 (`36.1`) rootfs.** On `36.0` its
+  `arm64/linker64` crashes (`si_addr=0xfab`): `offsetof(pthread_internal_t, bionic_tls)` is
+  `0x2f8` in the `36.0` x86_64 `linker64`, while Digitalis reads `0x300`. There is no AOSP
+  `default` 36.1 image, so the rootfs comes from the `google_apis` one (see Rootfs below).
 - **Static bionic arm64 (`bench-aarch64`) finding**: NDK 30 static `libc.a` (Scudo) hardcodes
   ARM64 TBI pointer tagging (`orr x11, x0, #0x200000000000000`), which Berberis does not mask
   in software.
 
+## Rootfs
+
+    python tools\fetch-android16-x86_64.py --extract-system-img
+    python tools\extract-android16-rootfs.py
+
+Users download the image from Google themselves; it is never committed or redistributed. The
+extract script maps Google's module names (`com.google.android.art`) to the AOSP mount points,
+deletes Google's closed-source ARM translator (`libndk_translation*` and its arm libraries), and
+points `ro.dalvik.vm.native.bridge` in `build.prop` at Digitalis.
+
 ## Build and run
+
+Tool locations are in `tools\paths.json`.
 
     # Build dbt.exe, bench-x86_64, bench-aarch64, bench-aarch64-dyn, bench-aarch64-musl, bench-native.exe, hello.jar
     powershell -File experiments\x86dbt\build.ps1

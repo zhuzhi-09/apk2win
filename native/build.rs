@@ -11,8 +11,8 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_DYNARMIC").is_none() {
         return;
     }
-    let src = std::env::var("A2W_DYNARMIC_SRC").unwrap_or_else(|_| "G:/tools/src/dynarmic".into());
-    let boost = std::env::var("A2W_BOOST").unwrap_or_else(|_| "G:/tools/src/boost".into());
+    let src = std::env::var("A2W_DYNARMIC_SRC").unwrap_or_else(|_| "E:/DevTools/tools/src/dynarmic".into());
+    let boost = std::env::var("A2W_BOOST").unwrap_or_else(|_| "E:/DevTools/tools/src/boost".into());
     let dst = cmake::Config::new("dynarmic")
         .generator("Ninja")
         .profile("Release")

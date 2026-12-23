@@ -4,11 +4,11 @@ $here = $PSScriptRoot
 $out = Join-Path $here 'out'
 New-Item -ItemType Directory -Force $out | Out-Null
 
-$ndk = 'G:\android-sdk\ndk\30.0.16248370'
-$msvc = 'D:\BuildTools\VC\Tools\MSVC\14.44.35207'
-$kits = 'D:\Windows Kits\10'
-$kitsVer = '10.0.22621.0'
-$llvm = "$ndk\toolchains\llvm\prebuilt\windows-x86_64"
+. (Join-Path $here '..\..\tools\env.ps1')
+$msvc = $A2W.Msvc
+$kits = $A2W.WinSdk
+$kitsVer = $A2W.WinSdkVersion
+$llvm = $A2W.Llvm
 $clang = "$llvm\bin\clang.exe"
 $sysroot = "$llvm\sysroot"
 $env:INCLUDE = "$msvc\include;$kits\Include\$kitsVer\ucrt;$kits\Include\$kitsVer\shared;$kits\Include\$kitsVer\um"
@@ -36,9 +36,9 @@ if (Test-Path "$musl\lib\libc.a") {
         "$musl\lib\crt1.o" "$musl\lib\crti.o" $bench "$musl\lib\libc.a" $rt "$musl\lib\crtn.o" -o "$out\bench-aarch64-musl"
 }
 # HelloArt dex jar for Android 16 dalvikvm64 verification (built with javac + Android build-tools d8).
-$d8 = Get-ChildItem 'G:\android-sdk\build-tools' -Recurse -Filter 'd8.bat' -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
-$javac = Get-Command javac -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-if ($d8 -and $javac) {
+$d8 = "$($A2W.BuildTools)\d8.bat"
+if ((Test-Path $d8) -and $A2W.JdkBin) {
+    $javac = "$($A2W.JdkBin)\javac.exe"
     $clsDir = Join-Path $out 'hello_cls'
     New-Item -ItemType Directory -Force $clsDir | Out-Null
     Run $javac --release 11 -d $clsDir (Join-Path $here 'HelloArt.java')
@@ -51,7 +51,7 @@ Run $clang --target=x86_64-pc-windows-msvc -O2 -c -o "$out\bench-native.obj" $be
 Run "$msvc\bin\HostX64\x64\link.exe" /nologo "/OUT:$out\bench-native.exe" "$out\bench-native.obj" libcmt.lib
 
 # dbt.exe: the translator, with Zydis (decoder + encoder) from the dynarmic checkout.
-$ext = 'G:\tools\src\dynarmic\externals'
+$ext = "$($A2W.Dynarmic)\externals"
 # The formatter is not needed (and its String.c would clash with Zycore's String.obj).
 $zsrc = @(Get-ChildItem "$ext\zydis\src\*.c", "$ext\zycore\src\*.c", "$ext\zycore\src\API\*.c" |
     Where-Object { $_.Name -notmatch '^(Formatter|Disassembler)' -and !($_.Name -eq 'String.c' -and $_.DirectoryName -like '*zydis*') } |

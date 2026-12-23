@@ -1,26 +1,13 @@
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 
-function Find-JdkBin {
-    $preferred = @(
-        'D:\DevTools\jdk-17\bin\javac.exe',
-        'D:\DevTools\jdk-21\bin\javac.exe'
-    )
-    foreach ($p in $preferred) {
-        if (Test-Path -LiteralPath $p) { return (Split-Path -Parent $p) }
-    }
-    $found = Get-ChildItem 'D:\DevTools' -Recurse -Filter 'javac.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) { return $found.DirectoryName }
-    $cmd = Get-Command javac.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return (Split-Path -Parent $cmd.Source) }
-    throw 'javac.exe not found under D:\DevTools or PATH'
-}
-
-$jdkBin = Find-JdkBin
+. (Join-Path $PSScriptRoot 'env.ps1')
+$jdkBin = $A2W.JdkBin
+if (-not $jdkBin) { throw 'javac.exe not found (see tools\paths.json)' }
 $javac = Join-Path $jdkBin 'javac.exe'
 $jarExe = Join-Path $jdkBin 'jar.exe'
-$bt = 'D:\DevTools\android-sdk\build-tools\35.0.0'
-$androidJar = 'D:\DevTools\android-sdk\platforms\android-35\android.jar'
+$bt = $A2W.BuildTools
+$androidJar = $A2W.AndroidJar
 $d8 = Join-Path $bt 'd8.bat'
 $aapt2 = Join-Path $bt 'aapt2.exe'
 $aapt = Join-Path $bt 'aapt.exe'
@@ -41,7 +28,7 @@ foreach ($d in @($hostCls, $hostDex, $demoGen, $demoCls, $demoDex)) {
 $java = Join-Path $jdkBin 'java.exe'
 $fwDir = Join-Path $root '.cache\fwclasses'
 New-Item -ItemType Directory -Force -Path $fwDir | Out-Null
-$gradleFiles = 'D:\DevTools\gradle-home\caches\modules-2\files-2.1'
+$gradleFiles = Join-Path $A2W.GradleHome 'caches\modules-2\files-2.1'
 $toolCp = (@(Get-ChildItem (Join-Path $gradleFiles 'de.femtopedia.dex2jar'), (Join-Path $gradleFiles 'org.ow2.asm') -Recurse -Filter '*.jar' |
     Where-Object { $_.Name -notlike '*sources*' } | ForEach-Object { $_.FullName })) -join ';'
 $fwJar = Join-Path $root 'android-rootfs\system\framework\framework.jar'

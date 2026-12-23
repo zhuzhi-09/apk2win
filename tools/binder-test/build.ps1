@@ -1,20 +1,13 @@
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
-function Find-JdkBin {
-    foreach ($p in @('D:\DevTools\jdk-17\bin\javac.exe', 'D:\DevTools\jdk-21\bin\javac.exe')) {
-        if (Test-Path -LiteralPath $p) { return (Split-Path -Parent $p) }
-    }
-    $found = Get-ChildItem 'D:\DevTools' -Recurse -Filter 'javac.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) { return $found.DirectoryName }
-    throw 'javac.exe not found'
-}
-
-$jdkBin = Find-JdkBin
+. (Join-Path $root 'tools\env.ps1')
+$jdkBin = $A2W.JdkBin
+if (-not $jdkBin) { throw 'javac.exe not found (see tools\paths.json)' }
 $javac = Join-Path $jdkBin 'javac.exe'
 $jarExe = Join-Path $jdkBin 'jar.exe'
-$androidJar = 'D:\DevTools\android-sdk\platforms\android-35\android.jar'
-$d8 = 'D:\DevTools\android-sdk\build-tools\35.0.0\d8.bat'
+$androidJar = $A2W.AndroidJar
+$d8 = Join-Path $A2W.BuildTools 'd8.bat'
 
 $cache = Join-Path $root '.cache\binder_test_build'
 if (Test-Path -LiteralPath $cache) { Remove-Item -Recurse -Force $cache }

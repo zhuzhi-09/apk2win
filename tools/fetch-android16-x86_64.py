@@ -19,6 +19,8 @@ import time
 import urllib.request
 import zipfile
 
+import a2w_paths
+
 SYSIMG_VERSIONS = {
     "36.0": (
         "https://dl.google.com/android/repository/sys-img/android/x86_64-36_r02.zip",
@@ -195,8 +197,8 @@ def fetch_digitalis(dest_dir: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--version", choices=sorted(SYSIMG_VERSIONS.keys()), default="36.1", help="Android 16 image version (36.1 QPR2 matches Digitalis 16arm64_qpr2)")
-    ap.add_argument("--dl-dir", default=r"D:\DevTools\dl\sysimg36", help="Directory for downloaded archives")
-    ap.add_argument("--digitalis-dir", default=r"D:\DevTools\dl\digitalis-16arm64_qpr2", help="Directory for Digitalis prebuilts")
+    ap.add_argument("--dl-dir", default=os.path.join(a2w_paths.DL, "sysimg36"), help="Directory for downloaded archives")
+    ap.add_argument("--digitalis-dir", default=os.path.join(a2w_paths.DL, "digitalis-16arm64_qpr2"), help="Directory for Digitalis prebuilts")
     ap.add_argument("--extract-system-img", action="store_true", help="Also extract system.img as NTFS sparse file")
     args = ap.parse_args()
 

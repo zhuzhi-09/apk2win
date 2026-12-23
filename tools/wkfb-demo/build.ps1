@@ -6,7 +6,7 @@
 # android-rootfs\data\local\tmp\wkfb-demo.jar, which is what the run command expects.
 
 param(
-    [string]$SdkRoot = 'D:\DevTools\android-sdk',
+    [string]$SdkRoot = '',
     [string]$BuildTools = '35.0.0',
     [string]$Platform = 'android-35'
 )
@@ -16,6 +16,10 @@ $ErrorActionPreference = 'Continue'
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = (Resolve-Path (Join-Path $here '..\..')).Path
+. (Join-Path $repo 'tools\env.ps1')
+if (-not $SdkRoot) { $SdkRoot = $A2W.Sdk }
+$javac = Join-Path $A2W.JdkBin 'javac.exe'
+$jar = Join-Path $A2W.JdkBin 'jar.exe'
 $src = Join-Path $here 'WkfbDemo.java'
 $src2 = Join-Path $here 'WkfbPoll.java'
 $buildDir = Join-Path $here 'build'
@@ -35,14 +39,14 @@ New-Item -ItemType Directory -Force -Path $classDir, $dexDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
 
 Write-Host "javac $src $src2"
-& javac -nowarn -encoding UTF-8 -source 8 -target 8 -classpath $androidJar -d $classDir $src $src2
+& $javac -nowarn -encoding UTF-8 -source 8 -target 8 -classpath $androidJar -d $classDir $src $src2
 if ($LASTEXITCODE -ne 0) { throw "javac failed ($LASTEXITCODE)" }
 
 Write-Host "pack classes for d8"
 # d8 in build-tools 35 does not accept a directory as a program input, only class files,
 # jars or dexs, so hand it a jar of the compiled classes.
 $classesJar = Join-Path $buildDir 'classes.jar'
-& jar --create --file $classesJar -C $classDir .
+& $jar --create --file $classesJar -C $classDir .
 if ($LASTEXITCODE -ne 0) { throw "jar (classes) failed ($LASTEXITCODE)" }
 
 Write-Host "d8 -> classes.dex"
@@ -52,7 +56,7 @@ if ($LASTEXITCODE -ne 0) { throw "d8 failed ($LASTEXITCODE)" }
 $dex = Join-Path $dexDir 'classes.dex'
 if (-not (Test-Path -LiteralPath $dex)) { throw "d8 produced no classes.dex" }
 
-& jar --create --file $jarPath -C $dexDir classes.dex
+& $jar --create --file $jarPath -C $dexDir classes.dex
 if ($LASTEXITCODE -ne 0) { throw "jar failed ($LASTEXITCODE)" }
 
 Copy-Item -LiteralPath $jarPath -Destination $target -Force

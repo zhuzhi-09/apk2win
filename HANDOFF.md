@@ -61,20 +61,20 @@ M3.2 的结果：`fib(30)` 在 dynarmic 上约 8 ms，Unicorn 约 250 ms，真�
 .\native\build.ps1 test '--' '--nocapture'
 ``
 
-- 工具链不在 PATH 上，都在 build.ps1 里配置：
-  - Rust：`G:\tools\rustup`、`G:\tools\cargo`
-  - CMake：`G:\tools\cmake`
-  - VS Build Tools：`D:\BuildTools`
-  - Windows SDK：`D:\Windows Kits\10`
-  - NDK：`G:\android-sdk\ndk\30.0.16248370`
+- 工具链不在 PATH 上。位置统一写在 `tools\paths.json`，PowerShell 脚本通过 `tools\env.ps1` 读取，Python 脚本通过 `tools\a2w_paths.py` 读取；再搬家只改这一个文件（另有 `native\build.rs` 和 `Home.java` 里的后备默认值）。当前位置：
+  - Rust：`E:\DevTools\tools\rustup`、`E:\DevTools\tools\cargo`
+  - CMake：`E:\DevTools\tools\cmake`
+  - VS Build Tools：`E:\BuildTools`
+  - Windows SDK：`E:\Windows Kits\10`
+  - NDK：`E:\DevTools\android-sdk\ndk\30.0.16248370`
   - JDK 21：`%USERPROFILE%\.jdks\jdk-21`（`apk2win.ps1` 在 JAVA_HOME 不是 21+ 时自动去这里找）
-- dynarmic 源码在 `G:\tools\src\dynarmic`（azahar-emu fork，子模块已拉取），Boost 头文件在 `G:\tools\src\boost`。
+- dynarmic 源码在 `E:\DevTools\tools\src\dynarmic`（azahar-emu fork，子模块已拉取），Boost 头文件在 `E:\DevTools\tools\src\boost`。
 - 机器内存很紧（约 6.4 GB）。cl.exe 编译 dynarmic 时会堆溢出，要用 `$env:CARGO_BUILD_JOBS='1'`；预编译头已关闭。如果 Ninja 在配置阶段崩溃，删掉 `native\target\release\build\a2w-native\<hash>\out\build` 再编。
-- C: 和 D: 几乎满了，所有东西放 G:。
+- 仓库在 `D:\Developing\apk2win`，开发工具和下载的镜像在 `E:\DevTools`。旧的 F:、G: 盘已不存在；下文历史记录里的 `G:` 路径只作记录。
 - 运行应用并截图：
 
 ``powershell
-$env:APK2WIN_OPTS = '"-Dapk2win.script=wait:6000;shot:G:\tools\tmp\x.png;quit"'; .\apk2win.ps1 run com.example.hellojni
+$env:APK2WIN_OPTS = '"-Dapk2win.script=wait:6000;shot:E:\DevTools\tools\tmp\x.png;quit"'; .\apk2win.ps1 run com.example.hellojni
 ``
 
   脚本命令见 README（`tap:X,Y` 等）。
@@ -337,7 +337,7 @@ ClassCastException: FlowKt__CollectKt$launchIn$1 cannot be cast to ChannelFlowOp
 关键在于 android 框架类也是两份：
 
 ```
-[0.251s] android.app.Application source: file:/G:/apk2win/.deps/android-35-stubs.jar   ← 宿主
+[0.251s] android.app.Application source: file:/D:/Developing/apk2win/.deps/android-35-stubs.jar   ← 宿主
 [1.001s] android.app.Application source: __JVM_DefineClass__                          ← 沙箱
 [3.537s] android.view.View       source: __JVM_DefineClass__                          ← 沙箱
 [5.409s] android.view.View       source: file:/.../android-35-stubs.jar                ← 宿主
@@ -444,7 +444,7 @@ M3.11 第 5 节那三条里，第 3 条（app.jar 只进沙箱）本段已完成
 
 ### 4. 环境事故：G 盘被回收站撑满，以及回归脚本没有超时
 
-本轮多次重装和全量回归之后，G（16 GB）变成 0 字节可用，`fsutil volume diskfree` 与 `Get-Volume` 都报 0，任何写入（含 Robolectric 复制 nativeruntime 资产）都失败。占空间的是 `G:\$RECYCLE.BIN`：9.85 GB，其中 13095 条经 `$I*` 元数据反查确认来自 `G:\apk2win`（历轮 regress 目录、native 中间产物、旧 app.jar 与 base.apk 副本）。
+本轮多次重装和全量回归之后，G（16 GB）变成 0 字节可用，`fsutil volume diskfree` 与 `Get-Volume` 都报 0，任何写入（含 Robolectric 复制 nativeruntime 资产）都失败。占空间的是 `G:\$RECYCLE.BIN`：9.85 GB，其中 13095 条经 `$I*` 元数据反查确认来自 `D:\Developing\apk2win`（历轮 regress 目录、native 中间产物、旧 app.jar 与 base.apk 副本）。
 
 - `Remove-Item`（PS 5.1）删这些文件时实际是把它们**搬进回收站**，所以"删了但不释放"。回收站里的条目对普通用户 `DELETE` 直接被拒（`Access denied`，文件本身可读可写），`Clear-RecycleBin` 与 `rd /s /q` 都卡住。
 - 有效的绕法是**截断**：`[IO.File]::Open($path,'Open','ReadWrite').SetLength(0)`，只需写权限，一次回收 8.6 GB（598 个 ≥2 MB 的文件）。以后清盘优先用这个，不要指望 `Remove-Item`。
@@ -839,7 +839,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
   - `/dev/ashmem` 仍 ENOENT，MMKV 回退到 fcntl 加锁，初始化能过。
   - `dl_iterate_phdr` 只列已加载的库，不含可执行本体和 vDSO；`dlpi_tls_modid`、`dlpi_tls_data` 恒 0。
   - 日志里的 `java.lang.NullPointerException: scenes must not be null`（`CoreInitTask.init`）在早先的运行记录里也有，属应用侧既有问题，与这三项无关。
-- 验证：`.\native\build.ps1 test --no-default-features --features dynarmic` → 7 个单测 + 5 个 hellojni 集成测试全过；`gradle -q --no-daemon installDist` 通过。运行日志 `.cache\ncm-final2.log` / `.cache\ncm-final.log`：`[apk2win] startup: launcher done 1.0s | host jvm up 1.1s | sandbox ready 9.7s | activity created 11.5s | first frame 11.9s`、`[apk2win] screenshot G:\apk2win\.cache\shots\ncm-final2.png (420x780)`，`raised signal 6`、`unimplemented function`、`terminate called` 的计数都是 0；截图见 `.cache\shots\ncm-final.png`、`ncm-final2.png`。syscall 表 `.cache\ncm-syscalls-final.tsv`：`flock 74/74 ok`、`openat 134 次 16 失败`（改前 `flock 40 次 0 ok`、`openat 54 次 11 失败`）。
+- 验证：`.\native\build.ps1 test --no-default-features --features dynarmic` → 7 个单测 + 5 个 hellojni 集成测试全过；`gradle -q --no-daemon installDist` 通过。运行日志 `.cache\ncm-final2.log` / `.cache\ncm-final.log`：`[apk2win] startup: launcher done 1.0s | host jvm up 1.1s | sandbox ready 9.7s | activity created 11.5s | first frame 11.9s`、`[apk2win] screenshot D:\Developing\apk2win\.cache\shots\ncm-final2.png (420x780)`，`raised signal 6`、`unimplemented function`、`terminate called` 的计数都是 0；截图见 `.cache\shots\ncm-final.png`、`ncm-final2.png`。syscall 表 `.cache\ncm-syscalls-final.tsv`：`flock 74/74 ok`、`openat 134 次 16 失败`（改前 `flock 40 次 0 ok`、`openat 54 次 11 失败`）。
 
 （doubao-dsf4.1）
 
@@ -870,7 +870,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 调试脚手架（都在环境变量后面，不带就不影响正常跑）：`WKERNEL_SAMPLE_PC=1` 打开看门狗（每 2 s 检查 guest 是否 idle>2 s，打印 `[stuck] tid/nr/pc/a…`、每线程 nr/pc、futex 所在 maps 行、futex 阻塞 backtrace；`WKERNEL_DUMP_MAPS=1` 额外 dump 整个 maps）；`WKERNEL_DUMP_ART=1` 打印每线程 `[art] tid=… attached: slot38 0 -> 0x…`（TLS slot 7 的变化 + guest backtrace，用来抓 JNI attach 现场）和 `[stuck]` 时的 `[art] tid=… thread=0x… daemon=…` 表；`WKERNEL_SIGQUIT=1` 在 idle>6 s 时给客体 Signal Catcher（nr=137 的线程）塞一个 SIGQUIT，让 ART 自己 dump 线程表（实测信号被消费、Signal Catcher 转去 `SuspendAll`，但客体线程全停在我们这边的阻塞 syscall 里、不响应挂起请求，所以 dump 出不来）。符号化用 `llvm-symbolizer`；`libutils.so`/`libandroid_runtime.so` 只有 dynsym，出不来函数名，只能按最近导出符号估（attach 现场落在 `libandroid_runtime+0x8bb4` 附近，也就是 `AndroidRuntime::getJNIEnv()` 那一带，说明池线程是通过 JNI attach 进 ThreadList 的）。
 
-验证（PowerShell，`G:\apk2win`）：
+验证（PowerShell，`D:\Developing\apk2win`）：
 
 - `& native\target\release\wkernel.exe --rootfs android-rootfs --env CLASSPATH=/system/framework/am.jar /system/bin/app_process64 /system/bin com.android.commands.am.Am help` → stdout 首行 `usage: am [subcommand] [options]`（603 字节文本，CRLF 落盘 617 字节），退出码 0。
 - `… com.android.commands.am.Am start -n x/y` → stderr 末行 `Error: wkernel has no activity manager service; "am start -n x/y" cannot run.`，退出码 0。
@@ -911,7 +911,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 调试脚手架（都带环境变量才开，不设就完全不进热路径）：`WKERNEL_FB_TRACE=1` 打每次 write 的字节数/当前帧尺寸/pending 长度和每条入队事件；`WKERNEL_PC_DUMP=1` 每秒采一次"当前正在跑的客体线程"的 PC，按 `/proc/self/maps` 归到"模块 + 段权限 + 偏移"打 `[pc] pid=… pc=… lib… +0x…`——这是抓"用户态空转、一个 syscall 都不发"那类卡死唯一有效的办法，`[stuck]` 对那种情况无用。`WKERNEL_FB_HEADLESS=1` 不开窗、`WKERNEL_FB_DUMP=<路径>` 每帧落一张 BMP（写的是 BMP，扩展名不影响；内容 32bpp top-down BGRA）、`WKERNEL_FB_AUTOTAP=x,y,延迟毫秒[;…]` 在首帧后注入按下/抬起。
 
-验证（PowerShell，`G:\apk2win`）：
+验证（PowerShell，`D:\Developing\apk2win`）：
 
 - 宿主冒烟：`$env:WKERNEL_FB_HEADLESS='1'; $env:WKERNEL_FB_DUMP='…\.cache\fb\smoke.bmp'; & native\target\release\wkernel.exe /bin/sh -c "cat /tmp/frame.rgba > /dev/wkfb"` → 退出码 0，trace `[wkfb] write 262144 …` / `[wkfb] write 45072 bytes -> frame 320x240 (pending 0)`；落盘 `.cache\fb\smoke.bmp` 307254 字节（54 字节 BMP 头 + 320x240x4），把 BMP 还原成 RGBA 与输入逐像素比对 → 差异 0。
 - Skia 首帧（无 autotap）：`$env:WKERNEL_FB_DUMP='…\frame1.bmp'` + `--env CLASSPATH=/data/local/tmp/wkfb-demo.jar --env WKFB_DEMO_EXIT_MS=2000 /system/bin/app_process64 /system/bin WkfbDemo` → 退出码 0，`[demo] frame 1 (first frame) 79 ms`，落盘 `.cache\fb\frame1.bmp` 614454 字节（480x320）。取色：`5,5=#181c26`（背景）、`60,60=#e9783c`（圆角矩形）、`300,90=#3cc8be`（圆）、`300,30=#fafafa`（描边）、文字带 y=270..315 近白像素 1753 个（Roboto 真字形）。PNG 版 `.cache\fb\frame1.png`。
@@ -955,7 +955,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    - `stubs/android/net/...` 补全 `TetheringManager` / `WifiFrameworkInitializer` 编译进 `wkhost-bootstubs.jar`（供 `SystemServiceRegistry.<clinit>` 初始化，配合 `conscrypt.jar` 与 `framework-statsd.jar`）。
    - `WkHost.java` 完成 `SurfaceSession`、`ActivityThread.systemMain()`、`LoadedApk`、`ContextImpl.createActivityContext()`、`Activity.attach` / `onCreate` / `onStart` / `onResume` / `makeVisible`、`DecorView.draw` 软光栅输出到 `/dev/wkfb` 以及触摸事件回注 `activity.dispatchTouchEvent`。
    - `tools/demoapp` 提供测试 APK（`com.wkernel.demo`，含 `MainActivity`、`TAP ME` 按钮与 `Taps` 计数展示）。
-3. **验证结果（PowerShell，`G:\apk2win`）**：
+3. **验证结果（PowerShell，`D:\Developing\apk2win`）**：
    - 无头 AutoTap（`.\run-apk.ps1 -Apk /data/app/com.wkernel.demo/base.apk -Headless -Dump <scratch>\wkfb-post.bmp -AutoTap "270,510,1500" -TimeoutSec 40`）：输出 `[wkhost] SurfaceSession ok`、`[wkhost] frame #1 in 468 ms`..`frame #7`、`[wkhost] touch action=0/1 x=270 y=510`、`[demo] Taps: 1`，转成 PNG 后视觉确认界面完整渲染 `"Wkernel Demo"`、`"Hello from an APK on wkernel"`、`"TAP ME"` 与 `"Taps: 1"`。
    - 非无头真窗口冒烟（`.\run-apk.ps1 -Apk /data/app/com.wkernel.demo/base.apk -TimeoutSec 35`）：`EnumWindows` 于 ~24 s 检出可见窗口（`cls='WkernelFbWindowClass'`、`title='wkernel - Android'`），真实鼠标点击触发 `[demo] Taps: 1`..`4` 与 `[wkhost] frame #1`..`#8`（~192–441 ms/帧），stderr 无异常堆栈。
    - 回归全绿：`.\native\build.ps1 test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`，无 `dex2oat64` 中止）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）。
@@ -977,7 +977,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 3. **`WkHost.java` 重绘合并与耗时拆分**：
    - 单次触摸将原先最多 2–3 次整屏重绘合并为 `dispatchTouchEvent` 后的一次队列末尾调度（`removeCallbacks(scheduleRedraw)` + `post(scheduleRedraw)`），落在异步 `mPerformClick` 之后。
    - 前 10 帧输出 `draw` / `copy` / `write` 分段耗时。
-4. **验证对比（PowerShell，`G:\apk2win`）**：
+4. **验证对比（PowerShell，`D:\Developing\apk2win`）**：
    - `SurfaceSession ok` 耗时：`6554 ms`（M3.39） → `4695 ms`（M3.40）。
    - Win32 窗口弹窗耗时（`EnumWindows` 检出可见 `WkernelFbWindowClass`）：`~24 s` → `17.57 s`（`17572 ms`）。
    - 无头 AutoTap（`com.wkernel.demo`）：`frame #1` `490 ms (draw=440 copy=25 write=25)`，`frame #4` `148 ms (draw=126 copy=7 write=15)`，`frame #5` `151 ms (draw=131 copy=6 write=14)`，输出 `[demo] Taps: 1` 且截图确认界面渲染正常；真窗口交互实测达 `[demo] Taps: 1..8`，`frame #8` 低至 `20 ms`。
@@ -996,7 +996,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    - `tools/wkhost/stubs/android/os/ext/SdkExtensions.java`：提供 `android.os.ext.SdkExtensions` 桩进 `wkhost-bootstubs.jar`（供 `androidx.core.os` 初始化）。
    - `FakeServices.java`：补充 `ParceledListSlice`、`resolveContentProvider`/`getProviderInfo`/`getServiceInfo`/`getInstalledPackages`/`getInstalledApplications`/`queryIntentActivities`/`getPackageUid`/`getPackagesForUid` 等，补充常用 Android 11 系统服务代理，并让 `IContentProvider.call("LIST_*")` 返回空 `HashMap<String, String>`（修复 `EditText`/`DeviceConfig` 访问空 `entrySet()` 导致 `SearchView` 初始化失败）。
    - `WkHost.java`：`getPackageArchiveInfo` 拉取 `GET_PROVIDERS | GET_SERVICES`，优先匹配 `.MainActivity`，调用 `ActivityThread.installContentProviders` 安装 App ContentProvider（含 `androidx.startup.InitializationProvider`），增加 `OnGlobalLayoutListener` 与启动前 5 s 定期刷新调度。
-3. **验证结果（PowerShell，`G:\apk2win`）**：
+3. **验证结果（PowerShell，`D:\Developing\apk2win`）**：
    - `Activity Manager` 无头验证（55 s）：`installContentProviders (2)` 成功，无 SQLite/`CursorWindow`/SearchView 异常，`frame #1`..`#10` 持续渲染（`frame #9/#10` 降至 `8 ms`）；截图 visually verified 显示蓝色 Material ActionBar（`Activity Manager`、搜索与菜单图标）及 RecyclerView 列表项（Glide 适配图标 + `Activity Manager` / `com.activitymanager`）。
    - `Activity Manager` Win32 真窗口验证（55 s）：`EnumWindows` 于 `35.66 s` 检出可见窗口（`cls='WkernelFbWindowClass'`、`title='wkernel - Android'`），渲染 `frame #1`..`#9` 且 stderr 无异常。
    - 全部 5 项回归通过：`cargo test --lib --no-default-features --features dynarmic`（`8 passed; 0 failed`）、`/bin/sh -c "uname -a; echo ok"`（退出码 `0`）、`Am help`（退出码 `0`）、`WkfbPoll`（`POLL TEST OK`，退出码 `0`）、`com.wkernel.demo` AutoTap（`[demo] Taps: 1`、`frame #1`..`#10`）。
@@ -1012,7 +1012,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
    - `props.rs`：`build_default_prop_area()` 设置 `ro.hardware.egl=wkernel`、`ro.opengles.version=196608`、`hwservicemanager.ready=true`（使 `libEGL.so` 自动加载 `libGLES_wkernel.so` 且不阻塞等待 `hwservicemanager`）；`ro.config.avoid_gfx_accel` 暂保留 `true` 待 M3.42b 切换。
    - `process.rs`：`SharedProc` 增加 `gpu: Mutex<GpuState>`，`run_loop` 截获 `svc #0x7747` 分发给 `gpu::handle_hypercall`。
    - `gpu.rs`：加载 `.deps/angle/{libEGL.dll, libGLESv2.dll}`（D3D11 后端），实现 `eglGetDisplay`/`eglGetPlatformDisplay*`、`eglInitialize`/`eglQueryString`、`eglChooseConfig`/`eglGetConfigAttrib`、`eglCreateContext`、`eglCreateWindowSurface`/`eglCreatePbufferSurface`（支持 `WKERNEL_GPU_WINDOW=1` 绑定 `WkernelGpuWindowClass` 真 Win32 HWND，及 `WKERNEL_GPU_HEADLESS=1` + `WKERNEL_GPU_DUMP` 离屏回读 32bpp BMP）、`eglGetProcAddress`（可执行客体跳板页）、`glGetString*`/`glMapBuffer*` 与通用 AAPCS64 参数转发器；`fb.rs` 将 `write_bmp` 设为 `pub(crate)` 复用。
-3. **测试程序与验证（PowerShell，`G:\apk2win`）**：
+3. **测试程序与验证（PowerShell，`D:\Developing\apk2win`）**：
    - `tools/wkgpu-demo/WkgpuDemo.java` + `build.ps1` 编译至 `android-rootfs/data/local/tmp/wkgpu-demo.jar`（3649 字节），调用真实 `android.opengl.EGL14` + `GLES20` 编译 GLSL 着色器绘制旋转 RGB 渐变三角形。
    - GPU 识别：`vendor=Google Inc. (VMware)`、`renderer=ANGLE (VMware, VMware SVGA 3D (0x00000405) Direct3D11 vs_5_0 ps_5_0, D3D11-9.17.7.2)`、`version=OpenGL ES 3.0 (ANGLE 2.1.28087 ...)`。
    - 无头模式（`WKERNEL_GPU_HEADLESS=1`）：带每帧 `WKERNEL_GPU_DUMP` 落盘 BMP 跑满 120 帧耗时 `1169 ms`（`102.7 FPS`），截图视觉验证确认深色背景与 RGB 渐变三角形清晰准确；关闭落盘纯跑 120 帧耗时 **`96 ms`（`1250.0 FPS`）**，退出码 `0`。
@@ -1033,7 +1033,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 3. **`WkHost` 硬件渲染管线与 `run-apk.ps1` 默认启用 GPU**（`tools/wkhost/src/com/wkernel/host/WkHost.java`、`run-apk.ps1`）：
    - `WkHost.java` 新增 `--gpu` / `--software`，保留 `ThreadedRenderer.disable(true)` 避免 `ViewRootImpl` 与宿主冲突，通过反射调用 `HardwareRenderer.disableVsync()`，创建 `SurfaceTexture(0)` → `Surface` 并强引用保活，创建绑定 `RenderNode$AnimationHost` 动态代理（`isAttached=true`、转发 `registerAnimatingRenderNode` / `registerVectorDrawableAnimator` 到 `HardwareRenderer`，支持点击时的 Material `RippleForeground` 硬件动画）的 `RenderNode`；每帧 `try/finally` 保证 `endRecording()` 后调用 `createRenderRequest().setWaitForPresent(true).syncAndDraw()`；初始化失败时自动回退 `/dev/wkfb`。
    - `run-apk.ps1` 默认启用 `--gpu` 并配置 `WKERNEL_GPU_{WINDOW,HEADLESS,SIZE,DUMP}`，提供 `-Software` 切换软光栅，同时修复原地运行已部署 APK 时的 `Copy-Item` 自覆盖报错。
-4. **验证结果（PowerShell，`G:\apk2win`）**：
+4. **验证结果（PowerShell，`D:\Developing\apk2win`）**：
    - 无头 GPU `com.wkernel.demo` + AutoTap `"270,510,1500"`（带落盘）：`GPU HardwareRenderer initialized (540x960)`、`ANGLE loaded`、`gpu frame #1..#7` 全部 `res=0` 且无任何渲染异常、`[demo] Taps: 1`，截图 PNG 视觉确认 `"Wkernel Demo"`、`"Hello from an APK on wkernel"`、`"TAP ME"` 与橙色 `"Taps: 1"`；关闭落盘纯跑无头 GPU：`gpu frame #1..#6` 均 `res=0`（`record=85..207 ms`、`syncDraw=159..618 ms`、`total=285..817 ms`，当前包含帧同步与 JIT 编译开销，尚未超过 CPU 软光栅直出路径，主要为基线能力打通）。
    - 无头 GPU `Activity Manager - v5.3.4.apk`（60 s 窗口，`example-apk/` 只读未改）：`gpu frame #1..#8` 全部 `res=0`（`#8` 含落盘 `265 ms`：`record=64` / `syncDraw=201`），截图 PNG 视觉确认蓝色 Material Toolbar、搜索/菜单图标、Glide 图标与 `Activity Manager` / `com.activitymanager` 列表项完整渲染。
    - 真 Win32 D3D11 GPU 窗口冒烟：
@@ -1052,7 +1052,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - `native/src/wkernel/syscall.rs`：所有访问客体内存的地方都改用 `t.cpu` 或 `vm.space`。futex 的 WAIT 和 CMP_REQUEUE 都在持有 `t.proc.futexes` 锁时读 `uaddr` 并比较、入队，避免多核下丢唤醒。`brk`、`mmap`、`munmap`、`mremap`、`mprotect`、`madvise` 只在局部作用域持有 `vm` 锁，调用 `refresh_proc_snapshots()` 之前已经释放。给别的线程发信号时，在 `tctrl` 锁内调用它的 `preempter` 叫醒它。
 - `elf.rs`、`mod.rs`、`gpu.rs` 跟着改成新接口。
 
-验证（2026-12-15，`G:\apk2win`）：
+验证（2026-12-15，`D:\Developing\apk2win`）：
 - `.\native\build.ps1 test --lib --no-default-features --features dynarmic`：`9 passed; 0 failed`，包括 `multicore_exclusive_atomics`。
 - 无头 GPU `com.wkernel.demo` + AutoTap `"270,510,1500"`，带落盘连跑 3 次、不带落盘跑 1 次，都打出 `[demo] Taps: 1`、`gpu frame #1..#10`，`res=0`。首帧约 540 ms，之后 `#7..#10` 为 4–50 ms。截图确认 "Wkernel Demo"、"TAP ME"、"Taps: 1" 都在。
 - `Activity Manager - v5.3.4.apk` 无头 GPU：`gpu frame #1..#10` 都 `res=0`，每帧 23–612 ms，落盘正常。
@@ -1795,3 +1795,21 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 `process.rs` 和 `syscall.rs` 里另一个会话有尚未提交的联网改动；本次提交只包含上面两处一行级的修改，它们的改动仍未提交。
 
 回归测试全部通过：单元测试、demo、acttest、常驻模式下的设置页。
+
+## M3.61 搬家后修复环境；Android 16 x86_64 rootfs 补全（2026-12-23）
+
+**x86_64 路线的现状**
+- 实验在 `experiments/x86dbt`（x86→x86 翻译器），进程模型设计在 `docs/x86dbt-process-model.md`，数字和用法见 `experiments/x86dbt/README.md`。
+- 还没有接入 wkernel。
+
+**工具路径**
+- 仓库搬到 `D:\Developing\apk2win`，开发工具搬到 `E:\DevTools`、`E:\BuildTools`、`E:\Windows Kits\10`。原来十来个脚本各写一份绝对路径，搬家后大半失效。
+- 现在统一写在 `tools\paths.json`，由 `tools\env.ps1` 和 `tools\a2w_paths.py` 读取。环境变量（`A2W_NDK`、`A2W_MSVC` 等）仍可覆盖。
+
+**Android 16 rootfs（`tools/extract-android16-rootfs.py`）**
+- 基础镜像是 `google_apis` 36.1：Digitalis 预编译包需要 QPR2，而 AOSP default 没有 36.1。镜像由用户自己下载，仓库不分发。
+- 这个镜像里的模块叫 `com.google.android.art`、`com.google.android.tzdata6` 等，旧脚本认不出，所以 rootfs 里没有 ART。现在映射到 AOSP 挂载名；缺任何一个需要的 APEX 就报错退出。
+- 提取时删除 Google 闭源转译（`libndk_translation*`、它的 arm 库和配置），并把 `build.prop` 里的 `ro.dalvik.vm.native.bridge` 改成 `libberberis_arm64.so`。原来靠单独的 `digitalis.prop`，而 `build.prop` 仍指向 Google 的转译；`ro.*` 属性以先设置的为准，有用错的风险。该文件已去掉。
+
+**arm64 性能重测**
+- 动态链接的 `bench-aarch64-dyn`（真实应用的情况）合计 449–464 ms，同机的 wkernel/dynarmic 是 500–515 ms，大致持平、略快。之前记录的 663 ms 没有复现，原因未查。
