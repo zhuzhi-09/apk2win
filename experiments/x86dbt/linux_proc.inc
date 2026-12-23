@@ -2204,10 +2204,81 @@ static long long do_kill(int pid, int sig) {
 }
 
 // ---- System calls ----
+// ---- Reading and writing memfds ----
+static u64 section_size(HANDLE h) {
+    typedef LONG(NTAPI * Query)(HANDLE, int, void*, SIZE_T, SIZE_T*);
+    static const Query query = (Query)(void*)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySection");
+    struct { void* base; ULONG attributes; LARGE_INTEGER size; } i{};
+    return h == INVALID_HANDLE_VALUE || query(h, 0, &i, sizeof i, nullptr) < 0 ? 0 : (u64)i.size.QuadPart;
+}
+static void section_copy(HANDLE h, u64 off, void* p, size_t n, bool write) {
+    for (u8* b = (u8*)p; n;) {
+        u64 base = off & ~0xFFFFull;
+        size_t k = std::min<size_t>(n, (size_t)(base + (16u << 20) - off));
+        u8* v = (u8*)MapViewOfFile(h, write ? FILE_MAP_WRITE : FILE_MAP_READ, (DWORD)(base >> 32), (DWORD)base, (SIZE_T)(off - base) + k);
+        if (!v) return;
+        if (write && p) memcpy(v + (off - base), b, k); else if (!write) memcpy(b, v + (off - base), k);
+        UnmapViewOfFile(v);
+        b += k; off += k; n -= k;
+    }
+}
+// Makes room for `size` bytes. A larger section takes over the contents, but views of the old one stay behind.
+static bool memfd_room_locked(FdObj& o, u64 size) {
+    u64 have = section_size(o.section);
+    if (have && have >= size) return true;
+    u64 n = (std::max<u64>(size, 1) + 0xFFFF) & ~0xFFFFull;
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, (DWORD)(n >> 32), (DWORD)n, nullptr);
+    if (!h) return false;
+    if (have) {
+        std::vector<u8> t(1 << 16);
+        for (u64 at = 0, all = std::min(have, o.memfd_size); at < all; at += t.size()) {
+            size_t k = (size_t)std::min<u64>(t.size(), all - at);
+            section_copy(o.section, at, t.data(), k, false);
+            section_copy(h, at, t.data(), k, true);
+        }
+        CloseHandle(o.section);
+    }
+    o.section = h;
+    return true;
+}
+static bool memfd_sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, long long* ret) {
+    std::lock_guard<std::mutex> lk(g_fd_mu);
+    auto it = g_fds.find((int)a0);
+    if (it == g_fds.end() || !it->second.is_memfd) return false;
+    FdObj& o = it->second;
+    if (nr == 77) { // ftruncate
+        if ((i64)a1 < 0) { *ret = -22; return true; }
+        if (!memfd_room_locked(o, a1)) { *ret = -12; return true; }
+        if (a1 < o.memfd_size) {
+            std::vector<u8> zero((size_t)std::min<u64>(std::min(o.memfd_size, section_size(o.section)) - a1, 1 << 20));
+            for (u64 at = a1, end = std::min(o.memfd_size, section_size(o.section)); at < end; at += zero.size()) section_copy(o.section, at, zero.data(), (size_t)std::min<u64>(zero.size(), end - at), true);
+        }
+        o.memfd_size = a1;
+        *ret = 0;
+        return true;
+    }
+    bool write = nr == 1 || nr == 18 || nr == 20, vec = nr == 19 || nr == 20, at_pos = nr != 17 && nr != 18;
+    u64 one[2] = {a1, a2}, *v = vec ? (u64*)a1 : one, pos = at_pos ? o.memfd_pos : a3, total = 0;
+    for (u64 i = 0; i < (vec ? a2 : 1); i++) {
+        u64 p = v[i * 2], n = v[i * 2 + 1], at = pos + total;
+        if (!write) n = at < o.memfd_size ? std::min(n, o.memfd_size - at) : 0;
+        if (!n) continue;
+        if (!memfd_room_locked(o, write ? at + n : o.memfd_size)) { *ret = total ? (long long)total : -12; return true; }
+        touch_pages(p, n);
+        section_copy(o.section, at, (void*)p, (size_t)n, write);
+        total += n;
+        if (write) o.memfd_size = std::max(o.memfd_size, at + n);
+    }
+    if (at_pos) o.memfd_pos += total;
+    *ret = (long long)total;
+    return true;
+}
+
 static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long long* ret) {
     (void)a5;
     struct Iov { u64 base, len; };
     if (net_sys(c, nr, a0, a1, a2, a3, a4, a5, ret)) return true;
+    if ((nr <= 1 || (nr >= 17 && nr <= 20) || nr == 77) && memfd_sys(nr, a0, a1, a2, a3, ret)) return true;
 #define RET(x) do { *ret = (long long)(x); return true; } while (0)
     switch (nr) {
     case 0: case 19: case 1: case 20: case 18: { // read, readv, write, writev, pwrite64
