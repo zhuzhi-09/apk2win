@@ -47,7 +47,11 @@ struct FutexWait {             // a futex wait in shared memory, which WaitOnAdd
     u64 key;
 };
 static const int MAX_FUTEX_WAITS = 1024;
+struct ScreenFb { volatile LONG used; u32 width, height, format, pitch, offset; u64 size, id; HANDLE section; }; // handle of the first process
+static const int MAX_FBS = 64;
+struct Screen { u32 width, height; volatile LONG fb, seq; ScreenFb fbs[MAX_FBS]; }; // see linux_drm.inc
 struct Shared {
+    Screen screen;
     volatile LONG next_id;     // last pid/tid handed out
     volatile LONG fg_pgid;     // foreground process group of the terminal
     volatile float load[3];    // see load_sampler
@@ -64,6 +68,7 @@ struct Shared {
     FileDesc descs[MAX_DESCS];
     volatile LONG64 next_key;  // see SharedView
     volatile LONG prop_mu;     // writers of the Android properties
+    volatile LONG ctl_head, ctl_tail; char ctl[32][128]; // "ctl." properties, for android-init.c; under prop_mu
     volatile LONG futex_top;   // one past the highest slot used
     FutexWait futexes[MAX_FUTEX_WAITS];
 };
@@ -612,6 +617,8 @@ static void open_links();
 static void set_up_shm(bool first);
 static bool is_android();
 static void start_binder_server();
+static void load_vulkan();
+static void start_display(HANDLE section);
 
 static void init_session() {
     open_links();
@@ -631,7 +638,13 @@ static void init_session() {
         AssignProcessToJobObject(job, GetCurrentProcess());
     }
     start_net_server();
-    if (is_android()) start_binder_server();
+    if (is_android()) {
+        start_binder_server();
+        load_vulkan();
+        g_sh->screen.width = 720;
+        g_sh->screen.height = 1280;
+        start_display(sec);
+    }
     if (HANDLE t = CreateThread(nullptr, 64 << 10, load_sampler, nullptr, 0, nullptr)) CloseHandle(t);
     tio(0) = 0x0500; tio(1) = 0x0005; tio(2) = 0x00BF; tio(3) = 0x8A3B;
     static const u8 cc[19] = {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0};
@@ -933,8 +946,16 @@ struct FdView {
     std::shared_ptr<EventFd> ev;
     std::shared_ptr<BinderFile> binder;
     std::shared_ptr<TimerFd> timer;
+    std::shared_ptr<DrmFile> drm;
+    bool fence;
+    u64 id;
 };
 
+static std::shared_ptr<DrmFile> drm_open(bool card);
+static bool drm_has_event(DrmFile& f);
+static long long drm_read(DrmFile& f, u64 buf, u64 len);
+static void start_display(HANDLE section);
+static bool net_is_silent(const NetSock& s);
 static bool binder_has_work(Ctx* c, BinderFile& f);
 static HANDLE binder_event(BinderFile& f);
 static int binder_device(const std::string& gp);
@@ -955,7 +976,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.fence, o.id};
     return true;
 }
 
@@ -1185,6 +1206,9 @@ static int poll_fd(int fd, int events) {
         std::lock_guard<std::mutex> lk(v.ev->mu);
         return r | (v.ev->count ? events & 1 : 0);
     }
+    if (v.fence) return events & 1;
+    if (v.drm) return r | (drm_has_event(*v.drm) ? events & 1 : 0);
+    if (v.net && net_is_silent(*v.net)) return r;
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
     if (v.timer) {
         std::lock_guard<std::mutex> lk(v.timer->mu);
@@ -1712,7 +1736,8 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     else if (gp == "/dev/tty") {
         if (g_con_in == INVALID_HANDLE_VALUE || g_con_out == INVALID_HANDLE_VALUE) return -6; // ENXIO
         obj.is_tty = true;
-    } else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
+    } else if (is_android() && (gp == "/dev/dri/card0" || gp == "/dev/dri/renderD128")) obj.drm = drm_open(gp == "/dev/dri/card0");
+    else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
         if (!(obj.binder = binder_open(dev))) return -12;
     } else if (selinux_file(gp, obj.vdata)) (flags & 3 ? obj.is_devnull : obj.is_vfile) = true; // any context will do
     else if (gp.compare(0, 15, "/sys/fs/cgroup/") == 0 && !path_exists(gp) && path_exists(gp.substr(0, gp.rfind('/')))) {
@@ -1762,7 +1787,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
                 if (it == g_fds.end()) return -9;
                 const FdObj& s = it->second;
                 o.h = s.h; o.guest_path = s.guest_path; o.is_tty = s.is_tty; o.is_pipe = s.is_pipe; o.is_dir = s.is_dir;
-                o.is_devnull = s.is_devnull || s.is_zero || s.is_random; o.is_vfile = s.is_vfile; o.is_memfd = s.is_memfd; o.memfd_size = s.memfd_size; o.net = s.net;
+                o.is_devnull = s.is_devnull || s.is_zero || s.is_random; o.is_vfile = s.is_vfile; o.is_memfd = s.is_memfd; o.id = s.id; o.memfd_size = s.memfd_size; o.net = s.net;
             }
         }
         memset(st, 0, sizeof *st);
@@ -1774,7 +1799,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         if (o.net) { st->st_mode = 0140777; st->st_ino = 5; return 0; }
         if (o.is_pipe) { st->st_mode = 0010600; st->st_ino = (u64)o.h; return 0; }
         if (o.is_vfile) { st->st_mode = 0100444; return 0; }
-        if (o.is_memfd) { st->st_mode = 0100600; st->st_size = (i64)o.memfd_size; return 0; }
+        if (o.is_memfd) { st->st_mode = 0100600; st->st_size = (i64)o.memfd_size; st->st_ino = o.id; return 0; }
         if (!o.is_dir && o.h != INVALID_HANDLE_VALUE && stat_handle(o.h, st)) return 0; // the name may be another file's by now
         if (!o.guest_path.empty() && o.guest_path.rfind("/dev/std", 0) != 0 && fill_stat(o.guest_path, true, st)) {
             LARGE_INTEGER sz;
@@ -1804,8 +1829,10 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         st->st_mode = 0100666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; st->st_size = (i64)v.size();
         return 0;
     }
-    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || (binder_device(gp) >= 0 && is_android())) {
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0) && is_android())) {
         memset(st, 0, sizeof *st);
+        if (gp.compare(0, 9, "/dev/dri/") == 0 && gp != "/dev/dri/card0" && gp != "/dev/dri/renderD128") return -2;
+        st->st_rdev = gp == "/dev/dri/card0" ? 226 << 8 : gp == "/dev/dri/renderD128" ? 226 << 8 | 128 : 0;
         st->st_mode = 0020666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
         return 0;
     }
@@ -1839,6 +1866,8 @@ static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 
 
 #include "linux_net.inc"
 #include "linux_binder.inc"
+#include "linux_drm.inc"
+#include "linux_vulkan.inc"
 
 // ---- Futexes in shared memory ----
 static u64 new_shared_key() { return (u64)InterlockedIncrement64(&g_sh->next_key) << 40; } // ids of files have the top bit
@@ -2221,6 +2250,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             }
             RET(n);
         }
+        if (v.drm) { long long n = rd ? drm_read(*v.drm, iov[0].base, iov[0].len) : -22; RET(n); }
         if (v.timer) {
             if (!rd || iov[0].len < 8) RET(-22);
             for (;;) {
@@ -2343,6 +2373,9 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 16: { // ioctl
         FdView v;
         if (!fd_view((int)a0, &v)) RET(-9);
+        if (v.fence) RET(fence_ioctl(v.id, (u32)a1, a2));
+        if (v.drm) RET(drm_ioctl(*v.drm, (u32)a1, a2));
+        if (a1 == 0x40086200) RET(0); // DMA_BUF_IOCTL_SYNC
         if (v.binder) RET(binder_ioctl(c, *v.binder, v.nonblock, (u32)a1, a2));
         if (a1 == 0x541B && v.pipe) { DWORD n = 0; PeekNamedPipe(v.h, nullptr, 0, nullptr, &n, nullptr); *(u32*)a2 = n; RET(0); }
         if (a1 == 0x5421) { // FIONBIO
@@ -2830,6 +2863,31 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (a0 > 65536) RET(-22);
         g_cred.groups.assign((u32*)a1, (u32*)a1 + a0);
         RET(0);
+    case 0x7747: RET(vk_call(a0, (const u64*)a1, a2 != 0));                       // see linux_vulkan.inc
+    case 0x774A: RET(make_fence());
+    case 0x7749: { // the next request to init (buffer, size, ms)
+        i64 end = (i64)GetTickCount64() + (i64)a2;
+        for (;;) {
+            LONG at = g_sh->ctl_tail;
+            if (at != g_sh->ctl_head) { strncpy((char*)a0, g_sh->ctl[at % 32], (size_t)a1); g_sh->ctl_tail = at + 1; RET(strlen((char*)a0)); }
+            if (interrupted(c)) RET(-4);
+            i64 left = end - (i64)GetTickCount64();
+            if (left <= 0) RET(0);
+            WaitForSingleObject(c->wake_ev, (DWORD)std::min<i64>(left, 20));
+        }
+    }
+    case 0x7748: {
+        u64 fn = g_vk_proc ? g_vk_proc(a0, (const char*)a1) : 0;
+        if (g_trace) fprintf(stderr, "[dbt] %s is %llx\n", (const char*)a1, (unsigned long long)fn);
+        RET(fn);
+    }
+    // Scheduling is left to Windows.
+    case 140: RET(20);                                     // getpriority: 20 - nice
+    case 141: case 142: case 144: case 203: case 314: case 251: RET(0); // setpriority, sched_setparam, sched_setscheduler, sched_setaffinity, sched_setattr, ioprio_set
+    case 143: if (a1) *(i32*)a1 = 0; RET(0);               // sched_getparam
+    case 145: case 252: RET(0);                            // sched_getscheduler, ioprio_get
+    case 146: RET(a0 == 1 || a0 == 2 ? 99 : 0);            // sched_get_priority_max
+    case 147: RET(a0 == 1 || a0 == 2 ? 1 : 0);             // sched_get_priority_min
     case 126: RET(0); // capset
     // The zygote gives every app its own view of the mounts. There is one for all here.
     case 165: case 166: case 272: case 308: RET(g_cred.uid[1] ? -1 : 0); // mount, umount2, unshare, setns

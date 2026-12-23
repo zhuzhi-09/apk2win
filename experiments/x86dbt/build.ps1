@@ -54,6 +54,10 @@ if ((Test-Path $d8) -and $A2W.JdkBin) {
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -shared -fPIC -o "$out\libzygotetest.so" (Join-Path $here 'zygotetest.c')
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -static -o "$out\zygote-init" (Join-Path $here 'zygote-init.c')
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -o "$out\test-binder" (Join-Path $here 'test-binder.c') -lbinder_ndk -ldl
+# Android: a small init, and the Vulkan driver that passes everything on to SwiftShader.
+Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\android-init" (Join-Path $here 'android-init.c')
+Run python (Join-Path $here 'gen_vulkan_icd.py') "$sysroot\usr\include" "$out\vulkan-icd.inc"
+Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O2 -Wno-unused-function -shared -fPIC -fvisibility=hidden "-I$out" -o "$out\vulkan.x86dbt.so" (Join-Path $here 'vulkan-icd.c') -lnativewindow '-Wl,--unresolved-symbols=ignore-all'
 # Native Windows baseline, same compiler (the NDK has no lld-link: MSVC's linker links it).
 Run $clang --target=x86_64-pc-windows-msvc -O2 -c -o "$out\bench-native.obj" $bench
 Run "$msvc\bin\HostX64\x64\link.exe" /nologo "/OUT:$out\bench-native.exe" "$out\bench-native.obj" libcmt.lib
@@ -69,6 +73,6 @@ try {
     # High-entropy ASLR keeps Windows' own allocations out of the low 4 GiB, which the guest uses.
     Run cl.exe /nologo /O2 /MT /EHsc /std:c++20 /W3 /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD `
         "/I$ext\zydis\include" "/I$ext\zycore\include" "/I$ext\zydis\src" `
-        (Join-Path $here 'dbt.cpp') @zsrc /Fe:dbt.exe /link /HIGHENTROPYVA /MANIFEST:EMBED "/MANIFESTINPUT:$here\dbt.manifest"
+        (Join-Path $here 'dbt.cpp') @zsrc /Fe:dbt.exe user32.lib gdi32.lib /link /HIGHENTROPYVA /MANIFEST:EMBED "/MANIFESTINPUT:$here\dbt.manifest"
 } finally { Pop-Location }
 Write-Host "built: $out"

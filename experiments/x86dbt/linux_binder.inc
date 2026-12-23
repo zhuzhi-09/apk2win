@@ -34,7 +34,8 @@ struct FdWire {
     u64 memfd_size;
     i32 sock, family, desc;
     u32 acc, path_len, data_len;
-    u8 dgram, append, nonblock, dir, null, zero, random, memfd, vfile, pipe, outside;
+    u8 dgram, append, nonblock, dir, null, zero, random, memfd, vfile, pipe, outside, fence;
+    u64 id;
 };
 
 // ---- Driver ----
@@ -888,7 +889,7 @@ static bool pack_fd(int fd, u64 at, std::pair<FdWire, Bytes>* out) {
     if (o.desc) { w.desc = o.desc; InterlockedIncrement(&g_sh->descs[o.desc].refs); }
     w.memfd_size = o.memfd_size; w.acc = o.acc;
     w.append = o.append; w.nonblock = o.nonblock; w.dir = o.is_dir; w.null = o.is_devnull || o.is_tty || o.is_logd; w.zero = o.is_zero; w.random = o.is_random;
-    w.memfd = o.is_memfd; w.vfile = o.is_vfile; w.pipe = o.is_pipe; w.outside = o.outside;
+    w.memfd = o.is_memfd; w.vfile = o.is_vfile; w.pipe = o.is_pipe; w.outside = o.outside; w.fence = o.fence; w.id = o.id;
     w.path_len = (u32)o.guest_path.size(); w.data_len = (u32)o.vdata.size();
     Bytes b(o.guest_path.begin(), o.guest_path.end());
     b.insert(b.end(), o.vdata.begin(), o.vdata.end());
@@ -904,11 +905,23 @@ static int unpack_fd(const FdWire& w, const Bytes& b) {
     if (w.sock) { o.net = std::make_shared<NetSock>(); o.net->id = w.sock; o.net->family = w.family; o.net->dgram = w.dgram != 0; }
     o.desc = w.desc; o.memfd_size = w.memfd_size; o.acc = w.acc;
     o.append = w.append; o.nonblock = w.nonblock; o.is_dir = w.dir; o.is_devnull = w.null; o.is_zero = w.zero; o.is_random = w.random;
-    o.is_memfd = w.memfd; o.is_vfile = w.vfile; o.is_pipe = w.pipe; o.outside = w.outside;
+    o.is_memfd = w.memfd; o.is_vfile = w.vfile; o.is_pipe = w.pipe; o.outside = w.outside; o.fence = w.fence; o.id = w.id;
     o.cloexec = true;
     if (o.is_dir) o.dir_entries = list_dir(o.guest_path);
     std::lock_guard<std::mutex> lk(g_fd_mu);
     return alloc_fd_locked(std::move(o));
+}
+
+// minigbm makes the rows of its buffers longer, to 64 pixels, and SwiftShader cannot draw into such.
+// So whoever gets a call IAllocator.allocate2() remembers the width asked for, for CREATE_DUMB.
+static void note_buffer_width(Ctx* c, const TransactionData& d) {
+    static const wchar_t name[] = L"android.hardware.graphics.allocator.IAllocator";
+    const u8* p = (const u8*)d.buffer;
+    size_t at = 12, chars = sizeof name / 2 - 1; // policy, work source, header
+    if (d.data_size < at + 4 + (chars + 1) * 2 || *(u32*)(p + at) != chars || memcmp(p + at + 4, name, chars * 2)) return;
+    at += 4 + (((chars + 1) * 2 + 3) & ~3ull);
+    const u32* w = (const u32*)(p + at); // BufferDescriptorInfo: present, size, byte[128] name, width, height
+    if (d.data_size >= at + 12 + 128 + 8 && w[0] == 1 && w[2] == 128) c->buffer_width = w[35];
 }
 
 static long long binder_write_read(Ctx* c, BinderFile& f, BinderPipe& p, bool nonblock, u64 arg) {
@@ -950,6 +963,8 @@ static long long binder_write_read(Ctx* c, BinderFile& f, BinderPipe& p, bool no
         FlatObject* o = (FlatObject*)(f.view + x.first.at);
         o->binder = (u32)unpack_fd(x.first, x.second);
     }
+    c->buffer_width = 0;
+    if (cmds >= 72 && *(u32*)(out.data() + 4) == BR_TRANSACTION) note_buffer_width(c, *(TransactionData*)(out.data() + 8));
     return r.ret;
 }
 

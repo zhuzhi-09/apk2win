@@ -531,8 +531,10 @@ struct NetSock { // one guest process's reference to a host socket
     bool props = false;           // connected to Android's property service, which is set_property()
     Bytes request;
     i32 result = -1;
+    bool silent = false;          // netlink: takes everything, never says anything
     ~NetSock() { if (id) net_call({N_CLOSE, id}); }
 };
+static bool net_is_silent(const NetSock& s) { return s.silent; }
 struct EpollSet { std::map<int, std::pair<u32, u64>> watch; }; // fd -> events, data
 
 struct PollItem { int fd; int events; int revents; };
@@ -700,8 +702,26 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         if (nr >= 232 && nr <= 281) { if (!ep) RET(-22); }
         else if (!s) { if (it->second.is_logd) return false; RET(-88); }
     }
+    if (s && s->silent) {
+        if (nr == 44) RET(a2);
+        if (nr == 46) { u64 n = 0; auto* m = (GuestMsg*)a1; for (u64 k = 0; k < m->iovlen; k++) n += ((u64*)(m->iov + k * 16))[1]; RET(n); }
+        if (nr == 45 || nr == 47) {
+            if (nb || ((nr == 45 ? a3 : a2) & 0x40)) RET(-11);
+            while (!interrupted(c)) WaitForSingleObject(c->wake_ev, 1000);
+            RET(-4);
+        }
+        if (nr == 51 && a1 && a2) { memset((void*)a1, 0, std::min<u32>(*(u32*)a2, 12)); *(u16*)a1 = 16; ((u32*)a1)[1] = (u32)g_pid; *(u32*)a2 = 12; }
+        if (nr == 55 && a3 && a4) memset((void*)a3, 0, *(u32*)a4);
+        RET(0);
+    }
     switch (nr) {
     case 41: { // socket
+        if (a0 == 16 && is_android()) { // AF_NETLINK: no device ever comes or goes
+            int fd = add_net_fd(0, 16, true, a1);
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            g_fds[fd].net->silent = true;
+            RET(fd);
+        }
         static const bool android = GetFileAttributesA(guest_to_host("/system/bin").c_str()) != INVALID_FILE_ATTRIBUTES;
         int type = (int)(a1 & 0xF);
         if (a0 == 1 && android && type != 1) return false; // logd

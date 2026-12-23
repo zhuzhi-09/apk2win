@@ -1,0 +1,225 @@
+// A small init for Android under dbt.exe. Static x86_64 Android.
+//   android-init <service>...   makes the directories, reads the .rc files that Android comes with,
+//                               starts the named services in this order, and later those that
+//                               somebody asks for with "ctl.start". Runs until the session ends.
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/system_properties.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_ARGS 32
+typedef struct Service {
+    struct Service *next;
+    char *args[MAX_ARGS]; char *name;
+    int argc, uid, gid, oneshot, disabled, sockets, envs, fails;
+    struct { char *name; int type, perm, uid, gid; } socket[6];
+    char *env[8][2];
+    pid_t pid;
+    double started;
+} Service;
+static Service *services;
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void say(const char *f, const char *a, long b) { char m[300]; int n = snprintf(m, sizeof m, f, a, b); write(2, m, n); }
+
+static int id_of(const char *n) {
+    if (n[0] >= '0' && n[0] <= '9') return atoi(n);
+    struct passwd *p = getpwnam(n);
+    return p ? (int)p->pw_uid : 0;
+}
+static char *expand(const char *s) { // ${prop} and ${prop:-default}
+    char out[1024];
+    int n = 0;
+    while (*s && n < 1000) {
+        if (s[0] == '$' && s[1] == '{') {
+            const char *e = strchr(s, '}');
+            if (!e) break;
+            char key[128], val[PROP_VALUE_MAX] = "", *d;
+            snprintf(key, sizeof key, "%.*s", (int)(e - s - 2), s + 2);
+            if ((d = strstr(key, ":-"))) *d = 0;
+            if (!__system_property_get(key, val) && d) snprintf(val, sizeof val, "%s", d + 2);
+            n += snprintf(out + n, sizeof out - n, "%s", val);
+            s = e + 1;
+        } else out[n++] = *s++;
+    }
+    out[n] = 0;
+    return strdup(out);
+}
+static void read_rc(const char *path) {
+    FILE *f = fopen(path, "r");
+    static char line[8192];
+    Service *s = NULL;
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        for (size_t n; (n = strlen(line)) > 1 && line[n - 2] == '\\' && line[n - 1] == '\n';) if (!fgets(line + n - 2, sizeof line - n, f)) break;
+        char *w[MAX_ARGS + 2], *save;
+        int n = 0;
+        for (char *t = strtok_r(line, " \t\r\n", &save); t && n < MAX_ARGS + 1; t = strtok_r(NULL, " \t\r\n", &save)) { if (*t == '#') break; w[n++] = t; }
+        if (!n) continue;
+        if (!strcmp(w[0], "on") || !strcmp(w[0], "import")) { s = NULL; continue; }
+        if (!strcmp(w[0], "service") && n > 2) {
+            s = calloc(1, sizeof *s);
+            s->name = strdup(w[1]);
+            for (int i = 2; i < n; i++) s->args[s->argc++] = strdup(w[i]);
+            s->next = services;
+            services = s;
+            continue;
+        }
+        if (!s) continue;
+        if (!strcmp(w[0], "user") && n > 1) s->uid = id_of(w[1]);
+        else if (!strcmp(w[0], "group") && n > 1) s->gid = id_of(w[1]);
+        else if (!strcmp(w[0], "oneshot")) s->oneshot = 1;
+        else if (!strcmp(w[0], "disabled")) s->disabled = 1;
+        else if (!strcmp(w[0], "setenv") && n > 2 && s->envs < 8) { s->env[s->envs][0] = strdup(w[1]); s->env[s->envs++][1] = strdup(w[2]); }
+        else if (!strcmp(w[0], "socket") && n > 3 && s->sockets < 6) {
+            int k = s->sockets++;
+            s->socket[k].name = strdup(w[1]);
+            s->socket[k].type = !strncmp(w[2], "dgram", 5) ? SOCK_DGRAM : !strncmp(w[2], "seqpacket", 9) ? SOCK_SEQPACKET : SOCK_STREAM;
+            s->socket[k].perm = strtol(w[3], NULL, 8);
+        }
+    }
+    fclose(f);
+}
+static void read_dir(const char *dir) {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    char p[512];
+    if (!d) return;
+    while ((e = readdir(d))) {
+        size_t n = strlen(e->d_name);
+        if (n > 3 && !strcmp(e->d_name + n - 3, ".rc")) { snprintf(p, sizeof p, "%s/%s", dir, e->d_name); read_rc(p); }
+    }
+    closedir(d);
+}
+static void directories(const char *rc) { // its lines "mkdir <path> <mode>"
+    FILE *f = fopen(rc, "r");
+    char line[1024], path[256];
+    unsigned mode;
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        int n = sscanf(line, " mkdir %255s %o", path, &mode);
+        if (n >= 1 && path[0] == '/' && (strncmp(path, "/sys", 4) || !strncmp(path, "/sys/fs/cgroup", 14)) && strncmp(path, "/proc", 5) && !mkdir(path, 0755)) chmod(path, n == 2 ? mode : 0755);
+    }
+    fclose(f);
+}
+static void class_paths(void) { // lines "export NAME value"
+    static char line[65536];
+    if (access("/data/system/environ/classpath", R_OK)) {
+        mkdir("/data/system/environ", 0775);
+        pid_t k = fork();
+        if (!k) { execl("/apex/com.android.sdkext/bin/derive_classpath", "derive_classpath", "/data/system/environ/classpath", NULL); _exit(1); }
+        waitpid(k, NULL, 0);
+    }
+    FILE *f = fopen("/data/system/environ/classpath", "r");
+    if (!f) { say("[init] no class paths\n", "", 0); return; }
+    while (fgets(line, sizeof line, f)) {
+        char *name = line + 7, *val;
+        line[strcspn(line, "\n")] = 0;
+        if (strncmp(line, "export ", 7) || !(val = strchr(name, ' '))) continue;
+        *val++ = 0;
+        setenv(name, val, 1);
+    }
+    fclose(f);
+}
+
+static void state(Service *s, const char *v) { char k[128]; snprintf(k, sizeof k, "init.svc.%s", s->name); __system_property_set(k, v); }
+static void start(Service *s) {
+    if (s->pid) return;
+    s->started = now();
+    pid_t k = fork();
+    if (k) { s->pid = k; say("[init] %s is process %ld\n", s->name, k); state(s, "running"); return; }
+    int null = open("/dev/null", O_RDWR);
+    for (int i = 0; i < 3; i++) dup2(null, i);
+    if (null > 2) close(null);
+    for (int i = 0; i < s->sockets; i++) {
+        struct sockaddr_un a = {.sun_family = AF_UNIX};
+        char key[128], val[16];
+        snprintf(a.sun_path, sizeof a.sun_path, "/dev/socket/%s", s->socket[i].name);
+        int fd = socket(AF_UNIX, s->socket[i].type, 0);
+        unlink(a.sun_path);
+        bind(fd, (struct sockaddr *)&a, sizeof a);
+        snprintf(key, sizeof key, "ANDROID_SOCKET_%s", s->socket[i].name);
+        snprintf(val, sizeof val, "%d", fd);
+        setenv(key, val, 1);
+    }
+    for (int i = 0; i < s->envs; i++) setenv(s->env[i][0], s->env[i][1], 1);
+    char *args[MAX_ARGS + 1] = {0};
+    int n = 0;
+    for (int i = 0; i < s->argc; i++) {
+        args[n++] = expand(s->args[i]);
+        // The boot image is compiled for this collector, which is only chosen on the command line.
+        if (!strcmp(s->args[i], "-Xzygote")) args[n++] = "-Xgc:CMC";
+    }
+    if (s->gid) setgid(s->gid);
+    if (s->uid) setuid(s->uid);
+    execv(args[0], args);
+    _exit(127);
+}
+static Service *find(const char *name) { for (Service *s = services; s; s = s->next) if (!strcmp(s->name, name)) return s; return NULL; }
+
+int main(int argc, char **argv) {
+    static const char *const roots[] = {"/mnt", "/storage", "/data", "/data_mirror", "/metadata", "/config", "/dev/socket", "/sys/fs", "/sys/fs/cgroup", "/sys/fs/cgroup/apps", "/sys/fs/cgroup/system"};
+    signal(SIGPIPE, SIG_IGN);
+    umask(0);
+    for (unsigned i = 0; i < sizeof roots / sizeof *roots; i++) mkdir(roots[i], 0755);
+    directories("/system/etc/init/hw/init.rc");
+    mkdir("/data/user", 0711);
+    mkdir("/data/user/0", 0771);
+    static const char *const env[][2] = {{"ANDROID_BOOTLOGO", "1"}, {"ANDROID_ROOT", "/system"}, {"ANDROID_ASSETS", "/system/app"}, {"ANDROID_DATA", "/data"}, {"ANDROID_STORAGE", "/storage"},
+        {"ANDROID_ART_ROOT", "/apex/com.android.art"}, {"ANDROID_I18N_ROOT", "/apex/com.android.i18n"}, {"ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"}, {"EXTERNAL_STORAGE", "/sdcard"},
+        {"PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"}};
+    for (unsigned i = 0; i < sizeof env / sizeof *env; i++) setenv(env[i][0], env[i][1], 1);
+    class_paths();
+    read_rc("/system/etc/init/hw/init.rc");
+    read_rc("/system/etc/init/hw/init.zygote64.rc");
+    read_dir("/system/etc/init");
+    read_dir("/system_ext/etc/init");
+    read_dir("/vendor/etc/init");
+    DIR *d = opendir("/apex");
+    struct dirent *e;
+    while (d && (e = readdir(d))) { char p[300]; if (e->d_name[0] == '.') continue; snprintf(p, sizeof p, "/apex/%s/etc", e->d_name); read_dir(p); }
+    for (int i = 1; i < argc; i++) {
+        if (!strncmp(argv[i], "wait:", 5)) { // until a property has a value
+            char v[PROP_VALUE_MAX];
+            for (int k = 0; k < 200 && !__system_property_get(argv[i] + 5, v); k++) usleep(50000);
+            continue;
+        }
+        Service *s = find(argv[i]);
+        if (s) start(s); else say("[init] there is no service %s\n", argv[i], 0);
+    }
+    for (;;) {
+        char m[128];
+        long n = syscall(0x7749, m, sizeof m, 200); // the next "ctl." request: "start name"; or time to look around
+        if (n > 0) {
+            char *name = strchr(m, ' ');
+            if (name) {
+                *name++ = 0;
+                Service *s = NULL;
+                if (!strncmp(name, "aidl/", 5) || !strncmp(name, "interface/", 10)) continue;
+                s = find(name);
+                say("[init] ctl %s", m, 0); say(" %s\n", name, 0);
+                if (s && !strcmp(m, "stop") && s->pid) { s->disabled = 1; kill(s->pid, SIGKILL); }
+                else if (s && !strcmp(m, "start")) start(s);
+            }
+        }
+        int st;
+        for (pid_t k; (k = waitpid(-1, &st, WNOHANG)) > 0;) for (Service *s = services; s; s = s->next) if (s->pid == k) {
+            say("[init] %s ended", s->name, 0); say("%s with status %#lx\n", "", st);
+            s->pid = 0;
+            state(s, "stopped");
+            if (!s->oneshot && !s->disabled && ++s->fails < 4) { if (now() - s->started < 1) usleep(300000); start(s); }
+        }
+    }
+}

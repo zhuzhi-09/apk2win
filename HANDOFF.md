@@ -2000,3 +2000,27 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 **还剩的大头**（zygote）：翻译器自己的数据约 50 MB（`g_host_blocks` 等，约 10 万个代码块），启动镜像解压后的数据约 40 MB，翻译后的代码约 25 MB。
 
 **下一步**：启动 `system_server`。
+
+## M3.69 安卓 16 进桌面：方案（2026-12-24，进行中）
+
+**目标（用户用 /goal 设定）：安卓 16 主界面出现，Launcher3 正常工作。** 镜像里的桌面是 `/system_ext/priv-app/NexusLauncherRelease`，即谷歌版 Launcher3（包名 `com.google.android.apps.nexuslauncher`，类名仍是 `com.android.launcher3.*`）。用户同意额度快用完时自己定计划任务续跑。
+
+**路线：原版 `system_server` + 原版 SurfaceFlinger + 原版 HAL 服务，我们只模拟内核设备。** 不沿用安卓 11 那套自写的假系统服务。
+
+1. **分区**：完整镜像在 `D:\claude-work\sysimg36full\system.img`（从 `E:\DevTools\dl\sysimg36\x86_64-36.1_r04.zip` 解出，内含 system、system_ext、product、vendor）。`extract-android16-rootfs.py --system-img <它>` 会解出全部分区，跳过大应用。
+2. **3D**：客体 Vulkan 驱动 `vulkan.x86dbt.so` 只做转发，由 SwiftShader（`vk_swiftshader.dll`）执行；安卓自带的 ANGLE 在它上面提供 GLES。
+   - 已验证：SwiftShader 在克隆进程里正常，条件是 fork 之前就 `LoadLibrary`（克隆进程里加载 DLL 会失败）。`VK_EXT_external_memory_host` 可以直接画进指定内存，行距等于宽×4。
+   - 已验证不行：克隆进程里 D3D11（硬件和 WARP）都返回 `8000ffff`；ANGLE 的 Windows 版要注册窗口类，也不行。
+   - csrss 的共享只读区（`0x7ff4…`）不会被克隆继承，需要时可以在 fork 前存一份、子进程按原地址补回。
+3. **缓冲区**：原版 `allocator-service.minigbm` + `mapper.minigbm`。minigbm 自带"哑缓冲"后端（驱动名如 `evdi`、`vkms`），模拟 `/dev/dri` 的 `CREATE_DUMB/MAP_DUMB/PRIME_*` 即可，缓冲就是 memfd。
+4. **合成**：原版 `composer3-service.ranchu` 的 guest 模式（CPU 合成），通过 DRM 原子提交送显，由会话的第一个进程开 Windows 窗口显示。
+5. **启动**：把 `zygote-init.c` 扩成小 init，按需启动各服务；`ctl.start` 要转给它。
+6. **输入**：模拟 `/dev/input/event0`。
+
+**进度（05:35）：开机动画正常显示。** 原版 `surfaceflinger`、`allocator-service.minigbm`、`composer3-service.ranchu`、`bootanimation` 都在跑。
+- 文件：`linux_drm.inc`（`/dev/dri/card0` 报名 `virtio_gpu`，`renderD128` 报名 `vkms`；窗口在辅助进程 `dbt.exe --display`）、`linux_vulkan.inc`、`vulkan-icd.c` + `gen_vulkan_icd.py`（客体驱动 `/vendor/lib64/hw/vulkan.x86dbt.so`）、`android-init.c`（小 init，解析原版 `.rc`，用法：`android-init <服务名>... wait:<属性>`）。
+- `vk_swiftshader.dll` 要放在 `dbt.exe` 旁边，目前从本机 Chrome 目录复制，不能随项目分发。
+- 环境变量 `X86DBT_SHOT=<文件.bmp>`：不开窗口，把画面存成文件，调试用。
+- 坑：minigbm 把行宽对齐到 64 像素，SwiftShader 不支持，所以从 binder 里的 `allocate2` 请求取真实宽度（`note_buffer_width`）；合成器要用 `ro.vendor.hwcomposer.mode=client`；栅栏必须是真的文件描述符，不能给 -1；`vkBindImageMemory2` 会带 `VkNativeBufferANDROID`。
+- 自定义系统调用：`0x7747` 调 Vulkan，`0x7748` 查函数，`0x7749` 取下一条 `ctl.*` 请求，`0x774A` 建栅栏。
+

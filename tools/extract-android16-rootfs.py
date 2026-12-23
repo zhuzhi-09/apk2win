@@ -125,7 +125,7 @@ def find_ext4_offset(f, names=("system", "system_a")) -> int:
     raise RuntimeError(f"No ext4 filesystem found for {names}")
 
 
-def extract_ext4_stream(raw_f, off: int, out_root: str, guest_prefix: str, symlinks: dict, keep_prefixes=None):
+def extract_ext4_stream(raw_f, off: int, out_root: str, guest_prefix: str, symlinks: dict, keep_prefixes=None, skip=()):
     vol = ext4.Volume(OffsetStream(raw_f, off), ignore_flags=True, ignore_checksum=True)
     seen_dirs = set()
 
@@ -135,6 +135,8 @@ def extract_ext4_stream(raw_f, off: int, out_root: str, guest_prefix: str, symli
             if name in (".", ".."):
                 continue
             child_guest = f"{cur_guest.rstrip('/')}/{name}"
+            if any(child_guest == p for p in skip):
+                continue
             if keep_prefixes is not None and not any(
                 child_guest == p or child_guest.startswith(p + "/") or p.startswith(child_guest + "/")
                 for p in keep_prefixes
@@ -203,6 +205,21 @@ def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict) -> 
         finally:
             if inner_zf is not zf:
                 inner_zf.close()
+
+
+# Of the other partitions everything but big applications that no part of the system needs.
+def other_partitions(raw_f, out_root: str, symlinks: dict) -> None:
+    keep_product_apps = {"ModuleMetadataGoogle", "PixelThemesStub"}
+    for part in ("system_ext", "product", "vendor"):
+        off = find_ext4_offset(raw_f, names=(part, part + "_a"))
+        vol = ext4.Volume(OffsetStream(raw_f, off), ignore_flags=True, ignore_checksum=True)
+        skip = ["/system_ext/priv-app/GoogleServicesFramework", "/system_ext/priv-app/GoogleSdkSetup",
+                "/system_ext/priv-app/GoogleFeedback", "/system_ext/priv-app/CFSatelliteService"]
+        if part == "product":
+            for d in ("app", "priv-app"):
+                skip += [f"/product/{d}/{e.name_str}" for e, _ in vol.root.inode_at(d).opendir() if e.name_str not in keep_product_apps]
+        print(f"[extract] Extracting {part}...")
+        extract_ext4_stream(raw_f, off, out_root, "/" + part, symlinks, skip=skip)
 
 
 # Google's closed-source ARM translator and the arm guest libraries it uses. We only run
@@ -277,6 +294,8 @@ def write_linkerconfig(out_root: str) -> None:
     apex = os.path.join(out_root, "apex")
     others = sorted(a for a in os.listdir(apex) if a not in first and os.path.isdir(os.path.join(apex, a, "lib64")))
     paths = ["/system/${LIB}"] + [f"/apex/{a}/${{LIB}}" for a in first[1:] + others]
+    # The drivers in /vendor are loaded by name, too. What /system has as well comes from there.
+    paths += ["/system_ext/${LIB}", "/product/${LIB}", "/vendor/${LIB}", "/vendor/${LIB}/hw", "/vendor/${LIB}/egl"]
     search_paths = ":".join([f"/apex/{first[0]}/${{LIB}}"] + paths)
     all_ns = ",".join(["art", "conscrypt", "neuralnetworks", "adbd"] +
                       sorted(a.replace(".", "_") for a in os.listdir(apex) if a.startswith("com.android.")))
@@ -288,7 +307,7 @@ def write_linkerconfig(out_root: str) -> None:
                 f"namespace.default.visible = true\n"
                 f"namespace.default.search.paths = {search_paths}\n"
                 f"namespace.default.asan.search.paths = {search_paths}\n"
-                f"namespace.default.permitted.paths = /apex:/system:/data\n"
+                f"namespace.default.permitted.paths = /apex:/system:/data:/vendor:/product:/system_ext\n"
             )
         else:
             ns_blocks.append(
@@ -298,13 +317,14 @@ def write_linkerconfig(out_root: str) -> None:
                 f"namespace.{ns}.link.default.allow_all_shared_libs = true\n"
                 f"namespace.{ns}.search.paths = /nonexistent\n"
                 f"namespace.{ns}.asan.search.paths = /nonexistent\n"
-                f"namespace.{ns}.permitted.paths = /apex:/system:/data\n"
+                f"namespace.{ns}.permitted.paths = /apex:/system:/data:/vendor:/product:/system_ext\n"
             )
     sections_body = f"additional.namespaces = {all_ns}\n" + "\n".join(ns_blocks)
     ld_cfg = (
         "dir.system = /system/bin/\n"
         "dir.art = /apex/com.android.art/bin/\n"
-        "dir.runtime = /apex/com.android.runtime/bin/\n\n"
+        "dir.runtime = /apex/com.android.runtime/bin/\n"
+        "dir.system = /vendor/\ndir.system = /system_ext/\ndir.system = /product/\ndir.system = /data/\ndir.system = /apex/\n\n"
         f"[system]\n{sections_body}\n"
         f"[art]\n{sections_body}\n"
         f"[runtime]\n{sections_body}\n"
@@ -341,11 +361,21 @@ def main() -> None:
         "/system/apex",
         "/system/usr",
         "/system/build.prop",
+        "/system/app",
+        "/system/priv-app",
+        "/system/media",
+        "/system/product",
+        "/system/system_ext",
+        "/system/vendor",
     ]
     print(f"[extract] Extracting system partition from {args.system_img} -> {args.out}...")
     with open(args.system_img, "rb") as raw_f:
         off = find_ext4_offset(raw_f, names=("system", "system_a"))
         extract_ext4_stream(raw_f, off, args.out, "/", symlinks, keep_prefixes=keep)
+        try:
+            other_partitions(raw_f, args.out, symlinks)
+        except RuntimeError as e: # an image of the system partition alone
+            print(f"[extract] {e}: no launcher, no vendor services")
 
     apex_dir = os.path.join(args.out, "system", "apex")
     required_apexes = ( # the framework uses classes of nearly all modules, so all are extracted

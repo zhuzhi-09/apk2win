@@ -373,6 +373,15 @@ static void make_private(const SharedView& v) {
 // Ends shared mappings in [addr, end): munmap, or a new mapping on top (`reuse`).
 static void drop_shared(u64 addr, u64 end, bool reuse) {
     drop_code_range(addr, end);
+    {
+        std::lock_guard<std::mutex> lk(g_memfd_mu);
+        for (size_t i = 0; i < g_memfd_views.size();) { // whole views of memfds; ART maps parts of its code cache anew
+            MemfdView& v = g_memfd_views[i];
+            if (reuse || v.base < addr || v.base + v.len > end) { i++; continue; }
+            UnmapViewOfFile((void*)v.base);
+            g_memfd_views.erase(g_memfd_views.begin() + i);
+        }
+    }
     drop_file_views(addr, end);
     std::lock_guard<std::mutex> lk(g_map_mu);
     writeback_locked(addr, end);

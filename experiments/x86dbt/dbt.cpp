@@ -26,6 +26,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
@@ -121,6 +122,7 @@ struct alignas(64) Ctx {
     std::atomic<bool> parked;   // the process is stopped, and so is this thread
     HANDLE net_pipe;            // to the process that owns the sockets
     struct BinderConn* binder[3]; // to the driver, see linux_binder.inc
+    u32 buffer_width;           // of the graphics buffer it was just asked to allocate
 };
 
 static const size_t SHADOW_STACK_SIZE = 256ull << 10;
@@ -1233,6 +1235,7 @@ struct NetSock;
 struct EpollSet;
 struct EventFd { std::mutex mu; u64 count = 0; bool semaphore = false; };
 struct BinderFile;
+struct DrmFile;
 struct TimerFd { std::mutex mu; i64 at = 0, every = 0; bool realtime = false; }; // GetTickCount64 of the next expiry, 0 = off
 struct FdObj {
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -1256,6 +1259,9 @@ struct FdObj {
     std::shared_ptr<EventFd> ev;
     std::shared_ptr<BinderFile> binder;
     std::shared_ptr<TimerFd> timer;
+    std::shared_ptr<DrmFile> drm;
+    bool fence = false;                    // a signalled sync file; `id` is the time
+    u64 id = 0;                            // of a memfd or graphics buffer, the same in all processes
     int desc = 0;                          // slot of the open file description, see flock
     std::string vdata;
     size_t vpos = 0;
@@ -2030,6 +2036,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
 static void register_thread(Ctx* c, DWORD winid);
 static void start_program(Ctx* c, const std::string& guest_path, const std::string& execfn,
                           const std::vector<std::string>& args, const std::vector<std::string>& env);
+static bool drm_map(DrmFile& f, u64 off, FdObj* o);
 #include "linux_proc.inc"
 
 static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
@@ -2118,6 +2125,13 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     case 8: { // lseek
         FdObj obj;
         { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find((int)a0); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+        if (obj.is_memfd) {
+            i64 at = (i64)a1 + (a2 == 1 ? (i64)obj.memfd_pos : a2 == 2 ? (i64)obj.memfd_size : 0);
+            if (at < 0) return L_EINVAL;
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            g_fds[(int)a0].memfd_pos = (u64)at;
+            return at;
+        }
         if (obj.h == INVALID_HANDLE_VALUE) return -29;
         LARGE_INTEGER dist{}, out{};
         dist.QuadPart = (LONGLONG)a1;
@@ -2225,6 +2239,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         if (!anon) {
             FdObj obj;
             { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find(fd); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
+            if (obj.drm && drm_map(*obj.drm, off, &obj)) off = 0;
             if (obj.is_memfd) {
                 // Section-backed dual-view mmap (e.g. Berberis / ART JIT RW + RX views of the same memfd)
                 if (obj.section == INVALID_HANDLE_VALUE) {
@@ -2725,6 +2740,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         FdObj obj;
         obj.guest_path = "/memfd:" + name;
         obj.is_memfd = true;
+        obj.id = new_shared_key();
         obj.cloexec = (a1 & 1) != 0;
         std::lock_guard<std::mutex> lk(g_fd_mu);
         return alloc_fd_locked(std::move(obj));
@@ -2860,6 +2876,7 @@ static bool find_guest_rip(u64 host_pc, u64* out_guest_rip) {
 
 static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code < 0x80000000u || code == 0xE06D7363) return EXCEPTION_CONTINUE_SEARCH; // debug output, thread names, C++ in a host library
     u64 host_pc = ep->ContextRecord->Rip;
 
     // 0. Check shadow return stack guard page overflow (deep unmatched calls / longjmp leak)
@@ -3084,6 +3101,7 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
 }
 
 int main(int argc, char** argv) {
+    if (argc == 4 && !strcmp(argv[1], "--display")) return display_main(argv + 2);
     int argi = 1;
     while (argi < argc) {
         if (!strcmp(argv[argi], "--rootfs") && argi + 1 < argc) { g_rootfs = argv[++argi]; argi++; }

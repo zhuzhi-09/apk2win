@@ -87,10 +87,16 @@ static const char PROP_FILE[] = "/dev/__properties__";
 // What init's property service does: any process may ask for a property to be set. True: done.
 static bool set_property(const std::string& name, const std::string& value) {
     if (g_trace) fprintf(stderr, "[dbt] setprop %s=%s\n", name.c_str(), value.c_str());
-    if (name.compare(0, 4, "ctl.") == 0) return true; // there is no init to start or stop services
     static PropArea area{};
     static u64 key = 0;
     while (InterlockedCompareExchange(&g_sh->prop_mu, 1, 0)) SwitchToThread();
+    if (name.compare(0, 4, "ctl.") == 0) {
+        std::string m = name.substr(4) + " " + value;
+        snprintf(g_sh->ctl[g_sh->ctl_head % 32], 128, "%s", m.c_str());
+        g_sh->ctl_head = g_sh->ctl_head + 1;
+        InterlockedExchange(&g_sh->prop_mu, 0);
+        return true;
+    }
     if (!area.d) {
         HANDLE h = CreateFileA(guest_to_host(PROP_FILE).c_str(), GENERIC_READ | GENERIC_WRITE, 7, nullptr, OPEN_EXISTING, 0, nullptr);
         BY_HANDLE_FILE_INFORMATION bi;
@@ -111,15 +117,17 @@ static bool set_property(const std::string& name, const std::string& value) {
 }
 
 static void write_properties() {
-    std::ifstream f(guest_to_host("/system/build.prop"), std::ios::binary);
-    if (!f) return; // not Android
     std::map<std::string, std::string> props;
-    for (std::string line; std::getline(f, line);) {
+    for (const char* file : {"/system/build.prop", "/system_ext/etc/build.prop", "/vendor/build.prop", "/product/etc/build.prop"}) {
+      std::ifstream f(guest_to_host(file), std::ios::binary);
+      for (std::string line; std::getline(f, line);) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
         size_t eq = line.find('=');
         if (line.empty() || line[0] == '#' || eq == std::string::npos) continue;
         props.emplace(line.substr(0, eq), line.substr(eq + 1)); // of ro.* the first one counts
+      }
     }
+    if (props.empty()) return; // not Android
     // init derives these from the values of the partitions.
     for (const char* k : {"brand", "device", "manufacturer", "model", "name"}) props.emplace(std::string("ro.product.") + k, props[std::string("ro.product.system.") + k]);
     for (const char* k : {"", "32", "64"}) props.emplace(std::string("ro.product.cpu.abilist") + k, props[std::string("ro.system.product.cpu.abilist") + k]);
@@ -127,9 +135,12 @@ static void write_properties() {
     static const char* const more[][2] = {
         {"ro.hardware", "x86dbt"}, {"ro.board.platform", "x86dbt"}, {"ro.bootmode", "normal"}, {"ro.zygote", "zygote64"},
         {"ro.vndk.version", ""}, {"ro.sf.lcd_density", "240"}, {"ro.opengles.version", "196610"}, {"ro.kernel.version", "6.6"},
-        {"ro.zygote.disable_gl_preload", "1"}, {"ro.config.low_ram", "false"}, {"dalvik.vm.heapsize", "512m"},
+        {"ro.config.low_ram", "false"}, {"dalvik.vm.heapsize", "512m"},
         {"dalvik.vm.heapgrowthlimit", "192m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
         {"apexd.status", "ready"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
+        // Graphics: everything through Vulkan, buffers from minigbm, composed on the CPU.
+        {"hwservicemanager.disabled", "true"}, {"ro.hardware.vulkan", "x86dbt"}, {"ro.hardware.egl", "angle"}, {"ro.hardware.gralloc", "minigbm"},
+        {"ro.vendor.hwcomposer.mode", "client"}, {"ro.vendor.hwcomposer.display_finder_mode", "drm"},
     };
     for (auto& m : more) props.emplace(m[0], m[1]);
     std::vector<u8> mem(PROP_AREA_SIZE);
