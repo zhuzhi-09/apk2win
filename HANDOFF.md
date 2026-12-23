@@ -1870,3 +1870,24 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 一个影响面很大的坑：客体代码里发生缺页时，Windows 把异常信息写在 rsp 正下方，会冲掉 System V ABI 的 128 字节红区。liblzma 因此崩溃。现在内存一次提交，只有特别大的预留区才按需提交。安卓路线同样受益。
 - 还没有：伪终端（`/dev/ptmx`，所以 apt 会提示 Can not write log）、文件属主、边沿触发 epoll。
 - 回归：`regress.ps1` 六项，其中 Ubuntu 55 项、网络与内存 31 项；`test-mem.ps1` 另有 43 项，单独运行。
+
+## M3.65 x86_64 Ubuntu：线程信号、真实的 /proc（2026-12-24）
+
+**已完成（提交到 `db6ad01`）**
+- 信号送到任意线程（`linux_proc.inc`）：每个 `Ctx` 有自己的 `tpending`、`wake_ev`、线程句柄；每个进程一个 `signal_watcher` 线程，用 `poke_thread()` 把目标线程从阻塞调用或翻译代码里叫出来。发给进程的信号先给主线程，主线程屏蔽时给其他线程。
+- `pthread_cancel`、多线程 `setuid`（glibc 会检查 `si_code == SI_TKILL` 和 `si_pid`）、`sigwait`、`SIGSTOP`/`SIGCONT` 全线程生效、从任意线程 `execve`。
+- `/proc/<pid>/task`、线程名、每线程 CPU 时间；`/proc/stat`、`meminfo`、`cpuinfo`、`loadavg` 都是真实值；`/sys/devices/system/cpu`。`htop`、`top -H`、`ps -L` 可用。
+- 克隆进程的坑又多了三个：
+  - `CreateEvent`/`OpenEvent` 按名字找对象时依赖一个不继承的目录句柄，要用 `NtCreateEvent` 加完整路径。
+  - PEB 里的控制台句柄要清零，否则它的编号被管道复用后，创建线程时会卡死。
+  - 线程不能用 `ExitThread` 结束（会跑 DLL 清理代码），要用 `TerminateThread` 结束自己。
+- apt 换成 JAIST 镜像，原配置备份在 rootfs 的 `/etc/apt/ubuntu.sources.orig`。
+
+**进行中：独立复查**
+- 工作流 `wf_6a16ccec-bdc`，两个代理：读代码找竞态、用真实多线程程序压测。
+- 读代码的代理已初步复现：某种时机下从线程 `execve` 崩溃；两个线程同时 `execve`、主线程先退出时可能卡住（超过 18 秒，待确认）。
+- 收到结果后：修复，把能稳定复现的加进 `test-threads.c`，跑 `experiments/x86dbt/regress.ps1`，提交。
+
+**之后**
+- 建议先试安卓 16 的 zygote：多线程 ART 里克隆进程还没验证过。
+- Ubuntu 可选项：把翻译结果缓存到磁盘（启动一个程序约 27 ms，多半花在重新翻译系统库上）；伪终端 `/dev/ptmx`。
