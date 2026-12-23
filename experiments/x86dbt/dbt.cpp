@@ -32,6 +32,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -1170,21 +1171,59 @@ static u64 g_brk_base = 0;
 static u64 g_brk_cur = 0;
 
 // Simple VMA list for /proc/self/maps (needed by bionic stack detection & ART)
-struct SimpleVma { u64 start, end, prot; std::string label; };
+// and what madvise needs to know. Sorted, without overlaps.
+enum : u8 { VMA_FILE, VMA_ANON, VMA_SHARED }; // private file or other, private anonymous, MAP_SHARED
+struct SimpleVma { u64 start, end, prot; std::string label; u8 kind = VMA_FILE; };
 static std::vector<SimpleVma> g_simple_vmas;
 
-static void record_vma(u64 start, u64 end, u64 prot, const std::string& label) {
-    std::lock_guard<std::mutex> lk(g_vm_mu);
-    std::vector<SimpleVma> out;
-    out.reserve(g_simple_vmas.size() + 2);
-    for (const auto& v : g_simple_vmas) {
-        if (v.end <= start || v.start >= end) { out.push_back(v); continue; }
-        if (v.start < start) out.push_back({v.start, start, v.prot, v.label});
-        if (v.end > end) out.push_back({end, v.end, v.prot, v.label});
+// Makes `addr` a border between entries and returns the first entry above it. g_vm_mu held.
+static size_t split_vma(u64 addr) {
+    auto it = std::upper_bound(g_simple_vmas.begin(), g_simple_vmas.end(), addr,
+                               [](u64 a, const SimpleVma& v) { return a < v.end; });
+    if (it != g_simple_vmas.end() && it->start < addr) {
+        SimpleVma low = *it;
+        low.end = it->start = addr;
+        it = g_simple_vmas.insert(it, std::move(low)) + 1;
     }
-    out.push_back({start, end, prot, label});
-    std::sort(out.begin(), out.end(), [](const SimpleVma& a, const SimpleVma& b) { return a.start < b.start; });
-    g_simple_vmas.swap(out);
+    return (size_t)(it - g_simple_vmas.begin());
+}
+
+static size_t erase_vma_locked(u64 start, u64 end) {
+    size_t i = split_vma(start), j = split_vma(end);
+    g_simple_vmas.erase(g_simple_vmas.begin() + i, g_simple_vmas.begin() + j);
+    return i;
+}
+
+static void erase_vma(u64 start, u64 end) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    erase_vma_locked(start, end);
+}
+
+static void record_vma(u64 start, u64 end, u64 prot, const std::string& label, u8 kind = VMA_FILE) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    size_t i = erase_vma_locked(start, end);
+    g_simple_vmas.insert(g_simple_vmas.begin() + i, SimpleVma{start, end, prot, label, kind});
+}
+
+static bool find_vma(u64 addr, SimpleVma* out) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    for (const auto& v : g_simple_vmas) if (addr >= v.start && addr < v.end) { *out = v; return true; }
+    return false;
+}
+
+// mprotect: the entries stay what they are, and equal neighbours become one again.
+static void protect_vma(u64 start, u64 end, u64 prot) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    auto& v = g_simple_vmas;
+    size_t i = split_vma(start), j = split_vma(end);
+    if (i == j) { v.insert(v.begin() + i, SimpleVma{start, end, prot, ""}); return; }
+    for (size_t k = i; k < j; k++) v[k].prot = prot;
+    for (size_t k = std::min(j, v.size() - 1); k > 0 && k >= i; k--) {
+        SimpleVma &a = v[k - 1], &b = v[k];
+        if (a.end != b.start || a.prot != b.prot || a.kind != b.kind || a.label != b.label) continue;
+        a.end = b.end;
+        v.erase(v.begin() + k);
+    }
 }
 // Lazy demand-paged anonymous reservations (e.g. Berberis 48 GiB MAP_NORESERVE table, ART heap).
 // Only for sizes that cannot be committed up front: a page fault in guest code makes Windows
@@ -1333,6 +1372,8 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
     }
     return 0;
 }
+
+#include "linux_mem.inc"
 
 // ---- Signals (Linux x86_64 rt_sigframe / ucontext_t) ----
 struct GuestSigAction {
@@ -1606,8 +1647,9 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
     if (gp == "/proc/self/status" || gp == "/proc/100/status") {
         char buf[512];
         snprintf(buf, sizeof buf,
-                 "Name:\tdbt\nState:\tR (running)\nTgid:\t%llu\nPid:\t%llu\nPPid:\t1\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n",
-                 (unsigned long long)g_pid, (unsigned long long)g_pid);
+                 "Name:\tdbt\nState:\tR (running)\nTgid:\t%llu\nPid:\t%llu\nPPid:\t1\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nThreads:\t1\n",
+                 (unsigned long long)g_pid, (unsigned long long)g_pid,
+                 g_cred.uid[0], g_cred.uid[1], g_cred.uid[2], g_cred.uid[1], g_cred.gid[0], g_cred.gid[1], g_cred.gid[2], g_cred.gid[1]);
         out = buf;
         return true;
     }
@@ -1625,8 +1667,8 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
                 char r = (v.prot & 1) ? 'r' : '-';
                 char w = (v.prot & 2) ? 'w' : '-';
                 char x = (v.prot & 4) ? 'x' : '-';
-                snprintf(line, sizeof line, "%012llx-%012llx %c%c%cp 00000000 00:00 0          %s\n",
-                         (unsigned long long)v.start, (unsigned long long)v.end, r, w, x, v.label.c_str());
+                snprintf(line, sizeof line, "%012llx-%012llx %c%c%c%c 00000000 00:00 0          %s\n",
+                         (unsigned long long)v.start, (unsigned long long)v.end, r, w, x, v.kind == VMA_SHARED ? 's' : 'p', v.label.c_str());
                 oss << line;
             }
         }
@@ -1817,13 +1859,37 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool map32 = (flags & 0x40) != 0; // MAP_32BIT
         bool noreserve = (flags & 0x4000) != 0;
         bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= LAZY_MIN);
+        bool shared = (flags & 0xF) == 1 || (flags & 0xF) == 3; // MAP_SHARED, MAP_SHARED_VALIDATE
+        bool write_back = false;
+        if (!anon) {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find(fd);
+            if (it == g_fds.end()) return L_EBADF;
+            const FdObj& o = it->second;
+            bool file = !o.is_memfd && !o.is_std && o.h != INVALID_HANDLE_VALUE;
+            if (file && (o.acc == 1 || (shared && (prot & 2) && o.acc != 2))) return L_EACCES;
+            write_back = file && shared && o.acc == 2;
+        }
         u64 base = 0;
+        if (fixed) drop_shared(addr, addr + len, true);
+        if (anon && shared) {
+            if (fixed) { remove_lazy_range(addr, addr + len); vm_decommit(addr, len); }
+            base = map_shared_anon(fixed ? addr : 0, len, prot, lazy, addr, map32);
+            if (base) {
+                if (lazy) add_lazy_region(base, base + len, prot);
+                record_vma(base, base + len, prot, "", VMA_SHARED);
+                return (long long)base;
+            }
+            if (!fixed) return L_ENOMEM;
+            if (g_trace) fprintf(stderr, "[dbt] fixed shared memory at %llx is private\n", (unsigned long long)addr);
+        }
         if (fixed) {
             for (u64 pg = addr & ~0xFFFull; pg < addr + len; pg += 4096) {
                 if (g_translated_pages.count(pg)) invalidate_code_page(pg);
                 g_checked_ro_pages.erase(pg);
             }
             remove_lazy_range(addr, addr + len);
+            if (anon) vm_decommit(addr, len); // new pages are zero, also ones made readable later
             if (lazy) {
                 // Ensure reserved, defer commit until demand fault
                 MEMORY_BASIC_INFORMATION mi{};
@@ -1837,7 +1903,9 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             } else {
                 if (!vm_commit(addr, len, anon ? prot : (prot | 2))) return L_ENOMEM;
                 base = addr;
-                if (anon && prot) memset((void*)base, 0, len);
+                // Views of a memfd cannot be decommitted.
+                MEMORY_BASIC_INFORMATION mi{};
+                if (anon && (prot & 2) && VirtualQuery((void*)base, &mi, sizeof mi) && mi.Type == MEM_MAPPED) memset((void*)base, 0, len);
             }
         } else {
             base = vm_alloc_range(len, anon ? prot : (prot | 2), lazy, addr, map32);
@@ -1925,22 +1993,12 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             if (obj.h != INVALID_HANDLE_VALUE) {
                 if (!vm_commit(base, len, 3)) return L_ENOMEM;
                 memset((void*)base, 0, len);
-                OVERLAPPED ov{};
-                ov.Offset = (DWORD)off;
-                ov.OffsetHigh = (DWORD)(off >> 32);
-                u64 rem = len, dst = base;
-                while (rem > 0) {
-                    DWORD chunk = (DWORD)std::min<u64>(rem, 64 << 20);
-                    DWORD got = 0;
-                    if (!ReadFile(obj.h, (void*)dst, chunk, &got, &ov) || got == 0) break;
-                    dst += got; rem -= got;
-                    u64 cur = (((u64)ov.OffsetHigh << 32) | ov.Offset) + got;
-                    ov.Offset = (DWORD)cur; ov.OffsetHigh = (DWORD)(cur >> 32);
-                }
+                file_at(obj.h, false, base, len, off);
+                if (write_back) add_file_map(obj.h, base, len, off);
                 vm_commit(base, len, prot);
             }
         }
-        record_vma(base, base + len, prot, anon ? "" : "");
+        record_vma(base, base + len, prot, "", anon ? VMA_ANON : shared ? VMA_SHARED : VMA_FILE);
         return (long long)base;
     }
     case 10: { // mprotect
@@ -1950,14 +2008,15 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             g_checked_ro_pages.erase(pg);
         }
         remove_lazy_range(a0, a0 + len);
-        record_vma(a0, a0 + len, a2, "");
+        if (!(a2 & 1)) writeback(a0, a0 + len); // not readable later
+        protect_vma(a0, a0 + len, a2);
         if (a2 != 0 && len >= LAZY_MIN) {
             add_lazy_region(a0, a0 + len, a2);
             return 0;
         }
         return vm_commit(a0, len, a2) ? 0 : L_ENOMEM;
     }
-    case 11: remove_lazy_range(a0, a0 + ((a1 + 0xFFF) & ~0xFFFull)); vm_decommit(a0, (a1 + 0xFFF) & ~0xFFFull); return 0; // munmap
+    case 11: return guest_munmap(a0, a1);
     case 12: { // brk
         std::lock_guard<std::mutex> lk(g_vm_mu);
         if (!g_brk_base) {
@@ -2036,47 +2095,16 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         return fill_stat((const char*)a0, true, &st) ? 0 : L_ENOENT;
     }
     case 24: SwitchToThread(); return 0; // sched_yield
-    case 25: { // mremap(old_addr, old_size, new_size, flags, new_addr)
-        u64 old_addr = a0, old_len = (a1 + 0xFFF) & ~0xFFFull, new_len = (a2 + 0xFFF) & ~0xFFFull, flags = a3, new_addr = a4;
-        if (!new_len) return L_EINVAL;
-        MEMORY_BASIC_INFORMATION mi{};
-        VirtualQuery((void*)old_addr, &mi, sizeof mi);
-        u64 prot = 3;
-        if (mi.Protect == PAGE_READONLY) prot = 1;
-        else if (mi.Protect == PAGE_EXECUTE_READ) prot = 5;
-        else if (mi.Protect == PAGE_EXECUTE_READWRITE) prot = 7;
-        else if (mi.Protect == PAGE_NOACCESS) prot = 0;
-        u64 dst = 0;
-        if (flags & 2) { // MREMAP_FIXED
-            dst = new_addr;
-            if (!vm_commit(dst, new_len, 3)) return L_ENOMEM;
-        } else if (new_len <= old_len) {
-            return (long long)old_addr;
-        } else if (flags & 1) { // MREMAP_MAYMOVE
-            dst = vm_alloc_range(new_len, 3);
-            if (!dst) return L_ENOMEM;
-        } else {
-            return L_ENOMEM;
-        }
-        if (old_len && prot) memcpy((void*)dst, (void*)old_addr, (size_t)std::min(old_len, new_len));
-        if (prot != 3) vm_commit(dst, new_len, prot);
-        if (dst != old_addr) vm_decommit(old_addr, old_len);
-        return (long long)dst;
-    }
+    case 25: return guest_mremap(a0, a1, a2, a3, a4);
     case 26: { // msync (ART uses msync == -ENOMEM to probe free low-4G address space)
         MEMORY_BASIC_INFORMATION mi{};
         if (!VirtualQuery((void*)a0, &mi, sizeof mi) || mi.State == MEM_FREE) return L_ENOMEM;
+        writeback(a0, a0 + a1);
         return 0;
     }
-    case 28: { // madvise
-        if (a2 == 4) { // MADV_DONTNEED
-            MEMORY_BASIC_INFORMATION mi;
-            if (VirtualQuery((void*)a0, &mi, sizeof mi) && mi.State == MEM_COMMIT &&
-                (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE))
-                memset((void*)a0, 0, (a1 + 0xFFF) & ~0xFFFull);
-        }
+    case 28: // madvise
+        if (a2 == 4) zero_anonymous(a0, a0 + ((a1 + 0xFFF) & ~0xFFFull)); // MADV_DONTNEED
         return 0;
-    }
     case 32: case 33: case 292: { // dup, dup2, dup3
         std::lock_guard<std::mutex> lk(g_fd_mu);
         auto it = g_fds.find((int)a0);
@@ -2759,7 +2787,7 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     u64 aux[][2] = {
         {3, main_elf.phdr_vaddr}, {4, main_elf.phent}, {5, main_elf.phnum},
         {6, 4096}, {7, at_base}, {9, main_elf.entry},
-        {11, 0}, {12, 0}, {13, 0}, {14, 0}, {16, 0}, {17, 100},
+        {11, g_cred.uid[0]}, {12, g_cred.uid[1]}, {13, g_cred.gid[0]}, {14, g_cred.gid[1]}, {16, 0}, {17, 100},
         {23, 0}, {25, random}, {31, execfn}, {0, 0}
     };
     for (auto& a : aux) { w.push_back(a[0]); w.push_back(a[1]); }

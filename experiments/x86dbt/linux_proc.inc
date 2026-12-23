@@ -89,6 +89,7 @@ static void close_host_sockets();
 
 // Ends this process with a wait(2) status.
 [[noreturn]] static void exit_proc(int status) {
+    writeback_at_exit();
     fflush(stdout);
     print_stats();
     if (GetCurrentProcessId() == g_root_winpid) {
@@ -317,7 +318,7 @@ static long long win_errno(DWORD e = GetLastError()) {
     case ERROR_INVALID_HANDLE: return -9;
     case ERROR_NOT_ENOUGH_MEMORY: case ERROR_COMMITMENT_LIMIT: return -12;
     case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: case ERROR_LOCK_VIOLATION: return -13;
-    case ERROR_NOACCESS: return -14;
+    case ERROR_NOACCESS: case ERROR_INVALID_USER_BUFFER: return -14;
     case ERROR_FILE_EXISTS: case ERROR_ALREADY_EXISTS: return -17;
     case ERROR_DIRECTORY: return -20;
     case ERROR_DISK_FULL: return -28;
@@ -430,7 +431,13 @@ static bool fd_view(int fd, FdView* v) {
 
 // Host calls fail on pages that are only committed when the guest touches them.
 static void touch_pages(u64 addr, u64 len) {
-    for (u64 p = addr & ~0xFFFull; len && p < addr + len; p += 4096) (void)*(volatile u8*)std::max(p, addr);
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    for (const auto& r : g_lazy_regions) {
+        u64 s = std::max(r.start, addr & ~0xFFFull), e = std::min(r.end, (addr + len + 0xFFF) & ~0xFFFull);
+        for_regions(s, e, [&](u64 from, u64 to, const MEMORY_BASIC_INFORMATION& mi) {
+            if (mi.State == MEM_RESERVE) VirtualAlloc((void*)from, to - from, MEM_COMMIT, win_prot(r.prot));
+        });
+    }
 }
 
 // Whether a key that produces input is waiting; drops everything else at the front.
@@ -502,7 +509,7 @@ static long long read_tty(Ctx* c, u64 buf, u64 len) {
 
 static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     if (!len) return 0;
-    touch_pages(buf, std::min<u64>(len, 1 << 20));
+    touch_pages(buf, std::min<u64>(len, 1 << 30));
     if (v.tty) return read_tty(c, buf, len);
     if (v.pipe && v.nonblock) {
         DWORD avail = 0;
@@ -524,6 +531,7 @@ static long long write_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     OVERLAPPED end{};
     end.Offset = end.OffsetHigh = 0xFFFFFFFF;
     DWORD n = 0;
+    touch_pages(buf, std::min<u64>(len, 1 << 30));
     if (!WriteFile(h, (void*)buf, (DWORD)std::min<u64>(len, 1 << 30), &n, v.append ? &end : nullptr)) {
         long long e = win_errno();
         if (e == -32) c->tpending.fetch_or(1ull << 12); // SIGPIPE
@@ -745,8 +753,9 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     fflush(stderr);
     // No other thread may be inside one of our locks when the memory is copied.
     bool sockets = share_sockets(pid);
-    std::mutex* locks[] = {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu};
+    std::mutex* locks[] = {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu};
     for (auto* m : locks) m->lock();
+    writeback_locked(0, ~0ull); // or both processes would write the same changes
     for (auto& kv : g_fds) {
         if (kv.second.h != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         if (kv.second.hw != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.hw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
@@ -861,6 +870,14 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     c->altstack_sp = c->altstack_size = 0;
     c->altstack_flags = 0;
     c->clear_child_tid = 0;
+    g_cred.uid[2] = g_cred.uid[1];
+    g_cred.gid[2] = g_cred.gid[1];
+    {
+        std::lock_guard<std::mutex> lk(g_map_mu);
+        writeback_locked(0, ~0ull);
+        g_file_maps.clear();
+        g_shared_views.clear(); // unmapped with everything else
+    }
     AcquireSRWLockExclusive(&g_xlate_lock);
     release_guest_memory();
     g_slabs.clear(); g_blocks.clear(); g_host_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
@@ -953,6 +970,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             LARGE_INTEGER zero{}, pos;
             SetFilePointerEx(v.h, zero, &pos, FILE_CURRENT);
             DWORD n = 0;
+            touch_pages(a1, a2);
             BOOL ok = WriteFile(v.h, (void*)a1, (DWORD)a2, &n, &ov);
             long long e = ok ? n : win_errno();
             SetFilePointerEx(v.h, pos, nullptr, FILE_BEGIN);
@@ -1011,7 +1029,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (!fd_view((int)a0, &v)) RET(-9);
         if (v.old || v.null || v.zero) return false;
         if (v.pipe || v.tty) RET(-29);
-        touch_pages(a1, std::min<u64>(a2, 1 << 20));
+        touch_pages(a1, a2);
         LARGE_INTEGER zero{}, pos;
         SetFilePointerEx(v.h, zero, &pos, FILE_CURRENT);
         OVERLAPPED ov{};
@@ -1435,10 +1453,31 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(0);
     }
     case 112: g_me->sid = g_me->pgid = (i32)g_pid; RET(g_pid); // setsid
-    case 105: case 106: case 113: case 114: case 116: case 117: case 119: case 122: case 123: case 126: case 115:
-        RET(0); // set*id, setgroups, setfsuid, capset, getgroups
-    case 118: case 120: for (u64 p : {a0, a1, a2}) *(u32*)p = 0; RET(0); // getres[ug]id
-    case 125: if (a1) memset((void*)a1, 0xFF, 24); RET(0); // capget
+    case 102: RET(g_cred.uid[0]);
+    case 104: RET(g_cred.gid[0]);
+    case 107: RET(g_cred.uid[1]);
+    case 108: RET(g_cred.gid[1]);
+    case 105: case 106: case 113: case 114: case 117: case 119: RET(set_ids(nr, (u32)a0, (u32)a1, (u32)a2));
+    case 118: case 120: { // getresuid, getresgid
+        const u32* id = nr == 118 ? g_cred.uid : g_cred.gid;
+        *(u32*)a0 = id[0]; *(u32*)a1 = id[1]; *(u32*)a2 = id[2];
+        RET(0);
+    }
+    case 122: RET(g_cred.uid[1]); // setfsuid, setfsgid: return the old one
+    case 123: RET(g_cred.gid[1]);
+    case 115: { // getgroups
+        size_t n = g_cred.groups.size();
+        if (a0 && a0 < n) RET(-22);
+        if (a0 && n) memcpy((void*)a1, g_cred.groups.data(), n * 4);
+        RET(n);
+    }
+    case 116: // setgroups
+        if (g_cred.uid[1]) RET(-1);
+        if (a0 > 65536) RET(-22);
+        g_cred.groups.assign((u32*)a1, (u32*)a1 + a0);
+        RET(0);
+    case 126: RET(0); // capset
+    case 125: if (a1) memset((void*)a1, g_cred.uid[1] ? 0 : 0xFF, 24); RET(0); // capget
     case 135: RET(0); // personality
     case 98: case 100: { // getrusage, times
         i64 u, s;

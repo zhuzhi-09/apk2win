@@ -129,8 +129,11 @@ Processes (`linux_proc.inc`):
   first use, 2 ms), `CreatePipe` (named pipes instead), the current directory handle
   (absolute paths, directory moved away from the rootfs).
 
-Not there yet: sockets (so no `apt install`), `MAP_SHARED` file mappings written back,
-job-control stops (Ctrl+Z), file modes and owners.
+Memory shared between processes (`linux_mem.inc`): anonymous shared memory is a view of a
+pagefile section. A `MAP_SHARED` file mapping is a copy whose changed pages go to the file on
+msync, munmap, fork, execve and exit; two mappings do not see each other's writes before that.
+
+Not there yet: job-control stops (Ctrl+Z), file modes and owners.
 
 ## Rootfs
 
