@@ -43,9 +43,16 @@ if ((Test-Path $d8) -and $A2W.JdkBin) {
     New-Item -ItemType Directory -Force $clsDir | Out-Null
     Run $javac --release 11 -d $clsDir (Join-Path $here 'HelloArt.java')
     Run $d8 --output "$out\hello.jar" "$clsDir\HelloArt.class"
+    $clsDir = Join-Path $out 'zygote_cls'
+    New-Item -ItemType Directory -Force $clsDir | Out-Null
+    Run $javac --release 11 -d $clsDir (Join-Path $here 'ZygoteTest.java')
+    Run $d8 --output "$out\zygotetest.jar" @(Get-ChildItem "$clsDir\*.class" | ForEach-Object { $_.FullName })
 } elseif (Test-Path (Join-Path $repoRoot '.cache\hello.jar')) {
     Copy-Item (Join-Path $repoRoot '.cache\hello.jar') "$out\hello.jar" -Force
 }
+# fork for ZygoteTest, and what init does for the zygote.
+Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -shared -fPIC -o "$out\libzygotetest.so" (Join-Path $here 'zygotetest.c')
+Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -static -o "$out\zygote-init" (Join-Path $here 'zygote-init.c')
 # Native Windows baseline, same compiler (the NDK has no lld-link: MSVC's linker links it).
 Run $clang --target=x86_64-pc-windows-msvc -O2 -c -o "$out\bench-native.obj" $bench
 Run "$msvc\bin\HostX64\x64\link.exe" /nologo "/OUT:$out\bench-native.exe" "$out\bench-native.obj" libcmt.lib

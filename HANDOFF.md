@@ -1919,6 +1919,37 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 新测试：`test-threads.c` 的 `changed code that crosses a page` 和 `private mappings of a memfd`，在旧程序上确认会失败。
 
 **之后**
-- 建议先试安卓 16 的 zygote：多线程 ART 里克隆进程还没验证过。
+- 安卓 16 的 zygote：已验证，见 M3.66。
 - 用户试过 `chroot`，这个系统调用还没有。
 - Ubuntu 可选项：把翻译结果缓存到磁盘（启动一个程序约 27 ms，多半花在重新翻译系统库上）；伪终端 `/dev/ptmx`。
+
+## M3.66 安卓 16：zygote 跑通（2026-12-24）
+
+**结论：`RtlCloneUserProcess` 能复制多线程的 ART，安卓 16 这条路可行。** 原版 `app_process64 --zygote` 完整启动，并按请求孵化应用进程。应用进程走到 `ActivityThread` 前打开 `/dev/binder` 失败，这是下一步。
+
+| 项目 | 结果 |
+|---|---|
+| 启动到接受请求 | 约 1.7 秒，其中完整预加载 0.7 秒 |
+| 从请求到子进程进入框架代码 | 约 60 毫秒 |
+| 连续孵化 3 个应用 | 约 0.25 秒，zygote 不受影响 |
+
+**测试**（都在 `regress.ps1` 第 4 步）
+- `ZygoteTest.java` + `zygotetest.c`：ART 按 zygote 的流程 fork，子进程继续跑 Java、GC、JIT、新线程、空指针异常；4 个子进程并行。
+- `zygote-init.c`：代替 init 做 zygote 需要的事（类路径、目录、套接字、标准输入输出接 `/dev/null`），`zygote-init ask ...` 代替 system_server 发请求。
+
+**为此补的东西**
+- `linux_android.inc`：会话启动时由 `build.prop` 生成属性区 `/dev/__properties__`。目前只读，`setprop` 还不行（需要 property_service）。
+- 解包脚本现在解出全部 36 个 APEX（以前 8 个），`ld.config` 改为所有库都在默认命名空间，否则每个命名空间会各自加载一份 libc。
+- 大块 `mprotect`：以前把 512 MB 的堆设为不可访问时会整块提交内存，之后每写一页触发一次异常，fork 后的子进程因此慢 25 倍（6.4 秒降到 0.27 秒）。
+- `mremap` 支持 `MREMAP_DONTUNMAP`，大块只搬有内容的部分（CMC 垃圾回收搬整个堆）。
+- `SO_PEERCRED` 是真实身份（zygote 只接受 uid 1000）；`getsockname` 返回 AF_UNIX 路径；`waitid`；`mount`/`unshare` 直接成功；`PR_CAPBSET_READ` 有边界；`/sys/fs/cgroup` 的控制文件可写但不起作用。
+- 命令行参数在栈上按 Linux 的顺序连续排列（zygote 会改写自己的名字）。
+
+**注意**
+- 启动参数必须带 `-Xgc:CMC`：官方启动镜像是按它编译的，不带就用不上镜像。内核没有 `userfaultfd` 时它退回"停顿压缩"，目前每次停 10–20 毫秒。
+- 内存偏大：zygote 实占约 500 MB，提交量约 750 MB。原因之一是文件映射都读成私有副本（框架和启动镜像也是）。子进程与它共享实际内存，但 Windows 会给每个子进程再记一份提交量，应用一多可能先用完提交上限。可改为真正的文件映射（只读、写时复制）。
+- 日志里 `libc failed to set pipe buffer size`、`cutils-trace Error opening trace file`、`Aconfig...` 都无害。
+
+**下一步：binder**
+- wkernel 有 Rust 实现（`native/src/wkernel/binder.rs`，单进程内），x86dbt 每个客体进程是独立的 Windows 进程，需要跨进程的版本。
+- 顺序：binder → `servicemanager` → `system_server` → 画面、输入、声音。

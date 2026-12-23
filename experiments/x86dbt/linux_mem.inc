@@ -152,6 +152,13 @@ template <class F> static void for_regions(u64 addr, u64 end, F f) {
     }
 }
 
+static void reserve_free(u64 addr, u64 end) {
+    for_regions(addr, end, [](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
+        u64 base = s & ~0xFFFFull;
+        if (mi.State == MEM_FREE) VirtualAlloc((void*)base, ((e + 0xFFFF) & ~0xFFFFull) - base, MEM_RESERVE, PAGE_NOACCESS);
+    });
+}
+
 // Copies what is there of [from, from + len); pages never touched are left alone.
 static void copy_mapped(u64 to, u64 from, u64 len) {
     for_regions(from, from + len, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
@@ -264,7 +271,7 @@ static u64 map_shared_anon(u64 fixed, u64 len, u64 prot, bool lazy, u64 hint, bo
 // ---- /dev/shm ----
 // Programs share memory through files there (shm_open, sem_open, Python's multiprocessing), so
 // these are mapped for real. Other files are not: Windows refuses to shorten a mapped file.
-static bool in_shm(const std::string& gp) { return gp.compare(0, 9, "/dev/shm/") == 0; }
+static bool in_shm(const std::string& gp) { return gp.compare(0, 9, "/dev/shm/") == 0 || gp == "/dev/__properties__"; }
 
 static u64 map_shm(HANDLE h, u64 off, u64 fixed, u64 len, u64 prot, bool writable, u64 hint, bool map32) {
     BY_HANDLE_FILE_INFORMATION bi;
@@ -305,6 +312,9 @@ static long long guest_mremap(u64 old_addr, u64 old_size, u64 new_size, u64 flag
     }
     if (!(flags & 2) && new_len == old_len) return (long long)old_addr;
     if (!(flags & 1)) return (flags & 2) ? -22 : -12; // never grown in place
+    bool keep = (flags & 4) != 0;                     // MREMAP_DONTUNMAP: the old range stays, empty
+    if (keep && new_len != old_len) return -22;
+    bool big = new_len >= LAZY_MIN;                   // only what is in use gets memory
     {
         std::lock_guard<std::mutex> lk(g_map_mu);
         for (auto& v : g_shared_views) if (old_addr < v.hi && old_addr + old_len > v.lo) return -12; // a view stays where it is
@@ -316,15 +326,33 @@ static long long guest_mremap(u64 old_addr, u64 old_size, u64 new_size, u64 flag
         drop_shared(dst, dst + new_len, true);
         remove_lazy_range(dst, dst + new_len);
         vm_decommit(dst, new_len);
-        if (!vm_commit(dst, new_len, 3)) return -12;
+        if (big) reserve_free(dst, dst + new_len);
+        else if (!vm_commit(dst, new_len, 3)) return -12;
     } else {
-        dst = vm_alloc_range(new_len, 3);
+        dst = vm_alloc_range(new_len, big ? 0 : 3);
         if (!dst) return -12;
+    }
+    if (big) {
+        bool ok = true;
+        for_regions(old_addr, old_addr + old_len, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
+            if (mi.State == MEM_COMMIT) ok &= vm_commit(dst + (s - old_addr), e - s, 3);
+        });
+        if (!ok) return -12;
     }
     copy_mapped(dst, old_addr, old_len);
     move_file_maps(old_addr, old_len, dst, new_len);
-    if (vma.prot != 3) vm_commit(dst, new_len, vma.prot);
-    guest_munmap(old_addr, old_len);
+    if (big) {
+        for_regions(dst, dst + new_len, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
+            if (mi.State == MEM_COMMIT && vma.prot != 3) protect_pages(s, e - s, vma.prot);
+        });
+        if (vma.prot) add_lazy_region(dst, dst + new_len, vma.prot);
+    } else if (vma.prot != 3) vm_commit(dst, new_len, vma.prot);
+    if (keep) {
+        remove_lazy_range(old_addr, old_addr + old_len);
+        vm_decommit(old_addr, old_len);
+        if (big) add_lazy_region(old_addr, old_addr + old_len, vma.prot);
+        else vm_commit(old_addr, old_len, vma.prot);
+    } else guest_munmap(old_addr, old_len);
     record_vma(dst, dst + new_len, vma.prot, vma.label, vma.kind);
     return (long long)dst;
 }

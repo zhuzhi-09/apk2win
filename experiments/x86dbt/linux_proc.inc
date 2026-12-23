@@ -792,9 +792,14 @@ static void set_up_new_dir(const std::string& hp, u32 mode) {
     CloseHandle(h);
 }
 
+#include "linux_android.inc"
+
 // /dev/shm of a normal Linux: a directory for all, empty after each start.
 static void set_up_shm(bool first) {
-    if (GetFileAttributesA(guest_to_host("/usr/bin").c_str()) == INVALID_FILE_ATTRIBUTES) return; // Android has none
+    if (GetFileAttributesA(guest_to_host("/usr/bin").c_str()) == INVALID_FILE_ATTRIBUTES) { // Android has none
+        if (first) write_properties();
+        return;
+    }
     std::string dir = guest_to_host("/dev/shm");
     CreateDirectoryA(guest_to_host("/dev").c_str(), nullptr);
     if (CreateDirectoryA(dir.c_str(), nullptr)) set_up_new_dir(dir, 01777);
@@ -1691,6 +1696,12 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     else if (gp == "/dev/tty") {
         if (g_con_in == INVALID_HANDLE_VALUE || g_con_out == INVALID_HANDLE_VALUE) return -6; // ENXIO
         obj.is_tty = true;
+    } else if (gp.compare(0, 15, "/sys/fs/cgroup/") == 0 && !path_exists(gp) && path_exists(gp.substr(0, gp.rfind('/')))) {
+        // The control files that a cgroup has. There is nothing to control: writes are accepted.
+        std::string file = gp.substr(gp.rfind('/') + 1);
+        if (file.find('.') == std::string::npos) return -2;
+        if (flags & 3) obj.is_devnull = true;
+        else { obj.is_vfile = true; if (file == "cgroup.events") obj.vdata = "populated 0\nfrozen 0\n"; }
     } else if (proc_file(gp, obj.vdata) || make_virtual_file(gp, obj.vdata)) obj.is_vfile = true;
     else {
         std::string hp = guest_to_host(gp);
@@ -2057,27 +2068,27 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     return EXEC_DONE;
 }
 
-static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage) {
+// `keep`: WNOWAIT, the child can be waited for again.
+static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage, bool keep = false) {
     for (;;) {
         std::vector<HANDLE> hs{c->wake_ev};
         {
             std::lock_guard<std::mutex> lk(g_child_mu);
+            for (auto it = g_children.begin(); g_me->no_zombies && it != g_children.end();) { // nobody to report
+                ProcSlot* p = find_proc(it->first);
+                if (p && p->state == 1 && WaitForSingleObject(it->second, 0) != WAIT_OBJECT_0) { ++it; continue; }
+                CloseHandle(it->second);
+                it = g_children.erase(it);
+            }
             for (auto it = g_children.begin(); it != g_children.end(); ++it) {
                 ProcSlot* p = find_proc(it->first);
                 int pgid = p ? p->pgid : 0;
                 if (!(want == -1 || want == it->first || (want == 0 && pgid == g_me->pgid) || (want < -1 && pgid == -want))) continue;
                 bool gone = WaitForSingleObject(it->second, 0) == WAIT_OBJECT_0;
-                if (g_me->no_zombies && (gone || !p || p->state != 1)) { // nobody to report
-                    CloseHandle(it->second);
-                    it = g_children.erase(it);
-                    if (it == g_children.end()) break;
-                    --it;
-                    continue;
-                }
                 if (p && p->state == 1 && !gone) {
                     LONG news = p->stop_news;
                     if ((news == 1 && (options & 2)) || (news == 2 && (options & 8))) { // WUNTRACED, WCONTINUED
-                        InterlockedExchange(&p->stop_news, 0);
+                        if (!keep) InterlockedExchange(&p->stop_news, 0);
                         if (status) *status = news == 1 ? (u32)(p->stop << 8 | 0x7F) : 0xFFFF;
                         return it->first;
                     }
@@ -2090,6 +2101,7 @@ static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage
                 i64 u = 0, s = 0;
                 if (p && p->state == 2) { st = p->status; u = p->utime; s = p->stime; }
                 else st = 9; // it did not get to exit_proc, see check_children
+                if (keep) { if (status) *status = (u32)st; return it->first; }
                 g_child_utime += u;
                 g_child_stime += s;
                 if (p) { if (st == 9) { unregister_threads(p->pid); free_futex_waits(p->pid); } InterlockedExchange(&p->state, 0); }
@@ -2593,6 +2605,24 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 435: RET(-38); // clone3: callers fall back to clone
     case 59: RET(do_execve(c, (const char*)a0, (char**)a1, (char**)a2));
     case 61: RET(do_wait4(c, (int)a0, (u32*)a1, a2, a3));
+    case 247: { // waitid(P_ALL 0, P_PID 1, P_PGID 2; id, siginfo, options, rusage)
+        if (a0 > 2) RET(-22);
+        u32 st = 0;
+        int want = a0 == 0 ? -1 : a0 == 1 ? (int)a1 : a1 ? -(int)a1 : 0;
+        long long pid = do_wait4(c, want, &st, a3 & 11, a4, (a3 & 0x01000000) != 0);
+        if (pid < 0) RET(pid);
+        if (i32* si = (i32*)a2) {
+            memset(si, 0, 128);
+            if (pid) {
+                int sig = st & 0x7F;
+                si[0] = 17;
+                si[2] = st == 0xFFFF ? 6 : sig == 0x7F ? 5 : sig ? 2 : 1; // CLD_CONTINUED, STOPPED, KILLED, EXITED
+                si[4] = (i32)pid;
+                si[6] = st == 0xFFFF ? 18 : sig == 0x7F || !sig ? st >> 8 & 0xFF : sig;
+            }
+        }
+        RET(0);
+    }
     case 60: // exit ends the thread; the process lives until the last one is gone
         if (c != g_main_ctx) leave_thread(c);
         for (;;) {
@@ -2755,6 +2785,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         g_cred.groups.assign((u32*)a1, (u32*)a1 + a0);
         RET(0);
     case 126: RET(0); // capset
+    // The zygote gives every app its own view of the mounts. There is one for all here.
+    case 165: case 166: case 272: case 308: RET(g_cred.uid[1] ? -1 : 0); // mount, umount2, unshare, setns
     case 125: if (a1) memset((void*)a1, g_cred.uid[1] ? 0 : 0xFF, 24); RET(0); // capget
     case 135: RET(0); // personality
     case 98: case 100: { // getrusage, times
@@ -2802,6 +2834,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 157: // prctl
         if (a0 == 15) { set_thread_name(c, (const char*)a1); RET(0); }
         if (a0 == 16) { memcpy((void*)a1, c->comm, 16); RET(0); }
+        if (a0 == 23 || a0 == 24) RET(a1 > 40 ? -22 : a0 == 23); // PR_CAPBSET_READ, PR_CAPBSET_DROP: until there are no more
         return false;
     }
     return false;

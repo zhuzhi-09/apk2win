@@ -21,15 +21,19 @@ static const size_t NET_MAX_IO = 1 << 20;
 enum { POLLIN_ = 1, POLLOUT_ = 4, POLLERR_ = 8, POLLHUP_ = 0x10, POLLRDHUP_ = 0x2000 };
 
 // ---- Host side (first process only) ----
+struct PeerCred { i32 pid = 1, uid = 0, gid = 0; }; // struct ucred
 struct HostSock {
     SOCKET s = INVALID_SOCKET;
     int family = 2;
     bool dgram = false, listening = false, rd_shut = false, wr_shut = false, reuse = false;
     int refs = 0;
+    PeerCred self, peer;           // AF_UNIX, for SO_PEERCRED
+    std::deque<PeerCred> waiting;  // of the connections not accepted yet
 };
 static std::mutex g_net_mu;                             // guards the maps, not the calls
 static std::map<int, std::shared_ptr<HostSock>> g_socks;
 static std::map<int, std::multiset<int>> g_sock_owners; // guest pid -> ids it holds
+static std::map<Bytes, std::weak_ptr<HostSock>> g_unix_names; // host address -> bound socket
 static std::map<int, int> g_net_conns;                  // guest pid -> open connections
 static int g_next_sock = 1;
 
@@ -194,7 +198,10 @@ static i64 host_pair(int pid, i64* second) {
     setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof one);
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof one);
     *second = add_sock(s, 1, false, pid);
-    return add_sock(c, 1, false, pid);
+    i64 first = add_sock(c, 1, false, pid);
+    std::lock_guard<std::mutex> lk(g_net_mu);
+    g_socks[(int)*second]->peer.pid = g_socks[(int)first]->peer.pid = pid;
+    return first;
 }
 
 // Carries out one request for guest process `pid`.
@@ -281,7 +288,19 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
     case N_BIND: case N_CONNECT: {
         if (addr.size() >= 2 && *(const u16*)addr.data() == 0 && q.op == N_CONNECT) return r; // AF_UNSPEC
         if (!host_addr(addr, &ha)) return fail(-22);
+        // Connections are accepted in the order they were made.
+        std::unique_lock<std::mutex> lk(g_net_mu, std::defer_lock);
+        std::shared_ptr<HostSock> server;
+        if (h->family == 1) {
+            lk.lock();
+            h->self = {pid, (i32)q.a, (i32)q.b};
+            if (q.op == N_CONNECT) if (auto it = g_unix_names.find(ha); it != g_unix_names.end()) server = it->second.lock();
+            if (server) server->waiting.push_back(h->self);
+        }
         int e = q.op == N_BIND ? bind(s, (sockaddr*)ha.data(), (int)ha.size()) : connect(s, (sockaddr*)ha.data(), (int)ha.size());
+        if (e && server && WSAGetLastError() != WSAEWOULDBLOCK) { int w = WSAGetLastError(); server->waiting.pop_back(); WSASetLastError(w); }
+        else if (server) h->peer = server->self;
+        else if (!e && h->family == 1 && q.op == N_BIND) g_unix_names[ha] = h;
         if (e) { i64 x = wsa_errno(); return fail(q.op == N_CONNECT && x == -11 ? -115 : x); }
         return r;
     }
@@ -296,7 +315,10 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         SOCKET c = accept_socket(s, (sockaddr*)&ss, &n);
         if (c == INVALID_SOCKET) return fail(wsa_errno());
         *raddr = guest_addr((u8*)&ss, n);
-        return fail(add_sock(c, h->family, false, pid));
+        int id = add_sock(c, h->family, false, pid);
+        std::lock_guard<std::mutex> lk(g_net_mu);
+        if (!h->waiting.empty()) { g_socks[id]->peer = h->waiting.front(); h->waiting.pop_front(); }
+        return fail(id);
     }
     case N_NAME: case N_PEER: {
         sockaddr_storage ss{};
@@ -336,6 +358,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         u32* v = (u32*)rdata->data();
         int l, o, n = 64;
         if (q.a == 1 && q.b == 2 && !h->dgram) *v = h->reuse, n = 4;
+        else if (q.a == 1 && q.b == 17) { memcpy(v, &h->peer, 12); n = 12; } // SO_PEERCRED
         else if (q.a == 1 && q.b == 30) *v = h->listening, n = 4;
         else if (q.a == 1 && q.b == 38) *v = h->family == 1 ? 0 : h->dgram ? 17 : 6, n = 4;
         else if (q.a == 1 && q.b == 39) *v = (u32)h->family, n = 4;
@@ -499,6 +522,7 @@ struct NetSock { // one guest process's reference to a host socket
     int id = 0, family = 2;
     bool dgram = false;
     i64 rcv_ms = -1, snd_ms = -1; // SO_RCVTIMEO, SO_SNDTIMEO
+    std::string path;             // AF_UNIX: where it was bound
     ~NetSock() { if (id) net_call({N_CLOSE, id}); }
 };
 struct EpollSet { std::map<int, std::pair<u32, u64>> watch; }; // fd -> events, data
@@ -645,7 +669,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
     case 41: { // socket
         static const bool android = GetFileAttributesA(guest_to_host("/system/bin").c_str()) != INVALID_FILE_ATTRIBUTES;
         int type = (int)(a1 & 0xF);
-        if (a0 == 1 && android) return false; // logd
+        if (a0 == 1 && android && type != 1) return false; // logd
         if (a0 == 1 && type != 1) type = 1;   // Windows has only stream AF_UNIX sockets
         long long id = net_call({N_SOCKET, 0, (i64)a0, type, a0 == 1 ? 0 : (i64)a2}).ret;
         RET(id < 0 ? id : add_net_fd((int)id, (int)a0, type == 2, a1));
@@ -671,7 +695,8 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             a.insert(a.end(), gp.begin(), gp.end());
             a.push_back(0);
         }
-        long long r = net_call({nr == 42 ? N_CONNECT : N_BIND, s->id}, a).ret;
+        long long r = net_call({nr == 42 ? N_CONNECT : N_BIND, s->id, g_cred.uid[1], g_cred.gid[1]}, a).ret;
+        if (!r && nr == 49 && s->family == 1) s->path.assign((const char*)a1 + 2, strnlen((const char*)a1 + 2, a2 - 2));
         if (r != -115 || nb) RET(r);
         if (long long e = net_wait(c, *s, 4, s->snd_ms)) RET(e == -11 ? -115 : e);
         Bytes v;
@@ -692,6 +717,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
     case 51: case 52: { // getsockname, getpeername
         Bytes a;
         long long r = net_call({nr == 51 ? N_NAME : N_PEER, s->id}, {}, {}, &a).ret;
+        if (!r && nr == 51 && !s->path.empty()) { a.insert(a.end(), s->path.begin(), s->path.end()); a.push_back(0); }
         if (!r) put_addr(a, a1, a2);
         RET(r);
     }

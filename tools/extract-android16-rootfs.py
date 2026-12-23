@@ -186,7 +186,7 @@ def canonical_apex_name(fname: str, zf: zipfile.ZipFile) -> str:
     return base
 
 
-def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict, wanted_apexes: tuple) -> None:
+def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict) -> None:
     with zipfile.ZipFile(fpath, "r") as zf:
         inner_zf = zf
         inner_buf = None
@@ -195,8 +195,6 @@ def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict, wan
             inner_zf = zipfile.ZipFile(inner_buf, "r")
         try:
             cname = canonical_apex_name(fname, inner_zf)
-            if not any(cname == w or cname.startswith(w) for w in wanted_apexes):
-                return
             if "apex_payload.img" not in inner_zf.namelist():
                 return
             payload = inner_zf.read("apex_payload.img")
@@ -269,24 +267,25 @@ def overlay_digitalis(digitalis_dir: str, out_root: str) -> None:
 
 
 def write_linkerconfig(out_root: str) -> None:
+    """All libraries live in the default namespace. The others only lead there, or each would load
+    a libc of its own. There is no "system": nativeloader then links the namespaces of apps to
+    "default", which has to be visible."""
     lc_dir = os.path.join(out_root, "linkerconfig")
     os.makedirs(lc_dir, exist_ok=True)
-    search_paths = (
-        "/apex/com.android.art/${LIB}:/system/${LIB}:"
-        "/apex/com.android.conscrypt/${LIB}:"
-        "/apex/com.android.os.statsd/${LIB}:/apex/com.android.resolv/${LIB}:"
-        "/apex/com.android.i18n/${LIB}:/apex/com.android.runtime/${LIB}"
-    )
-    all_ns = (
-        "system,art,conscrypt,neuralnetworks,adbd,"
-        "com_android_art,com_android_conscrypt,com_android_i18n,"
-        "com_android_os_statsd,com_android_runtime,com_android_resolv,com_android_neuralnetworks"
-    )
+    first = ["com.android.art", "com.android.conscrypt", "com.android.os.statsd", "com.android.resolv",
+             "com.android.i18n", "com.android.runtime"]
+    apex = os.path.join(out_root, "apex")
+    others = sorted(a for a in os.listdir(apex) if a not in first and os.path.isdir(os.path.join(apex, a, "lib64")))
+    paths = ["/system/${LIB}"] + [f"/apex/{a}/${{LIB}}" for a in first[1:] + others]
+    search_paths = ":".join([f"/apex/{first[0]}/${{LIB}}"] + paths)
+    all_ns = ",".join(["art", "conscrypt", "neuralnetworks", "adbd"] +
+                      sorted(a.replace(".", "_") for a in os.listdir(apex) if a.startswith("com.android.")))
     ns_blocks = []
     for ns in ["default"] + all_ns.split(","):
         if ns == "default":
             ns_blocks.append(
                 f"namespace.default.isolated = false\n"
+                f"namespace.default.visible = true\n"
                 f"namespace.default.search.paths = {search_paths}\n"
                 f"namespace.default.asan.search.paths = {search_paths}\n"
                 f"namespace.default.permitted.paths = /apex:/system:/data\n"
@@ -297,8 +296,8 @@ def write_linkerconfig(out_root: str) -> None:
                 f"namespace.{ns}.visible = true\n"
                 f"namespace.{ns}.links = default\n"
                 f"namespace.{ns}.link.default.allow_all_shared_libs = true\n"
-                f"namespace.{ns}.search.paths = {search_paths}\n"
-                f"namespace.{ns}.asan.search.paths = {search_paths}\n"
+                f"namespace.{ns}.search.paths = /nonexistent\n"
+                f"namespace.{ns}.asan.search.paths = /nonexistent\n"
                 f"namespace.{ns}.permitted.paths = /apex:/system:/data\n"
             )
     sections_body = f"additional.namespaces = {all_ns}\n" + "\n".join(ns_blocks)
@@ -349,7 +348,7 @@ def main() -> None:
         extract_ext4_stream(raw_f, off, args.out, "/", symlinks, keep_prefixes=keep)
 
     apex_dir = os.path.join(args.out, "system", "apex")
-    wanted_apexes = (
+    required_apexes = ( # the framework uses classes of nearly all modules, so all are extracted
         "com.android.art",
         "com.android.runtime",
         "com.android.i18n",
@@ -363,12 +362,12 @@ def main() -> None:
         for fname in sorted(os.listdir(apex_dir)):
             fpath = os.path.join(apex_dir, fname)
             if (fname.endswith(".apex") or fname.endswith(".capex")) and os.path.isfile(fpath):
-                extract_apex_file(fpath, fname, args.out, symlinks, wanted_apexes)
+                extract_apex_file(fpath, fname, args.out, symlinks)
                 os.remove(fpath)
             elif os.path.isdir(fpath):
                 shutil.rmtree(fpath)
 
-    missing = [w for w in wanted_apexes if not os.path.isdir(os.path.join(args.out, "apex", w))]
+    missing = [w for w in required_apexes if not os.path.isdir(os.path.join(args.out, "apex", w))]
     if missing:
         raise SystemExit(f"[apex] missing from the image: {', '.join(missing)}")
 

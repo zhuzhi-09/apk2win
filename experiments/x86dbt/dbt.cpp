@@ -44,6 +44,7 @@
 #include <vector>
 #include <memory>
 #include <climits>
+#include <deque>
 #include <set>
 
 #pragma comment(lib, "synchronization.lib")
@@ -1396,7 +1397,8 @@ static bool vm_commit(u64 addr, u64 len, u64 prot) {
             continue;
         }
         if (mi.State == MEM_RESERVE) {
-            if (!VirtualAlloc((void*)addr, n, MEM_COMMIT, prot ? win_prot(prot) : PAGE_NOACCESS)) return false;
+            // Without access it can stay reserved: ART does this to its whole heap for a moment.
+            if (prot && !VirtualAlloc((void*)addr, n, MEM_COMMIT, win_prot(prot))) return false;
         } else {
             protect_pages(addr, n, prot);
         }
@@ -2266,7 +2268,11 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         remove_lazy_range(a0, a0 + len);
         if (!(a2 & 1)) writeback(a0, a0 + len); // not readable later
         protect_vma(a0, a0 + len, a2);
-        if (a2 != 0 && len >= LAZY_MIN) {
+        if (a2 != 0 && len >= LAZY_MIN) { // what is in use changes now, the rest is committed on first use
+            for_regions(a0, a0 + len, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
+                if (mi.State == MEM_COMMIT) protect_pages(s, e - s, a2);
+            });
+            reserve_free(a0, a0 + len);
             add_lazy_region(a0, a0 + len, a2);
             return 0;
         }
@@ -2982,10 +2988,11 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     if (!stack) die("cannot map guest stack (%lu)", GetLastError());
     u8* sp = stack + STACK_SIZE;
     auto push_str = [&](const char* s) { size_t n = strlen(s) + 1; sp -= n; memcpy(sp, s, n); return (u64)sp; };
-    std::vector<u64> av, ev;
-    for (auto& a : args) av.push_back(push_str(a.c_str()));
-    for (auto& e : env) ev.push_back(push_str(e.c_str()));
+    // In this order in memory, without gaps: programs that rename themselves write over it.
+    std::vector<u64> av(args.size()), ev(env.size());
     u64 execfn = push_str(execfn_s.c_str());
+    for (size_t i = env.size(); i-- > 0;) ev[i] = push_str(env[i].c_str());
+    for (size_t i = args.size(); i-- > 0;) av[i] = push_str(args[i].c_str());
     sp -= 16;
     u64 random = (u64)sp;
     random_bytes(sp, 16);
