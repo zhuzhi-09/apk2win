@@ -204,6 +204,10 @@ int main(int argc, char **argv) {
             for (int k = 0; k < 200 && !__system_property_get(argv[i] + 5, v); k++) usleep(50000);
             continue;
         }
+        if (!strncmp(argv[i], "sh:", 3)) { // a command that runs beside the services, for debugging
+            if (!fork()) { execl("/system/bin/sh", "sh", "-c", argv[i] + 3, NULL); _exit(127); }
+            continue;
+        }
         Service *s = find(argv[i]);
         if (s) start(s); else say("[init] there is no service %s\n", argv[i], 0);
     }

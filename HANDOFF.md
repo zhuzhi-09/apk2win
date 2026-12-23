@@ -2044,3 +2044,9 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 仍崩溃：`netd`（要 `/sys/fs/bpf/netd_shared/*`，即 eBPF）、`vendor.sensors-hal-multihal`（要模拟器的 qemu 管道）。前者 `system_server` 的网络服务会等，要做替身或模拟 bpf；后者可不启动。
 - fs-verity 的 ioctl 返回"不支持"，只是警告。
 
+**进度（06:00）：`system_server` 在包管理里卡死，不是慢。**
+- 最后的日志是 `LegacyAppOpStateParser No existing app ops`，之后 `system_server`（48 线程、410 MB）CPU 为 0；看门狗 15 秒后报 `Blocked in handler on main thread`。
+- 找卡点：`D:\claude-work\sst.sh 130` 带跟踪运行，结果在会话临时目录的 `sst.txt`；`lastcalls.py` 列出每个线程停在哪个系统调用。嫌疑：第二次等 `apexservice`（它这时正在退出）、并行解析 APK 的线程。
+- 要 Java 栈得有 `tombstoned`，它需要 `AF_UNIX` 的 `SEQPACKET`（现在 `linux_net.inc` 的 `case 41` 在安卓下对非流式套接字返回"没有这个调用"）和 `SCM_RIGHTS`。`socketpair` 目前不分类型，一律按字节流处理，消息边界会丢；输入通道 `InputChannel` 用的就是 `SEQPACKET`，做触控之前必须修。
+- `android-init` 新增 `sh:<命令>`：与服务并行跑一条命令，调试用，例如 `sh:sleep 45; kill -3 $(pidof system_server)`。
+
