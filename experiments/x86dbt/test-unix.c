@@ -1,0 +1,97 @@
+// Local sockets: message boundaries of SOCK_SEQPACKET, and descriptors sent with SCM_RIGHTS.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static int bad;
+static void check(const char *what, long got, long want) { int ok = got == want; bad += !ok; printf("%s %s", ok ? "ok  " : "FAIL", what); if (!ok) printf(": %ld, not %ld", got, want); puts(""); fflush(stdout); }
+static long put(int s, const char *t, int n, const int *fd, int fds) {
+    char c[64] = {0};
+    struct iovec v = {(void *)t, n};
+    struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
+    if (fds) {
+        m.msg_control = c; m.msg_controllen = CMSG_SPACE(4 * fds);
+        struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+        h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(4 * fds);
+        memcpy(CMSG_DATA(h), fd, 4 * fds);
+    }
+    return sendmsg(s, &m, 0);
+}
+static long get(int s, char *t, int n, int *fd, int *fds, int *flags) {
+    char c[64];
+    struct iovec v = {t, n};
+    struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = c, .msg_controllen = sizeof c};
+    long r = recvmsg(s, &m, MSG_CMSG_CLOEXEC);
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    *fds = h ? (h->cmsg_len - CMSG_LEN(0)) / 4 : 0;
+    if (h) memcpy(fd, CMSG_DATA(h), 4 * *fds);
+    if (flags) *flags = m.msg_flags;
+    return r;
+}
+int main(void) {
+    int s[2], fd[4], n, fl, type = 0;
+    socklen_t tl = sizeof type;
+    char b[64];
+    check("socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET, 0, s), 0);
+    getsockopt(s[0], SOL_SOCKET, SO_TYPE, &type, &tl);
+    check("SO_TYPE", type, SOCK_SEQPACKET);
+    write(s[0], "one", 3); write(s[0], "three", 5); write(s[0], "x", 1);
+    check("peek", recv(s[1], b, sizeof b, MSG_PEEK), 3);
+    check("first message", read(s[1], b, sizeof b), 3);
+    check("cut message", get(s[1], b, 2, fd, &n, &fl), 2);
+    check("MSG_TRUNC", fl & MSG_TRUNC, MSG_TRUNC);
+    check("the message after it", read(s[1], b, sizeof b), 1);
+    check("nothing more", recv(s[1], b, sizeof b, MSG_DONTWAIT), -1);
+    int mem = syscall(SYS_memfd_create, "m", 0), p[2];
+    ftruncate(mem, 4096); pwrite(mem, "shared", 6, 0); pipe(p);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, fd); // a socket to pass on, too
+    int give[3] = {mem, p[1], fd[1]}, keep = fd[0];
+    pid_t k = fork();
+    if (!k) {
+        close(s[0]); close(keep);
+        long r = get(s[1], b, sizeof b, fd, &n, NULL);
+        char *q = mmap(0, 4096, 3, MAP_SHARED, fd[0], 0);
+        int ok = r == 4 && n == 3 && !memcmp(q, "shared", 6) && (fcntl(fd[0], F_GETFD) & 1);
+        memcpy(q, "CHANGE", 6); write(fd[1], "pipe", 4); write(fd[2], "sock", 4);
+        _exit(ok ? 7 : 1);
+    }
+    check("send three descriptors", put(s[0], "take", 4, give, 3), 4);
+    close(p[1]); close(give[2]);
+    waitpid(k, &n, 0);
+    check("another process gets them", WEXITSTATUS(n), 7);
+    pread(mem, b, 6, 0);
+    check("shared memory", memcmp(b, "CHANGE", 6), 0);
+    check("pipe", read(p[0], b, 9), 4);
+    check("socket", read(keep, b, 9), 4);
+    check("their ends are closed", read(p[0], b, 9) + read(keep, b, 9), 0);
+    // streams: a read ends before the bytes that bring the next descriptors
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s);
+    put(s[0], "ab", 2, &mem, 1); put(s[0], "cd", 2, &mem, 1); write(s[0], "ef", 2);
+    check("stream, first", get(s[1], b, 64, fd, &n, NULL) * 10 + n, 21);
+    check("stream, rest", get(s[1], b, 64, fd, &n, NULL) * 10 + n, 41);
+    // by name
+    struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "test-unix.sock"};
+    unlink(a.sun_path);
+    int l = socket(AF_UNIX, SOCK_SEQPACKET, 0), c = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    check("bind", bind(l, (void *)&a, sizeof a), 0);
+    check("listen", listen(l, 4), 0);
+    check("connect", connect(c, (void *)&a, sizeof a), 0);
+    put(c, "early", 5, &mem, 1); write(c, "2", 1); // before accept()
+    int d = accept4(l, 0, 0, SOCK_CLOEXEC);
+    struct pollfd pf = {d, POLLIN};
+    check("poll", poll(&pf, 1, 1000), 1);
+    check("sent before accept", get(d, b, 64, fd, &n, NULL) * 10 + n, 51);
+    check("its next", read(d, b, 64), 1);
+    close(c);
+    check("end", read(d, b, 64), 0);
+    unlink(a.sun_path);
+    puts(bad ? "UNIX SOCKET TESTS FAILED" : "ALL UNIX SOCKET TESTS PASSED");
+    return bad;
+}

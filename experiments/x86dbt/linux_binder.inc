@@ -885,7 +885,7 @@ static bool pack_fd(int fd, u64 at, std::pair<FdWire, Bytes>* out) {
     HANDLE h = o.is_tty ? INVALID_HANDLE_VALUE : o.h;
     if (h != INVALID_HANDLE_VALUE) DuplicateHandle(me, h, root, &w.h, 0, FALSE, DUPLICATE_SAME_ACCESS);
     if (o.section != INVALID_HANDLE_VALUE) DuplicateHandle(me, o.section, root, &w.section, 0, FALSE, DUPLICATE_SAME_ACCESS);
-    if (o.net) { w.sock = o.net->id; w.family = o.net->family; w.dgram = o.net->dgram; net_call({N_PASS, w.sock}); }
+    if (o.net) { w.sock = o.net->id; w.family = o.net->family; w.dgram = o.net->dgram | o.net->packet << 1; net_call({N_PASS, w.sock}); }
     if (o.desc) { w.desc = o.desc; InterlockedIncrement(&g_sh->descs[o.desc].refs); }
     w.memfd_size = o.memfd_size; w.acc = o.acc;
     w.append = o.append; w.nonblock = o.nonblock; w.dir = o.is_dir; w.null = o.is_devnull || o.is_tty || o.is_logd; w.zero = o.is_zero; w.random = o.is_random;
@@ -902,7 +902,7 @@ static int unpack_fd(const FdWire& w, const Bytes& b) {
     o.vdata.assign(b.begin() + w.path_len, b.end());
     if (w.h) o.h = w.h;
     if (w.section) o.section = w.section;
-    if (w.sock) { o.net = std::make_shared<NetSock>(); o.net->id = w.sock; o.net->family = w.family; o.net->dgram = w.dgram != 0; }
+    if (w.sock) { o.net = std::make_shared<NetSock>(); o.net->id = w.sock; o.net->family = w.family; o.net->dgram = w.dgram & 1; o.net->packet = w.dgram >> 1 & 1; }
     o.desc = w.desc; o.memfd_size = w.memfd_size; o.acc = w.acc;
     o.append = w.append; o.nonblock = w.nonblock; o.is_dir = w.dir; o.is_devnull = w.null; o.is_zero = w.zero; o.is_random = w.random;
     o.is_memfd = w.memfd; o.is_vfile = w.vfile; o.is_pipe = w.pipe; o.outside = w.outside; o.fence = w.fence; o.id = w.id;
@@ -910,6 +910,41 @@ static int unpack_fd(const FdWire& w, const Bytes& b) {
     if (o.is_dir) o.dir_entries = list_dir(o.guest_path);
     std::lock_guard<std::mutex> lk(g_fd_mu);
     return alloc_fd_locked(std::move(o));
+}
+
+// SCM_RIGHTS, see linux_net.inc. The handles wait in the first process, too; the receiver fetches them.
+static u32 pack_rights(const i32* fd, u32 n, Bytes* out) {
+    std::vector<std::pair<FdWire, Bytes>> v(n);
+    for (u32 i = 0; i < n; i++) if (!pack_fd(fd[i], 0, &v[i])) return 0;
+    put_fds(*out, v);
+    return n;
+}
+static std::vector<i32> unpack_rights(const Bytes& b, u32 n, bool cloexec) {
+    std::vector<i32> out;
+    for (auto& f : get_fds(b.data(), b.data() + b.size(), n)) {
+        for (HANDLE* h : {&f.first.h, &f.first.section}) if (*h) {
+            HANDLE mine = nullptr;
+            DuplicateHandle(root_process(), *h, GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+            *h = mine;
+        }
+        int fd = unpack_fd(f.first, f.second);
+        if (!cloexec) { std::lock_guard<std::mutex> lk(g_fd_mu); g_fds[fd].cloexec = false; }
+        out.push_back(fd);
+    }
+    return out;
+}
+static void own_rights(const Bytes& b, u32 n, int pid) { // the sockets among them
+    std::lock_guard<std::mutex> lk(g_net_mu);
+    auto& own = g_sock_owners[-1];
+    for (auto& f : get_fds(b.data(), b.data() + b.size(), n)) if (int id = f.first.sock) if (auto it = own.find(id); it != own.end()) { own.erase(it); g_sock_owners[pid].insert(id); }
+}
+static void close_rights_later(Bytes&& b, u32 n) { // on a thread, as the caller may hold g_net_mu
+    auto* p = new std::pair<Bytes, u32>(std::move(b), n);
+    if (HANDLE t = CreateThread(nullptr, 64 << 10, [](LPVOID a) -> DWORD {
+        std::unique_ptr<std::pair<Bytes, u32>> p((std::pair<Bytes, u32>*)a);
+        for (auto& f : get_fds(p->first.data(), p->first.data() + p->first.size(), p->second)) b_close_fd(f.first);
+        return 0;
+    }, p, 0, nullptr)) CloseHandle(t);
 }
 
 // minigbm makes the rows of its buffers longer, to 64 pixels, and SwiftShader cannot draw into such.

@@ -2050,3 +2050,8 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 要 Java 栈得有 `tombstoned`，它需要 `AF_UNIX` 的 `SEQPACKET`（现在 `linux_net.inc` 的 `case 41` 在安卓下对非流式套接字返回"没有这个调用"）和 `SCM_RIGHTS`。`socketpair` 目前不分类型，一律按字节流处理，消息边界会丢；输入通道 `InputChannel` 用的就是 `SEQPACKET`，做触控之前必须修。
 - `android-init` 新增 `sh:<命令>`：与服务并行跑一条命令，调试用，例如 `sh:sleep 45; kill -3 $(pidof system_server)`。
 
+**进度（06:10）：本地套接字支持 `SEQPACKET` 和 `SCM_RIGHTS`**（`linux_net.inc` 的 `Channel`，测试 `test-unix.c`，编到 `/data/local/tmp/test-unix`）。
+- 测试只剩一处失败：memfd 先用 `write` 写过、没有 `mmap`，再传给别的进程，内容丢失。`pack_fd`（`linux_binder.inc`）此时新建了共享段，但旧内容在别处，要先看 `dbt.cpp` 2079、2128、2243 行 memfd 的读写，再把内容拷进去。binder 测试全过；`test-unix` 还没加进 `build.ps1` 和 `regress.ps1`。
+- 下一步：用 `tombstoned`（已在 `ss.sh` 里）取 `system_server` 的 Java 栈：`X='sh:sleep 45; kill -3 $(pidof system_server); sleep 8; cat /data/anr/trace_*' bash ss.sh 62`。
+- 已知：跟踪运行里主线程每秒醒一次又继续等（Java 的 `wait(超时)`），第一个 `system_server` 最后退出，zygote 重启了整套服务，像是看门狗所为。
+
