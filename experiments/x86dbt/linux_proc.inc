@@ -19,15 +19,29 @@ struct ProcSlot {
     volatile LONG no_zombies;  // SIGCHLD ignored or SA_NOCLDWAIT: children vanish at once
 };
 static const int MAX_PROCS = 1024;
+struct ProcName {              // for /proc/<pid>
+    char comm[16], exe[128];
+    u32 cmd_len;
+    char cmd[364];
+};
+struct FileDesc {              // an open file description, for flock: which dup and fork share
+    volatile LONG refs;        // descriptors in all processes, 0 = slot free
+    volatile LONG lock;        // 0 none, 1 shared, 2 exclusive
+    u64 ino;
+};
+static const int MAX_DESCS = 16384;
 struct Shared {
     volatile LONG next_id;     // last pid/tid handed out
     volatile LONG fg_pgid;     // foreground process group of the terminal
-    volatile LONG symlink_gen; // bumped when .wkernel-symlinks.tsv changes
     u8 termios[36];
     volatile LONG tty_lock;    // guards the two below
     LONG tty_len;              // terminal input that was read but not used yet; shared, so that
     char tty_buf[16384];       // a program finds what the shell read ahead
     ProcSlot procs[MAX_PROCS];
+    ProcName names[MAX_PROCS]; // same index as procs
+    volatile LONG desc_hint, desc_top; // next slot to try, one past the highest used
+    volatile LONG flock_mu;
+    FileDesc descs[MAX_DESCS];
 };
 static Shared* g_sh = nullptr;
 static ProcSlot* g_me = nullptr;
@@ -43,7 +57,14 @@ static std::atomic<i64> g_alarm_at{0};   // GetTickCount64 of the next SIGALRM, 
 static std::atomic<i64> g_alarm_every{0};
 static u32 g_umask = 022;
 static char g_comm[16] = "dbt";
-static LONG g_symlink_gen_seen = 0;
+struct LinkLog {               // shared by all sessions on one rootfs
+    volatile LONG64 size;      // valid bytes of the symlink file
+    u64 base;                  // its size when `tail` was empty
+    char tail[(4 << 20) - 16]; // what was appended since; after that readers go to the file
+};
+static LinkLog* g_link_log = nullptr;
+static HANDLE g_links_mu = nullptr;
+static PSECURITY_DESCRIPTOR g_owner_sd = nullptr; // full access for the owner, see set_up_new_dir
 static DWORD g_con_in_mode = 0, g_con_out_mode = 0;
 static HANDLE g_con_in = INVALID_HANDLE_VALUE, g_con_out = INVALID_HANDLE_VALUE;
 static UINT g_con_cp = 0, g_con_ocp = 0;
@@ -118,12 +139,14 @@ static void cpu_times(i64* u, i64* s) {
 }
 
 static void close_host_sockets();
+static void drop_file_locks();
 
 // Ends this process with a wait(2) status.
 [[noreturn]] static void exit_proc(int status) {
     writeback_at_exit();
     fflush(stdout);
     print_stats();
+    drop_file_locks(); // before the parent hears of it: it may take the same lock next
     if (GetCurrentProcessId() == g_root_winpid) {
         close_host_sockets();
         if (g_con_in != INVALID_HANDLE_VALUE) { SetConsoleMode(g_con_in, g_con_in_mode); SetConsoleCP(g_con_cp); }
@@ -352,8 +375,11 @@ static DWORD WINAPI suspend_key_watcher(LPVOID) {
         }
     }
 }
+static void open_links();
 
 static void init_session() {
+    open_links();
+    ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;FA;;;OW)", SDDL_REVISION_1, &g_owner_sd, nullptr);
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Shared), nullptr);
     g_sh = sec ? (Shared*)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0) : nullptr;
     if (!g_sh) die("cannot map the process table (%lu)", GetLastError());
@@ -410,21 +436,119 @@ static long long win_errno(DWORD e = GetLastError()) {
 }
 
 static void sync_symlinks() {
-    if (!g_sh || g_sh->symlink_gen == g_symlink_gen_seen) return;
-    g_symlink_gen_seen = g_sh->symlink_gen;
-    g_symlinks.clear();
-    load_symlinks_tsv(g_rootfs);
+    if (!g_link_log) return;
+    u64 size = (u64)g_link_log->size, base = g_link_log->base; // not more: another process may be appending right now
+    if (size <= g_links_read) return;
+    // Not from the file if possible: opening it right after a change makes virus scanners read it all.
+    if (g_links_read < base || size - base > sizeof g_link_log->tail) { load_symlinks_tsv(g_rootfs, size); return; }
+    apply_symlink_lines(std::string(g_link_log->tail + (g_links_read - base), (size_t)(size - g_links_read)));
+    g_links_read = size;
 }
 
-static void save_symlinks() {
-    std::string tmp = g_rootfs + "\\.wkernel-symlinks.tmp" + std::to_string(g_pid);
-    {
-        std::ofstream f(tmp, std::ios::binary);
-        std::map<std::string, std::string> sorted(g_symlinks.begin(), g_symlinks.end());
-        for (auto& kv : sorted) f << kv.first << '\t' << kv.second << '\n';
+// Changes to the symlinks: one process at a time, starting from what the others did, written
+// by appending to the file. Rewriting it each time made packages with many links slow.
+struct LinkEdit {
+    std::string log;
+    LinkEdit() { WaitForSingleObject(g_links_mu, INFINITE); sync_symlinks(); }
+    void set(const std::string& path, const std::string& target) { g_symlinks[path] = target; log += path + "\t" + target + "\n"; }
+    void del(const std::string& path) { g_symlinks.erase(path); log += path + "\t\n"; }
+    ~LinkEdit() {
+        if (!log.empty()) {
+            HANDLE h = CreateFileA((g_rootfs + "\\.wkernel-symlinks.tsv").c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, 0, nullptr);
+            DWORD n = 0;
+            if (h == INVALID_HANDLE_VALUE || !WriteFile(h, log.data(), (DWORD)log.size(), &n, nullptr) || n != log.size())
+                fprintf(stderr, "[dbt] cannot save symlinks (%lu)\n", GetLastError());
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            if (g_link_log) {
+                u64 at = g_links_read - g_link_log->base;
+                if (at + n <= sizeof g_link_log->tail) memcpy(g_link_log->tail + at, log.data(), n);
+                InterlockedExchange64(&g_link_log->size, (LONG64)(g_links_read + n));
+            }
+            g_links_read += n;
+        }
+        ReleaseMutex(g_links_mu);
     }
-    MoveFileExA(tmp.c_str(), (g_rootfs + "\\.wkernel-symlinks.tsv").c_str(), MOVEFILE_REPLACE_EXISTING);
-    g_symlink_gen_seen = InterlockedIncrement(&g_sh->symlink_gen);
+};
+
+// Joins the other sessions that use this rootfs. The first one also cleans the file up.
+static void open_links() {
+    if (g_rootfs.empty()) return;
+    std::string low = g_rootfs;
+    for (char& ch : low) ch = (char)tolower((u8)ch);
+    std::string name = "Local\\x86dbt-links-" + std::to_string(fnv1a(low));
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    g_links_mu = CreateMutexA(&sa, FALSE, (name + "-mu").c_str());
+    WaitForSingleObject(g_links_mu, INFINITE);
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(LinkLog), name.c_str());
+    bool first = GetLastError() != ERROR_ALREADY_EXISTS;
+    if (sec) g_link_log = (LinkLog*)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    g_symlinks.clear();
+    g_links_read = 0;
+    size_t lines = load_symlinks_tsv(g_rootfs);
+    std::string file = g_rootfs + "\\.wkernel-symlinks.tsv", tmp = g_rootfs + "\\.wkernel-symlinks.tmp";
+    if (first && lines) {
+        std::ifstream f(file, std::ios::binary);
+        f.seekg(-1, std::ios::end);
+        if (f.get() != '\n' || lines > g_symlinks.size()) {
+            f.close();
+            std::string all;
+            std::map<std::string, std::string> sorted(g_symlinks.begin(), g_symlinks.end());
+            for (auto& kv : sorted) all += kv.first + "\t" + kv.second + "\n";
+            std::ofstream o(tmp, std::ios::binary);
+            o << all;
+            o.close();
+            if (o && MoveFileExA(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) g_links_read = all.size();
+        }
+    }
+    if (g_link_log && first) { g_link_log->base = g_links_read; g_link_log->size = (LONG64)g_links_read; }
+    ReleaseMutex(g_links_mu);
+}
+
+// ---- Modes ----
+static void set_mode(HANDLE h, u32 mode) {
+    typedef LONG(NTAPI* Fn)(HANDLE, void*, void*, ULONG);
+    static auto set_ea = (Fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetEaFile");
+    struct { ULONG next; u8 flags, name_len; u16 value_len; char name[7]; u8 value[4]; u8 pad; } ea = {0, 0, 6, 4, "$LXMOD", {}, 0};
+    static_assert(offsetof(decltype(ea), value) == 15, "the value follows the name");
+    memcpy(ea.value, &mode, 4);
+    void* iosb[2];
+    LONG st = set_ea(h, iosb, &ea, sizeof ea);
+    if (st < 0 && g_trace) fprintf(stderr, "[dbt] cannot set a mode: %08lx\n", (unsigned long)st);
+}
+
+// NTFS takes "Foo" and "foo" for the same name unless a directory says otherwise, and packages
+// like linux-libc-dev have both.
+static LONG set_case_sensitive(HANDLE h) {
+    typedef LONG(NTAPI* Fn)(HANDLE, void*, void*, ULONG, int);
+    static auto set_info = (Fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationFile");
+    ULONG on = 1;
+    void* iosb[2];
+    return set_info(h, iosb, &on, sizeof on, 71 /* FileCaseSensitiveInformation */);
+}
+
+static void set_up_new_dir(const std::string& hp, u32 mode) {
+    HANDLE h = CreateFileA(hp.c_str(), FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
+                           7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (g_trace) fprintf(stderr, "[dbt] cannot set up %s (%lu)\n", hp.c_str(), GetLastError());
+        return;
+    }
+    LONG st = set_case_sensitive(h);
+    alignas(8) u8 sd[4096];
+    DWORD n = 0;
+    if ((ULONG)st == 0xC0000022 && g_owner_sd && GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd, sizeof sd, &n)) {
+        // It takes the right to delete children, which inherited "Modify" permissions leave
+        // out. We own the new directory: have the right for a moment, then put things back.
+        if (SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, g_owner_sd)) {
+            st = set_case_sensitive(h);
+            SetSecurityDescriptorControl(sd, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERIT_REQ);
+            SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd);
+        }
+    }
+    if (st < 0 && g_trace) fprintf(stderr, "[dbt] no case-sensitive directories: %08lx\n", (unsigned long)st);
+    set_mode(h, 0040000 | mode);
+    CloseHandle(h);
 }
 
 // Absolute guest path of (dirfd, path), symlinks resolved except, if asked, the last one.
@@ -442,45 +566,101 @@ static long long at_path(int dirfd, const char* path, bool follow, std::string* 
     return 0;
 }
 
+// A handle for changing attributes of (fd) or (dirfd, path); *link: it is a symlink, which has none.
+static long long open_meta(int fd, const char* path, bool follow, DWORD access, HANDLE* out, bool* link) {
+    std::string gp;
+    *link = false;
+    if (path && *path) {
+        if (long long e = at_path(fd, path, follow, &gp)) return e;
+    } else {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find(fd);
+        if (it == g_fds.end()) return -9;
+        if (it->second.h != INVALID_HANDLE_VALUE) {
+            // Anew: the descriptor may be open for reading only.
+            *out = ReOpenFile(it->second.h, access, 7, FILE_FLAG_BACKUP_SEMANTICS);
+            return *out == INVALID_HANDLE_VALUE ? win_errno() : 0;
+        }
+        gp = it->second.guest_path;
+    }
+    if (g_symlinks.count(gp)) { *link = true; return 0; }
+    *out = CreateFileA(guest_to_host(gp).c_str(), access, 7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    return *out == INVALID_HANDLE_VALUE ? win_errno() : 0;
+}
+
+static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat64* st);
+
+static long long do_chmod(int fd, const char* path, bool follow, u32 mode) {
+    HANDLE h;
+    bool link;
+    if (long long e = open_meta(fd, path, follow, FILE_READ_ATTRIBUTES | FILE_WRITE_EA, &h, &link)) {
+        LinuxStat64 st; // /dev/null, a pipe and so on
+        return path && *path ? (file_stat(fd, path, follow ? 0 : 0x100, &st) ? e : 0) : e == -9 ? e : 0;
+    }
+    if (link) return -95;
+    BY_HANDLE_FILE_INFORMATION bi;
+    bool dir = GetFileInformationByHandle(h, &bi) && (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    set_mode(h, (dir ? 0040000 : 0100000) | (mode & 07777));
+    CloseHandle(h);
+    return 0;
+}
+
 static bool path_exists(const std::string& gp) {
     return g_symlinks.count(gp) || GetFileAttributesA(guest_to_host(gp).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+static bool has_links_below(const std::string& gp) {
+    std::string p = gp + "/";
+    for (auto& kv : g_symlinks) if (kv.first.compare(0, p.size(), p) == 0) return true;
+    return false;
+}
+
 static long long rename_path(const std::string& from, const std::string& to) {
-    auto it = g_symlinks.find(from);
-    if (it != g_symlinks.end()) {
+    std::string hf = guest_to_host(from), ht = guest_to_host(to);
+    DWORD fa = GetFileAttributesA(hf.c_str()), ta = GetFileAttributesA(ht.c_str());
+    bool from_link = g_symlinks.count(from) != 0, to_link = g_symlinks.count(to) != 0;
+    if (!from_link && fa == INVALID_FILE_ATTRIBUTES) return -2;
+    if (from == to) return 0;
+    bool fdir = !from_link && (fa & FILE_ATTRIBUTE_DIRECTORY), tdir = !to_link && ta != INVALID_FILE_ATTRIBUTES && (ta & FILE_ATTRIBUTE_DIRECTORY);
+    if (tdir && !fdir) return -21;
+    if (fdir && !tdir && (to_link || ta != INVALID_FILE_ATTRIBUTES)) return -20;
+    if (fdir && to.compare(0, from.size() + 1, from + "/") == 0) return -22;
+    if (tdir && has_links_below(to)) return -39;
+    if (from_link) {
+        LinkEdit le;
+        auto it = g_symlinks.find(from);
+        if (it == g_symlinks.end()) return -2;
         std::string target = it->second;
-        DeleteFileA(guest_to_host(to).c_str());
-        g_symlinks.erase(from);
-        g_symlinks[to] = target;
-        save_symlinks();
+        DeleteFileA(ht.c_str());
+        le.del(from);
+        le.set(to, target);
         return 0;
     }
-    std::string hf = guest_to_host(from), ht = guest_to_host(to);
     if (!MoveFileExA(hf.c_str(), ht.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         // The target may be open somewhere, which only a POSIX rename gets past.
         DWORD err = GetLastError();
         HANDLE h = CreateFileA(hf.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (h == INVALID_HANDLE_VALUE) return win_errno(err);
-        wchar_t w[1024];
-        int n = MultiByteToWideChar(CP_UTF8, 0, ht.c_str(), -1, w, 1024);
+        std::vector<wchar_t> w(ht.size() + 1);
+        int n = MultiByteToWideChar(CP_UTF8, 0, ht.c_str(), -1, w.data(), (int)w.size());
         std::vector<u8> buf(sizeof(FILE_RENAME_INFO) + n * 2);
         auto* ri = (FILE_RENAME_INFO*)buf.data();
         ri->Flags = 0x1 | 0x2; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
         ri->FileNameLength = (DWORD)((n - 1) * 2);
-        memcpy(ri->FileName, w, (size_t)n * 2);
+        memcpy(ri->FileName, w.data(), (size_t)n * 2);
         BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)22 /* FileRenameInfoEx */, ri, (DWORD)buf.size());
         if (!ok) err = GetLastError();
         CloseHandle(h);
         if (!ok) return win_errno(err);
     }
-    if (g_symlinks.count(to)) { g_symlinks.erase(to); save_symlinks(); }
+    if (!to_link && !(fdir && has_links_below(from))) return 0;
+    LinkEdit le;
+    if (g_symlinks.count(to)) le.del(to);
     // Links below a renamed directory move along.
     std::vector<std::pair<std::string, std::string>> moved;
     for (auto& kv : g_symlinks) if (kv.first.compare(0, from.size() + 1, from + "/") == 0) moved.push_back(kv);
-    for (auto& kv : moved) { g_symlinks.erase(kv.first); g_symlinks[to + kv.first.substr(from.size())] = kv.second; }
-    if (!moved.empty()) save_symlinks();
+    for (auto& kv : moved) { le.del(kv.first); le.set(to + kv.first.substr(from.size()), kv.second); }
     return 0;
 }
 
@@ -599,8 +779,20 @@ static long long read_tty(Ctx* c, u64 buf, u64 len) {
 
 static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     if (!len) return 0;
-    touch_pages(buf, std::min<u64>(len, 1 << 30));
-    if (v.tty) return read_tty(c, buf, len);
+    if (v.tty) { touch_pages(buf, std::min<u64>(len, 1 << 16)); return read_tty(c, buf, std::min<u64>(len, 1 << 16)); }
+    if (!v.pipe && len > 1 << 20) { // in parts: each must be touched first, and a huge buffer may stay unused
+        long long tot = 0;
+        while (len) {
+            u64 part = std::min<u64>(len, 1 << 20);
+            long long r = read_handle(c, v, buf, part);
+            if (r < 0) return tot ? tot : r;
+            tot += r; buf += r; len -= r;
+            if (r < (long long)part) break;
+        }
+        return tot;
+    }
+    len = std::min<u64>(len, 1 << 20);
+    touch_pages(buf, len);
     if (v.pipe && v.nonblock) {
         DWORD avail = 0;
         if (!PeekNamedPipe(v.h, nullptr, 0, nullptr, &avail, nullptr)) return 0;
@@ -687,6 +879,18 @@ static int poll_fd(int fd, int events) {
     return r | (events & 1);
 }
 
+// Runs `ready` until it returns non-zero, the time is over (0) or a signal comes (-EINTR).
+template <class F> static long long wait_for(Ctx* c, i64 timeout_ms, F ready) {
+    i64 end = timeout_ms < 0 ? -1 : (i64)GetTickCount64() + timeout_ms;
+    for (int round = 0;; round++) {
+        if (long long r = ready()) return r;
+        if (interrupted(c)) return -4;
+        i64 left = end < 0 ? 5 : end - (i64)GetTickCount64();
+        if (end >= 0 && left <= 0) return 0;
+        WaitForSingleObject(g_wake_ev, (DWORD)std::min<i64>(left, round < 50 ? 1 : 5));
+    }
+}
+
 static i64 ts_ms(u64 p) { return ((i64*)p)[0] * 1000 + (((i64*)p)[1] + 999999) / 1000000; }
 
 static long long do_sleep(Ctx* c, i64 ms, u64 rem = 0) {
@@ -704,7 +908,73 @@ static long long do_sleep(Ctx* c, i64 ms, u64 rem = 0) {
     }
 }
 
+// ---- File locks ----
+// fcntl locks belong to a process and a file: byte ranges far behind any data, locked with
+// LockFileEx, so they also work between sessions. All calls hold g_fd_mu.
+struct PosixLock { u64 ino; i64 start, end; bool excl; HANDLE h; };
+static std::vector<PosixLock> g_locks;
+static const i64 LOCK_BASE = 1ll << 62, LOCK_END = 1ll << 61;
+
+static u64 ino_of(HANDLE h) {
+    BY_HANDLE_FILE_INFORMATION bi;
+    return GetFileInformationByHandle(h, &bi) ? ((u64)bi.nFileIndexHigh << 32) | bi.nFileIndexLow : 0;
+}
+
+static bool host_lock(HANDLE h, i64 start, i64 end, bool excl) {
+    OVERLAPPED ov{};
+    u64 at = (u64)(LOCK_BASE + start), len = (u64)(end - start);
+    ov.Offset = (DWORD)at; ov.OffsetHigh = (DWORD)(at >> 32);
+    return LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY | (excl ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, (DWORD)len, (DWORD)(len >> 32), &ov) != 0;
+}
+
+static void host_unlock(const PosixLock& l) {
+    OVERLAPPED ov{};
+    u64 at = (u64)(LOCK_BASE + l.start), len = (u64)(l.end - l.start);
+    ov.Offset = (DWORD)at; ov.OffsetHigh = (DWORD)(at >> 32);
+    UnlockFileEx(l.h, 0, (DWORD)len, (DWORD)(len >> 32), &ov);
+}
+
+// type: 0 read, 1 write, 2 unlock. The new state replaces what the process had in the range.
+static bool set_lock(HANDLE h, u64 ino, i64 start, i64 end, int type) {
+    std::vector<PosixLock> old, keep;
+    for (auto& l : g_locks) (l.ino == ino && l.start < end && start < l.end ? old : keep).push_back(l);
+    for (auto& l : old) host_unlock(l);
+    if (type != 2 && !host_lock(h, start, end, type == 1)) {
+        for (auto& l : old) host_lock(l.h, l.start, l.end, l.excl);
+        return false;
+    }
+    for (auto& l : old) { // what sticks out on either side stays locked
+        PosixLock a = l, b = l;
+        a.end = start; b.start = end;
+        for (auto& p : {a, b}) if (p.start < p.end && host_lock(p.h, p.start, p.end, p.excl)) keep.push_back(p);
+    }
+    if (type != 2) keep.push_back({ino, start, end, type == 1, h});
+    g_locks.swap(keep);
+    return true;
+}
+
+static void release_desc(FdObj& o) {
+    if (!o.desc) return;
+    FileDesc& d = g_sh->descs[o.desc];
+    if (d.refs == 1) d.lock = 0;
+    InterlockedDecrement(&d.refs);
+    o.desc = 0;
+}
+
+static void drop_file_locks() {
+    bool mine = false; // the signal watcher may be ending the process while the main thread has it
+    for (int i = 0; i < 50 && !(mine = g_fd_mu.try_lock()); i++) Sleep(1);
+    if (!mine) return;
+    for (auto& l : g_locks) host_unlock(l);
+    if (g_sh) for (auto& kv : g_fds) release_desc(kv.second);
+    g_locks.clear();
+    g_fd_mu.unlock();
+}
+
 static void close_obj(FdObj& o) {
+    release_desc(o);
+    if (!g_locks.empty() && o.h != INVALID_HANDLE_VALUE && !o.is_pipe) // closing any descriptor of a file ends its locks
+        if (u64 ino = ino_of(o.h)) set_lock(o.h, ino, 0, LOCK_END, 2);
     if (!o.is_std) {
         if (o.h != INVALID_HANDLE_VALUE) CloseHandle(o.h);
         if (o.hw != INVALID_HANDLE_VALUE) CloseHandle(o.hw);
@@ -715,18 +985,142 @@ static FdObj dup_obj(const FdObj& o) {
     FdObj n = o;
     n.is_std = false;
     n.cloexec = false;
+    if (n.desc) InterlockedIncrement(&g_sh->descs[n.desc].refs);
     HANDLE me = GetCurrentProcess();
     if (o.h != INVALID_HANDLE_VALUE) DuplicateHandle(me, o.h, me, &n.h, 0, TRUE, DUPLICATE_SAME_ACCESS);
     if (o.hw != INVALID_HANDLE_VALUE) DuplicateHandle(me, o.hw, me, &n.hw, 0, TRUE, DUPLICATE_SAME_ACCESS);
     return n;
 }
 
-static long long open_dir(const std::string& gp, bool cloexec) {
-    FdObj obj;
-    obj.guest_path = gp;
-    obj.is_dir = true;
-    obj.cloexec = cloexec;
+static void track_desc(FdObj& o) {
+    for (int i = 0; i < MAX_DESCS; i++) {
+        LONG s = InterlockedIncrement(&g_sh->desc_hint) & (MAX_DESCS - 1);
+        FileDesc& d = g_sh->descs[s];
+        if (!s || d.refs || InterlockedCompareExchange(&d.refs, 1, 0)) continue;
+        d.lock = 0;
+        for (LONG top; (top = g_sh->desc_top) <= s;) InterlockedCompareExchange(&g_sh->desc_top, s + 1, top);
+        o.desc = (int)s;
+        return;
+    }
+}
+
+static long long do_flock(Ctx* c, int fd, int op) {
+    HANDLE h;
+    int desc;
+    {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find(fd);
+        if (it == g_fds.end()) return -9;
+        h = it->second.h; desc = it->second.desc;
+    }
+    if (!desc) return 0; // a directory or device
+    FileDesc& d = g_sh->descs[desc];
+    LONG want = (op & 3) == 1 ? 1 : 2;
+    if (op & 8) { d.lock = 0; return 0; }
+    d.ino = ino_of(h);
+    long long r = wait_for(c, (op & 4) ? 0 : -1, [&]() -> long long {
+        while (InterlockedCompareExchange(&g_sh->flock_mu, 1, 0)) SwitchToThread();
+        bool busy = false;
+        for (LONG i = 1; i < g_sh->desc_top && !busy; i++) {
+            FileDesc& o = g_sh->descs[i];
+            busy = i != desc && o.refs > 0 && o.lock && o.ino == d.ino && (o.lock == 2 || want == 2);
+        }
+        if (!busy) d.lock = want;
+        g_sh->flock_mu = 0;
+        return !busy;
+    });
+    return r == 1 ? 0 : r == 0 ? -11 : r;
+}
+
+static long long do_fcntl_lock(Ctx* c, int fd, u64 cmd, u64 arg) {
+    struct Flock { i16 type, whence; i64 start, len; i32 pid; };
+    auto* fl = (Flock*)arg;
+    bool get = cmd == 5 || cmd == 36, wait = cmd == 7 || cmd == 38;
+    if (fl->type < 0 || fl->type > 2) return -22;
+    auto attempt = [&]() -> long long { // 1 done, 0 busy
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find(fd);
+        if (it == g_fds.end()) return -9;
+        FdObj& o = it->second;
+        u64 ino = o.h == INVALID_HANDLE_VALUE || o.is_pipe ? 0 : ino_of(o.h);
+        if (!ino) { if (get) fl->type = 2; return 1; }
+        LARGE_INTEGER base{}, zero{};
+        if (fl->whence == 1) SetFilePointerEx(o.h, zero, &base, FILE_CURRENT);
+        if (fl->whence == 2) GetFileSizeEx(o.h, &base);
+        i64 a = base.QuadPart + fl->start, b = fl->len ? a + fl->len : LOCK_END;
+        if (fl->len < 0) std::swap(a, b);
+        if (a < 0 || b <= a || b > LOCK_END) return -22;
+        if (!get) return set_lock(o.h, ino, a, b, fl->type);
+        for (auto& l : g_locks) if (l.ino == ino && l.start < b && a < l.end) { fl->type = 2; return 1; }
+        if (host_lock(o.h, a, b, fl->type == 1)) { host_unlock({ino, a, b, false, o.h}); fl->type = 2; }
+        else { fl->type = 1; fl->pid = -1; } // held by a process we do not know
+        return 1;
+    };
+    long long r = wait_for(c, wait ? -1 : 0, attempt);
+    return r == 1 ? 0 : r == 0 ? -11 : r;
+}
+
+// ---- /proc/<pid> ----
+static ProcSlot* proc_of(const std::string& gp, std::string* rest) {
+    if (gp.compare(0, 6, "/proc/") != 0) return nullptr;
+    size_t end = std::min(gp.find('/', 6), gp.size());
+    std::string id = gp.substr(6, end - 6);
+    *rest = gp.substr(end);
+    if (id == "self") return g_me;
+    if (id.empty() || id.size() > 9 || id.find_first_not_of("0123456789") != std::string::npos) return nullptr;
+    return find_proc(atoi(id.c_str()));
+}
+
+static void publish_name(const std::vector<std::string>& args) {
+    ProcName& n = g_sh->names[g_me - g_sh->procs];
+    memcpy(n.comm, g_comm, sizeof n.comm);
+    snprintf(n.exe, sizeof n.exe, "%s", g_exe_guest_path.c_str());
+    std::string all;
+    for (auto& a : args) all.append(a.c_str(), a.size() + 1);
+    n.cmd_len = (u32)std::min(all.size(), sizeof n.cmd);
+    memcpy(n.cmd, all.data(), n.cmd_len);
+}
+
+static bool proc_file(const std::string& gp, std::string& out) {
+    if (gp == "/proc/stat") {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        i64 s = (i64)(((((u64)now.dwHighDateTime << 32) | now.dwLowDateTime) - 116444736000000000ull) / 10000000 - GetTickCount64() / 1000);
+        out = "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\nbtime " + std::to_string(s) + "\n";
+        return true;
+    }
+    std::string rest;
+    ProcSlot* p = proc_of(gp, &rest);
+    if (!p) return false;
+    const ProcName& n = g_sh->names[p - g_sh->procs];
+    bool zombie = p->state == 2;
+    char buf[1024];
+    if (rest == "/stat") {
+        // Field 28 is startstack, which bionic looks up in /proc/self/maps.
+        snprintf(buf, sizeof buf, "%d (%.15s) %c %d %d %d 34816 %ld 4194304 100 0 0 0 %lld %lld 0 0 20 0 1 0 100 104857600 1000 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                 p->pid, n.comm, zombie ? 'Z' : p == g_me ? 'R' : 'S', p->ppid, p->pgid, p->sid, g_sh->fg_pgid,
+                 (long long)p->utime / 100000, (long long)p->stime / 100000, (unsigned long long)(STACK_TOP - 4096));
+    } else if (rest == "/statm") {
+        snprintf(buf, sizeof buf, "25600 1000 500 10 0 1000 0\n");
+    } else if (rest == "/status") {
+        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n",
+                 n.comm, g_umask, zombie ? "Z (zombie)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, p->pid, p->ppid);
+    } else if (rest == "/comm") {
+        snprintf(buf, sizeof buf, "%.15s\n", n.comm);
+    } else if (rest == "/cmdline") {
+        out.assign(n.cmd, zombie ? 0 : n.cmd_len);
+        return true;
+    } else return false;
+    out = buf;
+    return true;
+}
+
+static std::vector<std::string> list_dir(const std::string& gp) {
     std::set<std::string> names;
+    std::string rest;
+    if (ProcSlot* p = proc_of(gp, &rest); p && rest.empty())
+        return {"\4.", "\4..", "\10cmdline", "\10comm", "\12exe", "\10stat", "\10statm", "\10status"};
+    if (gp == "/proc") for (auto& p : g_sh->procs) if (p.state) names.insert("\4" + std::to_string(p.pid));
     WIN32_FIND_DATAA fd;
     HANDLE fh = FindFirstFileA((guest_to_host(gp) + "\\*").c_str(), &fd);
     if (fh != INVALID_HANDLE_VALUE) {
@@ -741,12 +1135,20 @@ static long long open_dir(const std::string& gp, bool cloexec) {
     for (auto& kv : g_symlinks)
         if (kv.first.compare(0, prefix.size(), prefix) == 0 && kv.first.find('/', prefix.size()) == std::string::npos)
             names.insert("\12" + kv.first.substr(prefix.size())); // DT_LNK
-    obj.dir_entries.assign(names.begin(), names.end());
+    return {names.begin(), names.end()};
+}
+
+static long long open_dir(const std::string& gp, bool cloexec) {
+    FdObj obj;
+    obj.guest_path = gp;
+    obj.is_dir = true;
+    obj.cloexec = cloexec;
+    obj.dir_entries = list_dir(gp);
     std::lock_guard<std::mutex> lk(g_fd_mu);
     return alloc_fd_locked(std::move(obj));
 }
 
-static long long do_open(int dirfd, const char* path, u64 flags) {
+static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     const u64 O_CREAT_ = 0100, O_EXCL_ = 0200, O_TRUNC_ = 01000, O_APPEND_ = 02000, O_NONBLOCK_ = 04000,
               O_DIRECTORY_ = 0200000, O_NOFOLLOW_ = 0400000, O_CLOEXEC_ = 02000000;
     if ((flags & 020200000) == 020200000) return -95; // O_TMPFILE
@@ -759,6 +1161,11 @@ static long long do_open(int dirfd, const char* path, u64 flags) {
     if (gp == "/dev/stderr") gp = "/dev/fd/2";
     std::string self = "/proc/" + std::to_string(g_pid) + "/";
     if (gp.compare(0, self.size(), self) == 0) gp = "/proc/self/" + gp.substr(self.size());
+    std::string rest;
+    if (ProcSlot* p = proc_of(gp, &rest)) {
+        if (rest.empty()) return open_dir(gp, cloexec);
+        if (rest == "/exe") gp = g_sh->names[p - g_sh->procs].exe;
+    }
     int from = -1;
     if (gp.rfind("/dev/fd/", 0) == 0) from = atoi(gp.c_str() + 8);
     if (gp.rfind("/proc/self/fd/", 0) == 0) from = atoi(gp.c_str() + 14);
@@ -782,7 +1189,7 @@ static long long do_open(int dirfd, const char* path, u64 flags) {
     else if (gp == "/dev/tty") {
         if (g_con_in == INVALID_HANDLE_VALUE || g_con_out == INVALID_HANDLE_VALUE) return -6; // ENXIO
         obj.is_tty = true;
-    } else if (make_virtual_file(gp, obj.vdata)) obj.is_vfile = true;
+    } else if (proc_file(gp, obj.vdata) || make_virtual_file(gp, obj.vdata)) obj.is_vfile = true;
     else {
         std::string hp = guest_to_host(gp);
         DWORD attr = GetFileAttributesA(hp.c_str());
@@ -792,14 +1199,21 @@ static long long do_open(int dirfd, const char* path, u64 flags) {
             return open_dir(gp, cloexec);
         }
         if (attr != INVALID_FILE_ATTRIBUTES && (flags & O_DIRECTORY_)) return -20;
-        DWORD access = (flags & 3) == 0 ? GENERIC_READ : (flags & 3) == 1 ? GENERIC_WRITE | FILE_READ_ATTRIBUTES : GENERIC_READ | GENERIC_WRITE;
+        DWORD access = (flags & 3) == 0 ? GENERIC_READ : (flags & 3) == 1 ? GENERIC_WRITE | FILE_READ_ATTRIBUTES | FILE_READ_EA : GENERIC_READ | GENERIC_WRITE;
         DWORD disp = OPEN_EXISTING;
         if (flags & O_CREAT_) disp = (flags & O_EXCL_) ? CREATE_NEW : OPEN_ALWAYS;
         SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
         obj.h = CreateFileA(hp.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, disp,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (obj.h == INVALID_HANDLE_VALUE) return win_errno();
+        DWORD err = GetLastError();
+        if (obj.h == INVALID_HANDLE_VALUE) return win_errno(err);
+        if ((flags & O_CREAT_) && err != ERROR_ALREADY_EXISTS) {
+            u32 m = 0100000 | ((u32)mode & 07777 & ~g_umask);
+            if ((flags & 3) != 0) set_mode(obj.h, m);
+            else if (HANDLE w = ReOpenFile(obj.h, FILE_WRITE_EA, 7, 0); w != INVALID_HANDLE_VALUE) { set_mode(w, m); CloseHandle(w); }
+        }
         if ((flags & O_TRUNC_) && (flags & 3)) SetEndOfFile(obj.h);
+        track_desc(obj);
     }
     std::lock_guard<std::mutex> lk(g_fd_mu);
     return alloc_fd_locked(std::move(obj));
@@ -828,6 +1242,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         if (o.is_pipe) { st->st_mode = 0010600; st->st_ino = (u64)o.h; return 0; }
         if (o.is_vfile) { st->st_mode = 0100444; return 0; }
         if (o.is_memfd) { st->st_mode = 0100600; st->st_size = (i64)o.memfd_size; return 0; }
+        if (!o.is_dir && o.h != INVALID_HANDLE_VALUE && stat_handle(o.h, st)) return 0; // the name may be another file's by now
         if (!o.guest_path.empty() && o.guest_path.rfind("/dev/std", 0) != 0 && fill_stat(o.guest_path, true, st)) {
             LARGE_INTEGER sz;
             if (!o.is_dir && GetFileSizeEx(o.h, &sz)) { st->st_size = sz.QuadPart; st->st_blocks = (sz.QuadPart + 511) / 512; }
@@ -845,10 +1260,25 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
     if (gp == "/dev/stderr") gp = "/dev/fd/2";
     if (gp.rfind("/dev/fd/", 0) == 0) return file_stat(atoi(gp.c_str() + 8), "", 0x1000, st);
     if (gp.rfind("/proc/self/fd/", 0) == 0) return file_stat(atoi(gp.c_str() + 14), "", 0x1000, st);
-    if (gp == "/dev/tty" || gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random") {
+    if (gp == "/dev/tty") { // the same as fstat says of a terminal descriptor: ttyname() compares
+        memset(st, 0, sizeof *st);
+        st->st_nlink = 1; st->st_blksize = 4096;
+        st->st_mode = 0020620; st->st_rdev = 0x8800; st->st_ino = 3;
+        return 0;
+    }
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random") {
         memset(st, 0, sizeof *st);
         st->st_mode = 0020666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
         return 0;
+    }
+    std::string rest;
+    if (ProcSlot* p = proc_of(gp, &rest); p && (rest.empty() || rest == "/exe")) {
+        if (rest.empty() || (at_flags & 0x100)) {
+            memset(st, 0, sizeof *st);
+            st->st_mode = rest.empty() ? 0040555 : 0120777; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
+            return 0;
+        }
+        gp = g_sh->names[p - g_sh->procs].exe;
     }
     if (fill_stat(gp, !(at_flags & 0x100), st)) return 0;
     // ENOTDIR when a parent is a file: programs tell the two apart.
@@ -858,7 +1288,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return -20;
     }
     std::string v;
-    if (gp.rfind("/proc/", 0) == 0 && make_virtual_file(gp, v)) {
+    if (gp.rfind("/proc/", 0) == 0 && (proc_file(gp, v) || make_virtual_file(gp, v))) {
         memset(st, 0, sizeof *st);
         st->st_mode = 0100444; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
         return 0;
@@ -878,6 +1308,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     ProcSlot* slot = new_proc(pid, g_me->pid, g_me->pgid, g_me->sid);
     if (!slot) return -11;
     LONG parent_no_zombies = g_me->no_zombies;
+    g_sh->names[slot - g_sh->procs] = g_sh->names[g_me - g_sh->procs];
     fflush(stdout);
     fflush(stderr);
     // No other thread may be inside one of our locks when the memory is copied.
@@ -889,6 +1320,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         if (kv.second.h != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         if (kv.second.hw != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.hw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         if (kv.second.section != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.section, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        if (kv.second.desc) InterlockedIncrement(&g_sh->descs[kv.second.desc].refs); // the child's
     }
     AcquireSRWLockExclusive(&g_xlate_lock);
     RtlUserProcessInfo pi{};
@@ -904,6 +1336,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         g_threads.assign(1, c);
         g_children.clear(); // the handles belong to the parent
         g_me->no_zombies = parent_no_zombies;
+        g_locks.clear();    // and so do fcntl locks
         g_child_utime = g_child_stime = 0;
         g_alarm_at.store(0);
         g_con_stale = g_con_in != INVALID_HANDLE_VALUE;
@@ -923,6 +1356,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     }
     if (st < 0) {
         slot->state = 0;
+        for (auto& kv : g_fds) if (kv.second.desc) InterlockedDecrement(&g_sh->descs[kv.second.desc].refs);
         if (g_trace) fprintf(stderr, "[dbt] RtlCloneUserProcess failed: %08lx\n", (unsigned long)st);
         return -11;
     }
@@ -959,7 +1393,8 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
         std::string hp = guest_to_host(gp);
         DWORD attr = GetFileAttributesA(hp.c_str());
         if (attr == INVALID_FILE_ATTRIBUTES) return win_errno();
-        if (attr & FILE_ATTRIBUTE_DIRECTORY) return -13;
+        LinuxStat64 fst;
+        if ((attr & FILE_ATTRIBUTE_DIRECTORY) || (fill_stat(gp, true, &fst) && !(fst.st_mode & 0111))) return -13;
         char head[256] = {};
         HANDLE h = CreateFileA(hp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return win_errno();
@@ -1185,9 +1620,9 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         SetFilePointerEx(v.h, pos, nullptr, FILE_BEGIN);
         RET(r);
     }
-    case 2: RET(do_open(-100, (const char*)a0, a1));
-    case 85: RET(do_open(-100, (const char*)a0, 01101)); // creat
-    case 257: RET(do_open((int)a0, (const char*)a1, a2));
+    case 2: RET(do_open(-100, (const char*)a0, a1, a2));
+    case 85: RET(do_open(-100, (const char*)a0, 01101, a1)); // creat
+    case 257: RET(do_open((int)a0, (const char*)a1, a2, a3));
     case 3: {
         std::lock_guard<std::mutex> lk(g_fd_mu);
         auto it = g_fds.find((int)a0);
@@ -1230,7 +1665,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     }
     case 21: case 269: case 439: { // access, faccessat
         LinuxStat64 st;
-        RET(nr == 21 ? file_stat(-100, (const char*)a0, 0, &st) : file_stat((int)a0, (const char*)a1, 0, &st));
+        if (long long e = nr == 21 ? file_stat(-100, (const char*)a0, 0, &st) : file_stat((int)a0, (const char*)a1, 0, &st)) RET(e);
+        RET(((nr == 21 ? a1 : a2) & 1) && !(st.st_mode & 0111) ? -13 : 0); // root may read and write anything
     }
     case 16: { // ioctl
         FdView v;
@@ -1311,6 +1747,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(dst);
     }
     case 72: { // fcntl
+        if ((a1 >= 5 && a1 <= 7) || (a1 >= 36 && a1 <= 38)) RET(do_fcntl_lock(c, (int)a0, a1, a2));
         std::lock_guard<std::mutex> lk(g_fd_mu);
         auto it = g_fds.find((int)a0);
         if (it == g_fds.end()) RET(-9);
@@ -1321,12 +1758,12 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         case 2: o.cloexec = (a2 & 1) != 0; RET(0);
         case 3: RET((o.is_tty ? 2 : o.acc) | (o.append ? 02000 : 0) | (o.nonblock ? 04000 : 0));
         case 4: o.append = (a2 & 02000) != 0; o.nonblock = (a2 & 04000) != 0; RET(0);
-        case 5: *(i16*)a2 = 2; RET(0); // F_GETLK: unlocked
         case 1032: RET(65536);
         }
         RET(0);
     }
-    case 73: case 74: case 75: case 162: case 306: case 221: case 187: RET(0); // flock, fsync, fdatasync, sync, syncfs, fadvise, readahead
+    case 73: RET(do_flock(c, (int)a0, (int)a1));
+    case 74: case 75: case 162: case 306: case 221: case 187: RET(0); // fsync, fdatasync, sync, syncfs, fadvise, readahead
     case 76: case 77: { // truncate, ftruncate
         HANDLE h;
         bool own = nr == 76;
@@ -1347,7 +1784,16 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (own) CloseHandle(h);
         RET(r);
     }
-    case 285: case 326: case 40: RET(-22); // fallocate, copy_file_range, sendfile: callers fall back to plain writes
+    case 326: case 40: RET(-22); // copy_file_range, sendfile: callers fall back to plain writes
+    case 285: { // fallocate
+        FdView v;
+        if (!fd_view((int)a0, &v)) RET(-9);
+        LARGE_INTEGER sz;
+        if ((a1 & ~1ull) || v.old || v.pipe || v.tty || !GetFileSizeEx(v.h, &sz)) RET(-95);
+        if ((a1 & 1) || sz.QuadPart >= (LONGLONG)(a2 + a3)) RET(0);
+        sz.QuadPart = (LONGLONG)(a2 + a3);
+        RET(SetFileInformationByHandle(v.h, FileEndOfFileInfo, &sz, sizeof sz) ? 0 : win_errno());
+    }
     case 80: case 81: { // chdir, fchdir
         std::string gp;
         if (nr == 80) { if (long long e = at_path(-100, (const char*)a0, true, &gp)) RET(e); }
@@ -1375,7 +1821,10 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         std::string gp;
         if (long long e = nr == 83 ? at_path(-100, (const char*)a0, false, &gp) : at_path((int)a0, (const char*)a1, false, &gp)) RET(e);
         if (g_symlinks.count(gp)) RET(-17);
-        RET(CreateDirectoryA(guest_to_host(gp).c_str(), nullptr) ? 0 : win_errno());
+        std::string hp = guest_to_host(gp);
+        if (!CreateDirectoryA(hp.c_str(), nullptr)) RET(win_errno());
+        set_up_new_dir(hp, (u32)(nr == 83 ? a1 : a2) & 07777 & ~g_umask);
+        RET(0);
     }
     case 84: case 87: case 263: { // rmdir, unlink, unlinkat
         std::string gp;
@@ -1383,8 +1832,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         bool dir = nr == 84 || (nr == 263 && (a2 & 0x200));
         if (g_symlinks.count(gp)) {
             if (dir) RET(-20);
-            g_symlinks.erase(gp);
-            save_symlinks();
+            LinkEdit().del(gp);
             RET(0);
         }
         std::string hp = guest_to_host(gp);
@@ -1392,7 +1840,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (a == INVALID_FILE_ATTRIBUTES) RET(win_errno());
         bool is_dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if (dir != is_dir) RET(dir ? -20 : -21);
-        if (dir) for (auto& kv : g_symlinks) if (kv.first.compare(0, gp.size() + 1, gp + "/") == 0) RET(-39);
+        if (dir && has_links_below(gp)) RET(-39);
         RET((dir ? RemoveDirectoryA(hp.c_str()) : DeleteFileA(hp.c_str())) ? 0 : win_errno());
     }
     case 86: case 265: { // link, linkat
@@ -1400,14 +1848,22 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (long long e = nr == 86 ? at_path(-100, (const char*)a0, false, &f) : at_path((int)a0, (const char*)a1, (a4 & 0x400) != 0, &f)) RET(e);
         if (long long e = nr == 86 ? at_path(-100, (const char*)a1, false, &t) : at_path((int)a2, (const char*)a3, false, &t)) RET(e);
         if (path_exists(t)) RET(-17);
+        if (auto it = g_symlinks.find(f); it != g_symlinks.end()) { // another name for a symlink: a copy does
+            std::string target = it->second;
+            LinkEdit().set(t, target);
+            RET(0);
+        }
         RET(CreateHardLinkA(guest_to_host(t).c_str(), guest_to_host(f).c_str(), nullptr) ? 0 : win_errno());
     }
     case 88: case 266: { // symlink, symlinkat
         std::string gp, target = (const char*)a0;
         if (long long e = nr == 88 ? at_path(-100, (const char*)a1, false, &gp) : at_path((int)a1, (const char*)a2, false, &gp)) RET(e);
+        if (target.empty()) RET(-2);
+        LinkEdit le;
         if (path_exists(gp)) RET(-17);
-        g_symlinks[gp] = target;
-        save_symlinks();
+        size_t up = gp.rfind('/');
+        if (up && GetFileAttributesA(guest_to_host(gp.substr(0, up)).c_str()) == INVALID_FILE_ATTRIBUTES) RET(-2);
+        le.set(gp, target);
         RET(0);
     }
     case 89: case 267: { // readlink, readlinkat
@@ -1420,6 +1876,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         else if (gp == "/proc/self/exe") target = g_exe_guest_path;
         else if (gp == "/proc/self/cwd") target = g_cwd;
         else if (gp == "/proc/self/root") target = "/";
+        else if (std::string rest; proc_of(gp, &rest) && rest == "/exe") target = g_sh->names[proc_of(gp, &rest) - g_sh->procs].exe;
         else if (gp.rfind("/proc/self/fd/", 0) == 0) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
             auto it = g_fds.find(atoi(gp.c_str() + 14));
@@ -1434,26 +1891,20 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         memcpy((void*)buf, target.data(), n);
         RET(n);
     }
-    case 90: case 92: case 94: case 268: case 260: case 452: { // chmod, chown, lchown, fchmodat, fchownat, fchmodat2: no modes are kept
+    case 90: RET(do_chmod(-100, (const char*)a0, true, (u32)a1)); // chmod
+    case 91: RET(do_chmod((int)a0, nullptr, true, (u32)a1));      // fchmod
+    case 268: case 452: RET(do_chmod((int)a0, (const char*)a1, nr == 268 || !(a3 & 0x100), (u32)a2)); // fchmodat, fchmodat2
+    case 92: case 94: case 260: { // chown, lchown, fchownat: no owners are kept
         LinuxStat64 st;
         bool at = nr >= 260;
         RET(file_stat(at ? (int)a0 : -100, (const char*)(at ? a1 : a0), 0x1100, &st));
     }
-    case 91: case 93: { FdView v; RET(fd_view((int)a0, &v) ? 0 : -9); } // fchmod, fchown
+    case 93: { FdView v; RET(fd_view((int)a0, &v) ? 0 : -9); } // fchown
     case 280: { // utimensat
         HANDLE h;
-        bool own = a1 != 0;
-        if (own) {
-            std::string gp;
-            if (long long e = at_path((int)a0, (const char*)a1, !(a3 & 0x100), &gp)) RET(e);
-            if (g_symlinks.count(gp)) RET(0);
-            h = CreateFileA(guest_to_host(gp).c_str(), FILE_WRITE_ATTRIBUTES, 7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-            if (h == INVALID_HANDLE_VALUE) RET(win_errno());
-        } else {
-            FdView v;
-            if (!fd_view((int)a0, &v)) RET(-9);
-            h = v.h;
-        }
+        bool link;
+        if (long long e = open_meta((int)a0, (const char*)a1, !(a3 & 0x100), FILE_WRITE_ATTRIBUTES, &h, &link)) RET(e);
+        if (link) RET(0);
         FILETIME now, ft[2];
         GetSystemTimeAsFileTime(&now);
         FILETIME* use[2] = {&ft[0], &ft[1]};
@@ -1464,7 +1915,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             else { u64 t = unix_to_ft(((i64*)a2)[i * 2], ns); ft[i] = {(DWORD)t, (DWORD)(t >> 32)}; }
         }
         SetFileTime(h, nullptr, use[0], use[1]);
-        if (own) CloseHandle(h);
+        CloseHandle(h);
         RET(0);
     }
     case 188: case 189: case 190: case 197: case 198: case 199: RET(-95); // set/removexattr
@@ -1497,7 +1948,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         auto it = g_fds.find((int)a0);
         if (it == g_fds.end()) RET(-9);
         FdObj& o = it->second;
-        if (o.is_dir) { if (a2 == 0) o.dir_pos = (size_t)a1; RET(o.dir_pos); }
+        if (o.is_dir) { if (a2 == 0) { if (!a1) o.dir_entries = list_dir(o.guest_path); o.dir_pos = (size_t)a1; } RET(o.dir_pos); }
         if (o.is_pipe || o.is_tty) RET(-29);
         if (o.is_vfile) { if (a2 == 0) o.vpos = std::min<size_t>((size_t)a1, o.vdata.size()); RET(o.vpos); }
         if (o.is_devnull || o.is_zero || o.is_random) RET(0);
@@ -1699,7 +2150,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     }
     case 229: if (a1) { ((i64*)a1)[0] = 0; ((i64*)a1)[1] = 1; } RET(0); // clock_getres
     case 157: // prctl
-        if (a0 == 15) { strncpy(g_comm, (const char*)a1, 15); RET(0); }
+        if (a0 == 15) { strncpy(g_comm, (const char*)a1, 15); if (c == g_main_ctx) memcpy(g_sh->names[g_me - g_sh->procs].comm, g_comm, 16); RET(0); }
         if (a0 == 16) { memcpy((void*)a1, g_comm, 16); RET(0); }
         return false;
     }

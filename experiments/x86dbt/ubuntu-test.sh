@@ -53,5 +53,13 @@ t "ignored children" "-1" perl -e '$SIG{CHLD}="IGNORE"; for(1..5){fork or exit} 
 t "stop and continue" "Stopped 0" bash -c 'exec 3>&1 >/dev/null 2>&1; set -m; sleep 0.6 & kill -STOP $!; sleep 0.2; set -- $(jobs); kill -CONT %1; wait %1; echo $2 $? >&3'
 t "deep recursion" "ok" bash -c 'f(){ [ $1 -gt 0 ] && f $(($1-1)); return 0; }; f 1500; echo ok'
 t "many arguments" "50000" bash -c 'set -- $(/bin/echo $(seq 1 50000)); echo $#'
+t "file mode" "640" bash -c 'touch m; chmod 640 m; stat -c %a m'
+t "hard link" "2 same" bash -c 'echo a > h1; ln h1 h2; [ h1 -ef h2 ] && echo $(stat -c %h h1) same'
+t "flock" "busy" bash -c '(flock 9; sleep 0.5) 9>lk & sleep 0.2; flock -n lk true || echo busy; wait'
+t "links made at once" "20" bash -c 'mkdir L; for i in $(seq 20); do ln -s t$i L/l$i & done; wait; ls L | wc -l'
+t "names that differ in case" "low UP" bash -c 'mkdir C; cd C; echo low > cc; echo UP > CC; echo $(cat cc CC)'
+t "odd names" "3" bash -c 'mkdir O; cd O; touch "a?b" "c*d" "e|f"; ls | wc -l'
+t "ps" "1" bash -c 'ps -e | grep -c " ps$"'
+t "large read" "20000000" bash -c 'head -c 20000000 /dev/zero > z; dd if=z bs=32M 2>/dev/null | wc -c'
 cd /; rm -rf /tmp/w
 [ $fails = 0 ] && echo "ALL UBUNTU TESTS PASSED"

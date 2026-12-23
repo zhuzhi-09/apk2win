@@ -18,6 +18,7 @@
 #include <iphlpapi.h>
 #include <io.h>
 #include <fcntl.h>
+#include <sddl.h>
 
 #include <Zydis/Zydis.h>
 
@@ -44,6 +45,7 @@
 #include <set>
 
 #pragma comment(lib, "synchronization.lib")
+#pragma comment(lib, "advapi32.lib")
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -1030,19 +1032,39 @@ static void invalidate_code_page(u64 page) {
 static std::string g_rootfs;
 static std::string g_cwd = "/";
 static std::unordered_map<std::string, std::string> g_symlinks;
+static u64 g_links_read = 0; // how much of the symlink file g_symlinks reflects
 
-static void load_symlinks_tsv(const std::string& rootfs) {
-    std::ifstream f(rootfs + "\\.wkernel-symlinks.tsv");
-    std::string line;
-    while (std::getline(f, line)) {
-        auto tab = line.find('\t');
-        if (tab != std::string::npos) {
-            std::string k = line.substr(0, tab);
-            std::string v = line.substr(tab + 1);
-            if (!v.empty() && v.back() == '\r') v.pop_back();
-            g_symlinks[k] = v;
-        }
+// The file is a log: "path<TAB>target" makes a link, "path<TAB>" removes one. Returns the
+// number of lines.
+static size_t apply_symlink_lines(const std::string& text) {
+    size_t lines = 0;
+    for (size_t i = 0, e; i < text.size(); i = e + 1, lines++) {
+        e = std::min(text.find('\n', i), text.size());
+        size_t tab = text.find('\t', i), v_end = e > i && text[e - 1] == '\r' ? e - 1 : e;
+        if (tab >= e) continue;
+        if (v_end <= tab + 1) g_symlinks.erase(text.substr(i, tab - i));
+        else g_symlinks[text.substr(i, tab - i)] = text.substr(tab + 1, v_end - tab - 1);
     }
+    return lines;
+}
+
+// Reads on from where the last call stopped, up to `end`.
+static size_t load_symlinks_tsv(const std::string& rootfs, u64 end = ~0ull) {
+    HANDLE h = CreateFileA((rootfs + "\\.wkernel-symlinks.tsv").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER sz{}, at;
+    GetFileSizeEx(h, &sz);
+    end = std::min(end, (u64)sz.QuadPart);
+    std::string text(end > g_links_read ? (size_t)(end - g_links_read) : 0, '\0');
+    DWORD n = 0;
+    at.QuadPart = (LONGLONG)g_links_read;
+    SetFilePointerEx(h, at, nullptr, FILE_BEGIN);
+    ReadFile(h, text.data(), (DWORD)text.size(), &n, nullptr);
+    CloseHandle(h);
+    text.resize(n);
+    g_links_read += n;
+    return apply_symlink_lines(text);
 }
 
 // Appends the components of `p` to the normalized absolute path `out` ("" is the root).
@@ -1097,20 +1119,26 @@ static std::string resolve_guest_path(const std::string& raw, bool follow_last =
     return out.empty() ? "/" : out;
 }
 
-// NTFS has no ':' in names; like Cygwin, keep it as U+F03A (paths are UTF-8, see dbt.manifest).
+// NTFS has no : * ? and a few more in names; like Cygwin, keep such a character c as U+F000 + c
+// (paths are UTF-8, see dbt.manifest).
+static bool special_in_ntfs(u8 ch) { return ch < 0x20 || strchr(":*?\"<>|\\", ch); }
+
 static std::string guest_to_host(const std::string& guest_abs) {
     if (g_rootfs.empty()) return guest_abs;
     std::string h = g_rootfs;
     for (char ch : guest_abs) {
         if (ch == '/') h += '\\';
-        else if (ch == ':') h += "\xEF\x80\xBA";
+        else if (special_in_ntfs((u8)ch)) { h += '\xEF'; h += (char)(0x80 | (u8)ch >> 6); h += (char)(0x80 | (ch & 0x3F)); }
         else h += ch;
     }
     return h;
 }
 
 static std::string host_name_to_guest(std::string n) {
-    for (size_t i; (i = n.find("\xEF\x80\xBA")) != std::string::npos;) n.replace(i, 3, ":");
+    for (size_t i = 0; (i = n.find('\xEF', i)) != std::string::npos && i + 2 < n.size(); i++) {
+        u8 a = (u8)n[i + 1], ch = (u8)((a & 1) << 6 | (n[i + 2] & 0x3F));
+        if ((a == 0x80 || a == 0x81) && ch && special_in_ntfs(ch)) n.replace(i, 3, 1, (char)ch);
+    }
     return n;
 }
 
@@ -1137,6 +1165,7 @@ struct FdObj {
     std::shared_ptr<NetSock> net;
     std::shared_ptr<EpollSet> ep;
     std::shared_ptr<EventFd> ev;
+    int desc = 0;                          // slot of the open file description, see flock
     std::string vdata;
     size_t vpos = 0;
     bool cloexec = false;
@@ -1587,6 +1616,65 @@ static u64 fnv1a(const std::string& s) {
     return h ? h : 1;
 }
 
+// FILE_STAT_LX_INFORMATION: stat() in one call, with the mode that WSL keeps in an extended
+// attribute ($LXMOD). Files without one are 0755.
+struct LxStat {
+    i64 id, btime, atime, mtime, ctime, alloc, size;
+    u32 attrs, tag, nlink, access, flags, uid, gid, mode, dev_major, dev_minor;
+};
+static const int FILE_STAT_LX = 70;
+
+static void lx_to_stat(const LxStat& x, LinuxStat64* st) {
+    bool is_dir = (x.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    st->st_dev = 1;
+    st->st_ino = (u64)x.id;
+    st->st_nlink = is_dir ? 2 : std::max<u32>(x.nlink, 1);
+    st->st_mode = (is_dir ? 0040000 : 0100000) | ((x.flags & 4) ? x.mode & 07777 : 0755);
+    st->st_size = is_dir ? 4096 : x.size;
+    st->st_blksize = 4096;
+    st->st_blocks = (st->st_size + 511) / 512;
+    auto unix_time = [](i64 t, i64* sec, i64* nsec) {
+        t -= 116444736000000000ll;
+        *sec = t / 10000000;
+        *nsec = t % 10000000 * 100;
+    };
+    unix_time(x.atime, &st->st_atime, &st->st_atime_nsec);
+    unix_time(x.mtime, &st->st_mtime, &st->st_mtime_nsec);
+    unix_time(x.ctime, &st->st_ctime, &st->st_ctime_nsec);
+}
+
+static bool stat_handle(HANDLE h, LinuxStat64* st) {
+    typedef LONG(NTAPI* Fn)(HANDLE, void*, void*, ULONG, int);
+    static auto query = (Fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile");
+    void* iosb[2];
+    LxStat x{};
+    if (GetFileType(h) != FILE_TYPE_DISK || query(h, iosb, &x, sizeof x, FILE_STAT_LX) < 0) return false;
+    lx_to_stat(x, st);
+    if (st->st_mode & 0100000) st->st_nlink = x.nlink; // 0 once the last name is gone
+    return true;
+}
+
+// 1 found, 0 not there, -1 cannot tell this way (not NTFS, or an old Windows).
+static int stat_by_name(const std::string& hp, LinuxStat64* st) {
+    struct UStr { USHORT len, max; wchar_t* s; } name;
+    struct Attr { ULONG len; HANDLE root; UStr* name; ULONG flags; void *sd, *qos; } oa{sizeof oa, nullptr, &name, 0x40, nullptr, nullptr};
+    typedef LONG(NTAPI* Fn)(Attr*, void*, void*, ULONG, int);
+    static auto query = (Fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationByName");
+    if (!query || hp.compare(0, 4, "\\\\?\\") != 0) return -1;
+    std::vector<wchar_t> w(hp.size() + 1);
+    int n = MultiByteToWideChar(CP_UTF8, 0, hp.c_str(), (int)hp.size(), w.data(), (int)w.size());
+    if (n > 32000) return 0;
+    w[1] = L'?'; // \\?\ is \??\ for the kernel
+    name = {(USHORT)(n * 2), (USHORT)(n * 2), w.data()};
+    void* iosb[2];
+    LxStat x{};
+    ULONG r = (ULONG)query(&oa, iosb, &x, sizeof x, FILE_STAT_LX);
+    if (r == 0xC0000034 || r == 0xC000003A || r == 0xC0000033 || r == 0xC0000056) return 0; // no such name, path; bad name; being deleted
+    if ((LONG)r < 0) return -1;
+    lx_to_stat(x, st);
+    return 1;
+}
+
 static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat64* st) {
     memset(st, 0, sizeof *st);
     std::string gp = resolve_guest_path(guest_path, follow_last);
@@ -1604,6 +1692,7 @@ static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat
         return true;
     }
     std::string hp = guest_to_host(gp);
+    if (int found = stat_by_name(hp, st); found >= 0) return found == 1;
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExA(hp.c_str(), GetFileExInfoStandard, &fad)) return false;
     bool is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -2313,9 +2402,10 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         memset(sf, 0, 120);
         sf[0] = 0xEF53;   // EXT4_SUPER_MAGIC
         sf[1] = 4096;     // f_bsize
-        sf[2] = 1000000;  // f_blocks
-        sf[3] = 500000;   // f_bfree
-        sf[4] = 500000;   // f_bavail
+        ULARGE_INTEGER avail{}, total{}; // apt looks at this before it installs
+        GetDiskFreeSpaceExA(g_rootfs.empty() ? nullptr : g_rootfs.c_str(), &avail, &total, nullptr);
+        sf[2] = total.QuadPart / 4096;         // f_blocks
+        sf[3] = sf[4] = avail.QuadPart / 4096; // f_bfree, f_bavail
         sf[5] = 100000;   // f_files
         sf[6] = 50000;    // f_ffree
         sf[8] = 255;      // f_namelen
@@ -2766,6 +2856,7 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     g_exe_guest_path = guest_path;
     size_t slash = guest_path.rfind('/');
     snprintf(g_comm, sizeof g_comm, "%s", guest_path.c_str() + (slash == std::string::npos ? 0 : slash + 1));
+    publish_name(args);
 
     if (!VirtualAlloc((void*)SIGRET_PAGE, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
         die("cannot map sigreturn page (%lu)", GetLastError());
@@ -2836,6 +2927,8 @@ int main(int argc, char** argv) {
         char full[MAX_PATH], sys_dir[MAX_PATH];
         if (GetFullPathNameA(g_rootfs.c_str(), sizeof full, full, nullptr)) g_rootfs = full;
         while (!g_rootfs.empty() && g_rootfs.back() == '\\') g_rootfs.pop_back();
+        // This form has no length limit and takes names like "aux" and "dot." as they are.
+        if (g_rootfs.size() > 1 && g_rootfs[1] == ':') g_rootfs = "\\\\?\\" + g_rootfs;
         GetSystemDirectoryA(sys_dir, sizeof sys_dir);
         SetCurrentDirectoryA(sys_dir);
         load_symlinks_tsv(g_rootfs);
