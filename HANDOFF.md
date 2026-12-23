@@ -1846,3 +1846,17 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - Ubuntu：DNS 解析加外网 HTTP 请求；`apt-cache gencaches`。
 - 单元测试、demo、acttest、常驻模式设置页、Breezy 首帧。
 - Ctrl+C 没有在真控制台里试过。
+
+## M3.63 x86_64 Ubuntu 跑起来了：fork、execve、信号、终端（2026-12-23）
+
+- 用法：`.\ubuntu-x86.ps1`（交互 bash）。rootfs 用 `tools\fetch-ubuntu.ps1 -Arch amd64` 下载，放在 `ubuntu-rootfs-amd64/`（已忽略）。
+- 实现在 `experiments/x86dbt/linux_proc.inc`。每个客体进程是一个 Windows 进程，`fork` 用 `RtlCloneUserProcess` 写时复制，`execve` 在进程内完成。pid、退出码、进程组、待处理信号放在共享内存里。
+- 日常命令比 arm64 Ubuntu（wkernel/dynarmic）快 1.8–6.3 倍，数字见 `experiments/x86dbt/README.md` 第 4 节，用 `ubuntu-bench.ps1` 复测。
+- `dbt.exe` 改为高熵 ASLR：Windows 自己的内存不再占用客体需要的低 4 GiB。
+- 踩过的坑：
+  - 克隆进程没有控制台连接，要 `AttachConsole` 回根进程。
+  - `CreatePipe` 依赖一个不会继承的内部句柄，改用命名管道。
+  - 当前目录句柄也不继承，连位于当前目录之下的绝对路径都会打不开。
+  - 控制台读取不能取消，要先等到有按键再读，否则 Ctrl+C 要等下一个键才生效。
+- 还没有：网络（所以不能 `apt install`）、共享文件映射写回、Ctrl+Z、文件权限位。
+- 回归 `experiments/x86dbt/regress.ps1` 共 6 项，第 6 项是 Ubuntu 的 39 个检查。

@@ -1,0 +1,49 @@
+#!/bin/bash
+# What a shell needs from the system: processes, signals, pipes, files. Run by regress.ps1.
+fails=0
+t() { local n="$1" want="$2"; shift 2; local got; got=$("$@" 2>&1); if [ "$got" = "$want" ]; then echo "[PASS] $n"; else echo "[FAIL] $n: got <$got> want <$want>"; fails=$((fails + 1)); fi; }
+cd /tmp; rm -rf w; mkdir w; cd w
+t pipeline 5050 bash -c 'seq 100 | awk "{s+=\$1} END {print s}"'
+t "sort | uniq" "3 a" bash -c 'printf "a\nb\na\na\n" | sort | uniq -c | sort -rn | head -1 | sed "s/^ *//"'
+t heredoc "x 1" bash -c $'cat <<X\nx $((0+1))\nX'
+t "exit status" 7 bash -c '(exit 7); echo $?'
+t "killed status" 143 bash -c 'sleep 9 & kill $!; wait $!; echo $?'
+t "trap in shell" "got usr1" bash -c 'trap "echo got usr1" USR1; kill -USR1 $$; :'
+t "trap from child" "chld ok" bash -c 'trap "echo chld ok; exit" USR1; (sleep 0.2; kill -USR1 $$) & while :; do :; done'
+t "trap wakes wait" "woke" bash -c 'trap "echo woke; exit" USR1; (sleep 0.2; kill -USR1 $$) & sleep 5 & wait'
+t "symlink" "data" bash -c 'echo data > f; ln -s f l; cat l'
+t readlink f readlink l
+t "ls -l link" "l -> f" bash -c 'ls -l l | sed "s/.* l /l /"'
+t rename "data" bash -c 'mv f g; ln -sf g l; cat l'
+t "unlink" "gone" bash -c 'rm l g; ls | wc -l | grep -q "^0" && echo gone'
+t "mkdir -p, find" "./a/b/c" bash -c 'mkdir -p a/b/c; find . -name c'
+t "rm -r" "" rm -r a
+t append "1
+2" bash -c 'echo 1 > x; echo 2 >> x; cat x'
+t "colon name" "a:b" bash -c 'touch a:b; ls a*; rm a:b'
+t "perl" "perl 4950" perl -e 'my $s=0; $s+=$_ for 0..99; print "perl $s"'
+t "perl fork" "child 3" perl -e 'my $p=fork; if(!$p){exit 3} waitpid($p,0); print "child ".($?>>8)'
+t "perl regexp file" "root" perl -ne 'print $1 if /^(root):/' /etc/passwd
+t "tar gz" "hello" bash -c 'mkdir d; echo hello > d/f; tar czf d.tgz d; rm -r d; tar xzf d.tgz; cat d/f'
+t "sha256" "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03" bash -c 'echo hello | sha256sum | cut -d" " -f1'
+t "subshell cwd" "/tmp/w" bash -c '(cd /; true); pwd'
+t "redirect stderr" "err" bash -c 'ls /nope 2>e; test -s e && echo err'
+t "fd 3" "three" bash -c 'exec 3>f3; echo three >&3; exec 3>&-; cat f3'
+t "process subst" "same" bash -c 'diff <(echo a) <(echo a) && echo same'
+t "timeout" 124 bash -c 'timeout 0.3 sleep 5; echo $?'
+t "sigpipe" "1" bash -c 'yes | head -1 | wc -l'
+t "dash" "dash 3" dash -c 'echo dash $((1+2))'
+t "script shebang" "sh ran a b" bash -c 'printf "#!/bin/sh\necho sh ran \$@\n" > s; chmod +x s; ./s a b'
+t "env" "v" env X=v bash -c 'echo $X'
+t "xargs" "1 2
+3" bash -c 'seq 3 | xargs -n2 echo'
+t "dpkg" "bash" dpkg-query -W -f '${Package}' bash
+t "big pipe" 10000000 bash -c 'head -c 10000000 /dev/zero | cat | wc -c'
+t "date" "2000-01-01" date -u -d @946684800 +%F
+t "touch -d" "946684800" bash -c 'touch -d @946684800 tt; stat -c %Y tt'
+t "bg jobs" "a
+b" bash -c '(sleep 0.1; echo a) & (sleep 0.4; echo b) & wait' 
+t "utf-8 name" "中文" bash -c 'touch 中文; ls 中*'
+t "exec keeps pid" "same" bash -c 'a=$(sh -c "echo \$\$; exec sh -c \"echo \\\$\\\$\""); set -- $a; [ $1 = $2 ] && echo same'
+cd /; rm -rf /tmp/w
+[ $fails = 0 ] && echo "ALL UBUNTU TESTS PASSED"

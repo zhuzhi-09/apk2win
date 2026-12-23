@@ -6,7 +6,8 @@
 //   - fs: (bionic TLS) and gs: (ART thread register) emulation
 //   - POSIX signals (rt_sigaction, rt_sigprocmask, sigaltstack, rt_sigreturn, VEH SIGSEGV/SIGFPE/SIGILL)
 //   - JIT / self-modifying code invalidation via PAGE_READONLY + VEH write tracking
-//   - Android rootfs VFS (--rootfs <dir>, .wkernel-symlinks.tsv)
+//   - Android and Ubuntu rootfs VFS (--rootfs <dir>, .wkernel-symlinks.tsv)
+//   - fork, execve, wait, pipes and terminals (linux_proc.inc)
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #define NOMINMAX
@@ -33,12 +34,15 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <climits>
+#include <set>
 
 #pragma comment(lib, "synchronization.lib")
 
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef int16_t i16;
 typedef int32_t i32;
 typedef int64_t i64;
 typedef uint64_t u64;
@@ -60,7 +64,7 @@ static const u32 TABLE_BITS = 16;
 static const u32 TABLE_SIZE = 1u << TABLE_BITS;  // 64K entries per thread (1 MiB)
 static const u32 TABLE_MASK = TABLE_SIZE - 1;
 
-enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5 };
+enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5, K_ASYNC = 6 };
 
 struct Entry { u64 guest, host; };
 
@@ -91,6 +95,9 @@ struct alignas(64) Ctx {
     u64 shadow_top;       // initial shadow_rsp (points at 16B zero sentinel)
     HANDLE sigwait_ev;    // wakeup event for rt_sigtimedwait <- tgkill
     std::atomic<int> sigwait_sig;
+    std::atomic<u64> tpending;  // signals sent to this thread
+    u64 saved_mask;             // sigmask from before rt_sigsuspend, for the handler's frame
+    bool has_saved_mask;
 };
 
 static const size_t SHADOW_STACK_SIZE = 256ull << 10;
@@ -114,7 +121,7 @@ static DWORD g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_tls_gs_slot, g_t
 
 // ---- Statistics ----
 static std::atomic<u64> st_blocks{0}, st_guest_bytes{0}, st_host_bytes{0}, st_syscalls{0}, st_links{0}, st_jit_inval{0};
-static std::atomic<u64> st_exits[6];
+static std::atomic<u64> st_exits[8];
 static std::atomic<LONGLONG> st_xlate_ticks{0}, st_inval_ticks{0};
 static bool g_trace = false;
 static bool g_stats = false;
@@ -125,6 +132,8 @@ static double qpc_ms(LONGLONG t) {
     return t * 1000.0 / f.QuadPart;
 }
 
+[[noreturn]] static void exit_proc(int status);
+
 [[noreturn]] static void die(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -132,7 +141,7 @@ static double qpc_ms(LONGLONG t) {
     va_end(ap);
     fputc('\n', stderr);
     fflush(stderr);
-    ExitProcess(99);
+    exit_proc(99 << 8);
 }
 
 static void print_stats();
@@ -153,7 +162,6 @@ static u8* thunk_mem = nullptr;
 static u64 THUNK = 0, ENTER = 0;
 static ZydisDecoder decoder;
 static std::atomic<u64> g_table_gen{1};
-static std::atomic<u64> g_next_tid{101};
 static u64 g_pid = 100;
 
 struct InEdge { u8* site; u64 stub_addr; };
@@ -1026,63 +1034,64 @@ static void load_symlinks_tsv(const std::string& rootfs) {
     }
 }
 
+// Appends the components of `p` to the normalized absolute path `out` ("" is the root).
+static void append_path(std::string& out, const std::string& p) {
+    for (size_t i = 0; i < p.size();) {
+        size_t j = p.find('/', i);
+        if (j == std::string::npos) j = p.size();
+        size_t n = j - i;
+        if (n == 2 && p[i] == '.' && p[i + 1] == '.') out.resize(out.empty() ? 0 : out.rfind('/'));
+        else if (n && !(n == 1 && p[i] == '.')) { out += '/'; out.append(p, i, n); }
+        i = j + 1;
+    }
+}
+
 static std::string normalize_guest_path(const std::string& raw) {
-    std::string p = (!raw.empty() && raw[0] == '/') ? raw : (g_cwd + "/" + raw);
-    std::vector<std::string> parts;
-    std::stringstream ss(p);
-    std::string item;
-    while (std::getline(ss, item, '/')) {
-        if (item.empty() || item == ".") continue;
-        if (item == "..") { if (!parts.empty()) parts.pop_back(); }
-        else parts.push_back(item);
-    }
-    std::string out = "/";
-    for (size_t i = 0; i < parts.size(); i++) {
-        if (i) out += "/";
-        out += parts[i];
-    }
-    return out;
+    std::string out;
+    if (raw.empty() || raw[0] != '/') append_path(out, g_cwd);
+    append_path(out, raw);
+    return out.empty() ? "/" : out;
 }
 
 static std::string resolve_guest_path(const std::string& raw, bool follow_last = true) {
     std::string cur = normalize_guest_path(raw);
-    for (int depth = 0; depth < 24; depth++) {
-        // Check prefixes for symlinks
-        std::vector<std::string> parts;
-        std::stringstream ss(cur);
-        std::string item;
-        while (std::getline(ss, item, '/')) if (!item.empty()) parts.push_back(item);
+    for (int depth = 0; depth < 40; depth++) {
         bool replaced = false;
-        std::string prefix;
-        for (size_t i = 0; i < parts.size(); i++) {
-            prefix += "/" + parts[i];
-            if (i + 1 == parts.size() && !follow_last) break;
-            auto it = g_symlinks.find(prefix);
+        for (size_t end = cur.find('/', 1);; end = cur.find('/', end + 1)) {
+            bool last = end == std::string::npos;
+            if (last && !follow_last) break;
+            auto it = g_symlinks.find(last ? cur : cur.substr(0, end));
             if (it != g_symlinks.end()) {
-                std::string target = it->second;
-                std::string rest;
-                for (size_t j = i + 1; j < parts.size(); j++) rest += "/" + parts[j];
-                if (!target.empty() && target[0] == '/') {
-                    cur = normalize_guest_path(target + rest);
-                } else {
-                    auto slash = prefix.rfind('/');
-                    std::string dir = (slash == 0) ? "/" : prefix.substr(0, slash);
-                    cur = normalize_guest_path(dir + "/" + target + rest);
-                }
+                std::string next;
+                if (it->second.empty() || it->second[0] != '/') append_path(next, it->first.substr(0, it->first.rfind('/')));
+                append_path(next, it->second);
+                if (!last) append_path(next, cur.substr(end));
+                cur = next.empty() ? "/" : next;
                 replaced = true;
                 break;
             }
+            if (last) break;
         }
         if (!replaced) break;
     }
     return cur;
 }
 
+// NTFS has no ':' in names; like Cygwin, keep it as U+F03A (paths are UTF-8, see dbt.manifest).
 static std::string guest_to_host(const std::string& guest_abs) {
     if (g_rootfs.empty()) return guest_abs;
     std::string h = g_rootfs;
-    for (char ch : guest_abs) h.push_back(ch == '/' ? '\\' : ch);
+    for (char ch : guest_abs) {
+        if (ch == '/') h += '\\';
+        else if (ch == ':') h += "\xEF\x80\xBA";
+        else h += ch;
+    }
     return h;
+}
+
+static std::string host_name_to_guest(std::string n) {
+    for (size_t i; (i = n.find("\xEF\x80\xBA")) != std::string::npos;) n.replace(i, 3, ":");
+    return n;
 }
 
 // ---- FD table ----
@@ -1098,6 +1107,10 @@ struct FdObj {
     bool is_memfd = false;
     bool is_vfile = false;
     bool is_logd = false;
+    HANDLE hw = INVALID_HANDLE_VALUE;      // where writes go when not to `h` (/dev/tty)
+    bool is_tty = false, is_pipe = false, is_zero = false, is_random = false;
+    bool append = false, nonblock = false;
+    u32 acc = 0;                           // O_ACCMODE bits
     std::string vdata;
     size_t vpos = 0;
     bool cloexec = false;
@@ -1109,13 +1122,25 @@ static std::unordered_map<int, FdObj> g_fds;
 static int g_next_fd = 3;
 
 static void init_std_fds() {
-    FdObj f0; f0.h = GetStdHandle(STD_INPUT_HANDLE); f0.guest_path = "/dev/stdin"; f0.is_std = true; g_fds[0] = f0;
-    FdObj f1; f1.h = GetStdHandle(STD_OUTPUT_HANDLE); f1.guest_path = "/dev/stdout"; f1.is_std = true; g_fds[1] = f1;
-    FdObj f2; f2.h = GetStdHandle(STD_ERROR_HANDLE); f2.guest_path = "/dev/stderr"; f2.is_std = true; g_fds[2] = f2;
+    static const DWORD ids[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    static const char* names[] = {"/dev/stdin", "/dev/stdout", "/dev/stderr"};
+    for (int i = 0; i < 3; i++) {
+        FdObj f;
+        f.h = GetStdHandle(ids[i]);
+        f.guest_path = names[i];
+        f.is_std = true;
+        f.acc = i ? 1 : 0;
+        DWORD mode;
+        if (!f.h || f.h == INVALID_HANDLE_VALUE) { f.h = INVALID_HANDLE_VALUE; f.is_devnull = true; }
+        else if (GetConsoleMode(f.h, &mode)) { f.is_tty = true; f.h = INVALID_HANDLE_VALUE; } // see use_console
+        else if (GetFileType(f.h) == FILE_TYPE_PIPE) f.is_pipe = true;
+        else if (GetFileType(f.h) == FILE_TYPE_CHAR) f.is_devnull = true; // NUL
+        g_fds[i] = f;
+    }
 }
 
-static int alloc_fd_locked(FdObj obj, int min_fd = 3) {
-    int fd = std::max(min_fd, 3);
+static int alloc_fd_locked(FdObj obj, int min_fd = 0) {
+    int fd = std::max(min_fd, 0);
     while (g_fds.count(fd)) fd++;
     g_fds[fd] = std::move(obj);
     return fd;
@@ -1338,7 +1363,9 @@ struct LinuxRtSigFrame {
     LinuxSigInfo info;
 };
 
-static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err) {
+static u64 g_xsave_size = 0;
+
+static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err, bool async) {
     GuestSigAction sa;
     {
         std::lock_guard<std::mutex> lk(g_sig_mu);
@@ -1366,8 +1393,7 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
             for (int i = 0; i < 16; i++) fprintf(stderr, " %02x", b[i]);
             fprintf(stderr, "\n");
         }
-        print_stats();
-        ExitProcess(128 + sig);
+        exit_proc(sig);
     }
 
     u64 sp = c->gpr[4];
@@ -1376,6 +1402,10 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
     } else {
         sp -= 128; // x86_64 red zone
     }
+    // Handlers may use vector registers; rt_sigreturn puts these back.
+    u64 fp = (sp - g_xsave_size) & ~63ull;
+    memcpy((void*)fp, (const void*)c->xsave_ptr, g_xsave_size);
+    sp = fp;
     // At handler entry, rsp % 16 must be 8 (pretcode at [rsp], uc at [rsp+8]).
     sp = (sp - sizeof(LinuxRtSigFrame)) & ~15ull;
     sp -= 8;
@@ -1406,11 +1436,13 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
     g[17] = c->rflags;   // EFL
     g[19] = fault_err;   // ERR
     g[21] = c->sigmask;  // OLDMASK
+    frame->uc.uc_mcontext.fpstate = fp;
     g[22] = fault_addr;  // CR2
-    frame->uc.uc_sigmask = c->sigmask;
+    frame->uc.uc_sigmask = c->has_saved_mask ? c->saved_mask : c->sigmask;
+    c->has_saved_mask = false;
 
     frame->info.si_signo = sig;
-    frame->info.si_code = 1; // SEGV_MAPERR / SI_KERNEL
+    frame->info.si_code = async ? 0 : 1; // SI_USER, SEGV_MAPERR
     frame->info.si_addr = fault_addr;
 
     if (!(sa.flags & SA_NODEFER)) c->sigmask |= (1ull << (sig - 1));
@@ -1448,6 +1480,7 @@ static u64 do_rt_sigreturn(Ctx* c) {
     c->next_rip = g[16];
     c->rflags   = (g[17] & 0x3F7FD5ull) | 0x202ull;
     c->sigmask  = uc->uc_sigmask;
+    if (u64 fp = uc->uc_mcontext.fpstate) memcpy((void*)c->xsave_ptr, (const void*)fp, g_xsave_size);
     return lookup_or_translate(c->next_rip);
 }
 
@@ -1492,7 +1525,7 @@ static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat
         return true;
     }
     if (gp == "/dev/null") {
-        st->st_dev = 5; st->st_ino = 3; st->st_nlink = 1; st->st_mode = 0020666; st->st_blksize = 4096;
+        st->st_dev = 5; st->st_ino = 4; st->st_nlink = 1; st->st_mode = 0020666; st->st_rdev = 0x103; st->st_blksize = 4096;
         return true;
     }
     std::string hp = guest_to_host(gp);
@@ -1506,6 +1539,15 @@ static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat
     st->st_size = is_dir ? 4096 : (((i64)fad.nFileSizeHigh << 32) | fad.nFileSizeLow);
     st->st_blksize = 4096;
     st->st_blocks = (st->st_size + 511) / 512;
+    auto unix_time = [](FILETIME ft, i64* sec, i64* nsec) {
+        i64 t = (i64)((((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull);
+        *sec = t / 10000000;
+        *nsec = t % 10000000 * 100;
+    };
+    unix_time(fad.ftLastAccessTime, &st->st_atime, &st->st_atime_nsec);
+    unix_time(fad.ftLastWriteTime, &st->st_mtime, &st->st_mtime_nsec);
+    st->st_ctime = st->st_mtime;
+    st->st_ctime_nsec = st->st_mtime_nsec;
     return true;
 }
 
@@ -1581,8 +1623,13 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
         out = "MemTotal:        8388608 kB\nMemFree:         4194304 kB\nMemAvailable:    4194304 kB\n";
         return true;
     }
+    if (gp == "/proc/uptime") { out = std::to_string(GetTickCount64() / 1000) + ".00 0.00\n"; return true; }
+    if (gp == "/proc/loadavg") { out = "0.00 0.00 0.00 1/1 100\n"; return true; }
+    if (gp == "/proc/version") { out = "Linux version 6.6.30-x86dbt (Windows)\n"; return true; }
+    if (gp == "/proc/filesystems") { out = "nodev\tproc\n\text4\n"; return true; }
+    if (gp == "/proc/mounts" || gp == "/proc/self/mounts" || gp == "/etc/mtab") { out = "rootfs / ext4 rw 0 0\n"; return true; }
     if (gp == "/sys/devices/system/cpu/possible" || gp == "/sys/devices/system/cpu/online" || gp == "/sys/devices/system/cpu/present") {
-        out = "0-3\n";
+        SYSTEM_INFO si; GetSystemInfo(&si); out = "0-" + std::to_string(si.dwNumberOfProcessors - 1) + "\n";
         return true;
     }
     return false;
@@ -1641,6 +1688,11 @@ static long long handle_openat(int dirfd, const char* path, u64 flags, u64 mode)
     return alloc_fd_locked(std::move(obj));
 }
 
+static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
+static void start_program(Ctx* c, const std::string& guest_path, const std::string& execfn,
+                          const std::vector<std::string>& args, const std::vector<std::string>& env);
+#include "linux_proc.inc"
+
 static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     const long long L_ENOENT = -2, L_EBADF = -9, L_EAGAIN = -11, L_ENOMEM = -12, L_EACCES = -13,
                     L_ENODEV = -19, L_ENOTDIR = -20, L_EINVAL = -22, L_ENOTTY = -25, L_ENOSYS = -38;
@@ -1648,6 +1700,10 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                          (unsigned long long)c->tid, (unsigned long long)nr,
                          (unsigned long long)a0, (unsigned long long)a1,
                          (unsigned long long)a2, (unsigned long long)a3);
+    if (long long done; posix_sys(c, nr, a0, a1, a2, a3, a4, a5, &done)) {
+        if (g_trace) fprintf(stderr, "[tid %llu]   = %lld\n", (unsigned long long)c->tid, done);
+        return done;
+    }
     switch (nr) {
     case 0: { // read
         {
@@ -2043,7 +2099,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         child->fs_base = (flags & 0x00080000) ? tls : c->fs_base; // CLONE_SETTLS
         child->gs_base = c->gs_base;
         child->sigmask = c->sigmask;
-        child->tid = g_next_tid.fetch_add(1);
+        child->tid = (u64)InterlockedIncrement(&g_sh->next_id);
         memcpy((void*)child->xsave_ptr, (void*)c->xsave_ptr, 0x1000);
         if (flags & 0x00100000) *(u32*)ptid = (u32)child->tid; // CLONE_PARENT_SETTID
         if (flags & 0x01000000) *(u32*)ctid = (u32)child->tid; // CLONE_CHILD_SETTID
@@ -2423,15 +2479,32 @@ extern "C" u64 dispatch(Ctx* c) {
     case K_SYSCALL: {
         st_syscalls++;
         u64* r = c->gpr;
-        if (r[0] == 15) return do_rt_sigreturn(c); // rt_sigreturn
-        long long ret = sys(c, r[0], r[7], r[6], r[2], r[10], r[8], r[9]);
+        if (r[0] == 15) { // rt_sigreturn
+            u64 back = do_rt_sigreturn(c);
+            u64 h = take_signal(c);
+            return h ? h : back;
+        }
+        u64 nr = r[0];
+        long long ret = sys(c, nr, r[7], r[6], r[2], r[10], r[8], r[9]);
+        if (ret == EXEC_DONE) return lookup_or_translate(c->next_rip);
         r[0] = (u64)ret;
         r[1] = c->next_rip;
         r[11] = c->rflags;
+        if (ret == -4 && (nr == 0 || nr == 1 || nr == 19 || nr == 20 || nr == 61)) {
+            // Interrupted: go again unless a handler without SA_RESTART runs.
+            u64 p = deliverable(c);
+            int sig = p ? (int)_tzcnt_u64(p) + 1 : 0;
+            if (!sig || (g_sigactions[sig].flags & 0x10000000)) { r[0] = nr; c->next_rip -= 2; }
+        }
+        if (u64 h = take_signal(c)) return h;
         return lookup_or_translate(c->next_rip);
     }
     case K_SIGDELIVER:
-        return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err);
+        return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, false);
+    case K_ASYNC: {
+        u64 h = take_signal(c);
+        return h ? h : lookup_or_translate(c->next_rip);
+    }
     default:
         die("guest trap (int3/ud2/hlt) at %llx", (unsigned long long)c->next_rip);
     }
@@ -2539,8 +2612,7 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
     fprintf(stderr, "[dbt] fatal exception %08lx at host %llx (guest %llx), addr %llx\n",
             code, (unsigned long long)host_pc, (unsigned long long)guest_rip,
             (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
-    print_stats();
-    ExitProcess(98);
+    exit_proc(98 << 8);
 }
 
 // ---- ELF loader (ET_EXEC + ET_DYN + PT_INTERP) ----
@@ -2617,6 +2689,68 @@ static MappedElf load_elf_file(const std::string& host_path, u64 default_bias) {
     return m;
 }
 
+// Loads a program and its interpreter, builds the initial stack and points `c` at the start.
+static void start_program(Ctx* c, const std::string& guest_path, const std::string& execfn_s,
+                          const std::vector<std::string>& args, const std::vector<std::string>& env) {
+    g_exe_guest_path = guest_path;
+    size_t slash = guest_path.rfind('/');
+    snprintf(g_comm, sizeof g_comm, "%s", guest_path.c_str() + (slash == std::string::npos ? 0 : slash + 1));
+
+    if (!VirtualAlloc((void*)SIGRET_PAGE, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+        die("cannot map sigreturn page (%lu)", GetLastError());
+    // mov eax, 15; syscall
+    static const u8 sigret_code[] = {0xB8, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05};
+    memcpy((void*)SIGRET_PAGE, sigret_code, sizeof sigret_code);
+
+    MappedElf main_elf = load_elf_file(guest_to_host(guest_path), MAIN_PIE_BIAS);
+    u64 start_pc = main_elf.entry;
+    u64 at_base = 0;
+    if (!main_elf.interp.empty()) {
+        MappedElf interp_elf = load_elf_file(guest_to_host(resolve_guest_path(main_elf.interp, true)), INTERP_BIAS);
+        start_pc = interp_elf.entry;
+        at_base = interp_elf.bias;
+    }
+
+    // Initial stack: the top is committed, the rest when the guest gets there.
+    const u64 top_commit = 512 << 10;
+    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - STACK_SIZE), STACK_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+    if (!stack || !VirtualAlloc(stack + STACK_SIZE - top_commit, top_commit, MEM_COMMIT, PAGE_READWRITE))
+        die("cannot map guest stack (%lu)", GetLastError());
+    add_lazy_region((u64)stack, STACK_TOP - top_commit, 3);
+    u8* sp = stack + STACK_SIZE;
+    auto push_str = [&](const char* s) { size_t n = strlen(s) + 1; sp -= n; memcpy(sp, s, n); return (u64)sp; };
+    std::vector<u64> av, ev;
+    for (auto& a : args) av.push_back(push_str(a.c_str()));
+    for (auto& e : env) ev.push_back(push_str(e.c_str()));
+    u64 execfn = push_str(execfn_s.c_str());
+    sp -= 16;
+    u64 random = (u64)sp;
+    for (int i = 0; i < 16; i++) sp[i] = (u8)(i * 37 + 11);
+    sp = (u8*)((u64)sp & ~15ull);
+
+    std::vector<u64> w;
+    w.push_back(av.size());
+    for (u64 a : av) w.push_back(a);
+    w.push_back(0);
+    for (u64 e : ev) w.push_back(e);
+    w.push_back(0);
+    u64 aux[][2] = {
+        {3, main_elf.phdr_vaddr}, {4, main_elf.phent}, {5, main_elf.phnum},
+        {6, 4096}, {7, at_base}, {9, main_elf.entry},
+        {11, 0}, {12, 0}, {13, 0}, {14, 0}, {16, 0}, {17, 100},
+        {23, 0}, {25, random}, {31, execfn}, {0, 0}
+    };
+    for (auto& a : aux) { w.push_back(a[0]); w.push_back(a[1]); }
+    if (w.size() & 1) w.push_back(0);
+    sp -= w.size() * 8;
+    memcpy(sp, w.data(), w.size() * 8);
+
+    memset(c->gpr, 0, sizeof c->gpr);
+    c->gpr[4] = (u64)sp;
+    c->rflags = 0x202;
+    c->next_rip = start_pc;
+}
+
 int main(int argc, char** argv) {
     int argi = 1;
     while (argi < argc) {
@@ -2628,8 +2762,18 @@ int main(int argc, char** argv) {
     }
     if (argi >= argc) die("usage: dbt [--rootfs <dir>] [--trace] [--stats] <x86_64 ELF> [args...]");
 
-    if (!g_rootfs.empty()) load_symlinks_tsv(g_rootfs);
+    if (!g_rootfs.empty()) {
+        // A cloned process has no handle for the current directory, and Windows also uses it
+        // for absolute paths below that directory: be somewhere the rootfs cannot be.
+        char full[MAX_PATH], sys_dir[MAX_PATH];
+        if (GetFullPathNameA(g_rootfs.c_str(), sizeof full, full, nullptr)) g_rootfs = full;
+        while (!g_rootfs.empty() && g_rootfs.back() == '\\') g_rootfs.pop_back();
+        GetSystemDirectoryA(sys_dir, sizeof sys_dir);
+        SetCurrentDirectoryA(sys_dir);
+        load_symlinks_tsv(g_rootfs);
+    }
     init_std_fds();
+    init_session();
 
     // Allocate 11 Windows TEB TLS slots (< 64) for direct gs:[teb_off] access (zero Ctx indirection).
     DWORD s_ctx = TlsAlloc(), s_tbl = TlsAlloc(), s_fs = TlsAlloc(), s_gs = TlsAlloc();
@@ -2656,83 +2800,41 @@ int main(int argc, char** argv) {
     TEB_TLS_SRSP  = 0x1480 + s_srsp * 8;
     TEB_TLS_GRSP  = 0x1480 + s_grsp * 8;
 
-    // Allocate global THUNK/ENTER page + sigreturn trampoline page.
+    // Allocate global THUNK/ENTER page.
     thunk_mem = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     if (!thunk_mem) die("cannot map thunk page (%lu)", GetLastError());
-
-    if (!VirtualAlloc((void*)SIGRET_PAGE, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
-        die("cannot map sigreturn page (%lu)", GetLastError());
-    // mov eax, 15; syscall
-    static const u8 sigret_code[] = {0xB8, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05};
-    memcpy((void*)SIGRET_PAGE, sigret_code, sizeof sigret_code);
 
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
     AddVectoredExceptionHandler(1, on_fault);
     emit_thunk();
 
-    std::string exe_guest = argv[argi];
-    g_exe_guest_path = normalize_guest_path(exe_guest);
-    std::string exe_host = g_rootfs.empty() ? exe_guest : guest_to_host(resolve_guest_path(exe_guest, true));
-    MappedElf main_elf = load_elf_file(exe_host, MAIN_PIE_BIAS);
-    u64 start_pc = main_elf.entry;
-    u64 at_base = 0;
-    if (!main_elf.interp.empty()) {
-        std::string interp_host = g_rootfs.empty() ? main_elf.interp : guest_to_host(resolve_guest_path(main_elf.interp, true));
-        MappedElf interp_elf = load_elf_file(interp_host, INTERP_BIAS);
-        start_pc = interp_elf.entry;
-        at_base = interp_elf.bias;
+    std::vector<std::string> args(argv + argi, argv + argc);
+    std::vector<std::string> env;
+    if (GetFileAttributesA(guest_to_host("/system/bin").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        env = {"PATH=/system/bin:/apex/com.android.art/bin:/apex/com.android.runtime/bin",
+               "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "ANDROID_ART_ROOT=/apex/com.android.art",
+               "ANDROID_I18N_ROOT=/apex/com.android.i18n", "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata"};
+    } else {
+        env = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "USER=root",
+               "LOGNAME=root", "SHELL=/bin/bash", "TERM=xterm-256color", "LANG=C.UTF-8"};
+        if (!g_rootfs.empty() && GetFileAttributesA(guest_to_host("/root").c_str()) != INVALID_FILE_ATTRIBUTES) g_cwd = "/root";
     }
-
-    // Guest initial stack
-    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - STACK_SIZE), STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!stack) die("cannot map guest stack (%lu)", GetLastError());
-    u8* sp = stack + STACK_SIZE;
-    auto push_str = [&](const char* s) { size_t n = strlen(s) + 1; sp -= n; memcpy(sp, s, n); return (u64)sp; };
-    std::vector<u64> av;
-    for (int i = argi; i < argc; i++) av.push_back(push_str(argv[i]));
-    std::vector<u64> ev;
-    ev.push_back(push_str("PATH=/system/bin:/apex/com.android.art/bin:/apex/com.android.runtime/bin"));
-    ev.push_back(push_str("ANDROID_ROOT=/system"));
-    ev.push_back(push_str("ANDROID_DATA=/data"));
-    ev.push_back(push_str("ANDROID_ART_ROOT=/apex/com.android.art"));
-    ev.push_back(push_str("ANDROID_I18N_ROOT=/apex/com.android.i18n"));
-    ev.push_back(push_str("ANDROID_TZDATA_ROOT=/apex/com.android.tzdata"));
-    u64 execfn = av[0];
-    sp -= 16;
-    u64 random = (u64)sp;
-    for (int i = 0; i < 16; i++) sp[i] = (u8)(i * 37 + 11);
-    sp = (u8*)((u64)sp & ~15ull);
-
-    std::vector<u64> w;
-    w.push_back(av.size());
-    for (u64 a : av) w.push_back(a);
-    w.push_back(0);
-    for (u64 e : ev) w.push_back(e);
-    w.push_back(0);
-    u64 aux[][2] = {
-        {3, main_elf.phdr_vaddr}, {4, main_elf.phent}, {5, main_elf.phnum},
-        {6, 4096}, {7, at_base}, {9, main_elf.entry},
-        {11, 0}, {12, 0}, {13, 0}, {14, 0}, {16, 0}, {17, 100},
-        {23, 0}, {25, random}, {31, execfn}, {0, 0}
-    };
-    for (auto& a : aux) { w.push_back(a[0]); w.push_back(a[1]); }
-    if (w.size() & 1) w.push_back(0);
-    sp -= w.size() * 8;
-    memcpy(sp, w.data(), w.size() * 8);
 
     // Main thread Ctx
     Ctx* main_ctx = alloc_ctx();
     main_ctx->tid = g_pid;
-    main_ctx->gpr[4] = (u64)sp;
-    main_ctx->rflags = 0x202;
     int ci[4];
     __cpuidex(ci, 0xD, 0);
     if ((u64)ci[1] > 0xE000) die("xsave area too large (%d)", ci[1]);
+    g_xsave_size = (u64)ci[1];
     memset((void*)main_ctx->xsave_ptr, 0, ci[1]);
     _xsave64((void*)main_ctx->xsave_ptr, ~0ull);
     bind_thread_ctx(main_ctx);
 
-    main_ctx->jmp_target = lookup_or_translate(start_pc);
+    g_main_ctx = main_ctx;
+    start_process_threads();
+    start_program(main_ctx, g_rootfs.empty() ? args[0] : resolve_guest_path(args[0], true), args[0], args, env);
+    main_ctx->jmp_target = lookup_or_translate(main_ctx->next_rip);
     ((void (*)())ENTER)();
     die("returned from guest");
 }

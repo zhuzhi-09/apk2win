@@ -3,6 +3,7 @@
 #   2. Android 16 dynamically linked /system/bin/sh
 #   3. test_features (dlopen, 4-thread pthread+TLS+futex, SIGSEGV+rt_sigreturn, JIT SMC, gs:)
 #   4. Android 16 dalvikvm64 HelloArt (interpreter + ART JIT)
+#   6. Ubuntu x86_64 shell (fork, exec, signals, pipes, files)
 #   5. Digitalis Berberis (bench-aarch64-musl; plus bench-aarch64-dyn when rootfs matches 36.1 QPR2)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -36,7 +37,7 @@ function Run-Capture([string]$exe, [string[]]$argList) {
     return @{ Code = $rc; Lines = $lines }
 }
 
-Write-Host "[1/5] Benchmark regression (5 consecutive runs, all must be <= 1.30x native)..."
+Write-Host "[1/6] Benchmark regression (5 consecutive runs, all must be <= 1.30x native)..."
 $rNat = Run-Capture (Join-Path $out 'bench-native.exe') @()
 if ($rNat.Code -ne 0) { throw "bench-native failed ($($rNat.Code))" }
 $nat = Parse-Bench $rNat.Lines
@@ -56,14 +57,14 @@ for ($run = 1; $run -le 5; $run++) {
 Write-Host ("  PASS: all 5 runs <= 1.30x native (worst={0:F2}x)" -f $maxRatio)
 
 if (Test-Path $rootfs) {
-    Write-Host "[2/5] Android 16 dynamic /system/bin/sh..."
+    Write-Host "[2/6] Android 16 dynamic /system/bin/sh..."
     $rSh = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', 'echo ok-android16')
     if ($rSh.Code -ne 0 -or ($rSh.Lines -join '') -notmatch 'ok-android16') {
         throw "sh test failed (rc=$($rSh.Code), out=$($rSh.Lines -join ' '))"
     }
     Write-Host "  PASS: $($rSh.Lines -join ' ')"
 
-    Write-Host "[3/5] test_features (dlopen, threads, SIGSEGV, JIT, gs:)..."
+    Write-Host "[3/6] test_features (dlopen, threads, SIGSEGV, JIT, gs:)..."
     $tfBin = Join-Path $rootfs 'data\local\tmp\test_features'
     . (Join-Path $here '..\..\tools\env.ps1')
     $clang = "$($A2W.Llvm)\bin\clang.exe"
@@ -76,7 +77,7 @@ if (Test-Path $rootfs) {
     }
     $rTf.Lines | Where-Object { $_ -match '^\[(PASS|dbt)\]|ALL TESTS' } | ForEach-Object { Write-Host "  $_" }
 
-    Write-Host "[4/5] Android 16 dalvikvm64 HelloArt (interpreter + JIT)..."
+    Write-Host "[4/6] Android 16 dalvikvm64 HelloArt (interpreter + JIT)..."
     $helloJar = Join-Path $out 'hello.jar'
     if (Test-Path $helloJar) {
         Copy-Item $helloJar (Join-Path $rootfs 'data\local\tmp\hello.jar') -Force
@@ -99,7 +100,7 @@ if (Test-Path $rootfs) {
         Write-Host "  SKIP: $helloJar not found (run build.ps1)"
     }
 
-    Write-Host "[5/5] Digitalis Berberis arm64 runner..."
+    Write-Host "[5/6] Digitalis Berberis arm64 runner..."
     $muslBin = Join-Path $out 'bench-aarch64-musl'
     if (Test-Path $muslBin) {
         Copy-Item $muslBin (Join-Path $rootfs 'data\local\tmp\bench-aarch64-musl') -Force
@@ -126,7 +127,18 @@ if (Test-Path $rootfs) {
         Write-Host "  NOTE: bench-aarch64-dyn skipped on 36.0 base rootfs (Digitalis 16arm64_qpr2 requires 36.1 QPR2 pthread_internal_t::bionic_tls@0x300 vs 36.0@0x2f8)"
     }
 } else {
-    Write-Host "[2-5/5] Skipped Android 16 rootfs tests ($rootfs not found)"
+    Write-Host "[2-5/6] Skipped Android 16 rootfs tests ($rootfs not found)"
+}
+
+$ubuntu = Join-Path (Split-Path (Split-Path $here)) 'ubuntu-rootfs-amd64'
+if (Test-Path $ubuntu) {
+    Write-Host "[6/6] Ubuntu x86_64 shell..."
+    Copy-Item (Join-Path $here 'ubuntu-test.sh') (Join-Path $ubuntu 'tmp\ubuntu-test.sh') -Force
+    $rU = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '/tmp/ubuntu-test.sh')
+    if (($rU.Lines -join "`n") -notmatch 'ALL UBUNTU TESTS PASSED') { throw "Ubuntu tests failed`n$($rU.Lines -join "`n")" }
+    Write-Host "  PASS: $(@($rU.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks"
+} else {
+    Write-Host "[6/6] Skipped: no ubuntu-rootfs-amd64 (tools\fetch-ubuntu.ps1 -Arch amd64)"
 }
 
 Write-Host "ALL X86DBT REGRESSIONS PASSED"

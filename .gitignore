@@ -8,6 +8,7 @@ linux-rootfs/
 ubuntu-rootfs/
 android-rootfs/
 android-rootfs-x86_64/
+ubuntu-rootfs-amd64/
 samples/*/build/
 *.apk
 !samples/*/hello.apk

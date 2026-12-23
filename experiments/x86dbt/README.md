@@ -100,6 +100,38 @@ Measured overhead breakdown on `bench-aarch64-musl` under Berberis + x86dbt:
   ARM64 TBI pointer tagging (`orr x11, x0, #0x200000000000000`), which Berberis does not mask
   in software.
 
+## 4. Ubuntu x86_64
+
+`.\ubuntu-x86.ps1` starts an interactive Ubuntu 24.04 bash. Same Ubuntu release and script
+(`ubuntu-bench.ps1`) as the arm64 one under wkernel, 2026-12-23, best of 3 runs in ms:
+
+| | x86_64, x86dbt | arm64, wkernel | |
+|---|---:|---:|---:|
+| bash loop, 300k steps | 1239 | 3227 | 2.6x |
+| perl loop, 3M steps | 190 | 674 | 3.5x |
+| perl regex over 400k lines | 132 | 514 | 3.9x |
+| sha256sum 64 MB | 112 | 701 | 6.3x |
+| gzip 8 MB of text | 274 | 716 | 2.6x |
+| sort 400k lines | 306 | 1108 | 3.6x |
+| awk over 400k lines | 95 | 337 | 3.6x |
+| grep over 400k lines | 54 | 175 | 3.2x |
+| start one program | 27 | 55 | 2.1x |
+| 20 forks | 240 | 620 | 2.6x |
+| find /usr | 219 | 399 | 1.8x |
+
+Processes (`linux_proc.inc`):
+- `fork` is `RtlCloneUserProcess`, an undocumented ntdll call: the kernel clones the address
+  space copy-on-write. Memory, inherited handles and translated code are all there in the
+  child. About 4-6 ms including exit and wait in a bare test, 10-12 ms from bash.
+- `execve` stays in the process and loads the new program. Most of the 27 ms to start one is
+  translating ld.so and libc again; a translation cache on disk would help.
+- What a cloned process lacks, and what is done about it: the console connection (attach on
+  first use, 2 ms), `CreatePipe` (named pipes instead), the current directory handle
+  (absolute paths, directory moved away from the rootfs).
+
+Not there yet: sockets (so no `apt install`), `MAP_SHARED` file mappings written back,
+job-control stops (Ctrl+Z), file modes and owners.
+
 ## Rootfs
 
     python tools\fetch-android16-x86_64.py --extract-system-img

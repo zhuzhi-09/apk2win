@@ -1,16 +1,22 @@
-# Downloads and unpacks Ubuntu Base 24.04 (arm64) into ubuntu-rootfs/ for wkernel.
+# Downloads and unpacks Ubuntu Base 24.04:
+#   .\tools\fetch-ubuntu.ps1               arm64 into ubuntu-rootfs/, for wkernel
+#   .\tools\fetch-ubuntu.ps1 -Arch amd64   x86_64 into ubuntu-rootfs-amd64/, for x86dbt
 # Symlinks inside the tarball are recorded in .wkernel-symlinks.tsv so Windows needs no
 # admin privileges or Developer Mode.
 
+param([ValidateSet('arm64', 'amd64')][string]$Arch = 'arm64')
 $ErrorActionPreference = 'Stop'
 
 $ver = '24.04.5'
-$file = "ubuntu-base-$ver-base-arm64.tar.gz"
+$file = "ubuntu-base-$ver-base-$Arch.tar.gz"
 $url = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/$file"
-$expectedSha256 = 'a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2'
+$expectedSha256 = @{
+    arm64 = 'a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2'
+    amd64 = 'e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86'
+}[$Arch]
 
 $root = Split-Path -Parent $PSScriptRoot
-$rootfs = Join-Path $root 'ubuntu-rootfs'
+$rootfs = Join-Path $root $(if ($Arch -eq 'amd64') { 'ubuntu-rootfs-amd64' } else { 'ubuntu-rootfs' })
 New-Item -ItemType Directory -Force -Path $rootfs | Out-Null
 
 $tarPath = Join-Path $rootfs '_tmp.tar.gz'
@@ -31,6 +37,7 @@ import os, shutil, sys, tarfile
 
 tar_path = sys.argv[1]
 rootfs = os.path.abspath(sys.argv[2])
+amd64 = sys.argv[3] == 'amd64'
 symlinks = {}
 hardlinks = []
 
@@ -47,6 +54,9 @@ def safe_host(guest):
     parts = [p for p in rel.split('/') if p and p != '.']
     if any(p == '..' for p in parts):
         raise ValueError(f"unsafe path: {guest}")
+    if amd64:
+        # NTFS has no ':' in names (libc6:amd64.list); x86dbt maps it the way Cygwin does.
+        parts = [p.replace(':', '\uf03a') for p in parts]
     return os.path.join(rootfs, *parts)
 
 with tarfile.open(tar_path, 'r:gz') as tf:
@@ -81,7 +91,8 @@ with open(os.path.join(rootfs, 'etc', 'hostname'), 'w', encoding='utf-8', newlin
     f.write('apk2win\n')
 
 with open(os.path.join(rootfs, 'etc', 'motd'), 'w', encoding='utf-8', newline='\n') as f:
-    f.write('Welcome to wkernel (zero-virtualization ARM64 Linux on Windows)\n')
+    f.write('Welcome to wkernel (zero-virtualization ARM64 Linux on Windows)\n' if not amd64 else
+            'Ubuntu x86_64 on Windows (x86dbt)\n')
 
 tsv = os.path.join(rootfs, '.wkernel-symlinks.tsv')
 with open(tsv, 'w', encoding='utf-8', newline='\n') as f:
@@ -91,7 +102,7 @@ with open(tsv, 'w', encoding='utf-8', newline='\n') as f:
 print(f'Extracted Ubuntu Base to {rootfs} ({len(symlinks)} symlinks, {len(hardlinks)} hardlinks)')
 '@
 
-$py | & 'C:\Users\zhuzhi\AppData\Local\Programs\Python\Python312\python.exe' - $tarPath $rootfs
+$py | & 'C:\Users\zhuzhi\AppData\Local\Programs\Python\Python312\python.exe' - $tarPath $rootfs $Arch
 if ($LASTEXITCODE -ne 0) { throw "Python extraction failed with $LASTEXITCODE" }
 
 Remove-Item -LiteralPath $tarPath -Force

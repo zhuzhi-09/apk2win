@@ -40,6 +40,13 @@
 
 ## 2. `fork` 写时复制（Copy-on-Write）方案
 
+> **2026-12-23 更新**：实测 `RtlCloneUserProcess`（NT 内核自带的写时复制进程克隆，无公开文档）可用：
+> 克隆后的进程里内存、TLS、堆、线程、VEH、嵌套克隆都正常，一次 fork+exit+wait 约 4–6 ms，
+> 翻译缓存一并继承。`experiments/x86dbt/linux_proc.inc` 已用它跑通 Ubuntu 的 bash。
+> 本节下面基于 `FILE_MAP_COPY` 的方案保留作备选：如果将来某个 Windows 版本不再支持克隆，再实现它。
+> 克隆进程缺的东西（控制台连接、`CreatePipe`、当前目录句柄）和处理办法见 README 第 4 节。
+> 尚未验证：多线程的 ART（zygote）克隆，以及图形、binder 句柄的继承。
+
 Windows 用户态不提供公开、稳定的 POSIX `fork()`（内核未文档化的进程克隆会破坏 CSRSS/Win32/CRT 状态）。本方案完全基于公开 Win32 API（Section + `FILE_MAP_COPY`）实现硬件级写时复制。
 
 ### 2.1 VMA 分类与映射策略

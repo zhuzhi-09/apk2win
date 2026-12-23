@@ -58,8 +58,9 @@ $zsrc = @(Get-ChildItem "$ext\zydis\src\*.c", "$ext\zycore\src\*.c", "$ext\zycor
     ForEach-Object { $_.FullName })
 Push-Location $out
 try {
+    # High-entropy ASLR keeps Windows' own allocations out of the low 4 GiB, which the guest uses.
     Run cl.exe /nologo /O2 /MT /EHsc /std:c++20 /W3 /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD `
         "/I$ext\zydis\include" "/I$ext\zycore\include" "/I$ext\zydis\src" `
-        (Join-Path $here 'dbt.cpp') @zsrc /Fe:dbt.exe /link /DYNAMICBASE:NO /FIXED
+        (Join-Path $here 'dbt.cpp') @zsrc /Fe:dbt.exe /link /HIGHENTROPYVA /MANIFEST:EMBED "/MANIFESTINPUT:$here\dbt.manifest"
 } finally { Pop-Location }
 Write-Host "built: $out"
