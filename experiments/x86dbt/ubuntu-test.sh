@@ -104,5 +104,6 @@ t "dpkg upgrade" "tool2 mine too" bash -c 'echo mine too > /etc/tpkg.conf; bash 
 t "dpkg -V, --audit" "??5?????? c /etc/tpkg.conf" bash -c 'dpkg -V tpkg; dpkg --audit tpkg'
 t "dpkg -P" "orig" bash -c 'dpkg -P tpkg >/dev/null; ls -d /usr/bin/tpkg* /etc/tpkg* /usr/share/tpkg /usr/share/divme.orig 2>/dev/null; cat /usr/share/divme'
 rm -f /usr/share/divme
+t "top sees a busy process" "busy" bash -c 'perl -e "1 while 1" & p=$!; x=$(top -bn2 -d0.5 | grep "^%Cpu" | tail -1); y=$(ps -o pcpu= -p $p); kill $p; echo "$x" | grep -q "100.0 id" || [ ${y%.*} -lt 50 ] || echo busy'
 cd /; rm -rf /tmp/w
 [ $fails = 0 ] && echo "ALL UBUNTU TESTS PASSED"

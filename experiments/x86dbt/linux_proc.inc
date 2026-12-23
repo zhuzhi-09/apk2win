@@ -17,6 +17,7 @@ struct ProcSlot {
     volatile LONG stop;        // 0 running, else the signal that stopped it
     volatile LONG stop_news;   // 1 stopped, 2 continued: not yet reported by wait4
     volatile LONG no_zombies;  // SIGCHLD ignored or SA_NOCLDWAIT: children vanish at once
+    volatile DWORD winpid;     // 0 until the process is up
 };
 static const int MAX_PROCS = 1024;
 struct ProcName {              // for /proc/<pid>
@@ -33,6 +34,7 @@ static const int MAX_DESCS = 16384;
 struct Shared {
     volatile LONG next_id;     // last pid/tid handed out
     volatile LONG fg_pgid;     // foreground process group of the terminal
+    volatile float load[3];    // see load_sampler
     u8 termios[36];
     volatile LONG tty_lock;    // guards the two below
     LONG tty_len;              // terminal input that was read but not used yet; shared, so that
@@ -108,7 +110,7 @@ static ProcSlot* new_proc(int pid, int ppid, int pgid, int sid) {
     for (auto& p : g_sh->procs) {
         if (InterlockedCompareExchange(&p.state, 1, 0)) continue;
         p.pid = pid; p.ppid = ppid; p.pgid = pgid; p.sid = sid;
-        p.status = 0; p.pending = 0; p.stop = 0; p.stop_news = 0; p.no_zombies = 0; p.utime = p.stime = 0;
+        p.status = 0; p.pending = 0; p.stop = 0; p.stop_news = 0; p.no_zombies = 0; p.winpid = 0; p.utime = p.stime = 0;
         return &p;
     }
     return nullptr;
@@ -326,6 +328,7 @@ static DWORD WINAPI signal_watcher(LPVOID) {
 
 static void start_process_threads() {
     g_main_winid = GetCurrentThreadId();
+    g_me->winpid = GetCurrentProcessId();
     g_sig_ev = sig_event((int)g_pid, true); // starts set: look once
     if (!g_sig_ev) die("cannot create the signal event of process %llu", (unsigned long long)g_pid);
     g_wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
@@ -348,6 +351,7 @@ static BOOL WINAPI on_console_ctrl(DWORD type) {
 }
 
 static void start_net_server();
+static DWORD WINAPI load_sampler(LPVOID);
 
 // ---- Terminal ----
 static bool open_console() {
@@ -423,6 +427,7 @@ static void init_session() {
         AssignProcessToJobObject(job, GetCurrentProcess());
     }
     start_net_server();
+    if (HANDLE t = CreateThread(nullptr, 64 << 10, load_sampler, nullptr, 0, nullptr)) CloseHandle(t);
     tio(0) = 0x0500; tio(1) = 0x0005; tio(2) = 0x00BF; tio(3) = 0x8A3B;
     static const u8 cc[19] = {3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0, 0, 0};
     memcpy(g_sh->termios + 17, cc, sizeof cc);
@@ -1124,12 +1129,89 @@ static void publish_name(const std::vector<std::string>& args) {
     memcpy(n.cmd, all.data(), n.cmd_len);
 }
 
+static i64 boot_time() { // FILETIME
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    return (i64)(((u64)now.dwHighDateTime << 32) | now.dwLowDateTime) - (i64)GetTickCount64() * 10000;
+}
+
+struct ProcUsage { i64 utime = 0, stime = 0, start = 0; u64 size = 0, rss = 0; };
+
+// CPU time (100 ns), start (clock ticks after boot) and memory (bytes) from Windows.
+static ProcUsage proc_usage(ProcSlot* p) {
+    ProcUsage u;
+    u.utime = p->utime; // of a zombie
+    u.stime = p->stime;
+    if (p->state != 1 || !p->winpid) return u;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p->winpid);
+    if (!h) return u;
+    auto val = [](FILETIME t) { return (i64)(((u64)t.dwHighDateTime << 32) | t.dwLowDateTime); };
+    FILETIME c, e, k, us;
+    if (GetProcessTimes(h, &c, &e, &k, &us)) {
+        u.utime = val(us);
+        u.stime = val(k);
+        u.start = std::max<i64>(0, (val(c) - boot_time()) / 100000);
+    }
+    PROCESS_MEMORY_COUNTERS_EX m{};
+    m.cb = sizeof m;
+    if (K32GetProcessMemoryInfo(h, (PROCESS_MEMORY_COUNTERS*)&m, sizeof m)) { u.size = std::max(m.PrivateUsage, m.WorkingSetSize); u.rss = m.WorkingSetSize; }
+    CloseHandle(h);
+    return u;
+}
+
+struct CpuTimes { i64 idle, kernel, user, dpc, irq; ULONG irqs; }; // kernel includes the other three but user
+
+static std::vector<CpuTimes> cpu_usage() {
+    typedef LONG(NTAPI* QueryFn)(int, void*, ULONG, ULONG*);
+    static auto query = (QueryFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    std::vector<CpuTimes> v(si.dwNumberOfProcessors);
+    if (!query || query(8 /* SystemProcessorPerformanceInformation */, v.data(), (ULONG)(v.size() * sizeof(CpuTimes)), nullptr) < 0) v.assign(v.size(), CpuTimes{});
+    return v;
+}
+
+// Windows has no load average. This is the number of busy CPUs, averaged over 1, 5 and 15
+// minutes the way Linux does it. Runs in the first process.
+static DWORD WINAPI load_sampler(LPVOID) {
+    i64 idle0 = 0, all0 = 0;
+    for (bool first = true;; Sleep(first ? 500 : 5000)) {
+        i64 idle = 0, all = 0;
+        std::vector<CpuTimes> v = cpu_usage();
+        for (auto& c : v) { idle += c.idle; all += c.kernel + c.user; }
+        if (all0 && all > all0) {
+            float busy = (float)v.size() * (1.0f - (float)(idle - idle0) / (float)(all - all0));
+            static const float keep[3] = {0.9200f, 0.9835f, 0.9945f}; // exp(-5s/1min) ...
+            for (int i = 0; i < 3; i++) g_sh->load[i] = first ? busy : g_sh->load[i] * keep[i] + busy * (1 - keep[i]);
+            first = false;
+        }
+        idle0 = idle; all0 = all;
+    }
+}
+
 static bool proc_file(const std::string& gp, std::string& out) {
     if (gp == "/proc/stat") {
-        FILETIME now;
-        GetSystemTimeAsFileTime(&now);
-        i64 s = (i64)(((((u64)now.dwHighDateTime << 32) | now.dwLowDateTime) - 116444736000000000ull) / 10000000 - GetTickCount64() / 1000);
-        out = "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\nbtime " + std::to_string(s) + "\n";
+        std::vector<CpuTimes> v = cpu_usage();
+        CpuTimes sum{};
+        for (auto& c : v) { sum.idle += c.idle; sum.kernel += c.kernel; sum.user += c.user; sum.dpc += c.dpc; sum.irq += c.irq; }
+        auto line = [&](const std::string& name, const CpuTimes& c) {
+            const i64 t[] = {c.user, 0, std::max<i64>(0, c.kernel - c.idle - c.dpc - c.irq), c.idle, 0, c.irq, c.dpc, 0, 0, 0};
+            out += name;
+            for (i64 x : t) out += " " + std::to_string(x / 100000);
+            out += "\n";
+        };
+        line("cpu ", sum);
+        for (size_t i = 0; i < v.size(); i++) line("cpu" + std::to_string(i), v[i]);
+        out += "btime " + std::to_string((boot_time() - 116444736000000000ll) / 10000000) + "\nprocesses " + std::to_string(g_sh->next_id) +
+               "\nprocs_running 1\nprocs_blocked 0\n";
+        return true;
+    }
+    if (gp == "/proc/loadavg") {
+        int n = 0;
+        for (auto& p : g_sh->procs) n += p.state != 0;
+        char buf[128];
+        snprintf(buf, sizeof buf, "%.2f %.2f %.2f 1/%d %ld\n", g_sh->load[0], g_sh->load[1], g_sh->load[2], n, g_sh->next_id);
+        out = buf;
         return true;
     }
     std::string rest;
@@ -1138,16 +1220,20 @@ static bool proc_file(const std::string& gp, std::string& out) {
     const ProcName& n = g_sh->names[p - g_sh->procs];
     bool zombie = p->state == 2;
     char buf[1024];
+    ProcUsage u;
+    if (rest == "/stat" || rest == "/statm" || rest == "/status") u = proc_usage(p);
     if (rest == "/stat") {
         // Field 28 is startstack, which bionic looks up in /proc/self/maps.
-        snprintf(buf, sizeof buf, "%d (%.15s) %c %d %d %d 34816 %ld 4194304 100 0 0 0 %lld %lld 0 0 20 0 1 0 100 104857600 1000 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+        snprintf(buf, sizeof buf, "%d (%.15s) %c %d %d %d 34816 %ld 4194304 100 0 0 0 %lld %lld 0 0 20 0 1 0 %lld %llu %llu 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
                  p->pid, n.comm, zombie ? 'Z' : p == g_me ? 'R' : 'S', p->ppid, p->pgid, p->sid, g_sh->fg_pgid,
-                 (long long)p->utime / 100000, (long long)p->stime / 100000, (unsigned long long)(STACK_TOP - 4096));
+                 (long long)u.utime / 100000, (long long)u.stime / 100000, (long long)u.start, (unsigned long long)u.size,
+                 (unsigned long long)u.rss / 4096, (unsigned long long)(STACK_TOP - 4096));
     } else if (rest == "/statm") {
-        snprintf(buf, sizeof buf, "25600 1000 500 10 0 1000 0\n");
+        snprintf(buf, sizeof buf, "%llu %llu 0 0 0 %llu 0\n", (unsigned long long)u.size / 4096, (unsigned long long)u.rss / 4096, (unsigned long long)u.size / 4096);
     } else if (rest == "/status") {
-        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n",
-                 n.comm, g_umask, zombie ? "Z (zombie)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, p->pid, p->ppid);
+        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nThreads:\t1\n",
+                 n.comm, g_umask, zombie ? "Z (zombie)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, p->pid, p->ppid,
+                 (unsigned long long)u.size >> 10, (unsigned long long)u.rss >> 10);
     } else if (rest == "/comm") {
         snprintf(buf, sizeof buf, "%.15s\n", n.comm);
     } else if (rest == "/cmdline") {
@@ -1156,6 +1242,12 @@ static bool proc_file(const std::string& gp, std::string& out) {
     } else return false;
     out = buf;
     return true;
+}
+
+// The kernel makes the content of these files when they are read from the start.
+static void refresh_vfile(FdObj& o) {
+    std::string now;
+    if (o.guest_path.compare(0, 6, "/proc/") == 0 && (proc_file(o.guest_path, now) || make_virtual_file(o.guest_path, now))) o.vdata.swap(now);
 }
 
 static std::vector<std::string> list_dir(const std::string& gp) {
@@ -1653,6 +1745,16 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 17: { // pread64: ReadFile with an offset also moves the file pointer
         FdView v;
         if (!fd_view((int)a0, &v)) RET(-9);
+        if (v.old) {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            FdObj& o = g_fds[(int)a0];
+            if (o.is_vfile) {
+                if (!a3) refresh_vfile(o);
+                size_t n = a3 < o.vdata.size() ? std::min<size_t>((size_t)a2, o.vdata.size() - (size_t)a3) : 0;
+                memcpy((void*)a1, o.vdata.data() + (n ? a3 : 0), n);
+                RET(n);
+            }
+        }
         if (v.old || v.null || v.zero) return false;
         if (v.pipe || v.tty) RET(-29);
         touch_pages(a1, a2);
@@ -1996,6 +2098,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         FdObj& o = it->second;
         if (o.is_dir) { if (a2 == 0) { if (!a1) o.dir_entries = list_dir(o.guest_path); o.dir_pos = (size_t)a1; } RET(o.dir_pos); }
         if (o.is_pipe || o.is_tty) RET(-29);
+        if (o.is_vfile && a2 == 0 && a1 == 0) refresh_vfile(o); // top keeps /proc/stat open and starts over
         if (o.is_vfile) { if (a2 == 0) o.vpos = std::min<size_t>((size_t)a1, o.vdata.size()); RET(o.vpos); }
         if (o.is_devnull || o.is_zero || o.is_random) RET(0);
         if (o.is_memfd) return false;
