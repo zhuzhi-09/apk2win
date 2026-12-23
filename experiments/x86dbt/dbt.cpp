@@ -1064,28 +1064,37 @@ static std::string normalize_guest_path(const std::string& raw) {
     return out.empty() ? "/" : out;
 }
 
+// Component by component, because ".." after a symlink means the parent of its target.
 static std::string resolve_guest_path(const std::string& raw, bool follow_last = true) {
-    std::string cur = normalize_guest_path(raw);
-    for (int depth = 0; depth < 40; depth++) {
-        bool replaced = false;
-        for (size_t end = cur.find('/', 1);; end = cur.find('/', end + 1)) {
-            bool last = end == std::string::npos;
-            if (last && !follow_last) break;
-            auto it = g_symlinks.find(last ? cur : cur.substr(0, end));
-            if (it != g_symlinks.end()) {
-                std::string next;
-                if (it->second.empty() || it->second[0] != '/') append_path(next, it->first.substr(0, it->first.rfind('/')));
-                append_path(next, it->second);
-                if (!last) append_path(next, cur.substr(end));
-                cur = next.empty() ? "/" : next;
-                replaced = true;
-                break;
-            }
-            if (last) break;
+    std::string out;                     // resolved so far, "" is the root
+    std::string rest = raw;              // still to do
+    if (raw.empty() || raw[0] != '/') out = g_cwd == "/" ? "" : g_cwd;
+    int links = 0;
+    for (size_t i = 0; i < rest.size();) {
+        size_t j = std::min(rest.find('/', i), rest.size());
+        size_t n = j - i;
+        if (!n || (n == 1 && rest[i] == '.')) { i = j + 1; continue; }
+        if (n == 2 && rest[i] == '.' && rest[i + 1] == '.') {
+            if (!out.empty()) out.resize(out.rfind('/'));
+            i = j + 1;
+            continue;
         }
-        if (!replaced) break;
+        size_t base = out.size();
+        out += '/';
+        out.append(rest, i, n);
+        i = j + 1;
+        bool last = rest.find_first_not_of('/', j) == std::string::npos;
+        if (last && !follow_last && j == rest.size()) break;
+        auto it = g_symlinks.find(out);
+        if (it == g_symlinks.end()) continue;
+        if (++links > 40) break; // ELOOP: the caller finds a symlink where a file should be
+        std::string next = it->second;
+        if (j < rest.size()) next += rest.substr(j);
+        out.resize(!next.empty() && next[0] == '/' ? 0 : base);
+        rest.swap(next);
+        i = 0;
     }
-    return cur;
+    return out.empty() ? "/" : out;
 }
 
 // NTFS has no ':' in names; like Cygwin, keep it as U+F03A (paths are UTF-8, see dbt.manifest).
@@ -1458,6 +1467,10 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
         exit_proc(sig);
     }
 
+    if (sa.flags & 0x80000000) { // SA_RESETHAND
+        std::lock_guard<std::mutex> lk(g_sig_mu);
+        g_sigactions[sig].handler = 0;
+    }
     u64 sp = c->gpr[4];
     if ((sa.flags & SA_ONSTACK) && c->altstack_sp && !(c->altstack_flags & 2)) {
         sp = c->altstack_sp + c->altstack_size;
@@ -1631,7 +1644,16 @@ static DWORD WINAPI guest_thread_entry(LPVOID param) {
 }
 
 // ---- Linux x86_64 system calls ----
-static std::atomic<u64> g_rng{0x9E3779B97F4A7C15ull};
+// From the CPU: the state of a generator in this process would be copied by fork.
+static void random_bytes(void* p, size_t n) {
+    for (u8* b = (u8*)p; n;) {
+        unsigned long long v;
+        while (!_rdrand64_step(&v)) _mm_pause();
+        size_t k = std::min<size_t>(n, 8);
+        memcpy(b, &v, k);
+        b += k; n -= k;
+    }
+}
 
 static bool make_virtual_file(const std::string& gp, std::string& out) {
     if (gp == "/proc/self/stat" || gp == "/proc/100/stat") {
@@ -2444,11 +2466,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         if (a3) { ((u64*)a3)[0] = 8 << 20; ((u64*)a3)[1] = ~0ull; }
         return 0;
     case 318: { // getrandom
-        u64 s = g_rng.fetch_add(0x9E3779B97F4A7C15ull);
-        for (u64 i = 0; i < a1; i++) {
-            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-            ((u8*)a0)[i] = (u8)s;
-        }
+        random_bytes((void*)a0, (size_t)a1);
         return (long long)a1;
     }
     case 319: { // memfd_create
@@ -2543,7 +2561,7 @@ extern "C" u64 dispatch(Ctx* c) {
             // Interrupted: go again unless a handler without SA_RESTART runs.
             u64 p = deliverable(c);
             int sig = p ? (int)_tzcnt_u64(p) + 1 : 0;
-            if (!sig || (g_sigactions[sig].flags & 0x10000000)) { r[0] = nr; c->next_rip -= 2; }
+            if (!sig || g_sigactions[sig].handler <= 1 || (g_sigactions[sig].flags & 0x10000000)) { r[0] = nr; c->next_rip -= 2; }
         }
         if (u64 h = take_signal(c)) return h;
         return lookup_or_translate(c->next_rip);
@@ -2775,7 +2793,7 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     u64 execfn = push_str(execfn_s.c_str());
     sp -= 16;
     u64 random = (u64)sp;
-    for (int i = 0; i < 16; i++) sp[i] = (u8)(i * 37 + 11);
+    random_bytes(sp, 16);
     sp = (u8*)((u64)sp & ~15ull);
 
     std::vector<u64> w;

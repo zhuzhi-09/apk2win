@@ -45,5 +45,13 @@ t "bg jobs" "a
 b" bash -c '(sleep 0.1; echo a) & (sleep 0.4; echo b) & wait' 
 t "utf-8 name" "中文" bash -c 'touch 中文; ls 中*'
 t "exec keeps pid" "same" bash -c 'a=$(sh -c "echo \$\$; exec sh -c \"echo \\\$\\\$\""); set -- $a; [ $1 = $2 ] && echo same'
+t "random differs" 2 bash -c '(head -c 8 /dev/urandom | od -An -tx8; head -c 8 /dev/urandom | od -An -tx8) | sort -u | wc -l'
+t ".. after a link" "ok" bash -c 'mkdir -p real/sub; echo ok > real/x; ln -s real/sub lnk; cat lnk/../x'
+t "signals and pipe writes" "3000000" perl -e 'use POSIX; pipe(R,W); if(!fork){close W; my $n=0; while(my $k=sysread(R,my $b,3000)){$n+=$k; select(undef,undef,undef,0.001) if $n%60000==0} print $n; exit} close R; $SIG{ALRM}=sub{}; my $on=pack("q4",0,20000,0,20000); my $off=pack("q4",0,0,0,0); syscall(38,0,$on,0); my $d="x"x300000; for(1..10){my $o=0; while($o<300000){my $k=syswrite(W,$d,300000-$o,$o); $o+=$k if defined $k}} close W; syscall(38,0,$off,0); wait'
+t "nonblocking pipe" "65536 EAGAIN" perl -e 'use Fcntl; use Errno; pipe(R,W); fcntl(W,F_SETFL,O_NONBLOCK|O_WRONLY); my $k=syswrite(W,"x"x100000); my $j=syswrite(W,"y"x10); print $k," ",(!defined $j && $!{EAGAIN})?"EAGAIN":"no"'
+t "ignored children" "-1" perl -e '$SIG{CHLD}="IGNORE"; for(1..5){fork or exit} print wait'
+t "stop and continue" "Stopped 0" bash -c 'exec 3>&1 >/dev/null 2>&1; set -m; sleep 0.6 & kill -STOP $!; sleep 0.2; set -- $(jobs); kill -CONT %1; wait %1; echo $2 $? >&3'
+t "deep recursion" "ok" bash -c 'f(){ [ $1 -gt 0 ] && f $(($1-1)); return 0; }; f 1500; echo ok'
+t "many arguments" "50000" bash -c 'set -- $(/bin/echo $(seq 1 50000)); echo $#'
 cd /; rm -rf /tmp/w
 [ $fails = 0 ] && echo "ALL UBUNTU TESTS PASSED"

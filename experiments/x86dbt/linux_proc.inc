@@ -14,6 +14,9 @@ struct ProcSlot {
     i32 status;                // wait(2) status
     volatile LONG64 pending;   // signals sent to the process
     i64 utime, stime;          // 100 ns, with waited-for children; valid in state 2
+    volatile LONG stop;        // 0 running, else the signal that stopped it
+    volatile LONG stop_news;   // 1 stopped, 2 continued: not yet reported by wait4
+    volatile LONG no_zombies;  // SIGCHLD ignored or SA_NOCLDWAIT: children vanish at once
 };
 static const int MAX_PROCS = 1024;
 struct Shared {
@@ -21,6 +24,9 @@ struct Shared {
     volatile LONG fg_pgid;     // foreground process group of the terminal
     volatile LONG symlink_gen; // bumped when .wkernel-symlinks.tsv changes
     u8 termios[36];
+    volatile LONG tty_lock;    // guards the two below
+    LONG tty_len;              // terminal input that was read but not used yet; shared, so that
+    char tty_buf[16384];       // a program finds what the shell read ahead
     ProcSlot procs[MAX_PROCS];
 };
 static Shared* g_sh = nullptr;
@@ -41,7 +47,8 @@ static LONG g_symlink_gen_seen = 0;
 static DWORD g_con_in_mode = 0, g_con_out_mode = 0;
 static HANDLE g_con_in = INVALID_HANDLE_VALUE, g_con_out = INVALID_HANDLE_VALUE;
 static UINT g_con_cp = 0, g_con_ocp = 0;
-static std::string g_tty_rest;       // input from the terminal the guest has not read yet
+static volatile bool g_stopped = false; // the main thread waits for SIGCONT
+static DWORD g_main_winid = 0;
 static bool g_con_stale = false;     // cloned: the console does not know this process yet
 
 static const long long EXEC_DONE = LLONG_MIN;  // from execve: the registers are the new program's
@@ -63,15 +70,40 @@ static ProcSlot* new_proc(int pid, int ppid, int pgid, int sid) {
     for (auto& p : g_sh->procs) {
         if (InterlockedCompareExchange(&p.state, 1, 0)) continue;
         p.pid = pid; p.ppid = ppid; p.pgid = pgid; p.sid = sid;
-        p.status = 0; p.pending = 0; p.utime = p.stime = 0;
+        p.status = 0; p.pending = 0; p.stop = 0; p.stop_news = 0; p.no_zombies = 0; p.utime = p.stime = 0;
         return &p;
     }
     return nullptr;
 }
 
-static bool sig_default_ignored(int s) { return s == 17 || s == 18 || (s >= 19 && s <= 23) || s == 28; }
+static bool sig_default_ignored(int s) { return s == 17 || s == 18 || s == 23 || s == 28; }
+static bool sig_default_stops(int s) { return s >= 19 && s <= 22; }
+
+// Input read ahead from the terminal, shared by the session.
+struct TtyBuf {
+    TtyBuf() { while (InterlockedCompareExchange(&g_sh->tty_lock, (LONG)GetCurrentProcessId(), 0)) Sleep(0); }
+    ~TtyBuf() { InterlockedExchange(&g_sh->tty_lock, 0); }
+    void add(const char* p, size_t n) {
+        n = std::min(n, sizeof g_sh->tty_buf - g_sh->tty_len);
+        memcpy(g_sh->tty_buf + g_sh->tty_len, p, n);
+        g_sh->tty_len += (LONG)n;
+    }
+    size_t take(void* to, size_t n, bool line) { // in line mode at most one line
+        // Converted only now: what the shell read ahead in raw mode may go to a program in line mode.
+        if (((u32*)g_sh->termios)[0] & 0x100) std::replace(g_sh->tty_buf, g_sh->tty_buf + g_sh->tty_len, '\r', '\n'); // ICRNL
+        n = std::min<size_t>(n, g_sh->tty_len);
+        if (line) if (auto* nl = (const char*)memchr(g_sh->tty_buf, '\n', n)) n = nl - g_sh->tty_buf + 1;
+        memcpy(to, g_sh->tty_buf, n);
+        g_sh->tty_len -= (LONG)n;
+        memmove(g_sh->tty_buf, g_sh->tty_buf + n, g_sh->tty_len);
+        return n;
+    }
+    void clear() { g_sh->tty_len = 0; }
+};
 
 static void post_signal(ProcSlot* p, int sig) {
+    if (sig == 18) InterlockedAnd64(&p->pending, ~(0xFll << 18)); // SIGCONT and the stop signals cancel each other
+    if (sig_default_stops(sig)) InterlockedAnd64(&p->pending, ~(1ll << 17));
     InterlockedOr64(&p->pending, 1ll << (sig - 1));
     if (p == g_me) { SetEvent(g_sig_ev); return; }
     HANDLE e = OpenEventA(EVENT_MODIFY_STATE, FALSE, sig_event_name(p->pid).c_str());
@@ -108,11 +140,12 @@ static void close_host_sockets();
         g_me->stime = s + g_child_stime;
         g_me->status = status;
         ProcSlot* parent = find_proc(g_me->ppid);
-        if (parent && parent->state == 1) {
+        if (parent && parent->state == 1 && !parent->no_zombies) {
             InterlockedExchange(&g_me->state, 2);
             post_signal(parent, 17);
         } else {
             InterlockedExchange(&g_me->state, 0);
+            if (parent) post_signal(parent, 17);
         }
     }
     // Not ExitProcess: DLL detach code does not expect to run in a cloned process.
@@ -128,6 +161,21 @@ static u64 deliverable(Ctx* c) {
     return p & (~c->sigmask | (1ull << 8));
 }
 
+// The default action of SIGTSTP and friends: the main thread waits here for SIGCONT.
+static void stop_here(int sig) {
+    ProcSlot* parent = find_proc(g_me->ppid);
+    g_stopped = true;
+    InterlockedExchange(&g_me->stop, sig);
+    InterlockedExchange(&g_me->stop_news, 1);
+    if (parent) post_signal(parent, 17);
+    while (!(g_me->pending & (1ll << 17))) WaitForSingleObject(g_wake_ev, 100); // SIGKILL: the watcher ends us
+    if (g_sigactions[18].handler <= 1) InterlockedAnd64(&g_me->pending, ~(1ll << 17));
+    InterlockedExchange(&g_me->stop, 0);
+    InterlockedExchange(&g_me->stop_news, 2);
+    g_stopped = false;
+    if (parent) post_signal(parent, 17);
+}
+
 // Whether a pending signal would interrupt a blocking call (ignored ones are dropped).
 static bool interrupted(Ctx* c) {
     u64 p = deliverable(c);
@@ -135,6 +183,14 @@ static bool interrupted(Ctx* c) {
         int sig = (int)_tzcnt_u64(p) + 1;
         p &= p - 1;
         u64 h = g_sigactions[sig].handler;
+        bool stops = h == 0 && sig_default_stops(sig);
+        if (stops && c == g_main_ctx && GetCurrentThreadId() == g_main_winid) {
+            c->tpending.fetch_and(~(1ull << (sig - 1)));
+            InterlockedAnd64(&g_me->pending, ~(1ll << (sig - 1)));
+            stop_here(sig); // the call this one is in goes on afterwards
+            p = deliverable(c);
+            continue;
+        }
         if (h > 1 || (h == 0 && !sig_default_ignored(sig))) return true;
         c->tpending.fetch_and(~(1ull << (sig - 1)));
         if (c == g_main_ctx) InterlockedAnd64(&g_me->pending, ~(1ll << (sig - 1)));
@@ -152,8 +208,8 @@ static u64 take_signal(Ctx* c) {
         if (c == g_main_ctx) InterlockedAnd64(&g_me->pending, ~(LONG64)bit);
         u64 h = g_sigactions[sig].handler;
         if (h == 1 || (h == 0 && sig_default_ignored(sig))) continue;
+        if (h == 0 && sig_default_stops(sig)) { if (c == g_main_ctx) stop_here(sig); continue; }
         if (h == 0) exit_proc(sig);
-        if (sig == 2 || sig == 3) g_tty_rest.clear(); // Ctrl+C drops what was typed before it
         return deliver_signal_frame(c, sig, 0, c->next_rip, 0, true);
     }
     return 0;
@@ -202,13 +258,14 @@ static DWORD WINAPI signal_watcher(LPVOID) {
         }
         for (int round = 0;; round++) {
             if (g_me->pending & (1ll << 8)) exit_proc(9);
+            if (g_stopped) { SetEvent(g_wake_ev); break; }
             if (!interrupted(g_main_ctx)) break;
             u64 p = deliverable(g_main_ctx);
             bool fatal = false;
             int sig = 0;
             for (u64 q = p; q; q &= q - 1) {
                 sig = (int)_tzcnt_u64(q) + 1;
-                if (g_sigactions[sig].handler == 0 && !sig_default_ignored(sig)) { fatal = true; break; }
+                if (g_sigactions[sig].handler == 0 && !sig_default_ignored(sig) && !sig_default_stops(sig)) { fatal = true; break; }
             }
             if (fatal) exit_proc(sig);
             poke_main_thread();
@@ -218,6 +275,7 @@ static DWORD WINAPI signal_watcher(LPVOID) {
 }
 
 static void start_process_threads() {
+    g_main_winid = GetCurrentThreadId();
     g_sig_ev = CreateEventA(nullptr, FALSE, TRUE, sig_event_name((int)g_pid).c_str()); // set: look once
     g_wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -233,6 +291,7 @@ static BOOL WINAPI on_console_ctrl(DWORD type) {
     if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
     if (GetCurrentProcessId() != g_root_winpid) return TRUE; // attached children get it too
     FlushConsoleInputBuffer(g_con_in); // as Linux does without NOFLSH
+    { TtyBuf b; b.clear(); }
     signal_group(g_sh->fg_pgid, type == CTRL_C_EVENT ? 2 : 3);
     return TRUE;
 }
@@ -275,6 +334,25 @@ static void apply_termios() {
     SetConsoleMode(g_con_in, m);
 }
 
+// Windows makes no event of Ctrl+Z. While a program runs that does not read the terminal, this
+// looks for the key; read_tty() handles the other case.
+static DWORD WINAPI suspend_key_watcher(LPVOID) {
+    for (;;) {
+        Sleep(50);
+        u8 key = g_sh->termios[17 + 10]; // VSUSP
+        if (!(tio(3) & 1) || !key) continue; // ISIG
+        INPUT_RECORD rec[64];
+        DWORD n = 0;
+        if (!PeekConsoleInputW(g_con_in, rec, 64, &n)) continue;
+        for (DWORD i = 0; i < n; i++) {
+            if (rec[i].EventType != KEY_EVENT || !rec[i].Event.KeyEvent.bKeyDown || rec[i].Event.KeyEvent.uChar.UnicodeChar != key) continue;
+            ReadConsoleInputW(g_con_in, rec, i + 1, &n);
+            signal_group(g_sh->fg_pgid, 20);
+            break;
+        }
+    }
+}
+
 static void init_session() {
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Shared), nullptr);
     g_sh = sec ? (Shared*)MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0) : nullptr;
@@ -303,6 +381,7 @@ static void init_session() {
         SetConsoleCtrlHandler(nullptr, FALSE); // the starter may have had Ctrl+C ignored
         SetConsoleCtrlHandler(on_console_ctrl, TRUE);
         apply_termios();
+        if (HANDLE t = CreateThread(nullptr, 64 << 10, suspend_key_watcher, nullptr, 0, nullptr)) CloseHandle(t);
     }
     if (GetConsoleMode(g_con_out, &g_con_out_mode)) {
         g_con_ocp = GetConsoleOutputCP();
@@ -458,21 +537,31 @@ static bool tty_has_key() {
 }
 
 static long long read_tty(Ctx* c, u64 buf, u64 len) {
-    while (g_tty_rest.empty()) {
+    for (;;) {
         if (interrupted(c)) return -4;
+        bool canon = (tio(3) & 2) != 0;
+        if (g_me->pgid != g_sh->fg_pgid && g_me->sid == g_sh->procs[0].sid) {
+            // Only the foreground group may read; the others stop until they are in front.
+            if (g_sigactions[21].handler == 1 || (c->sigmask & (1ull << 20))) return -5;
+            signal_group(g_me->pgid, 21);
+            continue;
+        }
+        {
+            TtyBuf b;
+            if (g_sh->tty_len) return (long long)b.take((void*)buf, len, canon);
+        }
         // A console read cannot be cancelled, so only start one when there is something.
         if (!tty_has_key()) {
             HANDLE hs[] = {g_wake_ev, g_con_in};
             WaitForMultipleObjects(2, hs, FALSE, 1000);
             continue;
         }
-        bool canon = (tio(3) & 2) != 0;
         SetLastError(0);
         if (canon) {
             // Line mode. The console returns early on Ctrl+D, which ends the input when the
             // line is empty and otherwise passes on what was typed so far.
             wchar_t w[4096];
-            CONSOLE_READCONSOLE_CONTROL ctl{sizeof ctl, 0, 1u << 4, 0};
+            CONSOLE_READCONSOLE_CONTROL ctl{sizeof ctl, 0, (1u << 4) | (1u << 26), 0};
             DWORD n = 0;
             BOOL ok = ReadConsoleW(g_con_in, w, 4096, &n, &ctl);
             if (!ok || GetLastError() == ERROR_OPERATION_ABORTED || !n) {
@@ -482,6 +571,10 @@ static long long read_tty(Ctx* c, u64 buf, u64 len) {
             }
             DWORD k = 0;
             bool eof = false;
+            if ((tio(3) & 1) && wmemchr(w, 26, n)) { // Ctrl+Z
+                signal_group(g_sh->fg_pgid, 20);
+                continue;
+            }
             for (DWORD i = 0; i < n && !eof; i++) {
                 if (w[i] == 4) eof = true;
                 else if (w[i] != L'\r') w[k++] = w[i];
@@ -489,7 +582,8 @@ static long long read_tty(Ctx* c, u64 buf, u64 len) {
             if (eof && !k) return 0;
             char u[4096 * 3];
             int m = WideCharToMultiByte(CP_UTF8, 0, w, (int)k, u, sizeof u, nullptr, nullptr);
-            g_tty_rest.assign(u, m);
+            TtyBuf b;
+            b.add(u, m);
         } else {
             char u[256];
             DWORD n = 0;
@@ -497,14 +591,10 @@ static long long read_tty(Ctx* c, u64 buf, u64 len) {
                 WaitForSingleObject(g_wake_ev, 20);
                 continue;
             }
-            for (DWORD i = 0; i < n; i++) if (u[i] == '\r' && (tio(0) & 0x100)) u[i] = '\n'; // ICRNL
-            g_tty_rest.assign(u, n);
+            TtyBuf b;
+            b.add(u, n);
         }
     }
-    size_t n = std::min<size_t>(len, g_tty_rest.size());
-    memcpy((void*)buf, g_tty_rest.data(), n);
-    g_tty_rest.erase(0, n);
-    return (long long)n;
 }
 
 static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
@@ -526,8 +616,41 @@ static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     }
 }
 
+struct PipeLocalInfo { ULONG type, config, max_instances, instances, in_quota, read_avail, out_quota, write_avail, state, end; };
+
+// A blocked write that a signal cancels may have been read in part, and Windows does not say
+// how much. So only write what fits, and wait for room with a single byte.
+static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, u64 buf, u64 len) {
+    typedef LONG(NTAPI* QueryFn)(HANDLE, void*, void*, ULONG, int);
+    static auto query = (QueryFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile");
+    u64 done = 0;
+    while (done < len) {
+        u64 want = std::min<u64>(len - done, 65536);
+        PipeLocalInfo info{};
+        u64 iosb[2];
+        bool known = query && query(h, iosb, &info, sizeof info, 24 /* FilePipeLocalInformation */) >= 0 && info.state == 3;
+        bool small = len <= 4096; // PIPE_BUF: goes in one piece
+        if (known && info.write_avail < want) {
+            if (nonblock && (small || !info.write_avail)) return done ? (long long)done : -11;
+            if (!small) want = std::max<u64>(info.write_avail, 1);
+        }
+        DWORD n = 0;
+        if (!WriteFile(h, (void*)(buf + done), (DWORD)want, &n, nullptr)) {
+            long long e = win_errno();
+            if (e == -4 && !interrupted(c)) continue;
+            if (done) return (long long)done;
+            if (e == -32) c->tpending.fetch_or(1ull << 12); // SIGPIPE
+            return e;
+        }
+        done += n;
+        if (done < len && interrupted(c)) break;
+    }
+    return (long long)done;
+}
+
 static long long write_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     HANDLE h = v.hw != INVALID_HANDLE_VALUE ? v.hw : v.h;
+    if (v.pipe && len) return write_pipe(c, h, v.nonblock, buf, len);
     OVERLAPPED end{};
     end.Offset = end.OffsetHigh = 0xFFFFFFFF;
     DWORD n = 0;
@@ -557,7 +680,7 @@ static int poll_fd(int fd, int events) {
         return r;
     }
     if (v.tty) {
-        if (!g_tty_rest.empty()) return r | (events & 1);
+        if (g_sh->tty_len) return r | (events & 1);
         if (tty_has_key()) r |= events & 1;
         return r;
     }
@@ -566,11 +689,16 @@ static int poll_fd(int fd, int events) {
 
 static i64 ts_ms(u64 p) { return ((i64*)p)[0] * 1000 + (((i64*)p)[1] + 999999) / 1000000; }
 
-static long long do_sleep(Ctx* c, i64 ms) {
+static long long do_sleep(Ctx* c, i64 ms, u64 rem = 0) {
     ULONGLONG end = GetTickCount64() + (ULONGLONG)std::max<i64>(ms, 0);
     for (;;) {
-        if (interrupted(c)) return -4;
+        bool stop = interrupted(c);
         ULONGLONG now = GetTickCount64();
+        if (stop) {
+            i64 left = now < end ? (i64)(end - now) : 0;
+            if (rem) { ((i64*)rem)[0] = left / 1000; ((i64*)rem)[1] = left % 1000 * 1000000; }
+            return -4;
+        }
         if (now >= end) return 0;
         WaitForSingleObject(g_wake_ev, (DWORD)std::min<ULONGLONG>(end - now, 1000000));
     }
@@ -749,6 +877,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     int pid = (int)InterlockedIncrement(&g_sh->next_id);
     ProcSlot* slot = new_proc(pid, g_me->pid, g_me->pgid, g_me->sid);
     if (!slot) return -11;
+    LONG parent_no_zombies = g_me->no_zombies;
     fflush(stdout);
     fflush(stderr);
     // No other thread may be inside one of our locks when the memory is copied.
@@ -774,6 +903,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         g_main_ctx = c;
         g_threads.assign(1, c);
         g_children.clear(); // the handles belong to the parent
+        g_me->no_zombies = parent_no_zombies;
         g_child_utime = g_child_stime = 0;
         g_alarm_at.store(0);
         g_con_stale = g_con_in != INVALID_HANDLE_VALUE;
@@ -909,6 +1039,21 @@ static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage
                 int pgid = p ? p->pgid : 0;
                 if (!(want == -1 || want == it->first || (want == 0 && pgid == g_me->pgid) || (want < -1 && pgid == -want))) continue;
                 bool gone = WaitForSingleObject(it->second, 0) == WAIT_OBJECT_0;
+                if (g_me->no_zombies && (gone || !p || p->state != 1)) { // nobody to report
+                    CloseHandle(it->second);
+                    it = g_children.erase(it);
+                    if (it == g_children.end()) break;
+                    --it;
+                    continue;
+                }
+                if (p && p->state == 1 && !gone) {
+                    LONG news = p->stop_news;
+                    if ((news == 1 && (options & 2)) || (news == 2 && (options & 8))) { // WUNTRACED, WCONTINUED
+                        InterlockedExchange(&p->stop_news, 0);
+                        if (status) *status = news == 1 ? (u32)(p->stop << 8 | 0x7F) : 0xFFFF;
+                        return it->first;
+                    }
+                }
                 if (!gone && !(p && p->state == 2)) {
                     if (hs.size() < MAXIMUM_WAIT_OBJECTS) hs.push_back(it->second);
                     continue;
@@ -1104,7 +1249,15 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (!v.tty) RET(-25);
         switch (a1) {
         case 0x5401: memcpy((void*)a2, g_sh->termios, 36); RET(0);
-        case 0x5402: case 0x5403: case 0x5404: memcpy(g_sh->termios, (void*)a2, 36); apply_termios(); RET(0);
+        case 0x5402: case 0x5403: case 0x5404: 
+            memcpy(g_sh->termios, (void*)a2, 36);
+            apply_termios();
+            if (a1 == 0x5404) { // TCSETSF drops unread input
+                TtyBuf b;
+                b.clear();
+                FlushConsoleInputBuffer(g_con_in);
+            }
+            RET(0);
         case 0x540F: *(i32*)a2 = g_sh->fg_pgid; RET(0);
         case 0x5410: g_sh->fg_pgid = *(i32*)a2; RET(0);
         case 0x5413: { // TIOCGWINSZ
@@ -1395,7 +1548,31 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         GuestSigAction old = g_sigactions[sig];
         if (a1) memcpy(&g_sigactions[sig], (const void*)a1, sizeof(GuestSigAction));
         if (a2) memcpy((void*)a2, &old, sizeof old);
+        if (a1 && sig == 17) g_me->no_zombies = g_sigactions[17].handler == 1 || (g_sigactions[17].flags & 2);
         RET(0);
+    }
+    case 128: { // rt_sigtimedwait: signals to the main thread or the process
+        if (c != g_main_ctx) return false;
+        u64 set = *(u64*)a0 & ~(1ull << 8);
+        i64 end = a2 ? (i64)GetTickCount64() + ts_ms(a2) : -1;
+        for (;;) {
+            if (u64 hit = (c->tpending.load() | (u64)g_me->pending) & set) {
+                int sig = (int)_tzcnt_u64(hit) + 1;
+                c->tpending.fetch_and(~(1ull << (sig - 1)));
+                InterlockedAnd64(&g_me->pending, ~(1ll << (sig - 1)));
+                if (a1) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; }
+                RET(sig);
+            }
+            if (int sig = c->sigwait_sig.exchange(0)) { // tgkill from another thread
+                if (a1) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; }
+                RET(sig);
+            }
+            if (interrupted(c)) RET(-4);
+            i64 left = end < 0 ? 20 : end - (i64)GetTickCount64();
+            if (left <= 0) RET(-11);
+            HANDLE hs[] = {g_wake_ev, c->sigwait_ev};
+            WaitForMultipleObjects(2, hs, FALSE, (DWORD)std::min<i64>(left, 20));
+        }
     }
     case 14: { // rt_sigprocmask
         u64 old = c->sigmask;
@@ -1419,11 +1596,11 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         while (!interrupted(c)) WaitForSingleObject(g_wake_ev, 1000);
         RET(-4);
     }
-    case 35: RET(do_sleep(c, ts_ms(a0)));
+    case 35: RET(do_sleep(c, ts_ms(a0), a1));
     case 230: { // clock_nanosleep
         i64 ms = ts_ms(a2);
         if (a1 & 1) { i64 now[2]; sys(c, 228, a0, (u64)now, 0, 0, 0, 0); ms -= ts_ms((u64)now); }
-        RET(do_sleep(c, ms));
+        RET(do_sleep(c, ms, (a1 & 1) ? 0 : a3));
     }
     case 37: case 38: case 36: { // alarm, setitimer, getitimer
         if (nr != 37 && a0 != 0) RET(nr == 36 ? 0 : -22); // only ITIMER_REAL
