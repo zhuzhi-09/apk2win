@@ -278,12 +278,13 @@ int main(int argc, char **argv) {
         char m[128], up[PROP_VALUE_MAX];
         if (!booted && __system_property_get("sys.boot_completed", up) && up[0] == '1') {
             booted = true;
+            if (find("x86dbt-desktop")) start(find("x86dbt-desktop"));
             // There is no setup wizard, which would say so; until then neither the home key nor the settings work.
             // Apps stay in the background, as one expects on a desktop. (Until 12-24 only four of them did.)
             if (!fork()) {
                 execl("/system/bin/sh", "sh", "-c", "for x in 'set ac 1' 'set level 100' 'set status 2'; do cmd battery $x; done; " // there is none, which it takes for an empty one
                       "settings put global stay_on_while_plugged_in 7; locksettings set-disabled true; input keyevent WAKEUP; "
-                      "device_config delete activity_manager max_cached_processes; settings put global device_provisioned 1; "
+                      "device_config delete activity_manager max_cached_processes; settings put global captive_portal_mode 0; settings put global device_provisioned 1; "
                       "settings put secure user_setup_complete 1; settings put system screen_off_timeout 2147483647; "
                       "for p in com.google.android.healthconnect.controller com.google.android.federatedcompute com.google.android.ondevicepersonalization.services "
                       "com.google.android.rkpdapp com.google.android.cellbroadcastreceiver com.android.managedprovisioning com.android.dynsystem "

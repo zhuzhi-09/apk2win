@@ -132,6 +132,29 @@ static bool set_property(const std::string& name, const std::string& value) {
     return true;
 }
 
+// The network of Windows, for desktop/src/x86dbt/Desktop.java to tell Android of: the adapter that leads outside.
+static void windows_network(std::map<std::string, std::string>& props) {
+    HMODULE lib = LoadLibraryExA("iphlpapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto get = lib ? (decltype(&GetAdaptersAddresses))GetProcAddress(lib, "GetAdaptersAddresses") : nullptr;
+    if (!get) return;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    ULONG size = 64 << 10;
+    std::vector<u8> room(size);
+    auto* list = (IP_ADAPTER_ADDRESSES*)room.data();
+    if (get(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, list, &size)) return;
+    auto text = [](const SOCKET_ADDRESS& a) { char b[64] = ""; inet_ntop(AF_INET, &((sockaddr_in*)a.lpSockaddr)->sin_addr, b, sizeof b); return std::string(b); };
+    IP_ADAPTER_ADDRESSES* best = nullptr;
+    for (auto* a = list; a; a = a->Next)
+        if (a->OperStatus == IfOperStatusUp && a->FirstUnicastAddress && a->FirstGatewayAddress && (!best || a->Ipv4Metric < best->Ipv4Metric)) best = a;
+    if (!best) return;
+    props["x86dbt.net.address"] = text(best->FirstUnicastAddress->Address) + "/" + std::to_string(best->FirstUnicastAddress->OnLinkPrefixLength);
+    props["x86dbt.net.gateway"] = text(best->FirstGatewayAddress->Address);
+    std::string dns;
+    for (auto* d = best->FirstDnsServerAddress; d; d = d->Next) dns += (dns.empty() ? "" : ",") + text(d->Address);
+    props["x86dbt.net.dns"] = dns;
+}
+
 static void write_properties() {
     std::map<std::string, std::string> props;
     for (const char* file : {"/system/build.prop", "/system_ext/etc/build.prop", "/vendor/build.prop", "/product/etc/build.prop"}) {
@@ -169,6 +192,7 @@ static void write_properties() {
         std::istringstream in(e);
         for (std::string kv; std::getline(in, kv, ';');) if (size_t eq = kv.find('='); eq != std::string::npos) props[kv.substr(0, eq)] = kv.substr(eq + 1);
     }
+    windows_network(props);
     // The time zone and language of Windows. Its copy of ICU knows the usual name of the zone.
     if (HMODULE icu = LoadLibraryExA("icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         typedef i32 (*DefaultZone)(wchar_t*, i32, i32*);

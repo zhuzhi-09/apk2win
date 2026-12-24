@@ -2219,3 +2219,13 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 主程序（ELF 加载器放的段）在 maps 里还没有名字，应该是 `/system/bin/app_process64`。
 - **接着做：** 上面几个调用、主程序的 maps 名字、联网、解码器服务、传感器。
 
+### M4.4 联网（12-24 17:00，已实测）
+
+- 原来就能用 IP 连外网，缺的是 DNS 和"安卓认为有网络"。
+- `dbt.exe` 启动时把 Windows 通外网的网卡的地址、网关、DNS 写进属性 `x86dbt.net.*`（`windows_network`，`linux_android.inc`；启动后网络变了不会更新）。
+- 新的 Java 常驻程序 `desktop/src/x86dbt/Desktop.java`（`x86dbt-desktop.jar` 放 `/system/framework`，`x86dbt.rc` 里的服务 `x86dbt-desktop`，uid 1000，开机完成后由 `android-init` 启动），用 `NetworkAgent` 登记一个以太网。编译用的系统接口桩在 `desktop/stubs`。`desk.sh` 单独编译并安装它。以后多窗口、输入法也放这里。
+- `captive_portal_mode 0`：不去连谷歌的检测网址，直接算可用。
+- 结果：默认网络 100，状态 VALIDATED，`example.com` 解析并返回 HTTP 200。
+- 没做：`eth0` 在 netlink、ioctl、`/proc/net` 里还不存在（`NetworkInterface` 枚举不到）；网络变化不跟踪；ICMP 套接字不支持（`ping`）。
+- PiliPlus 仍停在启动图，网易云仍退出：都不只是网络问题。
+

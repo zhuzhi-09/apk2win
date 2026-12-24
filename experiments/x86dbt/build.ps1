@@ -50,6 +50,16 @@ if ((Test-Path $d8) -and $A2W.JdkBin) {
 } elseif (Test-Path (Join-Path $repoRoot '.cache\hello.jar')) {
     Copy-Item (Join-Path $repoRoot '.cache\hello.jar') "$out\hello.jar" -Force
 }
+# What runs inside Android for the desktop (see desktop/src/x86dbt/Desktop.java), against stubs of a few system classes.
+$platform = Join-Path (Split-Path (Split-Path $A2W.BuildTools)) 'platforms\android-35\android.jar'
+if ((Test-Path $d8) -and $A2W.JdkBin -and (Test-Path $platform)) {
+    $stubs = Join-Path $out 'desktop\stubs'
+    $cls = Join-Path $out 'desktop\cls'
+    foreach ($d in $stubs, $cls) { if (Test-Path $d) { Remove-Item -Recurse -Force $d }; New-Item -ItemType Directory -Force $d | Out-Null }
+    Run $javac --release 17 -nowarn -cp $platform -d $stubs @(Get-ChildItem -Recurse -Filter *.java (Join-Path $here 'desktop\stubs') | ForEach-Object { $_.FullName })
+    Run $javac --release 17 -nowarn -cp "$platform;$stubs" -d $cls @(Get-ChildItem -Recurse -Filter *.java (Join-Path $here 'desktop\src') | ForEach-Object { $_.FullName })
+    Run $d8 --min-api 34 --lib $platform --classpath $stubs --output "$out\x86dbt-desktop.jar" @(Get-ChildItem -Recurse -Filter *.class $cls | ForEach-Object { $_.FullName })
+}
 # fork for ZygoteTest, and what init does for the zygote.
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -shared -fPIC -o "$out\libzygotetest.so" (Join-Path $here 'zygotetest.c')
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -static -o "$out\zygote-init" (Join-Path $here 'zygote-init.c')
