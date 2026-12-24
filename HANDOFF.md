@@ -2061,3 +2061,12 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 现在：`PackageManagerService` 抛 `There must be exactly one permissions manager; found []`。推测（未验证）：权限控制器在 `com.android.permission` 这个 APEX 里，而原版 `apexd` 没有激活任何 APEX，返回空列表，所以 `/apex/*/priv-app` 没被扫描。办法：写替身 `apexservice`，按 `/apex/*/apex_manifest.pb` 回答 `getActivePackages`/`getAllPackages`，并生成 `/apex/apex-info-list.xml`。
 - `bpf.progs_loaded=1` 试过，会让 `gpuservice` 崩溃，已撤回。`dbt.exe` 需要用 `b.sh` 重编。
 
+**里程碑（12-24 11:51）：安卓 16 主界面（Launcher3）显示出来了。** 开机约 1 分钟；截图 `D:\claude-work\launcher-first.png`。脚本备份在 `D:\claude-work\x86dbt-scripts`：`bg.sh <秒>` 开机并每 10 秒截图（确认没有别的会话在跑），`st.sh` 看进度，`ss.sh` 是完整的服务列表，`wipe.sh` 清 `/data`，`cr.sh <秒> <进程>` 取原生崩溃栈，`sym2.py` 解析符号，`mem.ps1`/`memlog.ps1` 看内存。
+- 内存回收器：没有 `userfaultfd` 时 ART 的 CMC 会写坏堆，所以用 `odrefresh --compile` 重编译成 CC（`od.sh`，约 5 分钟，产物在 `/data/misc/apexdata/com.android.art`，清 `/data` 时不能删）。
+- 新增：`linux_bpf.inc`（BPF 映射表，程序只登记不执行）、`linux_input.inc`（触摸屏和键盘）、`apex-service.c`（代替 `apexd`）、`iptables-restore.c`（替身）、`x86dbt.rc`；`linux_net.inc` 里有 netlink 应答、抽象套接字名、`SCM_RIGHTS`；`linux_binder.inc` 支持 HIDL 的散布缓冲。
+- 缺硬件的服务由 `tools/extract-android16-rootfs.py` 的 `drop_missing_hardware` 去掉清单。
+- 内存：整套约 6 至 7 GB 提交量（8 GB 内存的机器很紧）。首进程的 `memory_guard` 在剩余不足 1.5 GB 时让 Windows 扩容页面文件，实在不够就结束会话。**同一时间只能跑一套。**
+- 小块内存不能"用到才提交"：缺页时 Windows 会往客体栈顶下方写异常记录，破坏 System V 的红区。
+- 用户解锁要靠干净的 `/data`：首次开机中途崩溃会留下半套锁屏密钥，之后永远解不开，这时用 `wipe.sh`。
+- 已知问题：偶尔开机卡在 `StartAudioService`（音频硬件服务没注册上）；权限控制器偶发段错误（地址 1）；图形是纯软件渲染。
+

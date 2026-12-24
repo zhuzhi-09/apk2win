@@ -290,7 +290,7 @@ int main(int argc, char **argv) {
             s->pid = 0;
             state(s, "stopped");
             if (!strcmp(s->name, "bpfloader")) __system_property_set("bpf.progs_loaded", "1");
-            if (!s->oneshot && !s->disabled && ++s->fails < 4) { if (now() - s->started < 1) usleep(300000); start(s); }
+            if (!s->oneshot && !s->disabled && ++s->fails < 20) { if (now() - s->started < 5) usleep(500000); start(s); } // audioserver comes before its hardware service
         }
     }
 }
