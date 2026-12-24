@@ -2293,3 +2293,29 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - **没解决**：PiliPlus 启动时约 6 次里崩 1 次（Dart 代码里一个错误的压缩指针，`addr 600f37c112e0`），原因没查。
 - `SoundTest.java`（`app_process` 跑，参数：采样率 秒数）、`meter.ps1`（读 Windows 输出音量）、`upw.sh`（带窗口且能跑命令）。
 
+### M5.1 压缩上下文前的状态（12-24 21:05）
+
+**正在做：adb（代码一行都没改，只看了资料）**
+- `adbd` 在镜像里：`/apex/com.android.adbd/bin/adbd`，服务定义在 `apex/com.android.adbd/etc/init.rc`（`adbd`，`disabled`，`socket adbd seqpacket 660 system system`，参数 `--root_seclabel=u:r:su:s0`）。属性里 `ro.adb.secure=0`（不用在手机上确认）。
+- **用户的要求（21:08）：和真机一样，要手动开启。** 默认不启动；在"开发者选项"打开"USB 调试"（`settings global adb_enabled=1`，系统随后设置 `persist.sys.usb.config`/`sys.usb.config` 含 `adb`）才启动 `adbd`，关掉就停；`ro.adb.secure=1`，第一次连接弹窗确认电脑的密钥（`AdbDebuggingManager`，要 `/dev/socket/adbd`）；"USB 调试"只监听本机，局域网要另外手动开"无线调试"。先验证 `ro.debuggable=0` 时开发者选项能不能正常打开。
+- 最初的计划（开机就启动、不确认，已被上一条取代，端口和监听的做法仍可用）：`write_properties` 加 `service.adb.tcp.port=5555`；`android-init.c` 开机完成后像 `x86dbt-desktop` 那样启动 `adbd`；**只监听本机**：`net_sys` 的 bind 里，`adbd` 绑定任意地址时换成 127.0.0.1（IPv6 双栈套接字换成 ::ffff:127.0.0.1），因为不需要认证，不能让局域网连进来。
+- 要留意：`adbd` 用 minijail 换到 uid 2000，可能用到 `prctl` 的 PR_GET/SET_SECUREBITS（27、28，现在没实现）；电脑上的 adb 会自己扫 5555 端口，设备可能显示成 `emulator-5554`。
+- 测试顺序：`adb connect 127.0.0.1:5555`、`adb shell 命令`、`push/pull`、`install`。之后补 `/dev/ptmx` 和 `/dev/pts`（交互式 shell，Termux 也要）、`logcat`（要跑真的 logd，现在日志直接写到 stderr）。
+- adb 在 `E:\DevTools\android-sdk\platform-tools\adb.exe`（37.0.1）。
+
+**之后的顺序（用户认可或提过的）**
+1. adb（用户说"先试试adb"）。
+2. Windows 输入法、多窗口、桌面常驻/后台两种模式。
+3. 显卡硬解：Codec2 组件加 D3D11/Media Foundation；先确认虚拟机的显卡支不支持。
+4. PiliPlus 启动偶发崩溃（约 7 次 1 次）；arm64 启动慢（约 40 秒）；米游社启动超时。
+5. 内存：空闲曾量到 2.06 GB，之后又多了服务，没重新量；目标 2 GB 以内，不靠杀后台。
+6. 小缺口：麦克风、`ptrace`、`meminfo` 字段、挂载表、主线程栈 8 MB。
+
+**网易云**：放下了，用户取消了目标。用户说让 Antigravity 查公开资料，结果还没贴回来；贴回来后先核对来源，绕过加固的办法不用。用户如果给旧版官方安装包可以测。
+
+**怎么干活**
+- 脚本目录 `D:\claude-work\temp\claude\s\087324269232\scratchpad`（备份在 `D:\claude-work\x86dbt-scripts`）：`b.sh` 编译 dbt（只显示错误；失败时没有 `out/dbt.exe`）、`ai.sh` 编译安装 android-init、`up.sh` 无窗口启动、`upw.sh` 有窗口且能跑命令、`g.sh "命令" 秒` 在安卓里执行、`end.ps1` 只结束自己的会话、`prof.sh` 采样、`meter.ps1` 音量、`nb.sh` 切换转译器（现在是 digitalis）。根文件系统 `/data/local/tmp`：`st.sh <n>` 启动 PiliPlus n 次、`asapp`、`probe.sh`、`access.sh`。
+- 用户自己启动：`experiments\x86dbt\android.ps1`，日志 `%TEMP%\x86dbt-android.log`。用户开着窗口时不要启动第二个，也不要在同一个根文件系统上跑别的 dbt（会改写属性文件）；测试用 `ubuntu-rootfs-amd64`。
+- 回归约 6 分钟，期间不能启动安卓，也不能重编译 `out/dbt.exe`。先 `git add`，通过后再提交。从不推送。
+- 真机对比：`D:\claude-work\ssh\phone.sh <脚本>`（只读，不用 su）。用户可能已关掉 SSH。
+
