@@ -2229,3 +2229,14 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 没做：`eth0` 在 netlink、ioctl、`/proc/net` 里还不存在（`NetworkInterface` 枚举不到）；网络变化不跟踪；ICMP 套接字不支持（`ping`）。
 - PiliPlus 仍停在启动图，网易云仍退出：都不只是网络问题。
 
+### M4.5 音视频编解码，边沿触发的 epoll，CPU 时钟（12-24 17:20，已实测）
+
+- 启动列表加了 `media.swcodec`、`mediaextractor`、`media`、`drm`。`cameraserver` 不启动：加上它的那次开机卡在动画（日志里反复等 `activity` 和 `sensor_privacy`），原因没查。
+- 编解码器的缓冲区来自 `/dev/dma_heap/system`（`dma_heap_ioctl`，`linux_drm.inc`），以前没有，所以服务登记了、格式也列得出，但一用就失败（err 14）。**只看格式列表不算可用。**
+- `CodecTest.java`（用 `app_process` 跑，类路径 `/data/local/tmp/codectest.jar`）解真实文件：3 秒 Vorbis、`screenrecord` 录的 45 帧 720×1280 H.264，都对。没有放进 `regress.ps1`（要整个安卓），`build.ps1` 也还不编译它。
+- **修了联网带来的空转**：`netd` 的 `doh-handler` 开机后占十几秒 CPU。原因是 epoll 不认 `EPOLLET`，Rust 的 tokio/mio 都用它。现在 `EpollSet` 记下报告过的状态，程序读过或没写完之后才再报告（`edge_touch`、`EdgeGen`，`linux_net.inc`），宁可多报不漏报。测试在 `test-wait.c` 的 `edges()`。
+- `CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 以前返回墙上时间，现在是真的（`cpu_clock`）；`CLOCK_REALTIME_COARSE` 以前返回开机时间，也改了。
+- **内存涨了**：空闲时少 2.06 GB 可用内存、多 3.21 GB 提交（M4.0 前后是 1.6–1.8 和 2.6–2.7）。多了四个媒体服务和 `x86dbt.desktop`（一个完整的 Java 进程）。可以试：媒体服务用到时再启动；`x86dbt.desktop` 从 zygote 分出来而不是 `app_process`。
+- 网易云仍退出，系统记录的退出状态是 0；不是编解码的问题。
+- `screenrecord` 给相对路径时，媒体扫描器会把整个 `/` 扫一遍（广播里的路径是空的）：测试时用绝对路径。
+

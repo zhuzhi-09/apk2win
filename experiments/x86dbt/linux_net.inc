@@ -753,7 +753,39 @@ static void netlink_request(NetSock& s, const Bytes& d) {
         at += (h.len + 3) & ~3u;
     }
 }
-struct EpollSet { std::map<int, std::pair<u32, u64>> watch; }; // fd -> events, data
+// Edge-triggered descriptors (EPOLLET) are reported when something about them is new: a bit that was
+// not there at the last look, or one that was reported and since then the program has read (or could
+// not write all it wanted), which `EdgeGen` counts. That may be once too often, but never too seldom:
+// what arrives before the program has read what was there is found when it has.
+struct Watch { u32 events; u64 data; u32 seen = 0, in = 0, out = 0; std::shared_ptr<EdgeGen> gen; };
+struct EpollSet { std::map<int, Watch> watch; }; // by descriptor
+static std::atomic<bool> g_edges{false};  // is there any?
+static std::atomic<u32> g_edge_seq{0};    // changes with each EdgeGen
+static Waiters g_edge_waiters;            // threads in epoll_wait with such descriptors; under g_fd_mu
+static constexpr u32 EPOLLET_ = 1u << 31, ONESHOT_ = 1u << 30;
+static void edge_touch(u64 nr, u64 a0, u64 a2, long long ret) { // after each system call
+    if (!g_edges.load(std::memory_order_relaxed)) return;
+    bool in = false, out = false;
+    switch (nr) {
+    case 0: case 19: case 45: case 47: case 299: case 43: case 288: in = ret > 0 || ret == -11 || (ret == 0 && nr != 0 && nr != 19); break;
+    case 1: case 44: out = ret == -11 || (ret >= 0 && (u64)ret < a2); in = nr == 1; break; // each write to an eventfd is news to its readers
+    case 20: case 46: case 307: case 40: out = true; break;
+    case 42: case 48: case 286: in = out = true; break; // connect, shutdown, timerfd_settime
+    default: return;
+    }
+    if (!in && !out) return;
+    std::lock_guard<std::mutex> lk(g_fd_mu);
+    auto it = g_fds.find((int)a0);
+    if (it == g_fds.end() || !it->second.edge) return;
+    FdObj& o = it->second;
+    if (nr == 1 && !o.ev) in = false;
+    if ((nr == 45 || nr == 47) && !ret && o.net && !o.net->dgram) in = false; // the end stays the end
+    if (!in && !out) return;
+    if (in) o.edge->in++;
+    if (out) o.edge->out++;
+    g_edge_seq++;
+    g_edge_waiters.wake();
+}
 
 struct PollItem { int fd; int events; int revents; };
 
@@ -768,7 +800,8 @@ static i64 poll_event(Ctx* c) { // the thread's event, as the process with the s
 }
 
 // One look at all items, waiting up to `us` (< 0: any time) if nothing is ready.
-static int poll_round(std::vector<PollItem>& items, i64 us) {
+// `edge_seq`: also until g_edge_seq is not that any more.
+static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq = nullptr) {
     Ctx* c = cur_ctx();
     int n = 0;
     std::vector<size_t> net;
@@ -799,6 +832,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us) {
     HANDLE mine = net.empty() ? c->wake_ev : c->poll_ev;
     // Listed first and looked at then, so that nothing is missed.
     if (wait) {
+        if (edge_seq) { std::lock_guard<std::mutex> lk(g_fd_mu); g_edge_waiters.add(mine); if (g_edge_seq != *edge_seq) us = 0; }
         for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.add(mine); }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.add(mine); if (t->at) us = std::min(us, std::max<i64>(t->at - now_us(), 0)); }
     }
@@ -824,6 +858,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us) {
         }
     }
     if (wait) {
+        if (edge_seq) { std::lock_guard<std::mutex> lk(g_fd_mu); g_edge_waiters.remove(mine); }
         for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.remove(mine); }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.remove(mine); }
     }
@@ -1220,7 +1255,18 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         if (a1 == 3 && !have) RET(-2);
         u64 data;
         memcpy(&data, (void*)(a3 + 4), 8);
-        ep->watch[fd] = {*(u32*)a3, data};
+        Watch w{*(u32*)a3, data};
+        if (w.events & EPOLLET_) {
+            FdObj& o = g_fds[fd];
+            if (!o.edge) {
+                o.edge = std::make_shared<EdgeGen>();
+                for (auto& kv : g_fds) if ((o.net && kv.second.net == o.net) || (o.ev && kv.second.ev == o.ev)) kv.second.edge = o.edge; // its duplicates
+            }
+            w.gen = o.edge;
+            g_edges = true;
+        }
+        ep->watch[fd] = w;
+        if (g_edges) { g_edge_seq++; g_edge_waiters.wake(); }
         RET(0);
     }
     case 441: // epoll_pwait2: the time is a timespec
@@ -1228,28 +1274,58 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         i64 us = nr == 441 ? (a3 ? ts_us(a3) : -1) : (i32)a3 < 0 ? -1 : (i64)(i32)a3 * 1000;
         if ((i32)a2 <= 0) RET(-22);
         i64 end = us < 0 ? -1 : now_us() + us;
-        for (bool first = true;; first = false) {
+        struct Gen { u32 in, out; };
+        for (bool look = true;; look = !look) { // a look at everything, then a wait for what is new
             std::vector<PollItem> items;
+            std::vector<Gen> gens;
+            u32 seq = g_edge_seq;
+            bool edges = false;
             {
                 std::lock_guard<std::mutex> lk(g_fd_mu); // read afresh: other threads may change the set
-                for (auto& kv : ep->watch) if (kv.second.first != (1u << 30)) items.push_back({kv.first, (int)(kv.second.first & 0x2005), 0});
+                for (auto& kv : ep->watch) {
+                    Watch& w = kv.second;
+                    if (w.events == ONESHOT_) continue;
+                    int want = (int)(w.events & 0x2005);
+                    Gen g{};
+                    if (w.gen) {
+                        edges = true;
+                        g = {w.gen->in, w.gen->out};
+                        if (!look && g.in == w.in && g.out == w.out) {
+                            want &= ~w.seen;
+                            if (w.seen & (POLLERR_ | POLLHUP_)) continue;
+                        }
+                    }
+                    items.push_back({kv.first, want, 0});
+                    gens.push_back(g);
+                }
             }
             i64 left = end < 0 ? -1 : std::max<i64>(end - now_us(), 0);
-            if (poll_round(items, first ? 0 : left)) {
+            if (poll_round(items, look ? 0 : left, edges && !look ? &seq : nullptr) || edges) {
                 int n = 0;
                 std::lock_guard<std::mutex> lk(g_fd_mu);
-                for (auto& i : items) {
-                    auto w = ep->watch.find(i.fd);
-                    if (!i.revents || w == ep->watch.end() || n >= (i32)a2) continue;
+                for (size_t k = 0; k < items.size(); k++) {
+                    PollItem& i = items[k];
+                    auto it = ep->watch.find(i.fd);
+                    if (it == ep->watch.end() || it->second.events == ONESHOT_ || n >= (i32)a2) continue;
+                    Watch& w = it->second;
+                    if (w.gen) {
+                        if (gens[k].in != w.in) { w.seen &= ~(u32)(POLLIN_ | POLLRDHUP_); w.in = gens[k].in; }
+                        if (gens[k].out != w.out) { w.seen &= ~(u32)POLLOUT_; w.out = gens[k].out; }
+                        w.seen &= (u32)i.revents | ~(u32)(i.events | POLLERR_ | POLLHUP_); // what has gone may come again
+                        if (!((u32)i.revents & ~w.seen)) continue;
+                        w.seen |= (u32)i.revents;
+                    }
+                    if (!i.revents) continue;
                     u8* e = (u8*)a1 + n++ * 12;
                     *(u32*)e = (u32)i.revents;
-                    memcpy(e + 4, &w->second.second, 8);
-                    if (w->second.first & (1u << 30)) w->second.first = 1u << 30; // EPOLLONESHOT: off until re-armed
+                    memcpy(e + 4, &w.data, 8);
+                    if (w.events & ONESHOT_) w.events = ONESHOT_; // EPOLLONESHOT: off until re-armed
                 }
                 if (n) RET(n);
             }
             if (interrupted(c)) RET(-4);
             if (!left) RET(0);
+            if (!look && !edges) look = true; // as before: go on waiting
         }
     }
     case 283: { // timerfd_create

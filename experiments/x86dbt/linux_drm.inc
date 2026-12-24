@@ -124,6 +124,28 @@ static bool drm_map(DrmFile& f, u64 off, FdObj* o) { // the offset names the buf
     o->is_memfd = true; o->section = g.section; o->memfd_size = g.size;
     return true;
 }
+// DMA_HEAP_IOCTL_ALLOC: a buffer as a descriptor, for any process to map.
+static long long dma_heap_ioctl(int fd, u64 arg) {
+    struct Alloc { u64 len; u32 fd, fd_flags; u64 heap_flags; }* a = (Alloc*)arg;
+    if (!a) return -14;
+    if (!a->len || a->fd || a->heap_flags) return -22;
+    std::lock_guard<std::mutex> lk(g_fd_mu);
+    auto it = g_fds.find(fd);
+    if (it == g_fds.end()) return -9;
+    if (it->second.guest_path != DMA_HEAP) return -25;
+    u64 size = (a->len + 0xFFF) & ~0xFFFull;
+    FdObj o;
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_EXECUTE_READWRITE, (DWORD)(size >> 32), (DWORD)size, nullptr);
+    if (!sec) return -12;
+    o.section = sec;
+    o.is_memfd = true; o.memfd_size = size; o.id = new_shared_key();
+    o.guest_path = "/dmabuf:";
+    o.acc = a->fd_flags & 3;
+    o.cloexec = (a->fd_flags & 02000000) != 0;
+    a->fd = (u32)alloc_fd_locked(std::move(o));
+    return 0;
+}
 static void put_u32s(u64 to, u32* count, std::initializer_list<u32> v) {
     if (to && *count >= v.size()) memcpy((void*)to, v.begin(), v.size() * 4);
     *count = (u32)v.size();

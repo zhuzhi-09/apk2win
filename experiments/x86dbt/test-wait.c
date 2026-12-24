@@ -76,8 +76,62 @@ static void pi_mutex(void) { // Android's audio server has these
     if (broken || counted != 80000) { bad++; printf("[FAIL] two threads had a priority inheritance mutex\n"); }
     result("80000 rounds with a priority inheritance mutex", now() - t0, 0, 10000);
 }
+// Edge-triggered epoll, as Rust's libraries use it: news are told once, and no news is missed.
+static void check(int ok, const char* what) { if (!ok) { bad++; printf("[FAIL] epoll, edges: %s\n", what); } }
+static int ep, es[2], een;
+static int news(int ms) { struct epoll_event e = {0}; int n = epoll_wait(ep, &e, 1, ms); return n == 1 ? (int)e.events : -n; }
+static void* edge_echo(void* p) { // reads all there is after each event; a byte back for each
+    char b[64];
+    for (int got = 0; got < 3000;) {
+        struct epoll_event e;
+        if (epoll_wait(ep, &e, 1, 3000) != 1) { check(0, "an event got lost"); break; }
+        for (int n; (n = read(es[0], b, sizeof b)) > 0;) { got += n; write(es[0], b, n); }
+    }
+    return p;
+}
+static void edges(void) {
+    char b[8];
+    ep = epoll_create1(0);
+    een = eventfd(0, EFD_NONBLOCK);
+    socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, es);
+    struct epoll_event e = {EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, {.u32 = 1}}, v = {EPOLLIN | EPOLLET, {.u32 = 2}};
+    epoll_ctl(ep, EPOLL_CTL_ADD, es[0], &e);
+    check(news(100) == EPOLLOUT, "writable at first");
+    double t0 = now(), c0 = clock();
+    check(news(300) == 0, "writable, told twice");
+    check(now() - t0 > 290, "the wait was too short");
+    check((clock() - c0) / CLOCKS_PER_SEC < 0.15, "the wait took CPU time");
+    write(es[1], "ab", 2);
+    check(news(100) & EPOLLIN, "data");
+    check(news(20) == 0, "the same data, told twice");
+    read(es[0], b, 8);
+    write(es[1], "c", 1);
+    check(news(100) & EPOLLIN, "data after a read");
+    read(es[0], b, 8);
+    news(0);
+    epoll_ctl(ep, EPOLL_CTL_ADD, een, &v);
+    uint64_t one = 1;
+    for (int i = 0; i < 3; i++) { write(een, &one, 8); check(news(100) & EPOLLIN, "an eventfd that nobody reads"); check(news(0) == 0, "an eventfd, told twice"); }
+    epoll_ctl(ep, EPOLL_CTL_DEL, een, NULL);
+    pthread_t t;
+    pthread_create(&t, NULL, edge_echo, NULL);
+    t0 = now();
+    for (int i = 0; i < 3000; i++) {
+        struct pollfd p = {es[1], POLLIN, 0};
+        write(es[1], "x", 1);
+        if (poll(&p, 1, 3000) != 1) { check(0, "no answer"); break; }
+        read(es[1], b, 1);
+    }
+    pthread_join(t, NULL);
+    result("3000 answers by edges", (now() - t0) / 3000, 0, 2);
+    close(es[1]);
+    check(news(100) & EPOLLRDHUP, "the end");
+    check(read(es[0], b, 1) == 0, "nothing after the end");
+    check(news(20) == 0, "the end, told twice");
+}
 int main(void) {
     pi_mutex();
+    edges();
     ev = eventfd(0, 0);
     socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sp);
     ready("eventfd", 0, 0);

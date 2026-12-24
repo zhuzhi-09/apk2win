@@ -1042,6 +1042,8 @@ struct FdView {
 };
 
 static std::shared_ptr<DrmFile> drm_open(bool card);
+static const char DMA_HEAP[] = "/dev/dma_heap/system"; // where the codecs get their buffers
+static long long dma_heap_ioctl(int fd, u64 arg);
 static bool drm_has_event(DrmFile& f);
 static std::shared_ptr<InputFile> input_open(const std::string& gp);
 static bool input_ready(InputFile& f);
@@ -1680,6 +1682,40 @@ static ProcUsage proc_usage(ProcSlot* p) {
     return u;
 }
 
+// CPU time in ns of a process or thread: CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID, or what
+// pthread_getcpuclockid makes of an id. Windows' times go in steps of 15.6 ms, its cycles do not.
+static i64 cpu_clock(i32 clock) {
+    static const double per_ns = [] {
+        LARGE_INTEGER f, a, b;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&a);
+        u64 t = __rdtsc();
+        do QueryPerformanceCounter(&b); while (b.QuadPart - a.QuadPart < f.QuadPart / 500); // 2 ms
+        return (double)(__rdtsc() - t) / ((double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart);
+    }();
+    int id = clock < 0 ? ~(clock >> 3) : 0;
+    bool thread = clock == 3 || (clock < 0 && (clock & 4));
+    ULONG64 cycles = 0;
+    if (thread) {
+        HANDLE h = nullptr;
+        if (id && (u64)id != cur_ctx()->tid) {
+            std::lock_guard<std::mutex> lk(g_threads_mu);
+            for (Ctx* t : g_threads) if (t->tid == (u64)id && t->thread) DuplicateHandle(GetCurrentProcess(), t->thread, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            if (!h) return -1;
+        }
+        QueryThreadCycleTime(h ? h : GetCurrentThread(), &cycles);
+        if (h) CloseHandle(h);
+    } else if (!id || (u64)id == g_pid) QueryProcessCycleTime(GetCurrentProcess(), &cycles);
+    else {
+        std::string rest;
+        ProcSlot* p = proc_of("/proc/" + std::to_string(id), &rest);
+        if (!p) return -1;
+        ProcUsage u = proc_usage(p);
+        return (u.utime + u.stime) * 100;
+    }
+    return (i64)((double)cycles / per_ns);
+}
+
 struct CpuTimes { i64 idle, kernel, user, dpc, irq; ULONG irqs; }; // kernel includes the other three but user
 
 static std::vector<CpuTimes> cpu_usage() {
@@ -1913,7 +1949,8 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     } else if (is_android() && gp.compare(0, 11, "/dev/ashmem") == 0) {
         obj.is_memfd = true;
         obj.id = new_shared_key();
-    } else if (is_android() && (gp == "/dev/dri/card0" || gp == "/dev/dri/renderD128")) obj.drm = drm_open(gp == "/dev/dri/card0");
+    } else if (is_android() && gp == DMA_HEAP) obj.is_devnull = true; // see dma_heap_ioctl
+    else if (is_android() && (gp == "/dev/dri/card0" || gp == "/dev/dri/renderD128")) obj.drm = drm_open(gp == "/dev/dri/card0");
     else if (is_android() && gp.compare(0, 16, "/dev/input/event") == 0) { if (!(obj.input = input_open(gp))) return -19; }
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
         if (!(obj.binder = binder_open(dev))) return -12;
@@ -2027,7 +2064,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         st->st_mode = 0100666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; st->st_size = (i64)v.size();
         return 0;
     }
-    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0 || gp == "/dev/kmsg") && is_android())) {
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0 || gp == "/dev/kmsg" || gp == DMA_HEAP) && is_android())) {
         memset(st, 0, sizeof *st);
         if (gp.compare(0, 9, "/dev/dri/") == 0 && gp != "/dev/dri/card0" && gp != "/dev/dri/renderD128") return -2;
         st->st_rdev = gp == "/dev/dri/card0" ? 226 << 8 : gp == "/dev/dri/renderD128" ? 226 << 8 | 128 : 0;
@@ -2219,6 +2256,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         forget_waiters();
         t_timer = nullptr;
         g_fine_clock = 0;
+        g_edge_waiters.list.clear();
         for (auto& kv : g_fds) { if (kv.second.ev) { new (&kv.second.ev->mu) std::mutex; kv.second.ev->waiters.list.clear(); } if (kv.second.timer) { new (&kv.second.timer->mu) std::mutex; kv.second.timer->waiters.list.clear(); } }
         // The console handle in the process parameters is not inherited, and its number may mean
         // a pipe here before long: Windows talks to it whenever a thread starts, which then hung.
@@ -2748,7 +2786,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (v.fence) RET(fence_ioctl(v.id, (u32)a1, a2));
         if (v.drm) RET(drm_ioctl(*v.drm, (u32)a1, a2));
         if (v.input) RET(input_ioctl(*v.input, (u32)a1, a2));
-        if (a1 == 0x40086200) RET(0); // DMA_BUF_IOCTL_SYNC
+        if (a1 == 0x40086200 || a1 == 0x40046201 || a1 == 0x40086201) RET(0); // DMA_BUF_IOCTL_SYNC, DMA_BUF_SET_NAME
+        if (v.null && a1 == 0xC0184800) RET(dma_heap_ioctl((int)a0, a2));
         if (v.binder) RET(binder_ioctl(c, *v.binder, v.nonblock, (u32)a1, a2));
         if (a1 == 0x541B && v.pipe) { DWORD n = 0; PeekNamedPipe(v.h, nullptr, 0, nullptr, &n, nullptr); *(u32*)a2 = n; RET(0); }
         if (a1 == 0x5421) { // FIONBIO

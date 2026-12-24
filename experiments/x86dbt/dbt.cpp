@@ -1368,6 +1368,7 @@ struct Waiters {
 struct EventFd { std::mutex mu; u64 count = 0; bool semaphore = false; Waiters waiters; };
 struct BinderFile;
 struct DrmFile;
+struct EdgeGen { std::atomic<u32> in{0}, out{0}; }; // see EpollSet
 struct TimerFd { std::mutex mu; i64 at = 0, every = 0; bool realtime = false; Waiters waiters; }; // now_us() of the next expiry, 0 = off
 struct FdObj {
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -1388,6 +1389,7 @@ struct FdObj {
     u32 acc = 0;                           // O_ACCMODE bits
     std::shared_ptr<NetSock> net;
     std::shared_ptr<EpollSet> ep;
+    std::shared_ptr<EdgeGen> edge;         // once an epoll set watches it with EPOLLET
     std::shared_ptr<EventFd> ev;
     std::shared_ptr<BinderFile> binder;
     std::shared_ptr<TimerFd> timer;
@@ -2287,6 +2289,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     if (g_trace && (nr == 257 || nr == 262 || nr == 267 || nr == 269 || nr == 437 || nr == 439 ? a1 : nr == 2 || nr == 4 || nr == 6 || nr == 21 || nr == 59 || nr == 89 ? a0 : 0))
         fprintf(stderr, "[tid %llu]   path %s\n", (unsigned long long)c->tid, (const char*)(nr > 200 ? a1 : a0));
     if (long long done; posix_sys(c, nr, a0, a1, a2, a3, a4, a5, &done)) {
+        edge_touch(nr, a0, a2, done);
         if (g_trace) fprintf(stderr, "[tid %llu]   = %lld\n", (unsigned long long)c->tid, done);
         return done;
     }
@@ -2968,7 +2971,11 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     case 218: c->clear_child_tid = a0; return (long long)c->tid; // set_tid_address
     case 228: { // clock_gettime
         u64* ts = (u64*)a1;
-        if (a0 == 0) {
+        if (a0 == 2 || a0 == 3 || (i32)a0 < 0) {
+            i64 ns = cpu_clock((i32)a0);
+            if (ns < 0) return -22;
+            ts[0] = (u64)ns / 1000000000; ts[1] = (u64)ns % 1000000000;
+        } else if (a0 == 0 || a0 == 5) { // CLOCK_REALTIME and its coarse twin
             FILETIME ft; GetSystemTimePreciseAsFileTime(&ft);
             u64 t = (((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull;
             ts[0] = t / 10000000; ts[1] = (t % 10000000) * 100;
