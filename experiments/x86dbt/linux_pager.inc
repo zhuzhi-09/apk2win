@@ -8,9 +8,10 @@
 //
 // Everything else goes on to the process as if there was no debugger.
 
-static bool g_pager_trace = false;
+static bool g_pager_trace = false, g_pager_stat = false;
 static HANDLE g_debug_object = nullptr; // inherited, for attaching to the children of all
 
+static const u64 COPY_CHUNK = 16 << 10;
 struct PagedProcess { HANDLE h; std::vector<LazyRegion> regions; u32 seq = 1; bool started = false; };
 
 static bool pager_commit(HANDLE h, void* at, u64 len, u64 prot) {
@@ -39,7 +40,21 @@ static int pager_touch(PagedProcess& p, u64 addr, int access) { // 0 read, 1 wri
     if (!VirtualQueryEx(p.h, (void*)page, &mi, sizeof mi)) return 0;
     if (mi.State == MEM_COMMIT) { // another thread was first, or it is protected for another reason
         DWORD k = mi.Protect;
-        return access == 1 ? k == PAGE_READWRITE || k == PAGE_EXECUTE_READWRITE : access == 8 ? (k & 0xF0) != 0 : (k & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+        if (access == 1 && mi.Type == MEM_MAPPED && (k == PAGE_READONLY || k == PAGE_EXECUTE_READ)) { // shared with other processes until now, see share_memory
+            u64 a = std::max(page & ~(COPY_CHUNK - 1), std::max(r->start, (u64)mi.BaseAddress)), b = std::min({(page & ~(COPY_CHUNK - 1)) + COPY_CHUNK, r->end, (u64)mi.BaseAddress + mi.RegionSize});
+            if ((u64)mi.BaseAddress == page && a < page) { // the query only looks forward
+                MEMORY_BASIC_INFORMATION lower;
+                if (!VirtualQueryEx(p.h, (void*)a, &lower, sizeof lower) || lower.Protect != k || lower.Type != MEM_MAPPED || (u64)lower.BaseAddress + lower.RegionSize < b) a = page;
+            }
+            DWORD old;
+            for (int i = 0; i < 3; i++) {
+                if (VirtualProtectEx(p.h, (void*)a, b - a, (r->prot & 4) ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY, &old)) return true;
+                if (GetLastError() != ERROR_COMMITMENT_LIMIT) return 0;
+                grow_page_file();
+            }
+            return 0;
+        }
+        return access == 1 ? k == PAGE_READWRITE || k == PAGE_EXECUTE_READWRITE || k == PAGE_WRITECOPY || k == PAGE_EXECUTE_WRITECOPY : access == 8 ? (k & 0xF0) != 0 : (k & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
     }
     if (mi.State != MEM_RESERVE) return 0;
     u64 from = std::max(page & ~0xFFFFull, r->start), to = std::min({(page & ~0xFFFFull) + 0x10000, r->end, (u64)mi.BaseAddress + mi.RegionSize});
@@ -68,6 +83,7 @@ static DWORD WINAPI pager_main(LPVOID) {
     for (DEBUG_EVENT e;;) {
         if (!WaitForDebugEvent(&e, INFINITE)) { Sleep(1); continue; }
         DWORD answer = DBG_CONTINUE;
+        i64 began = now_us();
         if (g_pager_trace) fprintf(stderr, "[pager] %lu.%lu event %lu %lx at %p, %llx\n", e.dwProcessId, e.dwThreadId, e.dwDebugEventCode, e.dwDebugEventCode == 1 ? e.u.Exception.ExceptionRecord.ExceptionCode : 0, e.dwDebugEventCode == 1 ? e.u.Exception.ExceptionRecord.ExceptionAddress : nullptr, e.dwDebugEventCode == 1 ? (unsigned long long)e.u.Exception.ExceptionRecord.ExceptionInformation[1] : 0);
         switch (e.dwDebugEventCode) {
         case CREATE_PROCESS_DEBUG_EVENT:
@@ -81,6 +97,24 @@ static DWORD WINAPI pager_main(LPVOID) {
         case EXCEPTION_DEBUG_EVENT: answer = pager_exception(procs[e.dwProcessId], e); break;
         }
         ContinueDebugEvent(e.dwProcessId, e.dwThreadId, answer);
+        if (g_pager_stat) { // X86DBT_PAGER=3: what there was to do, every second
+            static std::map<std::pair<DWORD, std::string>, int> n;
+            static i64 busy = 0, last = now_us();
+            busy += now_us() - began;
+            const EXCEPTION_RECORD& x = e.u.Exception.ExceptionRecord;
+            char what[64];
+            snprintf(what, sizeof what, e.dwDebugEventCode != 1 ? "event %lu" : x.ExceptionCode != 0xC0000005 ? "exception %lx" : answer == DBG_CONTINUE ? "fault" : "fault of its own", e.dwDebugEventCode != 1 ? e.dwDebugEventCode : x.ExceptionCode);
+            n[{e.dwProcessId, what}]++;
+            if (now_us() - last > 1000000) {
+                std::vector<std::pair<int, std::string>> v;
+                for (auto& k : n) v.push_back({k.second, std::to_string(k.first.first) + " " + k.first.second});
+                std::sort(v.rbegin(), v.rend());
+                std::string line;
+                for (size_t i = 0; i < v.size() && i < 8; i++) line += ", " + v[i].second + ": " + std::to_string(v[i].first);
+                fprintf(stderr, "[pager] busy %lld of %lld ms%s\n", busy / 1000, (now_us() - last) / 1000, line.c_str());
+                n.clear(); busy = 0; last = now_us();
+            }
+        }
     }
 }
 static void start_pager() {
@@ -89,6 +123,7 @@ static void start_pager() {
     const char* env = getenv("X86DBT_PAGER");
     if (env && *env == '0') return;
     g_pager_trace = env && *env == '2';
+    g_pager_stat = env && *env == '3';
     if (!create || create(&g_debug_object, 0x1F000F, &oa, 0) < 0) { g_debug_object = nullptr; return; }
     if (HANDLE t = CreateThread(nullptr, 256 << 10, pager_main, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)) CloseHandle(t);
 }

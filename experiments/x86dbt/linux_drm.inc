@@ -205,7 +205,7 @@ static long long drm_ioctl(DrmFile& f, u32 cmd, u64 arg) {
         u32 want = cur_ctx()->buffer_width, pitch = (want && a[1] == ((want + 63) & ~63u) ? want : a[1]) * ((a[2] + 7) / 8); // exactly: SwiftShader has its rows like this, too
         u64 size = ((u64)pitch * a[0] + 0xFFF) & ~0xFFFull;
         SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-        HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_EXECUTE_READWRITE, (DWORD)(size >> 32), (DWORD)size, nullptr);
+        HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_EXECUTE_READWRITE | SEC_RESERVE, (DWORD)(size >> 32), (DWORD)size, nullptr);
         if (!sec) return -12;
         a[4] = drm_add_gem(f, sec, size, new_shared_key());
         a[5] = pitch;
@@ -327,9 +327,14 @@ static long long drm_ioctl(DrmFile& f, u32 cmd, u64 arg) {
 
 // ---- The helper with the window ----
 static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b);
-static HWND g_window = nullptr;
+static HWND g_window = nullptr; // with the picture; its parent, g_frame, has the title and the keys
 struct ScreenView { u64 id = 0; void* p = nullptr; };
 static ScreenView g_views[MAX_FBS];
+static void* map_buffer(HANDLE section, u64 size) { // it has no memory before the CPU uses it
+    void* p = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0);
+    if (p && !VirtualAlloc(p, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE)) { UnmapViewOfFile(p); p = nullptr; }
+    return p;
+}
 static HANDLE g_source = nullptr; // the process that has the handles
 #include "linux_gl.inc"
 
@@ -340,7 +345,7 @@ static const u8* screen_pixels(int i) {
         if (v.p) UnmapViewOfFile(v.p);
         v = {};
         HANDLE h = nullptr;
-        if (DuplicateHandle(g_source, b.section, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) { v.p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0); CloseHandle(h); }
+        if (DuplicateHandle(g_source, b.section, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) { v.p = map_buffer(h, b.size); CloseHandle(h); }
         if (v.p) v.id = b.id;
     }
     return v.p ? (const u8*)v.p + b.offset : nullptr;
@@ -371,7 +376,9 @@ static void save_screen(const char* path) { // as a BMP file
     f.close();
     MoveFileExA(tmp.c_str(), path, MOVEFILE_REPLACE_EXISTING);
 }
-static int display_main(char** argv) { // section, event name's process id
+#include "linux_desktop.inc"
+static int display_main(char** argv) { // section, event name's process id, rootfs
+    g_rootfs = argv[2];
     g_sh = (Shared*)MapViewOfFile((HANDLE)strtoull(argv[0], nullptr, 10), FILE_MAP_ALL_ACCESS, 0, 0, 0);
     g_root_winpid = strtoul(argv[1], nullptr, 10);
     g_source = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, g_root_winpid);
@@ -393,18 +400,12 @@ static int display_main(char** argv) { // section, event name's process id
         if (seen != g_sh->screen.seq) {
             seen = g_sh->screen.seq;
             if (!g_window) {
-                WNDCLASSA c{CS_HREDRAW | CS_VREDRAW, screen_proc, 0, 0, GetModuleHandleA(nullptr), nullptr, LoadCursorA(nullptr, (LPCSTR)IDC_ARROW), nullptr, nullptr, "x86dbt"};
-                RegisterClassA(&c);
-                RECT area;
-                SystemParametersInfoA(SPI_GETWORKAREA, 0, &area, 0);
-                LONG h = std::min<LONG>(g_sh->screen.height, (area.bottom - area.top) * 9 / 10), wd = h * g_sh->screen.width / g_sh->screen.height;
-                RECT r{0, 0, wd, h};
-                AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-                g_window = CreateWindowA("x86dbt", "Android", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, c.hInstance, nullptr);
+                make_windows();
             }
             InvalidateRect(g_window, nullptr, FALSE);
             UpdateWindow(g_window);
         }
+        desktop_tick();
         for (MSG m; PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE);) {
             if (m.message == WM_QUIT) { TerminateProcess(OpenProcess(PROCESS_TERMINATE, FALSE, g_root_winpid), 0); return 0; }
             TranslateMessage(&m);
@@ -421,6 +422,7 @@ static RECT screen_rect() { // of the picture in the window, which keeps its pro
     return {x, y, x + w, y + h};
 }
 static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
+    if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) SetFocus(w);
     if (input_message(w, m, a, b)) return 0;
     switch (m) {
     case WM_PAINT: case WM_PRINTCLIENT: { // the latter: into a picture
@@ -444,15 +446,14 @@ static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         if (m == WM_PAINT) EndPaint(w, &ps);
         return 0;
     }
-    case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcA(w, m, a, b);
 }
 static void start_display(HANDLE section) {
-    char exe[MAX_PATH], cmd[MAX_PATH + 64];
+    char exe[MAX_PATH], cmd[3 * MAX_PATH];
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     SetHandleInformation(section, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-    snprintf(cmd, sizeof cmd, "\"%s\" --display %llu %lu", exe, (unsigned long long)section, GetCurrentProcessId());
+    snprintf(cmd, sizeof cmd, "\"%s\" --display %llu %lu \"%s\"", exe, (unsigned long long)section, GetCurrentProcessId(), g_rootfs.c_str());
     STARTUPINFOA si{sizeof si};
     si.dwFlags = STARTF_USESTDHANDLES; // for messages
     DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(), &si.hStdError, 0, TRUE, DUPLICATE_SAME_ACCESS);

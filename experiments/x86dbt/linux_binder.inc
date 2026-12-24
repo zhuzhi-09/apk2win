@@ -838,7 +838,7 @@ static bool binder_rpc(Ctx* c, BinderPipe& p, const BinderReq& q, const Bytes& d
         HANDLE hs[] = {p.ev, c ? c->wake_ev : nullptr};
         p.spin();
         if (WaitForMultipleObjects(c && !cancelled ? 2 : 1, hs, FALSE, INFINITE) == WAIT_OBJECT_0) p.finish();
-        else if (interrupted(c)) { cancelled = true; p.send(pack(BinderReq{B_CANCEL}, {}, {})); }
+        else if (c->binder_return.exchange(false) || interrupted(c)) { cancelled = true; p.send(pack(BinderReq{B_CANCEL}, {}, {})); }
     }
     *out = p.take(*r);
     return true;
@@ -855,6 +855,12 @@ static BinderPipe* binder_pipe(Ctx* c, BinderFile& f) {
         if (!binder_connect(k->pipe) || !k->pipe.send(pack(q, {}, {}))) { k->pipe.close(); delete k; k = nullptr; return nullptr; }
     }
     return &k->pipe;
+}
+// As Linux does when a descriptor of the driver is closed: all threads come back from it. Programs
+// that end their part in this way (libbinder's stopProcess) wait for that.
+static void binder_flush() {
+    std::lock_guard<std::mutex> lk(g_threads_mu);
+    for (Ctx* t : g_threads) if (t->binder[0] || t->binder[1] || t->binder[2]) { t->binder_return = true; SetEvent(t->wake_ev); }
 }
 static void close_binder_conns(Ctx* c) {
     for (auto& k : c->binder) if (k) { k->pipe.close(); delete k; k = nullptr; }

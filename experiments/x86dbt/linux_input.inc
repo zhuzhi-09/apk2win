@@ -84,7 +84,7 @@ static long long input_ioctl(InputFile& f, u32 cmd, u64 arg) {
     case 1: {
         if (touch) return bits({0x14A}); // BTN_TOUCH
         u8 b[96] = {};
-        for (int i = 1; i < 249; i++) b[i / 8] |= 1 << (i % 8);
+        for (int i = 1; i < 249; i++) b[i / 8] |= 1 << (i % 8); b[580 / 8] |= 1 << (580 % 8); // recent apps
         u32 n = std::min<u32>(len, sizeof b);
         memcpy(p, b, n);
         return n;
@@ -182,6 +182,11 @@ static bool input_message(HWND w, UINT m, WPARAM a, LPARAM l) {
     case WM_TIMER: wheel_step(w); return true;
     case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
         if (m == WM_SYSKEYDOWN && a == VK_F4) return false;
+        // Android's keys with Alt: left = back, Home = home, R = recents.
+        if (int k = a == VK_LEFT ? 158 : a == VK_HOME ? 172 : a == 'R' ? 580 : 0; k && (m == WM_SYSKEYDOWN || m == WM_SYSKEYUP)) {
+            if (m == WM_SYSKEYDOWN && !(l >> 30 & 1)) { key(56, false); key(k, true); key(k, false); }
+            return true;
+        }
         if (int k = key_code(l)) { bool down = m == WM_KEYDOWN || m == WM_SYSKEYDOWN; if (!down || !(l >> 30 & 1)) key(k, down); }
         return true;
     }

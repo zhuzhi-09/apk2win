@@ -324,7 +324,7 @@ static BufferRef import_buffer(u64 id, HANDLE section, u64 size, u32 w, u32 h, u
     static const i32 none[] = {0x3038};
     b->image = egl.eglCreateImageKHR(g_dpy, nullptr, 0x3484 /* EGL_D3D11_TEXTURE_ANGLE */, b->tex, none);
     if (!b->image) { fprintf(stderr, "[gl] no image for a buffer, format %x: %x\n", format, egl.eglGetError()); return nullptr; }
-    if (b->cpu_reads() || b->cpu_writes()) b->view = (u8*)MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (b->cpu_reads() || b->cpu_writes()) b->view = (u8*)map_buffer(section, size);
     if (g_trace) fprintf(stderr, "[gl] buffer %llu: %u x %u, format %x, usage %llx\n", (unsigned long long)id, w, h, format, (unsigned long long)usage);
     if (b->cpu_writes()) to_card(*b);
     g_buffers[id] = b;

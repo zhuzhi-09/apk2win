@@ -39,6 +39,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -144,6 +145,7 @@ struct alignas(64) Ctx {
     std::atomic<bool> parked;   // the process is stopped, and so is this thread
     HANDLE net_pipe;            // to the process that owns the sockets
     struct BinderConn* binder[3]; // to the driver, see linux_binder.inc
+    std::atomic<bool> binder_return; // a descriptor of the driver was closed: do not go on waiting for it
     u32 buffer_width;           // of the graphics buffer it was just asked to allocate
     u64 vk_last;                // the Vulkan function it called last
 };
@@ -861,6 +863,8 @@ static void emit_rip_rel_far(Emit& e, const ZydisDecodedInstruction& in, const Z
 }
 
 // Write-protect a guest code page so self-modifying/JIT writes trigger VEH invalidation.
+static bool g_paged = false; // see linux_pager.inc
+static void remove_lazy_range(u64 start, u64 end);
 static void protect_code_page(u64 guest_addr) {
     u64 page = guest_addr & ~0xFFFull;
     if (g_translated_pages.count(page) || g_checked_ro_pages.count(page)) return;
@@ -888,6 +892,7 @@ static void protect_code_page(u64 guest_addr) {
     }
     MEMORY_BASIC_INFORMATION mi;
     if (VirtualQuery((void*)page, &mi, sizeof mi) && mi.State == MEM_COMMIT) {
+        if (g_paged && mi.Type == MEM_MAPPED) remove_lazy_range(page, page + 4096); // on_fault has to hear of a write
         if (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE ||
             mi.Protect == PAGE_WRITECOPY || mi.Protect == PAGE_EXECUTE_WRITECOPY) {
             DWORD old;
@@ -1209,6 +1214,8 @@ static void drop_code_range(u64 addr, u64 end) {
 
 // ---- VFS & Rootfs ----
 static std::string g_rootfs;
+static u64 g_args = 0, g_args_end = 0; // the program's arguments, on its stack
+static void publish_args();
 static std::string g_cwd = "/";
 // Guest path of each symlink and its target. Threads resolve paths while others change links.
 struct LinkMap {
@@ -1492,8 +1499,10 @@ static void protect_vma(u64 start, u64 end, u64 prot) {
 // one (see linux_pager.inc) for everything that is not small.
 static const u64 LAZY_MIN = 256ull << 20;
 static const u64 LAZY_CHUNK = 1ull << 20; // committed per fault, to have few of them
-static bool g_paged = false;
-static u64 lazy_min() { return g_paged ? 128ull << 10 : LAZY_MIN; }
+static u64 lazy_min() {
+    static const u64 some = [] { const char* e = getenv("X86DBT_LAZY"); return (e ? strtoull(e, nullptr, 10) : 32) << 10; }();
+    return g_paged ? some : LAZY_MIN;
+}
 struct LazyRegion { u64 start, end, prot; };
 static std::vector<LazyRegion> g_lazy_regions; // by address; none next to each other with the same rights
 struct LazyExport { volatile u32 seq, n; const LazyRegion* list; }; // for the pager; an odd number: being changed
@@ -1539,6 +1548,8 @@ static bool lookup_lazy_prot(u64 addr, u64* out_prot, u64* start, u64* end) {
     return false;
 }
 
+static bool lazy_has(u64 addr, u64 prot) { u64 p, s, e; return lookup_lazy_prot(addr, &p, &s, &e) && (p & prot) == prot; }
+
 static DWORD win_prot(u64 prot) {
     if (prot & 4) return (prot & 2) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
     if (prot & 2) return PAGE_READWRITE;
@@ -1555,6 +1566,7 @@ static bool protect_pages(u64 addr, u64 len, u64 prot) {
     return (prot & 4) && VirtualProtect((void*)addr, len, (prot & 2) ? PAGE_WRITECOPY : PAGE_READONLY, &old);
 }
 
+static bool shared_until_written(u64 addr);
 static bool has_reserved(u64 addr, u64 end) { // or free: something that is not committed
     for (MEMORY_BASIC_INFORMATION mi; addr < end; addr = (u64)mi.BaseAddress + mi.RegionSize) if (!VirtualQuery((void*)addr, &mi, sizeof mi) || mi.State != MEM_COMMIT) return true;
     return false;
@@ -1576,6 +1588,10 @@ static bool vm_commit(u64 addr, u64 len, u64 prot) {
         if (mi.State == MEM_RESERVE) {
             // Without access it can stay reserved: ART does this to its whole heap for a moment.
             if (prot && !VirtualAlloc((void*)addr, n, MEM_COMMIT, win_prot(prot))) return false;
+        } else if (g_paged && mi.Type == MEM_MAPPED && (prot & 2) && shared_until_written(addr)) { // see share_memory
+            DWORD old;
+            VirtualProtect((void*)addr, n, (prot & 4) ? PAGE_EXECUTE_READ : PAGE_READONLY, &old);
+            add_lazy_region(addr, addr + n, prot);
         } else {
             protect_pages(addr, n, prot);
         }
@@ -1753,6 +1769,18 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
                 sig, (unsigned long long)fault_rip, (unsigned long long)fault_addr,
                 (unsigned long long)c->gpr[0], (unsigned long long)c->gpr[3], (unsigned long long)c->gpr[1],
                 (unsigned long long)c->gpr[2], (unsigned long long)c->gpr[5], (unsigned long long)c->gpr[4]);
+        SimpleVma v;
+        MEMORY_BASIC_INFORMATION mi{};
+        VirtualQuery((void*)fault_addr, &mi, sizeof mi);
+        bool known = sig == 11 && find_vma(fault_addr, &v);
+        fprintf(stderr, "[dbt] memory there: %s, %llx to %llx, rights %llu, kind %d; Windows: state %lx, type %lx, protection %lx, lazy %d\n", known ? v.label.c_str() : "none", known ? (unsigned long long)v.start : 0,
+                known ? (unsigned long long)v.end : 0, known ? (unsigned long long)v.prot : 0, known ? v.kind : -1, mi.State, mi.Type, mi.Protect, (int)lazy_has(fault_addr, 0));
+        { // the views of the same memory
+            std::unique_lock<std::mutex> lk(g_memfd_mu, std::try_to_lock);
+            for (const auto& m : g_memfd_views) if (lk && fault_addr >= m.base && fault_addr < m.base + m.len)
+                for (const auto& o : g_memfd_views) if (o.id == m.id) fprintf(stderr, "[dbt] view%s: %llx, %llx bytes from %llx, rights %llu\n", &o == &m ? " there" : "", (unsigned long long)o.base, (unsigned long long)o.len, (unsigned long long)o.off, (unsigned long long)o.prot);
+            fprintf(stderr, "[dbt] page known as translated from: %d, as read-only: %d\n", (int)g_translated_pages.count(fault_addr & ~0xFFFull), (int)g_checked_ro_pages.count(fault_addr & ~0xFFFull));
+        }
         if (fault_rip >= 0x10000) {
             const u8* b = (const u8*)fault_rip;
             fprintf(stderr, "[dbt] guest bytes:");
@@ -2359,18 +2387,21 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool noreserve = (flags & 0x4000) != 0;
         bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= (((flags & 0xF) == 2) ? lazy_min() : LAZY_MIN));
         bool shared = (flags & 0xF) == 1 || (flags & 0xF) == 3; // MAP_SHARED, MAP_SHARED_VALIDATE
-        bool write_back = false;
+        bool write_back = false, sparse = false; // sparse: only what is not zero gets memory, see load_sparse
         HANDLE shm = nullptr, image = nullptr;
         std::shared_ptr<BinderFile> binder;
+        std::string name; // for /proc/<pid>/maps
         if (!anon) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
             auto it = g_fds.find(fd);
             if (it == g_fds.end()) return L_EBADF;
             const FdObj& o = it->second;
             binder = o.binder;
+            name = o.guest_path;
             bool file = !o.is_memfd && !o.is_std && o.h != INVALID_HANDLE_VALUE;
             if (file && (o.acc == 1 || (shared && (prot & 2) && o.acc != 2))) return L_EACCES;
             write_back = file && shared && o.acc == 2;
+            sparse = file && g_paged && len >= lazy_min() && !o.is_vfile && !o.net && !o.drm && !o.input;
             if (file && !write_back && len >= 0x4000 && shared_file(o.guest_path)) image = o.h;
             if (file && shared && in_shm(o.guest_path))
                 DuplicateHandle(GetCurrentProcess(), o.h, GetCurrentProcess(), &shm, 0, FALSE, DUPLICATE_SAME_ACCESS);
@@ -2389,7 +2420,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                         file_at(image, false, at + full, len - full, off + full);
                         vm_commit(at + full, len - full, prot);
                     }
-                    record_vma(at, at + len, prot, "", shared ? VMA_SHARED : VMA_FILE);
+                    record_vma(at, at + len, prot, name, shared ? VMA_SHARED : VMA_FILE);
                     return (long long)at;
                 }
                 if (!fixed) VirtualFree((void*)at, 0, MEM_RELEASE);
@@ -2434,14 +2465,15 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 // Small ones in a huge reservation, which is a heap, are not worth it.
                 MEMORY_BASIC_INFORMATION room{};
                 if (!anon || len >= 0x10000 || (VirtualQuery((void*)addr, &room, sizeof room) && room.State == MEM_RESERVE && room.RegionSize < LAZY_MIN)) carve(addr, addr + len);
-                if (!vm_commit(addr, len, anon ? prot : (prot | 2))) return L_ENOMEM;
+                if (sparse) { vm_decommit(addr, len); reserve_free(addr, addr + len); }
+                else if (!vm_commit(addr, len, anon ? prot : (prot | 2))) return L_ENOMEM;
                 base = addr;
                 // Views of a memfd cannot be decommitted.
                 MEMORY_BASIC_INFORMATION mi{};
                 if (anon && (prot & 2) && VirtualQuery((void*)base, &mi, sizeof mi) && mi.Type == MEM_MAPPED) memset((void*)base, 0, len);
             }
         } else {
-            base = vm_alloc_range(len, anon ? prot : (prot | 2), lazy, addr, map32);
+            base = vm_alloc_range(len, anon ? prot : (prot | 2), lazy || sparse, addr, map32);
             if (!base) return L_ENOMEM;
             if (lazy) add_lazy_region(base, base + len, prot);
         }
@@ -2466,8 +2498,10 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 // maps 64 MiB RO at 0xb0000000 then MAP_FIXED 32 MiB RX at 0xb2000000), preserve the prefix!
                 MemfdView prefix_to_restore{};
                 bool has_prefix = false;
+                void* view = nullptr;
                 if (!fixed) VirtualFree((void*)base, 0, MEM_RELEASE);
-                else {
+                else if ((base | off) & 0xFFFF) view = map_section_at(obj.section, base, len, off, prot, shared); // Berberis: the code of arm64 programs, in the middle of a library
+                if (fixed && !view) {
                     MEMORY_BASIC_INFORMATION mi{};
                     if (VirtualQuery((void*)base, &mi, sizeof mi) && mi.State != MEM_FREE) {
                         if (mi.Type == MEM_MAPPED) {
@@ -2500,8 +2534,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 DWORD access = shared ? FILE_MAP_READ : FILE_MAP_COPY;
                 if (shared && (prot & 2)) access |= FILE_MAP_WRITE;
                 if (prot & 4) access |= FILE_MAP_EXECUTE;
-                void* view = nullptr;
-                if ((base & 0xFFFF) == 0 && (off & 0xFFFF) == 0) {
+                if (!view && (base & 0xFFFF) == 0 && (off & 0xFFFF) == 0) {
                     view = MapViewOfFileEx(obj.section, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)len, (void*)base);
                 }
                 if (!view && fixed) {
@@ -2520,6 +2553,8 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 }
                 if (!view && !fixed) view = MapViewOfFileEx(obj.section, access, (DWORD)(off >> 32), (DWORD)off, (SIZE_T)len, nullptr);
                 if (!view) return L_ENOMEM;
+                if (MEMORY_BASIC_INFORMATION mi; VirtualQuery(view, &mi, sizeof mi) && mi.State == MEM_RESERVE) // a graphics buffer, which mostly only the card uses
+                    if (!VirtualAlloc(view, len, MEM_COMMIT, (access & FILE_MAP_WRITE) ? PAGE_READWRITE : PAGE_READONLY)) { UnmapViewOfFile(view); return L_ENOMEM; }
                 if (!shared) {
                     vm_commit((u64)view, len, prot);
                     record_vma((u64)view, (u64)view + len, prot, obj.guest_path);
@@ -2535,7 +2570,9 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 if (off < obj.vdata.size()) memcpy((void*)base, obj.vdata.data() + off, std::min<u64>(len, obj.vdata.size() - off));
                 vm_commit(base, len, prot);
             }
-            if (obj.h != INVALID_HANDLE_VALUE) {
+            if (sparse) {
+                if (!load_sparse(obj.h, base, len, off, prot, write_back)) return L_ENOMEM;
+            } else if (obj.h != INVALID_HANDLE_VALUE) {
                 if (!vm_commit(base, len, 3)) return L_ENOMEM;
                 memset((void*)base, 0, len);
                 file_at(obj.h, false, base, len, off);
@@ -2543,7 +2580,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 vm_commit(base, len, prot);
             }
         }
-        record_vma(base, base + len, prot, "", anon ? VMA_ANON : shared ? VMA_SHARED : VMA_FILE);
+        record_vma(base, base + len, prot, name, anon ? VMA_ANON : shared ? VMA_SHARED : VMA_FILE);
         return (long long)base;
     }
     case 10: { // mprotect
@@ -2555,7 +2592,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         protect_vma(a0, a0 + len, a2);
         if (a2 != 0 && len >= lazy_min() && has_reserved(a0, a0 + len)) { // what is in use changes now, the rest is committed on first use
             for_regions(a0, a0 + len, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
-                if (mi.State == MEM_COMMIT) protect_pages(s, e - s, a2);
+                if (mi.State == MEM_COMMIT) vm_commit(s, e - s, a2);
             });
             reserve_free(a0, a0 + len);
             add_lazy_region(a0, a0 + len, a2);
@@ -3119,7 +3156,12 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
         bool is_code_page = false;
         AcquireSRWLockShared(&g_xlate_lock);
         is_code_page = g_translated_pages.count(page) != 0;
+        // Or it was one when this thread wrote to it, and another thread's write has ended that since.
+        // Both are looked at under the lock: the page may be translated from again right after.
+        MEMORY_BASIC_INFORMATION mi;
+        bool writable = !is_code_page && VirtualQuery((void*)page, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
         ReleaseSRWLockShared(&g_xlate_lock);
+        if (writable) return EXCEPTION_CONTINUE_EXECUTION;
         if (is_code_page) {
             invalidate_code_page(page, true);
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -3281,8 +3323,12 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
         at_base = interp_elf.bias;
     }
 
-    // Initial stack, committed in full: Windows cannot deliver a fault on a stack that is not there.
-    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - g_stack_size), g_stack_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    // Initial stack. Without a pager it is committed in full: Windows cannot deliver a fault on a stack that is not there.
+    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - g_stack_size), g_stack_size, MEM_RESERVE | (g_paged ? 0 : MEM_COMMIT), PAGE_READWRITE);
+    if (stack && g_paged) {
+        add_lazy_region((u64)stack, (u64)stack + g_stack_size, 3);
+        if (!VirtualAlloc(stack + g_stack_size - 0x20000, 0x20000, MEM_COMMIT, PAGE_READWRITE)) stack = nullptr;
+    }
     if (!stack) die("cannot map guest stack (%lu)", GetLastError());
     u8* sp = stack + g_stack_size;
     auto push_str = [&](const char* s) { size_t n = strlen(s) + 1; sp -= n; memcpy(sp, s, n); return (u64)sp; };
@@ -3290,7 +3336,10 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     std::vector<u64> av(args.size()), ev(env.size());
     u64 execfn = push_str(execfn_s.c_str());
     for (size_t i = env.size(); i-- > 0;) ev[i] = push_str(env[i].c_str());
+    g_args_end = (u64)sp;
     for (size_t i = args.size(); i-- > 0;) av[i] = push_str(args[i].c_str());
+    g_args = (u64)sp;
+    publish_args();
     sp -= 16;
     u64 random = (u64)sp;
     random_bytes(sp, 16);
@@ -3320,7 +3369,7 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
 }
 
 int main(int argc, char** argv) {
-    if (argc == 4 && !strcmp(argv[1], "--display")) return display_main(argv + 2);
+    if (argc == 5 && !strcmp(argv[1], "--display")) return display_main(argv + 2);
     int argi = 1;
     while (argi < argc) {
         if (!strcmp(argv[argi], "--rootfs") && argi + 1 < argc) { g_rootfs = argv[++argi]; argi++; }

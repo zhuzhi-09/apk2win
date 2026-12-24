@@ -211,7 +211,7 @@ int main(int argc, char **argv) {
         }
     }
     mkdir("/data/user", 0711);
-    static const char *const user0[] = {"user", "user_de", "system_ce", "system_de", "misc_ce", "misc_de", "vendor_ce", "vendor_de", "media", "storage_area", "misc/profiles/cur"}; // as "init_user0" does
+    static const char *const user0[] = {"user_de", "system_ce", "system_de", "misc_ce", "misc_de", "vendor_ce", "vendor_de", "media", "storage_area", "misc/profiles/cur"}; // as "init_user0" does
     for (unsigned i = 0; i < sizeof user0 / sizeof *user0; i++) {
         char p[64];
         snprintf(p, sizeof p, "/data/%s", user0[i]);
@@ -219,6 +219,12 @@ int main(int argc, char **argv) {
         strcat(p, "/0");
         mkdir(p, 0771);
     }
+    // The data of the first user has two names. Android mounts the one on the other; here it is a link.
+    mkdir("/data/data", 0771);
+    struct stat st;
+    if (!lstat("/data/user/0", &st) && S_ISDIR(st.st_mode)) // as it was until 12-24
+        system("cd /data/user/0 && for n in * .[!.]*; do [ -e \"$n\" ] && mv \"$n\" /data/data/; done; cd /; rmdir /data/user/0");
+    if (lstat("/data/user/0", &st)) symlink("/data/data", "/data/user/0");
     static const char *const env[][2] = {{"ANDROID_BOOTLOGO", "1"}, {"ANDROID_ROOT", "/system"}, {"ANDROID_ASSETS", "/system/app"}, {"ANDROID_DATA", "/data"}, {"ANDROID_STORAGE", "/storage"},
         {"ANDROID_ART_ROOT", "/apex/com.android.art"}, {"ANDROID_I18N_ROOT", "/apex/com.android.i18n"}, {"ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"}, {"EXTERNAL_STORAGE", "/sdcard"},
         {"PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"}};
@@ -273,11 +279,11 @@ int main(int argc, char **argv) {
         if (!booted && __system_property_get("sys.boot_completed", up) && up[0] == '1') {
             booted = true;
             // There is no setup wizard, which would say so; until then neither the home key nor the settings work.
-            // Every app that Android keeps in the background costs 300 MB here.
+            // Apps stay in the background, as one expects on a desktop. (Until 12-24 only four of them did.)
             if (!fork()) {
                 execl("/system/bin/sh", "sh", "-c", "for x in 'set ac 1' 'set level 100' 'set status 2'; do cmd battery $x; done; " // there is none, which it takes for an empty one
                       "settings put global stay_on_while_plugged_in 7; locksettings set-disabled true; input keyevent WAKEUP; "
-                      "device_config put activity_manager max_cached_processes 4; settings put global device_provisioned 1; "
+                      "device_config delete activity_manager max_cached_processes; settings put global device_provisioned 1; "
                       "settings put secure user_setup_complete 1; settings put system screen_off_timeout 2147483647; "
                       "for p in com.google.android.healthconnect.controller com.google.android.federatedcompute com.google.android.ondevicepersonalization.services "
                       "com.google.android.rkpdapp com.google.android.cellbroadcastreceiver com.android.managedprovisioning com.android.dynsystem "
@@ -297,6 +303,15 @@ int main(int argc, char **argv) {
                     if (!s || strcmp(m, "interface_start") || s->pid) continue;
                     say("[init] %s is wanted\n", name, 0);
                     start(s);
+                    continue;
+                }
+                if (!strcmp(m, "install")) { // from the window, see linux_desktop.inc; `name` is a number
+                    say("[init] installs package %s\n", name, 0);
+                    if (!fork()) {
+                        setenv("n", name, 1);
+                        execl("/system/bin/sh", "sh", "-c", "cd /data/local/tmp/install; r=$(pm install -r $n.apk 2>&1); echo \"$r\" > $n.tmp; mv $n.tmp $n.txt", NULL);
+                        _exit(127);
+                    }
                     continue;
                 }
                 s = find(name);

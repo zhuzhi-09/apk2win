@@ -95,7 +95,13 @@ int main(int argc, char **argv) {
     service_socket("usap_pool_primary");
     // The boot image is compiled without read barriers, for the collector that needs userfaultfd.
     // It is chosen by this argument, and does without if the kernel has none.
-    static char *std[] = {"zygote64", "-Xzygote", "-Xgc:CMC", "/system/bin", "--zygote", "--socket-name=zygote", NULL};
+    // Our own boot image (from odrefresh, see HANDOFF.md) is for the collector that ART takes by itself; the official
+    // one is for CMC, which without userfaultfd now and then ruins the heap of a forked process.
+    static char *std[] = {"zygote64", "-Xzygote", "/system/bin", "--zygote", "--socket-name=zygote", NULL, NULL};
+    if (access("/data/misc/apexdata/com.android.art/dalvik-cache/x86_64/boot.art", R_OK)) {
+        for (int i = 5; i > 2; i--) std[i] = std[i - 1];
+        std[2] = "-Xgc:CMC";
+    }
     char *args[32] = {0};
     int n = 0;
     for (; std[n]; n++) args[n] = std[n];

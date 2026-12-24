@@ -99,19 +99,20 @@ struct PropArea {
 static long long shared_futex_wake(u64 key, u32 count, u32 bits);
 static const char PROP_FILE[] = "/dev/__properties__";
 
+static void ctl_push(const std::string& m) { // a request to android-init.c
+    while (InterlockedCompareExchange(&g_sh->prop_mu, 1, 0)) SwitchToThread();
+    snprintf(g_sh->ctl[g_sh->ctl_head % 32], 128, "%s", m.c_str());
+    g_sh->ctl_head = g_sh->ctl_head + 1;
+    InterlockedExchange(&g_sh->prop_mu, 0);
+}
+
 // What init's property service does: any process may ask for a property to be set. True: done.
 static bool set_property(const std::string& name, const std::string& value) {
     if (g_trace) fprintf(stderr, "[dbt] setprop %s=%s\n", name.c_str(), value.c_str());
     static PropArea area{};
     static u64 key = 0;
+    if (name.compare(0, 4, "ctl.") == 0) { ctl_push(name.substr(4) + " " + value); return true; }
     while (InterlockedCompareExchange(&g_sh->prop_mu, 1, 0)) SwitchToThread();
-    if (name.compare(0, 4, "ctl.") == 0) {
-        std::string m = name.substr(4) + " " + value;
-        snprintf(g_sh->ctl[g_sh->ctl_head % 32], 128, "%s", m.c_str());
-        g_sh->ctl_head = g_sh->ctl_head + 1;
-        InterlockedExchange(&g_sh->prop_mu, 0);
-        return true;
-    }
     if (!area.d) {
         HANDLE h = CreateFileA(guest_to_host(PROP_FILE).c_str(), GENERIC_READ | GENERIC_WRITE, 7, nullptr, OPEN_EXISTING, 0, nullptr);
         BY_HANDLE_FILE_INFORMATION bi;
@@ -150,7 +151,7 @@ static void write_properties() {
     static const char* const more[][2] = {
         {"ro.hardware", "x86dbt"}, {"ro.vendor.api_level", "202504"}, {"ro.board.platform", "x86dbt"}, {"ro.bootmode", "normal"}, {"ro.zygote", "zygote64"},
         {"ro.vndk.version", ""}, {"ro.sf.lcd_density", "240"}, {"ro.opengles.version", "196610"}, {"ro.kernel.version", "6.6"},
-        {"ro.config.low_ram", "false"}, {"dalvik.vm.heapsize", "256m"},
+        {"ro.config.low_ram", "false"}, {"qemu.hw.mainkeys", "1"} /* back, home and the rest are on the window, see linux_desktop.inc */, {"dalvik.vm.heapsize", "256m"},
         // ART's tables grow with the largest heap, and Windows sets memory aside for all of them in every app.
         {"dalvik.vm.heapgrowthlimit", "128m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.jitmaxsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
         {"ro.config.isolated_compilation_enabled", "false"},

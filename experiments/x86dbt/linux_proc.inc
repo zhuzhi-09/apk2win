@@ -34,7 +34,8 @@ static const int MAX_PROCS = 1024;
 struct ProcName {              // for /proc/<pid>
     char comm[16], exe[128];
     u32 cmd_len;
-    char cmd[364];
+    char cmd[348];
+    u64 args, args_end;        // where they are in the process's memory: it may write another name there
 };
 struct FileDesc {              // an open file description, for flock: which dup and fork share
     volatile LONG refs;        // descriptors in all processes, 0 = slot free
@@ -946,6 +947,51 @@ static bool has_links_below(const std::string& gp) {
     return !g_symlinks.below(gp + "/").empty();
 }
 
+static DWORD host_rename(const std::string& hf, const std::string& ht) { // 0: done, else the error
+    if (MoveFileExA(hf.c_str(), ht.c_str(), MOVEFILE_REPLACE_EXISTING)) return 0;
+    // The target may be open somewhere, which only a POSIX rename gets past.
+    DWORD err = GetLastError();
+    HANDLE h = CreateFileA(hf.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return err;
+    std::vector<wchar_t> w(ht.size() + 1);
+    int n = MultiByteToWideChar(CP_UTF8, 0, ht.c_str(), -1, w.data(), (int)w.size());
+    std::vector<u8> buf(sizeof(FILE_RENAME_INFO) + n * 2);
+    auto* ri = (FILE_RENAME_INFO*)buf.data();
+    ri->Flags = 0x1 | 0x2; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+    ri->FileNameLength = (DWORD)((n - 1) * 2);
+    memcpy(ri->FileName, w.data(), (size_t)n * 2);
+    BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)22 /* FileRenameInfoEx */, ri, (DWORD)buf.size());
+    err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    return err;
+}
+// Windows does not rename a directory while something in it is open; the files themselves it does.
+// (Android renames the directory of a new app while it has the package open.)
+static DWORD move_dir(const std::string& hf, const std::string& ht, u32 mode) {
+    if (CreateDirectoryA(ht.c_str(), nullptr)) set_up_new_dir(ht, mode);
+    else if (GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
+    std::vector<std::pair<std::string, bool>> in;
+    WIN32_FIND_DATAA d;
+    HANDLE f = FindFirstFileA((hf + "\\*").c_str(), &d);
+    if (f == INVALID_HANDLE_VALUE) return GetLastError();
+    do if (strcmp(d.cFileName, ".") && strcmp(d.cFileName, "..")) in.push_back({d.cFileName, (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0}); while (FindNextFileA(f, &d));
+    FindClose(f);
+    for (auto& [name, dir] : in) {
+        std::string a = hf + "\\" + name, b = ht + "\\" + name;
+        DWORD e = host_rename(a, b);
+        if (e && dir) e = move_dir(a, b, 0755);
+        if (e) return e;
+    }
+    if (!RemoveDirectoryA(hf.c_str())) { // the directory itself is open: gone once that ends
+        HANDLE h = CreateFileA(hf.c_str(), DELETE | SYNCHRONIZE, 7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        ULONG flags = 0x1 | 0x2; // DELETE, POSIX_SEMANTICS
+        SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21 /* FileDispositionInfoEx */, &flags, sizeof flags);
+        CloseHandle(h);
+    }
+    return 0;
+}
 static long long rename_path(const std::string& from, const std::string& to) {
     std::string hf = guest_to_host(from), ht = guest_to_host(to);
     DWORD fa = GetFileAttributesA(hf.c_str()), ta = GetFileAttributesA(ht.c_str());
@@ -966,23 +1012,11 @@ static long long rename_path(const std::string& from, const std::string& to) {
         le.set(to, target);
         return 0;
     }
-    if (!MoveFileExA(hf.c_str(), ht.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        // The target may be open somewhere, which only a POSIX rename gets past.
-        DWORD err = GetLastError();
-        HANDLE h = CreateFileA(hf.c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return win_errno(err);
-        std::vector<wchar_t> w(ht.size() + 1);
-        int n = MultiByteToWideChar(CP_UTF8, 0, ht.c_str(), -1, w.data(), (int)w.size());
-        std::vector<u8> buf(sizeof(FILE_RENAME_INFO) + n * 2);
-        auto* ri = (FILE_RENAME_INFO*)buf.data();
-        ri->Flags = 0x1 | 0x2; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
-        ri->FileNameLength = (DWORD)((n - 1) * 2);
-        memcpy(ri->FileName, w.data(), (size_t)n * 2);
-        BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)22 /* FileRenameInfoEx */, ri, (DWORD)buf.size());
-        if (!ok) err = GetLastError();
-        CloseHandle(h);
-        if (!ok) return win_errno(err);
+    if (DWORD err = host_rename(hf, ht)) {
+        if (!fdir || err != ERROR_ACCESS_DENIED) return win_errno(err);
+        LinuxStat64 st;
+        if (!fill_stat(from, false, &st)) return win_errno(err);
+        if (DWORD e = move_dir(hf, ht, st.st_mode & 07777)) return win_errno(e);
     }
     if (!to_link && !(fdir && has_links_below(from))) return 0;
     LinkEdit le;
@@ -1046,7 +1080,9 @@ static void touch_pages(u64 addr, u64 len) {
     for (const auto& r : g_lazy_regions) {
         u64 s = std::max(r.start, addr & ~0xFFFull), e = std::min(r.end, (addr + len + 0xFFF) & ~0xFFFull);
         for_regions(s, e, [&](u64 from, u64 to, const MEMORY_BASIC_INFORMATION& mi) {
+            DWORD old;
             if (mi.State == MEM_RESERVE) VirtualAlloc((void*)from, to - from, MEM_COMMIT, win_prot(r.prot));
+            else if ((r.prot & 2) && mi.State == MEM_COMMIT && mi.Type == MEM_MAPPED && (mi.Protect == PAGE_READONLY || mi.Protect == PAGE_EXECUTE_READ)) VirtualProtect((void*)from, to - from, (r.prot & 4) ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY, &old);
         });
     }
 }
@@ -1580,6 +1616,27 @@ static bool virtual_dir(const std::string& gp, std::vector<std::string>* names) 
     return true;
 }
 
+static void publish_args() {
+    if (!g_sh || !g_me) return;
+    ProcName& n = g_sh->names[g_me - g_sh->procs];
+    n.args = g_args; n.args_end = g_args_end;
+}
+// The arguments as they are now: Android's apps, and others, put their own name there.
+static bool current_args(ProcSlot* p, const ProcName& n, std::string& out) {
+    u64 len = n.args_end - n.args;
+    if (!n.args || !len || len > 65536) return false;
+    std::string s((size_t)len, 0);
+    if (p == g_me) memcpy(s.data(), (void*)n.args, (size_t)len);
+    else {
+        HANDLE h = OpenProcess(PROCESS_VM_READ, FALSE, p->winpid);
+        SIZE_T got = 0;
+        bool ok = h && ReadProcessMemory(h, (void*)n.args, s.data(), s.size(), &got) && got == s.size();
+        if (h) CloseHandle(h);
+        if (!ok) return false;
+    }
+    out.swap(s);
+    return true;
+}
 static void publish_name(const std::vector<std::string>& args) {
     ProcName& n = g_sh->names[g_me - g_sh->procs];
     memcpy(n.comm, g_comm, sizeof n.comm);
@@ -1738,6 +1795,7 @@ static bool proc_file(const std::string& gp, std::string& out) {
     } else if (rest == "/comm") {
         snprintf(buf, sizeof buf, "%.15s\n", comm);
     } else if (rest == "/cmdline") {
+        if (!zombie && current_args(p, n, out)) return true;
         out.assign(n.cmd, zombie ? 0 : n.cmd_len);
         return true;
     } else return false;
@@ -2094,7 +2152,10 @@ static void find_heap_lock() {
     HeapUnlock(h);
 }
 static void forget_waiters() {
-    auto fresh = [](CRITICAL_SECTION* cs) { WakeByAddressAll(cs); cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = nullptr; };
+    // WakeByAddressAll does not reach all entries of the old list (in a test one clone in four still lost
+    // a wake-up). So whoever finds one of these locks taken goes on trying, for longer than anybody has
+    // it, instead of getting into the list. (Without the flags in the count Windows leaves it as it is.)
+    auto fresh = [](CRITICAL_SECTION* cs) { cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = nullptr; cs->LockSemaphore = nullptr; cs->SpinCount = 0x00FFFFFF; WakeByAddressAll(cs); };
     u8* peb = (u8*)__readgsqword(0x60);
     fresh(*(CRITICAL_SECTION**)(peb + 0x38));  // FastPebLock
     fresh(*(CRITICAL_SECTION**)(peb + 0x110)); // LoaderLock
@@ -2109,6 +2170,11 @@ static void forget_waiters() {
 static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls) {
     static auto clone_fn = (RtlCloneUserProcessFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCloneUserProcess");
     if (!clone_fn) return -38;
+    if (static bool shared = false; g_paged && !shared && g_exe_guest_path.find("app_process") != std::string::npos) {
+        shared = true;
+        static const char* e = getenv("X86DBT_SHARE");
+        if (!e || *e != '0') share_memory();
+    }
     int pid = (int)InterlockedIncrement(&g_sh->next_id);
     ProcSlot* slot = new_proc(pid, g_me->pid, g_me->pgid, g_me->sid);
     if (!slot) return -11;
@@ -2600,12 +2666,17 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 85: RET(do_open(-100, (const char*)a0, 01101, a1)); // creat
     case 257: RET(do_open((int)a0, (const char*)a1, a2, a3));
     case 3: {
-        std::lock_guard<std::mutex> lk(g_fd_mu);
-        auto it = g_fds.find((int)a0);
-        if (it == g_fds.end()) RET(-9);
-        close_obj(it->second);
-        g_fds.erase(it);
-        forget_epoll_locked((int)a0);
+        bool driver;
+        {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find((int)a0);
+            if (it == g_fds.end()) RET(-9);
+            driver = it->second.binder != nullptr;
+            close_obj(it->second);
+            g_fds.erase(it);
+            forget_epoll_locked((int)a0);
+        }
+        if (driver) binder_flush();
         RET(0);
     }
     case 436: { // close_range
