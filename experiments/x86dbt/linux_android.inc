@@ -33,10 +33,10 @@ static bool selinux_file(const std::string& gp, std::string& out) {
 }
 
 // ---- System properties ----
-// /dev/__properties__ as one file (bionic's ContextsPreSplit): a tree by the parts of the names,
+// Files in /dev/__properties__ (see linux_props.inc), each with a tree by the parts of the names,
 // siblings in a binary tree ordered by length, then bytes.
 // Readers look at it without a lock, so the order of the writes matters.
-static const u32 PROP_AREA_SIZE = 512 << 10;
+static const u32 PROP_AREA_SIZE = 128 << 10;
 struct PropArea {
     u8* d; // 128 bytes of header: bytes used, serial, magic, version; then the data
     struct Node { u32 len, prop, left, right, children; };
@@ -101,7 +101,7 @@ struct PropArea {
     }
 };
 static long long shared_futex_wake(u64 key, u32 count, u32 bits);
-static const char PROP_FILE[] = "/dev/__properties__";
+#include "linux_props.inc"
 
 static void ctl_push(const std::string& m) { // a request to android-init.c
     while (InterlockedCompareExchange(&g_sh->prop_mu, 1, 0)) SwitchToThread();
@@ -113,26 +113,17 @@ static void ctl_push(const std::string& m) { // a request to android-init.c
 // What init's property service does: any process may ask for a property to be set. True: done.
 static bool set_property(const std::string& name, const std::string& value) {
     if (g_trace) fprintf(stderr, "[dbt] setprop %s=%s\n", name.c_str(), value.c_str());
-    static PropArea area{};
-    static u64 key = 0;
     if (name.compare(0, 4, "ctl.") == 0) { ctl_push(name.substr(4) + " " + value); return true; }
+    const std::string& label = prop_contexts().of(name);
     while (InterlockedCompareExchange(&g_sh->prop_mu, 1, 0)) SwitchToThread();
-    if (!area.d) {
-        HANDLE h = CreateFileA(guest_to_host(PROP_FILE).c_str(), GENERIC_READ | GENERIC_WRITE, 7, nullptr, OPEN_EXISTING, 0, nullptr);
-        BY_HANDLE_FILE_INFORMATION bi;
-        if (h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &bi)) {
-            key = file_key(bi);
-            if (HANDLE sec = CreateFileMappingA(h, nullptr, PAGE_READWRITE, 0, 0, nullptr)) { area.d = (u8*)MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0); CloseHandle(sec); }
-        }
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    }
+    PropView &view = prop_view(label), &all = prop_view("properties_serial");
     bool changed = false;
-    u32 at = area.d ? area.set(name, value, &changed) : 0;
-    if (at) ((volatile u32*)area.d)[1]++;
+    u32 at = view.area.d ? view.area.set(name, value, &changed) : 0;
+    if (at) { ((volatile u32*)view.area.d)[1]++; if (all.area.d) ((volatile u32*)all.area.d)[1]++; }
     InterlockedExchange(&g_sh->prop_mu, 0);
     if (!at) return false;
-    if (changed) shared_futex_wake(key + 128 + at, ~0u, ~0u);
-    shared_futex_wake(key + 4, ~0u, ~0u); // whoever waits for any change
+    if (changed) shared_futex_wake(view.key + 128 + at, ~0u, ~0u);
+    shared_futex_wake(all.key + 4, ~0u, ~0u); // whoever waits for any change
     return true;
 }
 
@@ -229,20 +220,11 @@ static void write_properties() {
     }
     wchar_t lang[LOCALE_NAME_MAX_LENGTH];
     if (GetUserDefaultLocaleName(lang, LOCALE_NAME_MAX_LENGTH)) props["persist.sys.locale"] = std::string(lang, lang + wcslen(lang));
-    std::vector<u8> mem(PROP_AREA_SIZE);
-    PropArea a{mem.data()};
-    a.init();
-    for (auto& kv : props) a.set(kv.first, kv.second);
-    std::string path = guest_to_host(PROP_FILE);
     CreateDirectoryA(guest_to_host("/dev").c_str(), nullptr);
     CreateDirectoryA(guest_to_host("/dev/input").c_str(), nullptr);
     for (const char* dev : {"/dev/input/event0", "/dev/input/event1"}) { // for their names; see linux_input.inc
         HANDLE d = CreateFileA(guest_to_host(dev).c_str(), GENERIC_WRITE, 7, nullptr, OPEN_ALWAYS, 0, nullptr);
         if (d != INVALID_HANDLE_VALUE) CloseHandle(d);
     }
-    HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 7, nullptr, OPEN_ALWAYS, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "[dbt] cannot write %s (%lu)\n", path.c_str(), GetLastError()); return; }
-    file_at(h, true, (u64)mem.data(), mem.size(), 0);
-    set_mode(h, 0100444);
-    CloseHandle(h);
+    write_prop_files(props);
 }

@@ -639,7 +639,7 @@ static u64 map_shared_anon(u64 fixed, u64 len, u64 prot, bool lazy, u64 hint, bo
 // ---- /dev/shm ----
 // Programs share memory through files there (shm_open, sem_open, Python's multiprocessing), so
 // these are mapped for real. Other files are not: Windows refuses to shorten a mapped file.
-static bool in_shm(const std::string& gp) { return gp.compare(0, 9, "/dev/shm/") == 0 || gp == "/dev/__properties__"; }
+static bool in_shm(const std::string& gp) { return gp.compare(0, 9, "/dev/shm/") == 0 || gp.compare(0, 20, "/dev/__properties__/") == 0; }
 
 // Names a byte of a mapped file in all processes, see SharedView.
 static u64 file_key(const BY_HANDLE_FILE_INFORMATION& bi) {

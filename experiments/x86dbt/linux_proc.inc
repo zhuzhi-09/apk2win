@@ -3689,6 +3689,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         *(u64*)a2 = p;
         RET(8);
     }
+    case 309: if (a0) *(u32*)a0 = GetCurrentProcessorNumber(); if (a1) *(u32*)a1 = 0; RET(0); // getcpu
     case 229: if (a1) { ((i64*)a1)[0] = 0; ((i64*)a1)[1] = 1; } RET(0); // clock_getres
     case 157: // prctl
         if (a0 == 15) { set_thread_name(c, (const char*)a1); RET(0); }

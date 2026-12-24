@@ -2275,3 +2275,10 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - **网易云的结论**：退出是 `libnesec-x86.so`（易盾自带的 x86 原生模块，不经过转译器）在后台线程里调用 `exit`，参数是个地址，所以退出码 28、208 都没有意义。安装包和手机上的校验值相同，签名正确。公开资料：Waydroid 上用 libhoudini 能开、用 libndk 不能（一篇博客，没写版本）。是加固库自己的决定；原因要看它内部才知道，按约定不做。
 - **libhoudini**：用户同意在本机做对照。下载的版本（supremegamers 仓库，安卓 13 那份）启动时声明"仅限 Windows 版 Google Play 游戏"并对任何程序都报致命错误，没法对照，已换回。不附带、不托管、不自动下载；开源后转译器可由用户自行替换。文件在 `D:\claude-work\houdini`，`nb.sh` 切换。
 
+### M4.9 属性目录和 vdso（12-24 20:10，已实测）
+
+- `/dev/__properties__` 现在和真机一样是目录：`property_info`（按 AOSP `property_info_parser.h` 的格式，由镜像里四份 `property_contexts` 生成）、`properties_serial`、每个标签一个 128 KB 的稀疏文件（`linux_props.inc`）。和手机上的 `property_info` 对比：共有的 1350 条规则里 1348 条标签相同。
+- `[vdso]`：`vdso.c` 编译成 1.8 KB 的真 ELF（`gen_vdso.py` 生成 `vdso.h`，改了 `vdso.c` 要重新生成），映射在 `SIGRET_PAGE` 后面，`AT_SYSINFO_EHDR` 指向它；里面仍是系统调用。补了 `getcpu`。没有 `[vvar]`。
+- 用 `probe.sh` 以应用身份对比，剩下的差异：CPU 数量等数值、`Seccomp: 0`（真机 2，我们没有过滤，照实报）、`meminfo` 少 35 个字段、挂载表很短、`/dev/ptmx`、`/dev/tun` 没有、主线程栈上限 2 MB（真机 8 MB）。
+- 网易云：不变，仍由 `libnesec-x86.so` 主动退出。能用公开资料和真机对比找到的主要差异都补过了；没有补的是固有事实（x86 处理器、转译器、`userdebug/dev-keys`、SELinux 不强制、没有 seccomp），这些不伪装。
+

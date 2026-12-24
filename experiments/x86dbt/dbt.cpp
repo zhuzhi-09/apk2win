@@ -26,6 +26,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <atomic>
 #include <cstdarg>
@@ -89,7 +90,7 @@ static const u64 MMAP_MIN_ADDR = 0x0000600000000000ull;
 static const u64 MMAP_MAX_ADDR = 0x000067FF00000000ull;
 static const u64 STACK_TOP     = 0x000067FFFE000000ull;
 static u64 g_stack_size = 8ull << 20; // of the main thread; all of it is committed, see start_program
-static const u64 SIGRET_PAGE   = 0x000067FFFF000000ull;
+static const u64 SIGRET_PAGE   = 0x000067FFFF000000ull; // and behind it the vdso, see vdso.c
 static const u64 CACHE_ADDR    = 0x0000680000000000ull;
 static const u64 CACHE_SIZE    = 128ull << 20;
 
@@ -1490,6 +1491,7 @@ static u64 g_brk_cur = 0;
 // Simple VMA list for /proc/self/maps (needed by bionic stack detection & ART)
 // and what madvise needs to know. Sorted, without overlaps.
 enum : u8 { VMA_FILE, VMA_ANON, VMA_SHARED }; // private file or other, private anonymous, MAP_SHARED
+#include "vdso.h"
 struct SimpleVma { u64 start, end, prot; std::string label; u8 kind = VMA_FILE; u64 off = 0, ino = 0; }; // off, ino: of a file
 static std::vector<SimpleVma> g_simple_vmas;
 
@@ -2519,7 +2521,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             base = map_shm(shm, off, fixed ? addr : 0, len, prot, write_back, addr, map32);
             CloseHandle(shm);
             if (base) {
-                record_vma(base, base + len, prot, "", VMA_SHARED);
+                record_vma(base, base + len, prot, name, VMA_SHARED, a5, name_ino);
                 return (long long)base;
             }
             if (g_trace) fprintf(stderr, "[dbt] mapping of a file in /dev/shm is not shared (%lu)\n", GetLastError());
@@ -3423,11 +3425,16 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     snprintf(g_comm, sizeof g_comm, "%s", guest_path.c_str() + (slash == std::string::npos ? 0 : slash + 1));
     publish_name(args);
 
-    if (!VirtualAlloc((void*)SIGRET_PAGE, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+    static const u64 VDSO_AT = SIGRET_PAGE + 0x1000, VDSO_LEN = (sizeof VDSO + 0xFFF) & ~0xFFFull;
+    if (!VirtualAlloc((void*)SIGRET_PAGE, (size_t)(0x1000 + VDSO_LEN), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
         die("cannot map sigreturn page (%lu)", GetLastError());
     // mov eax, 15; syscall
     static const u8 sigret_code[] = {0xB8, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05};
     memcpy((void*)SIGRET_PAGE, sigret_code, sizeof sigret_code);
+    memcpy((void*)VDSO_AT, VDSO, sizeof VDSO);
+    DWORD was;
+    VirtualProtect((void*)VDSO_AT, (size_t)VDSO_LEN, PAGE_EXECUTE_READ, &was);
+    record_vma(VDSO_AT, VDSO_AT + VDSO_LEN, 5, "[vdso]", VMA_FILE);
 
     MappedElf main_elf = load_elf_file(guest_path, MAIN_PIE_BIAS);
     u64 start_pc = main_elf.entry;
@@ -3474,7 +3481,7 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     u64 aux[][2] = {
         {3, main_elf.phdr_vaddr}, {4, main_elf.phent}, {5, main_elf.phnum},
         {6, 4096}, {7, at_base}, {9, main_elf.entry},
-        {11, g_cred.uid[0]}, {12, g_cred.uid[1]}, {13, g_cred.gid[0]}, {14, g_cred.gid[1]}, {15, platform}, {16, (u32)id1[3]}, {17, 100},
+        {11, g_cred.uid[0]}, {12, g_cred.uid[1]}, {13, g_cred.gid[0]}, {14, g_cred.gid[1]}, {15, platform}, {33, VDSO_AT}, {16, (u32)id1[3]}, {17, 100},
         {23, 0}, {25, random}, {31, execfn}, {0, 0}
     };
     for (auto& a : aux) { w.push_back(a[0]); w.push_back(a[1]); }
