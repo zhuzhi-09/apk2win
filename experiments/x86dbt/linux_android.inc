@@ -150,8 +150,9 @@ static void write_properties() {
     static const char* const more[][2] = {
         {"ro.hardware", "x86dbt"}, {"ro.vendor.api_level", "202504"}, {"ro.board.platform", "x86dbt"}, {"ro.bootmode", "normal"}, {"ro.zygote", "zygote64"},
         {"ro.vndk.version", ""}, {"ro.sf.lcd_density", "240"}, {"ro.opengles.version", "196610"}, {"ro.kernel.version", "6.6"},
-        {"ro.config.low_ram", "false"}, {"dalvik.vm.heapsize", "512m"},
-        {"dalvik.vm.heapgrowthlimit", "192m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
+        {"ro.config.low_ram", "false"}, {"dalvik.vm.heapsize", "256m"},
+        // ART's tables grow with the largest heap, and Windows sets memory aside for all of them in every app.
+        {"dalvik.vm.heapgrowthlimit", "128m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.jitmaxsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
         {"ro.config.isolated_compilation_enabled", "false"},
         {"persist.zygote.app_data_isolation", "false"}, {"persist.sys.vold_app_data_isolation_enabled", "false"}, /* there are no mounts */ {"apexd.status", "ready"}, {"apex.all.ready", "true"}, {"odsign.verification.done", "1"}, {"odsign.verification.success", "1"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
         // Graphics: everything through Vulkan, buffers from minigbm, composed on the CPU.

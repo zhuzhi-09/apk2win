@@ -566,6 +566,7 @@ static BOOL WINAPI on_console_ctrl(DWORD type) {
 }
 
 static void start_net_server();
+static DWORD WINAPI memory_guard(LPVOID);
 static DWORD WINAPI load_sampler(LPVOID);
 
 // ---- Terminal ----
@@ -647,6 +648,7 @@ static void init_session() {
         AssignProcessToJobObject(job, GetCurrentProcess());
     }
     start_net_server();
+    if (HANDLE t = CreateThread(nullptr, 64 << 10, memory_guard, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)) CloseHandle(t);
     if (is_android()) {
         start_binder_server();
         load_vulkan();
@@ -2115,6 +2117,17 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     return pid;
 }
 
+// The first process ends the session before it takes the last memory from the other programs of the PC.
+static DWORD WINAPI memory_guard(LPVOID) {
+    for (int low = 0;; Sleep(100)) {
+        if (commit_left() < (1536ull << 20) && grow_page_file()) continue;
+        low = commit_left() < (400ull << 20) ? low + 1 : 0;
+        if (low < 10) continue;
+        fprintf(stderr, "[dbt] Windows is nearly out of memory (%llu MB left): this session ends\n", commit_left() >> 20);
+        TerminateProcess(GetCurrentProcess(), 137);
+    }
+}
+
 static void release_guest_memory() {
     g_watch_lost = false;
     static const u64 ranges[][2] = {{0x10000, 0x100000000ull}, {0x0000555000000000ull, 0x0000680000000000ull}};
@@ -3092,7 +3105,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (a0 > 65536) RET(-22);
         g_cred.groups.assign((u32*)a1, (u32*)a1 + a0);
         RET(0);
-    case 0x7747: RET(vk_call(a0, (const u64*)a1, a2 != 0));                       // see linux_vulkan.inc
+    case 0x7747: c->vk_last = a0; RET(vk_call(a0, (const u64*)a1, a2 != 0));                       // see linux_vulkan.inc
     case 0x774A: RET(make_fence());
     case 0x7749: { // the next request to init (buffer, size, ms)
         i64 end = (i64)GetTickCount64() + (i64)a2;
@@ -3107,7 +3120,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     }
     case 0x7748: {
         u64 fn = g_vk_proc ? g_vk_proc(a0, (const char*)a1) : 0;
-        if (g_trace) fprintf(stderr, "[dbt] %s is %llx\n", (const char*)a1, (unsigned long long)fn);
+        std::lock_guard<std::mutex> lk(g_vk_names_mu);
+        if (fn) g_vk_names[fn] = (const char*)a1;
         RET(fn);
     }
     // Scheduling is left to Windows.

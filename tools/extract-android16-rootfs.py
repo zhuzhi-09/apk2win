@@ -301,6 +301,10 @@ MISSING_HARDWARE = {
         "sensors", "camera", "biometrics", "gnss", "radio", "wifi", "media.c2", "bluetooth", "usb-service", "identity-default"),
     "vendor/etc/permissions": ("bluetooth", "camera", "fingerprint", "uwb", "wifi", "identity_credential", "android.virt"),
     "product/etc/permissions": ("telephony.euicc",),
+    # Apps that start with the system and have nothing to do here; each takes 300 MB.
+    "system/app": ("SecureElement", "PrintSpooler", "Traceur"),
+    "system/priv-app": ("DeviceDiagnostics", "LocalTransport", "BuiltInPrintService", "CellBroadcast"),
+    "system_ext/priv-app": ("MultiDisplayProvider", "EmulatorRadioConfig"),
     "apex": ("contexthub", "dumpstate", "threadnetwork", "uwb", "neuralnetworks", "authsecret", "cas", "rebootescrow"),
 }
 
@@ -316,12 +320,13 @@ def drop_missing_hardware(out_root: str) -> None:
                     if os.path.exists(module):
                         os.remove(module)
             elif any(w in name for w in words):
-                os.remove(os.path.join(d, name))
+                p = os.path.join(d, name)
+                shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
     core = os.path.join(out_root, "vendor", "etc", "permissions", "handheld_core_hardware.xml")
     if os.path.exists(core):
         with open(core, encoding="utf-8") as f:
             lines = f.readlines()
-        gone = ("hardware.bluetooth", "hardware.camera", "hardware.location.gps", "hardware.sensor.", "hardware.telephony")
+        gone = ("hardware.bluetooth", "hardware.camera", "hardware.location.gps", "hardware.sensor.", "hardware.telephony", "software.print", "software.backup")
         with open(core, "w", encoding="utf-8", newline="\n") as f:
             f.writelines(x for x in lines if not any('"android.' + w in x for w in gone))
 

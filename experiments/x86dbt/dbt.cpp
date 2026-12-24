@@ -48,12 +48,19 @@
 #include <deque>
 #include <set>
 
-// Windows enlarges its page file when memory runs short, but refuses some requests until it has.
+// Windows enlarges its page file at once when somebody asks for more memory than there is left, and
+// makes it smaller again when it is not needed. False: it cannot.
+static unsigned long long commit_left() { MEMORYSTATUSEX m{sizeof m}; GlobalMemoryStatusEx(&m); return m.ullAvailPageFile; }
+static bool grow_page_file() {
+    LPVOID p = VirtualAlloc(nullptr, commit_left() + (512ull << 20), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+    return p != nullptr;
+}
 static LPVOID patient_alloc(LPVOID at, SIZE_T n, DWORD type, DWORD prot) {
     for (int i = 0;; i++) {
         LPVOID p = VirtualAlloc(at, n, type, prot);
         if (p || !(type & MEM_COMMIT) || i == 150 || (GetLastError() != ERROR_COMMITMENT_LIMIT && GetLastError() != ERROR_NOT_ENOUGH_MEMORY && GetLastError() != ERROR_NO_SYSTEM_RESOURCES)) return p;
-        Sleep(20);
+        if (!grow_page_file()) Sleep(20);
     }
 }
 #define VirtualAlloc patient_alloc
@@ -133,6 +140,7 @@ struct alignas(64) Ctx {
     HANDLE net_pipe;            // to the process that owns the sockets
     struct BinderConn* binder[3]; // to the driver, see linux_binder.inc
     u32 buffer_width;           // of the graphics buffer it was just asked to allocate
+    u64 vk_last;                // the Vulkan function it called last
 };
 
 static const size_t SHADOW_STACK_SIZE = 256ull << 10;
@@ -2053,6 +2061,7 @@ static void register_thread(Ctx* c, DWORD winid);
 static void start_program(Ctx* c, const std::string& guest_path, const std::string& execfn,
                           const std::vector<std::string>& args, const std::vector<std::string>& env);
 static bool drm_map(DrmFile& f, u64 off, FdObj* o);
+static const char* vulkan_name(u64 fn);
 #include "linux_proc.inc"
 
 // For debugging, with X86DBT_SEGV set: registers, and what may be return addresses, each with code bytes to look it up by.
@@ -3005,6 +3014,12 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
         }
     }
 
+    HMODULE mod = nullptr;
+    char where[MAX_PATH] = "?";
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)host_pc, &mod);
+    if (mod) GetModuleFileNameA(mod, where, sizeof where);
+    Ctx* self = (Ctx*)TlsGetValue(g_tls_ctx_slot);
+    fprintf(stderr, "[dbt] pid %llu tid %llu: %s+%llx, last Vulkan call %s\n", (unsigned long long)g_pid, (unsigned long long)(self ? self->tid : 0), where, host_pc - (u64)mod, vulkan_name(self ? self->vk_last : 0));
     fprintf(stderr, "[dbt] fatal exception %08lx at host %llx (guest %llx), addr %llx\n",
             code, (unsigned long long)host_pc, (unsigned long long)guest_rip,
             (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
