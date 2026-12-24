@@ -2240,3 +2240,14 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 网易云仍退出，系统记录的退出状态是 0；不是编解码的问题。
 - `screenrecord` 给相对路径时，媒体扫描器会把整个 `/` 扫一遍（广播里的路径是空的）：测试时用绝对路径。
 
+### M4.6 arm64 应用提速，应用数据不再丢失，WebView 孵化进程（12-24 18:45，已实测）
+
+- **PiliPlus（Flutter，arm64）能用了**：以前一直停在启动图，其实是慢到走不完。安卓的 arm64 转译器每写一小段代码，我们就把整页已翻译的代码作废重译。现在作废的块先寄存（`g_parked`，带源代码的校验值），再用到时内容没变就直接取回（`take_back`）；间接跳转按目标页建索引（`g_page_pics`），不再每次扫全部；只清掉受影响的块。PiliPlus 启动中取回 137 万次、翻译 123 万块。同时修了一个竞态：查到译文和登记跳转之间代码被改写，会连到作废的译文。压力测试 `test-jit.c`。
+- **应用数据以前每次开机都被清空**：我们不存文件属主，`installd` 认为数据目录坏了，删掉重建（日志 `trying to recover`，每次约 200 条）。现在属主存在 NTFS 扩展属性 `$LXUID`/`$LXGID`（`set_lx`、`do_chown`），新文件归创建者。旧数据由 `android-init` 按 `packages.list` 一次性补属主（标志：`/data/data` 的属主还是 0）。权限检查仍然不做。
+- **WebView 孵化进程以前一启动就崩**：`/data/user/0` 改成链接后，它在自己的 tmpfs 里再建同名链接得到 EEXIST。挂载只是"假装成功"，所以 tmpfs 之下已有的同名目录、链接现在算建成（`under_tmpfs`）。
+- 补了：`O_TMPFILE` 和对应的 `linkat`（没有它 `tombstoned` 一转储就退出，现在 `kill -3` 能得到 Java 线程栈，在 `/data/anr`）、本地数据报套接字（用只听本机的 UDP 实现）、`timer_create` 一族（`linux_timers.inc`）、`mincore`、`pidfd_open`、`pidfd_send_signal`、`process_mrelease`、`waitid(P_PIDFD)`。
+- 诊断：`X86DBT_EXIT=1` 打印每个进程怎么结束、翻译了多少；`prof.sh <winpid> <秒>` 采样最忙的线程。
+- 更正 M4.5：开机卡在动画未必是 `cameraserver`；18:32 那次是逐个重建应用数据太慢。
+- **网易云**：自己在 `Thread-5` 里以退出码 28 结束，不是崩溃（以前记的"退出状态 0"是系统没收到，不对）。易盾官方文档说检测到环境异常可以配置为退出程序，没有公开退出码的含义。已排除：缺系统调用、网络、编解码、速度、WebView、文件属主。
+- 还没解决：系统里应用的退出原因仍是 UNKNOWN；`setsockopt` 对日志套接字、`userfaultfd`、`settimeofday` 没实现；`mmap` 的程序本体在 maps 里没有名字。
+

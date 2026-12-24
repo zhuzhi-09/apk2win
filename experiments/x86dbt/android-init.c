@@ -225,6 +225,19 @@ int main(int argc, char **argv) {
     if (!lstat("/data/user/0", &st) && S_ISDIR(st.st_mode)) // as it was until 12-24
         system("cd /data/user/0 && for n in * .[!.]*; do [ -e \"$n\" ] && mv \"$n\" /data/data/; done; cd /; rmdir /data/user/0");
     if (lstat("/data/user/0", &st)) symlink("/data/data", "/data/user/0");
+    // Until 12-24 files had no owners, for which Android took the data of all apps for damaged and made them
+    // anew at each start. They get their owners here once.
+    if (!stat("/data/data", &st) && !st.st_uid) {
+        FILE *f = fopen("/data/system/packages.list", "r"), *sh = popen("sh", "w"); // name uid ...
+        char line[1024], name[256];
+        int uid;
+        if (sh) fputs("own() { for d in /data/data/$1 /data/user_de/0/$1 /data/misc/profiles/cur/0/$1; do [ -d $d ] && chown -R $2:$2 $d; done; }\n", sh);
+        while (f && sh && fgets(line, sizeof line, f))
+            if (sscanf(line, "%255[a-zA-Z0-9._] %d", name, &uid) == 2) fprintf(sh, "own %s %d\n", name, uid);
+        if (f) fclose(f);
+        if (sh) pclose(sh);
+        system("chown 1000:1000 /data/data /data/user /data/user_de /data/user_de/0 /data/app /data/system /data/misc/profiles");
+    }
     static const char *const env[][2] = {{"ANDROID_BOOTLOGO", "1"}, {"ANDROID_ROOT", "/system"}, {"ANDROID_ASSETS", "/system/app"}, {"ANDROID_DATA", "/data"}, {"ANDROID_STORAGE", "/storage"},
         {"ANDROID_ART_ROOT", "/apex/com.android.art"}, {"ANDROID_I18N_ROOT", "/apex/com.android.i18n"}, {"ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"}, {"EXTERNAL_STORAGE", "/sdcard"},
         {"PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"}};

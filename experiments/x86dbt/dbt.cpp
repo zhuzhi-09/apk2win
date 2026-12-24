@@ -148,6 +148,8 @@ struct alignas(64) Ctx {
     std::atomic<bool> binder_return; // a descriptor of the driver was closed: do not go on waiting for it
     u32 buffer_width;           // of the graphics buffer it was just asked to allocate
     u64 vk_last;                // the Vulkan function it called last
+    std::atomic<int> timer_sig; // the signal in `tpending` that is from a timer, and the timer's value
+    u64 timer_value;
 };
 
 static const size_t CTX_ALLOC_SIZE = 0x4000; // Ctx, and from the second page on what xsave stores
@@ -169,6 +171,7 @@ static DWORD g_tls_s3_slot, g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_t
 
 // ---- Statistics ----
 static std::atomic<u64> st_blocks{0}, st_guest_bytes{0}, st_host_bytes{0}, st_syscalls{0}, st_links{0}, st_jit_inval{0};
+static std::atomic<u64> st_taken_back{0};
 static std::atomic<u64> st_exits[8];
 static std::atomic<LONGLONG> st_xlate_ticks{0}, st_inval_ticks{0};
 static bool g_trace = false;
@@ -286,6 +289,22 @@ static PicSite* new_pic() {
     PicSite* p = &g_pic_sites[g_pic_count / 256][g_pic_count % 256];
     g_pic_count++;
     return p;
+}
+// Which PicSites have a target on a guest page. An entry stays when the page is written to: a thread may be
+// between the comparison and the jump, so a slot is only ever filled again for the target that it had.
+struct PicUse { PicSite* site; u16 off; u8 slot; };
+static std::unordered_map<u64, std::vector<PicUse>> g_page_pics;
+// Blocks from pages that have been written to since, by guest address. JITs put new code next to old: most
+// of it is as it was, and then a block is taken back instead of translated again. See take_back.
+struct Parked { u64 host, hash; };
+static std::unordered_map<u64, Parked> g_parked;
+static u64 hash_code(u64 at, size_t n) {
+    u64 h = n * 0x9E3779B97F4A7C15ull, x;
+    for (; n >= 8; n -= 8, at += 8) { memcpy(&x, (void*)at, 8); h = _rotl64((h ^ x) * 0xBF58476D1CE4E5B9ull, 29); }
+    x = 0;
+    memcpy(&x, (void*)at, n);
+    h = (h ^ x) * 0x94D049BB133111EBull;
+    return h ^ h >> 32;
 }
 static std::string g_exe_guest_path;
 static std::mutex g_threads_mu;
@@ -1112,6 +1131,27 @@ static u64 translate_locked(u64 guest) {
     return host;
 }
 
+static u64 take_back(u64 guest) { // g_xlate_lock held exclusively
+    auto it = g_parked.find(guest);
+    if (it == g_parked.end()) return 0;
+    Parked p = it->second;
+    g_parked.erase(it);
+    u64 end = guest + head_of(p.host)->guest_len;
+    for (u64 pg = guest & ~0xFFFull; pg < end; pg += 4096) {
+        protect_code_page(pg); // first: from now on a change is noticed
+        if (!g_translated_pages.count(pg) && !g_checked_ro_pages.count(pg)) return 0;
+    }
+    if (hash_code(guest, (size_t)(end - guest)) != p.hash) return 0;
+    g_blocks.insert(p.host);
+    for (u64 pg = guest & ~0xFFFull; pg < end; pg += 4096) {
+        auto& v = g_page_blocks[pg];
+        i16 from = (i16)(i64)(guest - pg);
+        if (std::find(v.begin(), v.end(), from) == v.end()) v.push_back(from);
+    }
+    st_taken_back++;
+    return p.host;
+}
+
 static u64 lookup_or_translate(u64 guest) {
     AcquireSRWLockShared(&g_xlate_lock);
     u64 h = g_blocks.find(guest);
@@ -1119,6 +1159,7 @@ static u64 lookup_or_translate(u64 guest) {
     if (h) return h;
     AcquireSRWLockExclusive(&g_xlate_lock);
     h = g_blocks.find(guest);
+    if (!h) h = take_back(guest);
     if (!h) h = translate_locked(guest);
     ReleaseSRWLockExclusive(&g_xlate_lock);
     return h;
@@ -1146,45 +1187,47 @@ static void invalidate_code_page(u64 page, bool writable = false) {
         g_rw_to_rx_pages.erase(rwit);
     }
     bool any = false;
-    for (size_t i = 0; i < target_pages.size(); i++) { // grows
-        u64 tp = target_pages[i];
+    std::vector<u64> before; // where blocks begin that reach into these pages
+    auto unlink = [&](u64 tp, bool all) { // the direct jumps to this page, and the indirect ones
+        if (auto eit = g_page_in_edges.find(tp); eit != g_page_in_edges.end())
+            for (const auto& edge : eit->second) { // they stay registered: they may be linked again
+                i32 now;
+                memcpy(&now, edge.site(), 4);
+                if ((u64)edge.site() + 4 + (i64)now != edge.stub()) patch_rel32(edge.site(), edge.stub());
+            }
+        if (auto pit = g_page_pics.find(tp); pit != g_page_pics.end())
+            for (const PicUse& u : pit->second) {
+                u64 g = tp + u.off, there;
+                memcpy(&there, u.site->base + u.site->imm[u.slot], 8);
+                if (there == g && (all || std::find(before.begin(), before.end(), g) != before.end())) { u64 zero = 0; memcpy(u.site->base + u.site->imm[u.slot], &zero, 8); }
+            }
+    };
+    for (u64 tp : target_pages) {
         auto pit = g_page_blocks.find(tp);
         if (pit != g_page_blocks.end()) {
             any = true;
             for (i16 from : pit->second) {
-                u64 g = tp + (i64)from;
+                u64 g = tp + (i64)from, h = g_blocks.find(g);
+                if (!h) continue; // gone with the other page that it is on
+                if (writable) g_parked[g] = {h, hash_code(g, head_of(h)->guest_len)};
                 g_blocks.erase(g);
+                u64& en = g_table[g & 0xFFFF];
+                if (((u64*)en)[-1] == g) en = (u64)&g_no_block[1];
                 // It may begin on the page before, which is where the ways into it are listed:
                 // Berberis changes jumps at the end of its code, and the old ones went on being used.
-                u64 start = g & ~0xFFFull;
-                if (std::find(target_pages.begin(), target_pages.end(), start) == target_pages.end()) target_pages.push_back(start);
+                if (from < 0) before.push_back(g);
             }
             g_page_blocks.erase(pit);
         }
-        auto eit = g_page_in_edges.find(tp);
-        if (eit != g_page_in_edges.end()) {
-            for (const auto& edge : eit->second) patch_rel32(edge.site(), edge.stub());
-            // Keep edges registered so re-linking can be unlinked again later if needed
-        }
+        unlink(tp, true);
+    }
+    for (size_t i = 0; i < before.size(); i++) {
+        u64 start = before[i] & ~0xFFFull;
+        bool done = std::find(target_pages.begin(), target_pages.end(), start) != target_pages.end();
+        for (size_t k = 0; k < i && !done; k++) done = (before[k] & ~0xFFFull) == start;
+        if (!done) unlink(start, false);
     }
     if (any) {
-        auto is_hit = [&](u64 addr) {
-            u64 pg = addr & ~0xFFFull;
-            for (u64 tp : target_pages) if (pg == tp) return true;
-            return false;
-        };
-        for (u64 tp : target_pages) for (u32 i = 0; i < 4096; i++) {
-            u64& en = g_table[(tp & 0xF000) + i];
-            if ((((u64*)en)[-1] & ~0xFFFull) == tp) en = (u64)&g_no_block[1];
-        }
-        for (size_t i = 0; i < g_pic_count; i++) {
-            PicSite& ps = g_pic_sites[i / 256][i % 256];
-            for (int k = 0; k < ps.count; k++) {
-                u64 g = 0;
-                memcpy(&g, ps.base + ps.imm[k], 8);
-                if (is_hit(g)) { u64 zero = 0; memcpy(ps.base + ps.imm[k], &zero, 8); }
-            }
-        }
         TlsSetValue(g_tls_srsp_slot, nullptr);
         st_jit_inval++;
     }
@@ -1399,6 +1442,7 @@ struct FdObj {
     bool fence = false;                    // a signalled sync file; `id` is the time
     u64 id = 0;                            // of a memfd or graphics buffer, the same in all processes
     int desc = 0;                          // slot of the open file description, see flock
+    int pidfd = 0;                         // the process that it stands for
     std::string vdata;
     size_t vpos = 0;
     bool cloexec = false;
@@ -1846,6 +1890,7 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
 
     frame->info.si_signo = sig;
     frame->info.si_code = sender > 0 ? 0 : sender < 0 ? -6 : 1; // SI_USER, SI_TKILL, SEGV_MAPERR
+    if (int from = sig; sender < 0 && c->timer_sig.compare_exchange_strong(from, 0)) { frame->info.si_code = -2; memcpy((u8*)&frame->info + 24, &c->timer_value, 8); } // SI_TIMER
     frame->info.si_addr = sender ? (u64)abs(sender) : fault_addr; // si_pid and si_uid share its place
 
     if (!(sa.flags & SA_NODEFER)) c->sigmask |= (1ull << (sig - 1));
@@ -1916,7 +1961,7 @@ static u64 fnv1a(const std::string& s) {
 }
 
 // FILE_STAT_LX_INFORMATION: stat() in one call, with the mode that WSL keeps in an extended
-// attribute ($LXMOD). Files without one are 0755.
+// attribute ($LXMOD), and the owner ($LXUID, $LXGID). Files without are 0755 and root's.
 struct LxStat {
     i64 id, btime, atime, mtime, ctime, alloc, size;
     u32 attrs, tag, nlink, access, flags, uid, gid, mode, dev_major, dev_minor;
@@ -1929,6 +1974,8 @@ static void lx_to_stat(const LxStat& x, LinuxStat64* st) {
     st->st_ino = (u64)x.id;
     st->st_nlink = is_dir ? 2 : std::max<u32>(x.nlink, 1);
     st->st_mode = (is_dir ? 0040000 : 0100000) | ((x.flags & 4) ? x.mode & 07777 : 0755);
+    st->st_uid = x.flags & 1 ? x.uid : 0;
+    st->st_gid = x.flags & 2 ? x.gid : 0;
     st->st_size = is_dir ? 4096 : x.size;
     st->st_blksize = 4096;
     st->st_blocks = (st->st_size + 511) / 512;
@@ -1977,6 +2024,7 @@ static int stat_by_name(const std::string& hp, LinuxStat64* st) {
 static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat64* st) {
     memset(st, 0, sizeof *st);
     std::string gp = resolve_guest_path(guest_path, follow_last);
+    if (!follow_last && gp == "/data/user/0") gp = resolve_guest_path(gp, true); // a mount on Android, see android-init.c
     if (std::string target; !follow_last && g_symlinks.get(gp, &target)) {
         st->st_dev = 1;
         st->st_ino = fnv1a(gp);
@@ -2726,7 +2774,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     case 39: return (long long)g_pid; // getpid
     case 41: { // socket (capture AF_UNIX logd sockets so ART/Berberis fatal logs print to stderr)
         if (a0 == 1) { // AF_UNIX
-            FdObj obj; obj.guest_path = "socket:unix"; obj.is_logd = true;
+            FdObj obj; obj.guest_path = "socket:unix"; obj.is_logd = true; obj.nonblock = (a1 & 04000) != 0; obj.cloexec = (a1 & 02000000) != 0;
             std::lock_guard<std::mutex> lk(g_fd_mu);
             return alloc_fd_locked(std::move(obj));
         }
@@ -3073,8 +3121,10 @@ extern "C" u64 dispatch(Ctx* c) {
         u64 h = lookup_or_translate(c->next_rip);
         if (c->site) {
             AcquireSRWLockExclusive(&g_xlate_lock);
-            patch_rel32((u8*)c->site, h);
-            st_links++;
+            if (g_blocks.find(c->next_rip) == h) { // the page may have been written to since
+                patch_rel32((u8*)c->site, h);
+                st_links++;
+            }
             ReleaseSRWLockExclusive(&g_xlate_lock);
         }
         return h;
@@ -3082,8 +3132,14 @@ extern "C" u64 dispatch(Ctx* c) {
     case K_INDIRECT: {
         c->site = (u64)TlsGetValue(g_tls_s3_slot);
         u64 g = c->next_rip, h = lookup_or_translate(g);
-        if (c->site) {
-            AcquireSRWLockExclusive(&g_xlate_lock);
+        if (!c->site) {
+            AcquireSRWLockShared(&g_xlate_lock);
+            if (g_blocks.find(g) == h) g_table[g & 0xFFFF] = h;
+            ReleaseSRWLockShared(&g_xlate_lock);
+            return h;
+        }
+        AcquireSRWLockExclusive(&g_xlate_lock);
+        if (g_blocks.find(g) == h) {
             auto* ps = reinterpret_cast<PicSite*>(c->site);
             bool dup = false;
             for (int k = 0; k < ps->count; k++) {
@@ -3091,13 +3147,21 @@ extern "C" u64 dispatch(Ctx* c) {
                 memcpy(&existing, ps->base + ps->imm[k], 8);
                 if (existing == g) { dup = true; break; }
             }
-            if (!dup && ps->count < ps->max_slots && patch_rel32(ps->base + ps->rel[ps->count], h)) {
-                memcpy(ps->base + ps->imm[ps->count++], &g, 8);
-                st_links++;
+            if (!dup && ps->max_slots) {
+                auto& uses = g_page_pics[g & ~0xFFFull];
+                int slot = -1;
+                for (const PicUse& u : uses) if (u.site == ps && u.off == (g & 0xFFF)) slot = u.slot; // it had this target
+                bool had = slot >= 0;
+                if (!had && ps->count < ps->max_slots) slot = ps->count;
+                if (slot >= 0 && patch_rel32(ps->base + ps->rel[slot], h)) {
+                    if (!had) { ps->count++; uses.push_back({ps, (u16)(g & 0xFFF), (u8)slot}); }
+                    memcpy(ps->base + ps->imm[slot], &g, 8);
+                    st_links++;
+                }
             }
-            ReleaseSRWLockExclusive(&g_xlate_lock);
+            g_table[g & 0xFFFF] = h;
         }
-        g_table[g & 0xFFFF] = h;
+        ReleaseSRWLockExclusive(&g_xlate_lock);
         return h;
     }
     case K_SYSCALL: {

@@ -1,6 +1,8 @@
+#define _GNU_SOURCE
 // How fast waits end: descriptors that become ready, and times. Android's 60 pictures a second need it.
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/epoll.h>
@@ -129,8 +131,37 @@ static void edges(void) {
     check(read(es[0], b, 1) == 0, "nothing after the end");
     check(news(20) == 0, "the end, told twice");
 }
+static volatile int fired, value;
+static void on_timer(union sigval v) { value = v.sival_int; __atomic_fetch_add(&fired, 1, __ATOMIC_RELAXED); }
+static void on_signal(int s, siginfo_t *i, void *u) { if (i->si_code == SI_TIMER) value = 1; fired++; }
+static void timers(void) { // of timer_create: with a thread, and with a signal
+    timer_t t;
+    struct sigevent e = {.sigev_notify = SIGEV_THREAD, .sigev_notify_function = on_timer, .sigev_value.sival_int = 42};
+    struct itimerspec s = {{0, 10000000}, {0, 10000000}};
+    if (timer_create(CLOCK_MONOTONIC, &e, &t)) { bad++; puts("[FAIL] timer_create"); return; }
+    double t0 = now();
+    timer_settime(t, 0, &s, 0);
+    while (fired < 20 && now() - t0 < 3000) usleep(1000);
+    timer_delete(t);
+    result("20 ticks of 10 ms", now() - t0, 195, 320);
+    if (value != 42) { bad++; puts("[FAIL] the timer's value"); }
+    struct sigaction a = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO};
+    sigaction(SIGUSR2, &a, 0);
+    e = (struct sigevent){.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGUSR2};
+    e.sigev_notify_thread_id = gettid();
+    s = (struct itimerspec){{0, 0}, {0, 20000000}};
+    fired = value = 0;
+    timer_create(CLOCK_MONOTONIC, &e, &t);
+    t0 = now();
+    timer_settime(t, 0, &s, 0);
+    while (!fired && now() - t0 < 3000) usleep(1000);
+    result("a signal after 20 ms", now() - t0, 19, 60);
+    if (fired != 1 || !value) { bad++; puts("[FAIL] the timer's signal"); }
+    timer_delete(t);
+}
 int main(void) {
     pi_mutex();
+    timers();
     edges();
     ev = eventfd(0, 0);
     socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sp);

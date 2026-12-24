@@ -107,6 +107,44 @@ int main(void) {
     l = socket(AF_UNIX, SOCK_STREAM, 0);
     check("free again", bind(l, (void *)&x, xl), 0);
     unlink(a.sun_path);
+    // datagrams
+    struct sockaddr_un g = {AF_UNIX, "test-unix.dgram"};
+    unlink(g.sun_path);
+    l = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0); c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    check("nowhere to send", sendto(c, "x", 1, 0, (void *)&g, sizeof g), -1);
+    check("dgram bind", bind(l, (void *)&g, sizeof g), 0);
+    check("nothing yet", read(l, b, 64), -1);
+    check("sendto", sendto(c, "first", 5, 0, (void *)&g, sizeof g), 5);
+    check("dgram connect", connect(c, (void *)&g, sizeof g), 0);
+    check("write", write(c, "2", 1), 1);
+    pf = (struct pollfd){l, POLLIN};
+    check("dgram poll", poll(&pf, 1, 1000), 1);
+    check("one message", read(l, b, 64), 5);
+    poll(&pf, 1, 1000);
+    check("and the next", read(l, b, 64), 1);
+    unlink(g.sun_path);
+    // a file that gets its name later
+    unlink("test-unix.file");
+    char name[64];
+    int f = open(".", O_WRONLY | O_TMPFILE, 0640);
+    check("O_TMPFILE", f >= 0 && write(f, "hello", 5) == 5, 1);
+    snprintf(name, sizeof name, "/proc/self/fd/%d", f);
+    check("linkat", linkat(AT_FDCWD, name, AT_FDCWD, "test-unix.file", AT_SYMLINK_FOLLOW), 0);
+    close(f);
+    f = open("test-unix.file", O_RDONLY);
+    check("it stays", read(f, b, 64), 5);
+    close(f);
+    unlink("test-unix.file");
+    // a process as a descriptor
+    int child = fork();
+    if (!child) { usleep(50000); _exit(3); }
+    f = syscall(434, child, 0);
+    pf = (struct pollfd){f, POLLIN};
+    check("pidfd, alive", poll(&pf, 1, 0), 0);
+    check("pidfd, gone", poll(&pf, 1, 3000), 1);
+    int st = 0;
+    waitpid(child, &st, 0);
+    check("its status", WEXITSTATUS(st), 3);
     puts(bad ? "UNIX SOCKET TESTS FAILED" : "ALL UNIX SOCKET TESTS PASSED");
     return bad;
 }

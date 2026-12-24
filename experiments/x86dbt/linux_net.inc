@@ -56,6 +56,8 @@ static std::map<int, std::multiset<int>> g_sock_owners; // guest pid -> ids it h
 static std::map<Bytes, std::weak_ptr<HostSock>> g_unix_names; // host address -> bound socket
 static std::map<int, int> g_net_conns;                  // guest pid -> open connections
 static int g_next_sock = 1;
+// Windows has no local datagram sockets. Such a socket is one for UDP that only listens to this machine, with a name in g_unix_names.
+static std::map<u16, std::weak_ptr<HostSock>> g_local_ports;
 
 static i64 wsa_errno(int e = WSAGetLastError()) {
     switch (e) {
@@ -323,13 +325,22 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         bool packet = fam == 1 && type == 5;
         if (packet) type = 1;
         if (type != 1 && type != 2) return fail(-94);
-        SOCKET s = new_socket(af, type, (int)q.c);
+        bool local = fam == 1 && type == 2;
+        SOCKET s = new_socket(local ? AF_INET : af, type, (int)q.c);
         if (s == INVALID_SOCKET) return fail(wsa_errno());
+        sockaddr_in port{};
+        if (local) {
+            port.sin_family = AF_INET;
+            port.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            int n = sizeof port;
+            if (bind(s, (sockaddr*)&port, n) || getsockname(s, (sockaddr*)&port, &n)) { i64 e = wsa_errno(); closesocket(s); return fail(e); }
+        }
         DWORD zero = 0;
         if (af == AF_INET6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&zero, sizeof zero); // dual-stack, as on Linux
         int id = add_sock(s, fam, type == 2, pid);
         std::lock_guard<std::mutex> lk(g_net_mu);
         g_socks[id]->packet = packet;
+        if (local) g_local_ports[port.sin_port] = g_socks[id];
         return fail(id);
     }
     if (q.op == N_BOUND) { // is a socket bound to this path?
@@ -379,10 +390,24 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         return true;
     };
     Bytes ha;
+    bool local = h->family == 1 && h->dgram;
+    auto port_of = [&](sockaddr_in* a) { // of the socket with the name `ha`
+        std::lock_guard<std::mutex> lk(g_net_mu);
+        auto it = g_unix_names.find(ha);
+        std::shared_ptr<HostSock> to = it == g_unix_names.end() ? nullptr : it->second.lock();
+        int n = sizeof *a;
+        return to && to->dgram && !getsockname(to->s, (sockaddr*)a, &n);
+    };
     switch (q.op) {
     case N_BIND: case N_CONNECT: {
         if (addr.size() >= 2 && *(const u16*)addr.data() == 0 && q.op == N_CONNECT) return r; // AF_UNSPEC
         if (!host_addr(addr, &ha)) return fail(-22);
+        if (local) {
+            if (q.op == N_BIND) { std::lock_guard<std::mutex> lk(g_net_mu); g_unix_names[ha] = h; return r; }
+            sockaddr_in to{};
+            if (!port_of(&to)) return fail(-111);
+            return connect(s, (sockaddr*)&to, sizeof to) ? fail(wsa_errno()) : r;
+        }
         // Connections are accepted in the order they were made.
         std::unique_lock<std::mutex> lk(g_net_mu, std::defer_lock);
         std::shared_ptr<HostSock> server;
@@ -479,6 +504,11 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
     }
     case N_SEND: {
         if (!addr.empty() && !host_addr(addr, &ha)) return fail(-22);
+        if (local && !ha.empty()) {
+            sockaddr_in to{};
+            if (!port_of(&to)) return fail(-111);
+            ha.assign((u8*)&to, (u8*)&to + sizeof to);
+        }
         if (Channel* ch = h->out.get()) {
             std::lock_guard<std::mutex> one(ch->send_mu);
             if (ch->packet) {
@@ -573,7 +603,12 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
                 }
             }
             rdata->resize(n);
-            if (h->dgram) *raddr = guest_addr((u8*)&ss, al);
+            if (local) { // from a program of Windows, or one of ours?
+                std::lock_guard<std::mutex> lk(g_net_mu);
+                auto it = g_local_ports.find(((sockaddr_in*)&ss)->sin_port);
+                if (it == g_local_ports.end() || it->second.expired()) { rdata->assign((size_t)std::min<i64>(q.b, NET_MAX_IO), 0); continue; }
+                *raddr = Bytes{1, 0};
+            } else if (h->dgram) *raddr = guest_addr((u8*)&ss, al);
             return fail(n);
         }
     }
@@ -1000,11 +1035,33 @@ static void guest_close(int fd) {
     forget_epoll_locked(fd);
 }
 
+// A local datagram socket goes to the log (see `is_logd`) until it gets a name, or sends to one that has.
+static void local_dgram(u64 nr, int fd, u64 addr, u64 len) {
+    {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find(fd);
+        if (it == g_fds.end() || !it->second.is_logd || it->second.net) return;
+    }
+    if (!addr || len <= 2 || *(u16*)addr != 1) return;
+    std::string name((const char*)addr + 2, len - 2);
+    if (nr != 49 && (name.rfind("/dev/socket/logd", 0) == 0 || name.rfind("/dev/socket/statsdw", 0) == 0)) return;
+    long long id = net_call({N_SOCKET, 0, 1, 2, 0}).ret;
+    if (id < 0) return;
+    std::lock_guard<std::mutex> lk(g_fd_mu);
+    FdObj& o = g_fds[fd];
+    o.net = std::make_shared<NetSock>();
+    o.net->id = (int)id; o.net->family = 1; o.net->dgram = true;
+    o.guest_path = "socket:[" + std::to_string(id) + "]";
+    o.is_logd = false;
+    o.acc = 2;
+}
+
 static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long long* ret) {
 #define RET(x) do { *ret = (long long)(x); return true; } while (0)
     std::shared_ptr<NetSock> s;
     std::shared_ptr<EpollSet> ep;
     bool nb = false;
+    if (is_android()) { if (nr == 42 || nr == 49) local_dgram(nr, (int)a0, a1, a2); else if (nr == 44) local_dgram(nr, (int)a0, a4, a5); }
     if ((nr >= 42 && nr <= 55 && nr != 53) || nr == 288 || nr == 299 || nr == 307 || nr == 232 || nr == 233 || nr == 281 || nr == 441) {
         std::lock_guard<std::mutex> lk(g_fd_mu);
         auto it = g_fds.find((int)a0);
@@ -1073,6 +1130,11 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             a.push_back(0);
         }
         long long r = net_call({nr == 42 ? N_CONNECT : N_BIND, s->id, g_cred.uid[1], g_cred.gid[1]}, a).ret;
+        if (!r && nr == 49 && s->family == 1 && s->dgram) { // Windows makes the file only for streams
+            std::string file = guest_to_host(std::string((const char*)a.data() + 2));
+            HANDLE f = CreateFileA(file.c_str(), GENERIC_WRITE, 7, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (f != INVALID_HANDLE_VALUE) { set_mode_new(f, 0100777 & ~g_umask); CloseHandle(f); }
+        }
         if (!r && nr == 49 && s->family == 1) s->path.assign((const char*)a1 + 2, ((const char*)a1)[2] ? strnlen((const char*)a1 + 2, a2 - 2) : a2 - 2);
         if (r != -115 || nb) RET(r);
         if (long long e = net_wait(c, *s, 4, s->snd_ms)) RET(e == -11 ? -115 : e);
@@ -1100,7 +1162,18 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         if (!r) put_addr(a, a1, a2);
         RET(r);
     }
-    case 44: RET(net_send(c, s, nb, guest_bytes(a1, a2), a3, guest_bytes(a4, a5))); // sendto
+    case 44: { // sendto
+        Bytes to = guest_bytes(a4, a5);
+        if (s->family == 1 && s->dgram && to.size() > 2) {
+            std::string gp;
+            if (long long e = at_path(-100, std::string((char*)to.data() + 2, to.size() - 2).c_str(), true, &gp)) RET(e);
+            if (!path_exists(gp)) RET(-2);
+            to.assign({1, 0});
+            to.insert(to.end(), gp.begin(), gp.end());
+            to.push_back(0);
+        }
+        RET(net_send(c, s, nb, guest_bytes(a1, a2), a3, to));
+    }
     case 45: { // recvfrom
         Bytes d, from;
         long long n = net_recv(c, s, nb, a2, a3, &d, &from);

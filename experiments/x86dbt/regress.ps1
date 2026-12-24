@@ -119,6 +119,11 @@ if (Test-Path $rootfs) {
         $rW = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', '/data/local/tmp/test-wait; true')
         if (($rW.Lines -join "`n") -notmatch 'ALL WAIT TESTS PASSED') { throw "test-wait failed`n$($rW.Lines -join "`n")" }
         Write-Host "  PASS [waits]: $(@($rW.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks"
+        # Code that changes while it runs, as JIT compilers and the translator for arm64 make it.
+        Copy-Item (Join-Path $out 'test-jit') $tmp -Force
+        $rJ = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', '/data/local/tmp/test-jit; true')
+        if (($rJ.Lines -join "`n") -notmatch 'ALL JIT TESTS PASSED') { throw "test-jit failed`n$($rJ.Lines -join "`n")" }
+        Write-Host "  PASS [changing code]: $(@($rJ.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks"
         # OpenGL ES on the graphics card.
         if (Test-Path (Join-Path $out 'libGLESv2.dll')) {
             New-Item -ItemType Directory -Force (Join-Path $rootfs 'vendor\lib64\egl') | Out-Null

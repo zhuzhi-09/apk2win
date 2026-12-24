@@ -70,6 +70,7 @@ Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O1 -o "$out\x86db
 Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O1 -o "$out\x86dbt-iptables-restore" (Join-Path $here 'iptables-restore.c')
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\test-unix" (Join-Path $here 'test-unix.c')
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\test-wait" (Join-Path $here 'test-wait.c')
+Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\test-jit" (Join-Path $here 'test-jit.c')
 Run python (Join-Path $here 'gen_vulkan_icd.py') "$sysroot\usr\include" "$out\vulkan-icd.inc"
 Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O2 -Wno-unused-function -shared -fPIC -fvisibility=hidden "-I$out" -o "$out\vulkan.x86dbt.so" (Join-Path $here 'vulkan-icd.c') -lnativewindow '-Wl,--unresolved-symbols=ignore-all'
 # Android's OpenGL ES driver, which passes everything on to the graphics card; and the other end of it, for dbt.exe.

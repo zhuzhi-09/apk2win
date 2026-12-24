@@ -232,6 +232,7 @@ static void drop_file_locks();
 
 // Ends this process with a wait(2) status.
 [[noreturn]] static void exit_proc(int status) {
+    if (g_me && getenv("X86DBT_EXIT")) fprintf(stderr, "[dbt] %llu blocks in %.0f ms, pages written to %llu in %.0f ms, blocks taken back %llu\n[dbt] process %d (%s), thread %s: %s %d\n", (unsigned long long)st_blocks, qpc_ms(st_xlate_ticks), (unsigned long long)st_jit_inval, qpc_ms(st_inval_ticks), (unsigned long long)st_taken_back, g_me->pid, g_sh->names[g_me - g_sh->procs].comm, cur_ctx() ? cur_ctx()->comm : "?", status & 0x7F ? "ended by signal" : "exits with", status & 0x7F ? status & 0x7F : status >> 8);
     writeback_at_exit();
     fflush(stdout);
     print_stats();
@@ -462,6 +463,9 @@ static void check_children() {
     for (auto& kv : g_children) {
         ProcSlot* p = find_proc(kv.first);
         if (!p || p->state != 1 || WaitForSingleObject(kv.second, 0) != WAIT_OBJECT_0) continue;
+        DWORD code = 0;
+        GetExitCodeProcess(kv.second, &code);
+        fprintf(stderr, "[dbt] process %d was ended from outside or by Windows, code %lx\n", kv.first, code);
         p->status = 9;
         if (InterlockedCompareExchange(&p->state, 2, 1) == 1) post_signal(g_me, 17);
     }
@@ -533,12 +537,15 @@ static bool ask_maps(ProcSlot* p, std::string& out) {
     InterlockedExchange(&g_sh->maps_lock, 0);
     return ok;
 }
+#include "linux_timers.inc"
 static DWORD WINAPI signal_watcher(LPVOID) {
     for (;;) {
         if (g_sh->maps_pid == (LONG)g_pid) answer_maps();
-        DWORD wait = INFINITE;
-        if (i64 at = g_alarm_at.load()) wait = (DWORD)std::max<i64>(0, at - (i64)GetTickCount64());
-        WaitForSingleObject(g_sig_ev, wait);
+        i64 wait = next_timer();
+        if (i64 at = g_alarm_at.load()) { i64 us = std::max<i64>(0, at - (i64)GetTickCount64()) * 1000; wait = wait < 0 ? us : std::min(wait, us); }
+        HANDLE hs[2] = {g_sig_ev, nullptr};
+        wait_us(hs, 1, wait);
+        fire_timers();
         if (i64 at = g_alarm_at.load(); at && (i64)GetTickCount64() >= at) {
             i64 every = g_alarm_every.load();
             g_alarm_at.store(every ? at + every : 0);
@@ -819,15 +826,28 @@ static void open_links() {
 }
 
 // ---- Modes ----
-static void set_mode(HANDLE h, u32 mode) {
+static bool set_lx(HANDLE h, std::initializer_list<std::pair<const char*, u32>> values) {
     typedef LONG(NTAPI* Fn)(HANDLE, void*, void*, ULONG);
     static auto set_ea = (Fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetEaFile");
-    struct { ULONG next; u8 flags, name_len; u16 value_len; char name[7]; u8 value[4]; u8 pad; } ea = {0, 0, 6, 4, "$LXMOD", {}, 0};
-    static_assert(offsetof(decltype(ea), value) == 15, "the value follows the name");
-    memcpy(ea.value, &mode, 4);
+    struct Ea { ULONG next; u8 flags, name_len; u16 value_len; char name[7]; u8 value[4]; u8 pad; } ea[3] = {};
+    static_assert(offsetof(Ea, value) == 15 && sizeof(Ea) == 20, "the value follows the name");
+    ULONG n = 0;
+    for (auto& v : values) {
+        if (n) ea[n - 1].next = sizeof(Ea);
+        ea[n].name_len = 6;
+        ea[n].value_len = 4;
+        memcpy(ea[n].name, v.first, 7);
+        memcpy(ea[n++].value, &v.second, 4);
+    }
     void* iosb[2];
-    LONG st = set_ea(h, iosb, &ea, sizeof ea);
-    if (st < 0 && g_trace) fprintf(stderr, "[dbt] cannot set a mode: %08lx\n", (unsigned long)st);
+    LONG st = set_ea(h, iosb, ea, n * sizeof(Ea));
+    if (st < 0 && g_trace) fprintf(stderr, "[dbt] cannot set a mode or owner: %08lx\n", (unsigned long)st);
+    return st >= 0;
+}
+static void set_mode(HANDLE h, u32 mode) { set_lx(h, {{"$LXMOD", mode}}); }
+static void set_mode_new(HANDLE h, u32 mode) { // of a new file: it belongs to who makes it
+    if (g_cred.uid[1] || g_cred.gid[1]) set_lx(h, {{"$LXMOD", mode}, {"$LXUID", g_cred.uid[1]}, {"$LXGID", g_cred.gid[1]}});
+    else set_mode(h, mode);
 }
 
 // NTFS takes "Foo" and "foo" for the same name unless a directory says otherwise, and packages
@@ -860,7 +880,7 @@ static void set_up_new_dir(const std::string& hp, u32 mode) {
         }
     }
     if (st < 0 && g_trace) fprintf(stderr, "[dbt] no case-sensitive directories: %08lx\n", (unsigned long)st);
-    set_mode(h, 0040000 | mode);
+    set_mode_new(h, 0040000 | mode);
     CloseHandle(h);
 }
 
@@ -941,8 +961,31 @@ static long long do_chmod(int fd, const char* path, bool follow, u32 mode) {
     return 0;
 }
 
+static long long do_chown(int fd, const char* path, bool follow, u32 uid, u32 gid) {
+    LinuxStat64 st;
+    if (long long e = file_stat(fd, path && *path ? path : "", (follow ? 0 : 0x100) | 0x1000, &st)) return e;
+    if (uid == ~0u) uid = st.st_uid;
+    if (gid == ~0u) gid = st.st_gid;
+    if (uid == st.st_uid && gid == st.st_gid) return 0;
+    if (g_cred.uid[1] && (uid != st.st_uid || (st.st_uid != g_cred.uid[1]))) return -1;
+    HANDLE h;
+    bool link;
+    if (open_meta(fd, path, follow, FILE_READ_ATTRIBUTES | FILE_WRITE_EA, &h, &link) || link) return 0; // a device, a socket, a symlink: no owner is kept
+    set_lx(h, {{"$LXUID", uid}, {"$LXGID", gid}});
+    CloseHandle(h);
+    return 0;
+}
+
 static bool path_exists(const std::string& gp) {
     return g_symlinks.has(gp) || GetFileAttributesA(guest_to_host(gp).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Mounts are only said to be made. After one of a tmpfs a program makes everything anew that it wants to
+// have there (the zygote does, to hide the data of other apps), and does not expect the old things.
+static std::set<std::string> g_tmpfs;
+static bool under_tmpfs(const std::string& gp) {
+    for (const std::string& m : g_tmpfs) if (gp.rfind(m, 0) == 0) return true;
+    return false;
 }
 
 static bool has_links_below(const std::string& gp) {
@@ -971,8 +1014,12 @@ static DWORD host_rename(const std::string& hf, const std::string& ht) { // 0: d
 // Windows does not rename a directory while something in it is open; the files themselves it does.
 // (Android renames the directory of a new app while it has the package open.)
 static DWORD move_dir(const std::string& hf, const std::string& ht, u32 mode) {
-    if (CreateDirectoryA(ht.c_str(), nullptr)) set_up_new_dir(ht, mode);
-    else if (GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
+    if (CreateDirectoryA(ht.c_str(), nullptr)) {
+        set_up_new_dir(ht, mode);
+        LinuxStat64 st{};
+        HANDLE h = stat_by_name(hf, &st) == 1 ? CreateFileA(ht.c_str(), FILE_WRITE_EA, 7, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr) : INVALID_HANDLE_VALUE;
+        if (h != INVALID_HANDLE_VALUE) { set_lx(h, {{"$LXUID", st.st_uid}, {"$LXGID", st.st_gid}}); CloseHandle(h); }
+    } else if (GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
     std::vector<std::pair<std::string, bool>> in;
     WIN32_FIND_DATAA d;
     HANDLE f = FindFirstFileA((hf + "\\*").c_str(), &d);
@@ -1039,6 +1086,7 @@ struct FdView {
     std::shared_ptr<struct InputFile> input;
     bool fence;
     u64 id;
+    int pidfd;
 };
 
 static std::shared_ptr<DrmFile> drm_open(bool card);
@@ -1074,7 +1122,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd};
     return true;
 }
 
@@ -1307,6 +1355,7 @@ static int poll_fd(int fd, int events) {
         return r | (v.ev->count ? events & 1 : 0);
     }
     if (v.fence) return events & 1;
+    if (v.pidfd) { ProcSlot* p = find_proc(v.pidfd); return !p || p->state != 1 ? events & 1 : 0; }
     if (v.drm) return r | (drm_has_event(*v.drm) ? events & 1 : 0);
     if (v.input) return r | (input_ready(*v.input) ? events & 1 : 0);
     if (v.net && net_is_silent(*v.net)) return r | (net_has_reply(*v.net) ? events & 1 : 0);
@@ -1903,7 +1952,30 @@ static long long set_file_size(HANDLE h, u64 size) {
 static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     const u64 O_CREAT_ = 0100, O_EXCL_ = 0200, O_TRUNC_ = 01000, O_APPEND_ = 02000, O_NONBLOCK_ = 04000,
               O_DIRECTORY_ = 0200000, O_NOFOLLOW_ = 0400000, O_CLOEXEC_ = 02000000;
-    if ((flags & 020200000) == 020200000) return -95; // O_TMPFILE
+    if ((flags & 020200000) == 020200000) { // O_TMPFILE: a file without a name. It has one here, until it is closed; linkat may give it another
+        std::string dir;
+        if (long long e = at_path(dirfd, path, true, &dir)) return e;
+        DWORD attr = GetFileAttributesA(guest_to_host(dir).c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) return -2;
+        if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return -20;
+        if (!(flags & 3)) return -22;
+        u64 id;
+        random_bytes((u8*)&id, 8);
+        char name[32];
+        snprintf(name, sizeof name, "/.#%016llx", (unsigned long long)id);
+        FdObj o;
+        o.guest_path = dir + name;
+        o.cloexec = (flags & O_CLOEXEC_) != 0;
+        o.acc = (u32)(flags & 3);
+        o.append = (flags & O_APPEND_) != 0;
+        SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+        o.h = CreateFileA(guest_to_host(o.guest_path).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 7, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (o.h == INVALID_HANDLE_VALUE) return win_errno();
+        set_mode_new(o.h, 0100000 | ((u32)mode & 07777 & ~g_umask));
+        track_desc(o);
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        return alloc_fd_locked(std::move(o));
+    }
     bool cloexec = (flags & O_CLOEXEC_) != 0;
     std::string gp;
     if (long long e = at_path(dirfd, path, !(flags & O_NOFOLLOW_) && !((flags & O_CREAT_) && (flags & O_EXCL_)), &gp)) return e;
@@ -1981,8 +2053,8 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
         if (obj.h == INVALID_HANDLE_VALUE) return win_errno(err);
         if ((flags & O_CREAT_) && err != ERROR_ALREADY_EXISTS) {
             u32 m = 0100000 | ((u32)mode & 07777 & ~g_umask);
-            if ((flags & 3) != 0) set_mode(obj.h, m);
-            else if (HANDLE w = ReOpenFile(obj.h, FILE_WRITE_EA, 7, 0); w != INVALID_HANDLE_VALUE) { set_mode(w, m); CloseHandle(w); }
+            if ((flags & 3) != 0) set_mode_new(obj.h, m);
+            else if (HANDLE w = ReOpenFile(obj.h, FILE_WRITE_EA, 7, 0); w != INVALID_HANDLE_VALUE) { set_mode_new(w, m); CloseHandle(w); }
         }
         if ((flags & O_TRUNC_) && (flags & 3)) set_file_size(obj.h, 0);
         track_desc(obj);
@@ -2207,7 +2279,8 @@ static void forget_waiters() {
     for (DWORD i = 0; g_heap_lock_at && i < *(DWORD*)(peb + 0xE8); i++) if (*(u32*)(heaps[i] + 0x10) == 0xFFEEFFEE) fresh((CRITICAL_SECTION*)(heaps[i] + g_heap_lock_at));
     for (Ctx* t : g_threads) if (void* at = t->futex_addr.load()) WakeByAddressAll(at);
     InitializeSRWLock(&g_xlate_lock);
-    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu, &g_links_sync, &g_fda_mu, &g_drm_mu, &g_vk_names_mu}) new (m) std::mutex;
+    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu, &g_links_sync, &g_fda_mu, &g_drm_mu, &g_vk_names_mu, &g_timer_mu}) new (m) std::mutex;
+    g_timers.clear();
     new (&g_symlinks.mu) decltype(g_symlinks.mu);
 }
 
@@ -2407,7 +2480,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     g_caps[0] = g_caps[1] = g_cred.uid[1] ? 0 : ALL_CAPS;
     g_caps[2] = 0;
     g_keep_caps = false;
-    g_slabs.clear(); g_pads.clear(); g_slab_holes.clear(); g_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
+    g_slabs.clear(); g_pads.clear(); g_slab_holes.clear(); g_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear(); g_page_pics.clear(); g_parked.clear();
     g_translated_pages.clear(); g_checked_ro_pages.clear(); g_rw_to_rx_pages.clear();
     g_pic_sites.clear();
     g_pic_count = 0;
@@ -2943,7 +3016,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (long long e = nr == 83 ? at_path(-100, (const char*)a0, false, &gp) : at_path((int)a0, (const char*)a1, false, &gp)) RET(e);
         if (g_symlinks.has(gp)) RET(-17);
         std::string hp = guest_to_host(gp);
-        if (!CreateDirectoryA(hp.c_str(), nullptr)) RET(win_errno());
+        if (!CreateDirectoryA(hp.c_str(), nullptr)) RET(win_errno() == -17 && under_tmpfs(gp) ? 0 : win_errno());
         set_up_new_dir(hp, (u32)(nr == 83 ? a1 : a2) & 07777 & ~g_umask);
         RET(0);
     }
@@ -2969,6 +3042,12 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (long long e = nr == 86 ? at_path(-100, (const char*)a0, false, &f) : at_path((int)a0, (const char*)a1, (a4 & 0x400) != 0, &f)) RET(e);
         if (long long e = nr == 86 ? at_path(-100, (const char*)a1, false, &t) : at_path((int)a2, (const char*)a3, false, &t)) RET(e);
         if (path_exists(t)) RET(-17);
+        if (nr == 265 && a1) { // a file that is open, see O_TMPFILE
+            std::string p((const char*)a1), self = "/proc/" + std::to_string(g_pid) + "/fd/";
+            int fd = p.empty() && (a4 & 0x1000) ? (int)a0 : p.rfind("/proc/self/fd/", 0) == 0 ? atoi(p.c_str() + 14) : p.rfind(self, 0) == 0 ? atoi(p.c_str() + self.size()) : -1;
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            if (auto it = g_fds.find(fd); it != g_fds.end()) f = it->second.guest_path;
+        }
         if (std::string target; g_symlinks.get(f, &target)) { // another name for a symlink: a copy does
             LinkEdit().set(t, target);
             RET(0);
@@ -2980,7 +3059,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (long long e = nr == 88 ? at_path(-100, (const char*)a1, false, &gp) : at_path((int)a1, (const char*)a2, false, &gp)) RET(e);
         if (target.empty()) RET(-2);
         LinkEdit le;
-        if (path_exists(gp)) RET(-17);
+        if (path_exists(gp)) { std::string old; RET(under_tmpfs(gp) && g_symlinks.get(gp, &old) && old == target ? 0 : -17); }
         size_t up = gp.rfind('/');
         if (up && GetFileAttributesA(guest_to_host(gp.substr(0, up)).c_str()) == INVALID_FILE_ATTRIBUTES) RET(-2);
         le.set(gp, target);
@@ -3012,17 +3091,16 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 90: RET(do_chmod(-100, (const char*)a0, true, (u32)a1)); // chmod
     case 91: RET(do_chmod((int)a0, nullptr, true, (u32)a1));      // fchmod
     case 268: case 452: RET(do_chmod((int)a0, (const char*)a1, nr == 268 || !(a3 & 0x100), (u32)a2)); // fchmodat, fchmodat2
-    case 92: case 94: case 260: { // chown, lchown, fchownat: no owners are kept
-        LinuxStat64 st;
+    case 92: case 94: case 260: { // chown, lchown, fchownat
         bool at = nr >= 260;
         if (u32 id = pinned_bpf(at ? (int)a0 : -100, (const char*)(at ? a1 : a0))) {
             u32 u = (u32)(at ? a2 : a1), g = (u32)(at ? a3 : a2);
             if (u != ~0u) g_sh->bpf[id].uid = u;
             if (g != ~0u) g_sh->bpf[id].gid = g;
         }
-        RET(file_stat(at ? (int)a0 : -100, (const char*)(at ? a1 : a0), 0x1100, &st));
+        RET(do_chown(at ? (int)a0 : -100, (const char*)(at ? a1 : a0), at ? !(a4 & 0x100) : nr == 92, (u32)(at ? a2 : a1), (u32)(at ? a3 : a2)));
     }
-    case 93: { FdView v; RET(fd_view((int)a0, &v) ? 0 : -9); } // fchown
+    case 93: { FdView v; RET(fd_view((int)a0, &v) ? do_chown((int)a0, nullptr, true, (u32)a1, (u32)a2) : -9); } // fchown
     case 280: { // utimensat
         HANDLE h;
         bool link;
@@ -3116,13 +3194,43 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 56:
         if (a0 & 0x00010000) return false; // CLONE_THREAD
         RET(do_fork(c, a0, a1, a2, a3, a4));
+    case 222: case 223: case 224: case 225: case 226: return timer_sys(c, nr, a0, a1, a2, a3, ret);
+    case 27: { // mincore: what is committed is in memory
+        if (a0 & 0xFFF) RET(-22);
+        for (u64 at = a0, end = a0 + a1; at < end;) {
+            MEMORY_BASIC_INFORMATION mi;
+            if (!VirtualQuery((void*)at, &mi, sizeof mi) || mi.State == MEM_FREE) RET(-12);
+            u64 to = std::min<u64>(end, (u64)mi.BaseAddress + mi.RegionSize);
+            for (; at < to; at += 4096) ((u8*)a2)[(at - a0) >> 12] = mi.State == MEM_COMMIT;
+        }
+        RET(0);
+    }
+    case 434: { // pidfd_open
+        ProcSlot* p = find_proc((int)a0);
+        if (!p) RET(-3);
+        FdObj o;
+        o.pidfd = (int)a0;
+        o.guest_path = "anon_inode:[pidfd]";
+        o.cloexec = true;
+        o.nonblock = (a1 & 04000) != 0;
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        RET(alloc_fd_locked(std::move(o)));
+    }
+    case 424: case 448: { // pidfd_send_signal; process_mrelease: its memory goes with it
+        FdView v;
+        if (!fd_view((int)a0, &v)) RET(-9);
+        if (!v.pidfd) RET(-9);
+        RET(nr == 448 ? 0 : do_kill(v.pidfd, (int)a1));
+    }
     case 435: RET(-38); // clone3: callers fall back to clone
     case 59: RET(do_execve(c, (const char*)a0, (char**)a1, (char**)a2));
     case 61: RET(do_wait4(c, (int)a0, (u32*)a1, a2, a3));
     case 247: { // waitid(P_ALL 0, P_PID 1, P_PGID 2; id, siginfo, options, rusage)
-        if (a0 > 2) RET(-22);
+        if (a0 > 3) RET(-22);
+        FdView v;
+        if (a0 == 3 && (!fd_view((int)a1, &v) || !v.pidfd)) RET(-9); // P_PIDFD
         u32 st = 0;
-        int want = a0 == 0 ? -1 : a0 == 1 ? (int)a1 : a1 ? -(int)a1 : 0;
+        int want = a0 == 3 ? v.pidfd : a0 == 0 ? -1 : a0 == 1 ? (int)a1 : a1 ? -(int)a1 : 0;
         long long pid = do_wait4(c, want, &st, a3 & 11, a4, (a3 & 0x01000000) != 0);
         if (pid < 0) RET(pid);
         if (i32* si = (i32*)a2) {
@@ -3211,8 +3319,10 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
                 int sig = (int)_tzcnt_u64(hit) + 1;
                 u64 bit = 1ull << (sig - 1);
                 bool own = (c->tpending.fetch_and(~bit) & bit) != 0;
+                int from = sig;
+                bool timer = own && c->timer_sig.compare_exchange_strong(from, 0);
                 if (!own && !((u64)InterlockedAnd64(&g_me->pending, ~(LONG64)bit) & bit)) continue;
-                if (a1) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; ((i32*)a1)[2] = own ? -6 : 0; ((i32*)a1)[4] = own ? (i32)g_pid : g_me->sender; }
+                if (a1) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; ((i32*)a1)[2] = own ? -6 : 0; ((i32*)a1)[4] = own ? (i32)g_pid : g_me->sender; if (timer) { ((i32*)a1)[2] = -2; ((i32*)a1)[4] = 0; ((u64*)a1)[3] = c->timer_value; } }
                 RET(sig);
             }
             if (interrupted(c)) RET(-4);
@@ -3340,7 +3450,10 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         for (int i = 0; a1 && i < 3; i++) g_caps[i] = (((u32*)a1)[i] | (u64)((u32*)a1)[i + 3] << 32) & ALL_CAPS;
         RET(0);
     // The zygote gives every app its own view of the mounts. There is one for all here.
-    case 165: case 166: case 272: case 308: RET(g_cred.uid[1] ? -1 : 0); // mount, umount2, unshare, setns
+    case 165:
+        if (!g_cred.uid[1] && a1 && a2 && !strcmp((const char*)a2, "tmpfs")) g_tmpfs.insert(std::string((const char*)a1) + "/");
+        RET(g_cred.uid[1] ? -1 : 0);
+    case 166: case 272: case 308: RET(g_cred.uid[1] ? -1 : 0); // mount, umount2, unshare, setns
     case 125: for (int i = 0; a1 && i < 3; i++) { ((u32*)a1)[i] = (u32)g_caps[i]; ((u32*)a1)[i + 3] = (u32)(g_caps[i] >> 32); } RET(0); // capget
     case 135: RET(0); // personality
     case 98: case 100: { // getrusage, times
