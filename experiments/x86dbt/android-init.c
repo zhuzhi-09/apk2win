@@ -210,6 +210,9 @@ int main(int argc, char **argv) {
     if (f) fclose(f);
     system("rm -rf /sys/fs/bpf/*"); // of the last session
     mkdir("/sys/fs/bpf", 0755);
+    chmod("/sys/fs/bpf", 01777);
+    chmod("/apex/com.android.tethering/bin/for-system/clatd", 06755); // the archive has no such bits
+    chmod("/apex/com.android.tethering/bin/for-system", 0750);
     class_paths();
     read_rc("/system/etc/init/hw/init.rc");
     read_rc("/system/etc/init/hw/init.zygote64.rc");

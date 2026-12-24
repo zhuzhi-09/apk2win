@@ -50,7 +50,7 @@ static const int MAX_FUTEX_WAITS = 1024;
 struct ScreenFb { volatile LONG used; u32 width, height, format, pitch, offset; u64 size, id; HANDLE section; }; // handle of the first process
 static const int MAX_FBS = 64;
 static const int MAX_BPF = 1024;
-struct BpfSlot { HANDLE section; u32 kind; volatile LONG lock; };
+struct BpfSlot { HANDLE section; u32 kind; volatile LONG lock; u32 uid, gid; };
 struct InputEvent { i64 us; u16 type, code; i32 value; };
 static const int INPUT_RING = 1024;
 struct InputRing { volatile LONG mu, head; InputEvent ev[INPUT_RING]; }; // see linux_input.inc
@@ -1827,7 +1827,27 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     return alloc_fd_locked(std::move(obj));
 }
 
+// The slot that a path below /sys/fs/bpf stands for, or 0. Android checks who owns these.
+static u32 pinned_bpf(int dirfd, const char* path) {
+    std::string gp;
+    if (!g_sh->bpf_top || !path || !*path || at_path(dirfd, path, false, &gp) || gp.compare(0, 12, "/sys/fs/bpf/")) return 0;
+    std::ifstream f(guest_to_host(gp), std::ios::binary);
+    DWORD root = 0;
+    u32 id = 0;
+    return f && f >> root >> id && root == g_root_winpid && id < MAX_BPF ? id : 0;
+}
+static const char CLATD[] = "/apex/com.android.tethering/bin/for-system/clatd"; // system_server aborts if this is not as it should be
+static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxStat64* st);
 static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat64* st) {
+    long long r = file_stat_any(dirfd, path, at_flags, st);
+    if (u32 id = r ? 0 : pinned_bpf(dirfd, path)) { st->st_uid = g_sh->bpf[id].uid; st->st_gid = g_sh->bpf[id].gid; }
+    if (size_t n = r || !is_android() || !path ? 0 : strlen(path); n >= sizeof CLATD - 7 && !strncmp(path, CLATD, n)) { // AID_CLAT, AID_SYSTEM
+        st->st_uid = 1029;
+        st->st_gid = n == sizeof CLATD - 1 ? 1029 : 1000;
+    }
+    return r;
+}
+static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxStat64* st) {
     if ((at_flags & 0x1000) && (!path || !*path)) { // AT_EMPTY_PATH
         FdObj o;
         {
@@ -2756,6 +2776,11 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 92: case 94: case 260: { // chown, lchown, fchownat: no owners are kept
         LinuxStat64 st;
         bool at = nr >= 260;
+        if (u32 id = pinned_bpf(at ? (int)a0 : -100, (const char*)(at ? a1 : a0))) {
+            u32 u = (u32)(at ? a2 : a1), g = (u32)(at ? a3 : a2);
+            if (u != ~0u) g_sh->bpf[id].uid = u;
+            if (g != ~0u) g_sh->bpf[id].gid = g;
+        }
         RET(file_stat(at ? (int)a0 : -100, (const char*)(at ? a1 : a0), 0x1100, &st));
     }
     case 93: { FdView v; RET(fd_view((int)a0, &v) ? 0 : -9); } // fchown
@@ -2782,11 +2807,15 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(is_android() && (!strncmp((const char*)a1, "security.", 9) || !strncmp((const char*)a1, "user.", 5)) ? 0 : -95);
     case 197: case 198: case 199: RET(-95); // removexattr
     case 191: case 192: case 193: { // getxattr
-        static const char label[] = "u:object_r:unlabeled:s0";
+        std::string label = "u:object_r:unlabeled:s0", gp;
         if (!is_android() || strcmp((const char*)a1, "security.selinux")) RET(-61); // ENODATA
-        if (a3 && a3 < sizeof label) RET(-34);
-        if (a3) memcpy((void*)a2, label, sizeof label);
-        RET(sizeof label);
+        if (nr != 193 && !at_path(-100, (const char*)a0, true, &gp) && gp.compare(0, 11, "/sys/fs/bpf") == 0) // labelled by directory
+            label = "u:object_r:fs_bpf" + (gp.size() > 12 ? "_" + gp.substr(12, gp.find('/', 12) - 12) : "") + ":s0";
+        if (gp == CLATD) label = "u:object_r:clatd_exec:s0";
+        else if (gp.compare(0, 6, "/apex/") == 0 || gp.compare(0, 8, "/system/") == 0) label = "u:object_r:system_file:s0";
+        if (a3 && a3 <= label.size()) RET(-34);
+        if (a3) memcpy((void*)a2, label.c_str(), label.size() + 1);
+        RET(label.size() + 1);
     }
     case 194: case 195: case 196: RET(0);                                 // listxattr
     case 95: { u32 old = g_umask; g_umask = (u32)a0 & 0777; RET(old); }
@@ -2885,10 +2914,13 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         [[fallthrough]];
     case 231: exit_proc((int)(a0 & 0xFF) << 8);
     case 62: RET(do_kill((int)a0, (int)a1));
-    case 129: RET(do_kill((int)a0, (int)a1)); // rt_sigqueueinfo
+    case 129: // rt_sigqueueinfo
+        if (is_android() && a1 == 35) RET(-3); // "dump your stacks": that takes ptrace, and would end the process
+        RET(do_kill((int)a0, (int)a1));
     case 200: case 234: case 297: { // tkill, tgkill, rt_tgsigqueueinfo
         int tid = (int)(nr == 200 ? a0 : a1), sig = (int)(nr == 200 ? a1 : a2);
         if (sig < 0 || sig > 64) RET(-22);
+        if (sig == 35 && is_android()) RET(-3);
         if (nr == 200 || a0 == g_pid) {
             std::lock_guard<std::mutex> lk(g_threads_mu);
             for (Ctx* t : g_threads) {

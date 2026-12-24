@@ -139,7 +139,7 @@ static void write_properties() {
         {"dalvik.vm.heapgrowthlimit", "192m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
         {"apexd.status", "ready"}, {"apex.all.ready", "true"}, {"odsign.verification.done", "1"}, {"odsign.verification.success", "1"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
         // Graphics: everything through Vulkan, buffers from minigbm, composed on the CPU.
-        {"hwservicemanager.disabled", "true"}, {"sys.use_memfd", "true"}, {"ro.hardware.vulkan", "x86dbt"}, {"ro.hardware.egl", "angle"}, {"ro.hardware.gralloc", "minigbm"},
+        {"sys.use_memfd", "true"}, {"ro.hardware.vulkan", "x86dbt"}, {"ro.hardware.egl", "angle"}, {"ro.hardware.gralloc", "minigbm"},
         {"ro.vendor.hwcomposer.mode", "client"}, {"ro.vendor.hwcomposer.display_finder_mode", "drm"},
     };
     for (auto& m : more) props.emplace(m[0], m[1]);

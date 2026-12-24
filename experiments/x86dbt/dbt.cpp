@@ -2087,6 +2087,8 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                          (unsigned long long)c->tid, (unsigned long long)nr,
                          (unsigned long long)a0, (unsigned long long)a1,
                          (unsigned long long)a2, (unsigned long long)a3);
+    if (g_trace && (nr == 257 || nr == 262 || nr == 267 || nr == 269 || nr == 437 || nr == 439 ? a1 : nr == 2 || nr == 4 || nr == 6 || nr == 21 || nr == 59 || nr == 89 ? a0 : 0))
+        fprintf(stderr, "[tid %llu]   path %s\n", (unsigned long long)c->tid, (const char*)(nr > 200 ? a1 : a0));
     if (long long done; posix_sys(c, nr, a0, a1, a2, a3, a4, a5, &done)) {
         if (g_trace) fprintf(stderr, "[tid %llu]   = %lld\n", (unsigned long long)c->tid, done);
         return done;
@@ -2651,7 +2653,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     case 137: case 138: { // statfs / fstatfs
         u64* sf = (u64*)a1;
         memset(sf, 0, 120);
-        sf[0] = nr == 137 && !strncmp((const char*)a0, "/sys/fs/selinux", 15) ? 0xF97CFF8C : 0xEF53; // SELINUX_MAGIC, EXT4_SUPER_MAGIC
+        sf[0] = nr == 137 && !strncmp((const char*)a0, "/sys/fs/selinux", 15) ? 0xF97CFF8C : nr == 137 && !strncmp((const char*)a0, "/sys/fs/bpf", 11) ? 0xCAFE4A11 : 0xEF53; // SELINUX_MAGIC, BPF_FS_MAGIC, EXT4_SUPER_MAGIC
         sf[1] = 4096;     // f_bsize
         ULARGE_INTEGER avail{}, total{}; // apt looks at this before it installs
         GetDiskFreeSpaceExA(g_rootfs.empty() ? nullptr : g_rootfs.c_str(), &avail, &total, nullptr);

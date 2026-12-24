@@ -21,6 +21,12 @@ enum : u32 {
     TF_ONE_WAY = 1, FLAG_SECURITY_CTX = 0x1000,
 };
 struct FlatObject { u32 type, flags; u64 binder, cookie; };
+// HIDL's data stays where it is and is copied along with the transaction. Pointers to it that lie
+// in such a buffer, the parent, are corrected.
+struct PtrObject { u32 type, flags; u64 buffer, length, parent, parent_offset; }; // flags 1: has a parent
+struct FdaObject { u32 type, pad; u64 count, parent, parent_offset; };            // descriptors in a parent
+static u64 b_object_size(u32 type) { return type == OBJ_PTR ? sizeof(PtrObject) : type == OBJ_FDA ? sizeof(FdaObject) : sizeof(FlatObject); }
+static const u64 RAW_FD = 1ull << 63; // in FdWire::at: a bare number, not an object
 struct TransactionData { u64 target, cookie; u32 code, flags; i32 pid; u32 euid; u64 data_size, offsets_size, buffer, offsets; };
 static const char SECURITY_CONTEXT[] = "u:r:su:s0"; // SELinux is permissive, see selinux_file
 
@@ -59,7 +65,7 @@ struct BNode {
     std::deque<BTxnP> async_todo;
     std::set<std::pair<BProc*, u32>> refs;
 };
-struct BBuffer { u64 off = 0, size = 0, data_size = 0, offsets_size = 0; BNodeP target; bool async = false, given = false; };
+struct BBuffer { u64 off = 0, size = 0, data_size = 0, offsets_size = 0, extra = 0; BNodeP target; bool async = false, given = false; };
 struct BTxn {
     BThreadP from; BProcP to_proc; BThreadP to_thread;
     BTxnP from_parent, to_parent;
@@ -259,7 +265,7 @@ static bool b_translate(BThread& t, BProc& to, FlatObject* o) {
     return true;
 }
 
-static void b_transaction(BThreadP t, const TransactionData& d, bool reply, u32 uid, std::vector<std::pair<FdWire, Bytes>>& fds) {
+static void b_transaction(BThreadP t, const TransactionData& d, u64 extra, bool reply, u32 uid, std::vector<std::pair<FdWire, Bytes>>& fds) {
     BProc& p = *t->proc;
     BTxnP answered, x = std::make_shared<BTxn>();
     BThreadP to_thread;
@@ -293,25 +299,60 @@ static void b_transaction(BThreadP t, const TransactionData& d, bool reply, u32 
     }
     bool sec = node && (node->flags & FLAG_SECURITY_CTX);
     u64 data = (d.data_size + 7) & ~7ull, offs = d.offsets_size, off = 0;
-    if (d.data_size > (64 << 20) || (offs & 7) || offs > d.data_size || !b_alloc(*to, data + offs + (sec ? 16 : 0), oneway, &off)) { fail(BR_FAILED_REPLY); return; }
+    extra = (extra + 7) & ~7ull;
+    if (d.data_size > (64 << 20) || extra > (64 << 20) || (offs & 7) || offs > d.data_size || !b_alloc(*to, data + offs + extra + (sec ? 16 : 0), oneway, &off)) { fail(BR_FAILED_REPLY); return; }
     BBuffer& b = to->buffers[off];
-    b.data_size = d.data_size; b.offsets_size = offs;
+    b.data_size = d.data_size; b.offsets_size = offs; b.extra = extra;
     u8* at = to->view + off;
     SIZE_T n = 0;
     bool ok = (!d.data_size || ReadProcessMemory(p.process, (void*)d.buffer, at, d.data_size, &n)) &&
               (!offs || ReadProcessMemory(p.process, (void*)d.offsets, at + data, offs, &n));
-    u64 done = 0, low = 0;
+    u64 done = 0, low = 0, more = data + offs; // where the next extra buffer goes
+    std::vector<u64> from(offs / 8);           // where they were at the sender
+    auto parent = [&](u64 i, u64 offset, u64 size) -> u8* { // that part of an earlier buffer
+        if (i >= done) return nullptr;
+        PtrObject* q = (PtrObject*)(at + ((u64*)(at + data))[i]);
+        return q->type == OBJ_PTR && offset <= q->length && size <= q->length - offset ? to->view + (q->buffer - to->base) + offset : nullptr;
+    };
     for (; ok && done < offs / 8; done++) {
         u64 o = ((u64*)(at + data))[done];
-        if (o < low || (o & 3) || o + sizeof(FlatObject) > d.data_size) { ok = false; break; }
-        low = o + sizeof(FlatObject);
+        if (o < low || (o & 3) || o + sizeof(FlatObject) > d.data_size || o + b_object_size(*(u32*)(at + o)) > d.data_size) { ok = false; break; }
+        low = o + b_object_size(*(u32*)(at + o));
         FlatObject* f = (FlatObject*)(at + o);
+        if (f->type == OBJ_PTR) {
+            PtrObject* q = (PtrObject*)f;
+            if (q->length > data + offs + extra - more || (q->length && !ReadProcessMemory(p.process, (void*)q->buffer, at + more, q->length, &n))) { ok = false; break; }
+            from[done] = q->buffer;
+            q->buffer = to->base + off + more;
+            more += (q->length + 7) & ~7ull;
+            if (q->flags & 1) {
+                u8* w = parent(q->parent, q->parent_offset, 8);
+                if (!w) { ok = false; break; }
+                *(u64*)w = q->buffer;
+            }
+            continue;
+        }
+        if (f->type == OBJ_FDA) {
+            FdaObject* q = (FdaObject*)f;
+            u8* w = q->count > 1024 ? nullptr : parent(q->parent, q->parent_offset, q->count * 4);
+            if (!w) { ok = false; break; }
+            for (u64 i = 0; ok && i < q->count; i++) {
+                u64 was = from[q->parent] + q->parent_offset + i * 4;
+                auto it = std::find_if(fds.begin(), fds.end(), [&](auto& k) { return k.first.at == was; });
+                if (it == fds.end()) { ok = false; break; }
+                it->first.at = RAW_FD | (u64)(w + i * 4 - to->view);
+                x->fds.push_back(std::move(*it));
+                fds.erase(it);
+            }
+            if (!ok) break;
+            continue;
+        }
         if (f->type == OBJ_FD) {
             FdWire* w = nullptr;
             for (auto& k : x->fds) if (k.first.at == d.buffer + o) w = &k.first;
             if (!w) { ok = false; break; }
             w->at = off + o;
-        } else if (f->type == OBJ_FDA || f->type == OBJ_PTR || !b_translate(*t, *to, f)) { ok = false; break; }
+        } else if (!b_translate(*t, *to, f)) { ok = false; break; }
     }
     if (!ok) {
         b_release_objects(*to, b, done);
@@ -320,7 +361,7 @@ static void b_transaction(BThreadP t, const TransactionData& d, bool reply, u32 
         fail(err);
         return;
     }
-    if (sec) memcpy(at + data + offs, SECURITY_CONTEXT, sizeof SECURITY_CONTEXT);
+    if (sec) memcpy(at + data + offs + extra, SECURITY_CONTEXT, sizeof SECURITY_CONTEXT);
     x->to_proc = to; x->buffer = off; x->code = d.code; x->flags = d.flags; x->uid = uid; x->reply = reply; x->sec = sec;
     x->pid = oneway ? 0 : p.pid;
     BWork complete{BWork::COMPLETE}, w{BWork::TXN};
@@ -368,7 +409,7 @@ static i64 b_write(BThreadP t, const u8* q, const u8* end, u32 uid, std::vector<
         case BC_TRANSACTION: case BC_REPLY: case BC_TRANSACTION_SG: case BC_REPLY_SG: {
             TransactionData d;
             memcpy(&d, a, sizeof d);
-            b_transaction(t, d, cmd == BC_REPLY || cmd == BC_REPLY_SG, uid, fds);
+            b_transaction(t, d, cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG ? *(u64*)(a + sizeof d) : 0, cmd == BC_REPLY || cmd == BC_REPLY_SG, uid, fds);
             break;
         }
         case BC_FREE_BUFFER: if (ptr >= p.base && ptr < p.base + p.size) if (auto it = p.buffers.find(ptr - p.base); it != p.buffers.end() && it->second.given) b_free_buffer(p, ptr - p.base); break;
@@ -460,7 +501,7 @@ static bool b_read(BThreadP t, bool any, Bytes& out, size_t room, std::vector<st
         r.d.data_size = b.data_size; r.d.offsets_size = b.offsets_size;
         r.d.buffer = p.base + b.off;
         r.d.offsets = r.d.buffer + ((b.data_size + 7) & ~7ull);
-        r.sec = r.d.offsets + b.offsets_size;
+        r.sec = r.d.offsets + b.offsets_size + b.extra;
         put(x->reply ? BR_REPLY : x->sec ? BR_TRANSACTION_SEC : BR_TRANSACTION, &r, x->sec ? sizeof r : sizeof r.d);
         for (auto& f : x->fds) fds.push_back(std::move(f));
         x->fds.clear();
@@ -959,6 +1000,10 @@ static void note_buffer_width(Ctx* c, const TransactionData& d) {
     if (d.data_size >= at + 12 + 128 + 8 && w[0] == 1 && w[2] == 128) c->buffer_width = w[35];
 }
 
+static std::mutex g_fda_mu;
+static std::map<u64, std::vector<int>> g_fda_fds; // descriptors from an FdaObject, which end with the buffer
+static void guest_close(int fd);
+
 static long long binder_write_read(Ctx* c, BinderFile& f, BinderPipe& p, bool nonblock, u64 arg) {
     struct Bwr { u64 write_size, write_consumed, write_buffer, read_size, read_consumed, read_buffer; };
     Bwr* w = (Bwr*)arg;
@@ -975,8 +1020,23 @@ static long long binder_write_read(Ctx* c, BinderFile& f, BinderPipe& p, bool no
                 for (u64 k = 0; k + 8 <= d.offsets_size; k += 8) {
                     u64 at = d.buffer + *(u64*)(d.offsets + k);
                     std::pair<FdWire, Bytes> x;
-                    if (((FlatObject*)at)->type == OBJ_FD && pack_fd((int)((FlatObject*)at)->binder, at, &x)) fds.push_back(std::move(x));
+                    if (((FlatObject*)at)->type == OBJ_FDA) {
+                        const FdaObject* q = (FdaObject*)at;
+                        const PtrObject* in = q->parent < k / 8 ? (PtrObject*)(d.buffer + ((u64*)d.offsets)[q->parent]) : nullptr;
+                        for (u64 i = 0; in && in->type == OBJ_PTR && i < q->count && i < 1024; i++) {
+                            u64 fd = in->buffer + q->parent_offset + i * 4;
+                            if (pack_fd(*(i32*)fd, fd, &x)) fds.push_back(std::move(x));
+                        }
+                    } else if (((FlatObject*)at)->type == OBJ_FD && pack_fd((int)((FlatObject*)at)->binder, at, &x)) fds.push_back(std::move(x));
                 }
+            }
+            if (cmd == BC_FREE_BUFFER) {
+                std::vector<int> gone;
+                {
+                    std::lock_guard<std::mutex> lk(g_fda_mu);
+                    if (auto it = g_fda_fds.find(*(u64*)(data.data() + i + 4)); it != g_fda_fds.end()) { gone.swap(it->second); g_fda_fds.erase(it); }
+                }
+                for (int fd : gone) guest_close(fd);
             }
             i += 4 + size;
         }
@@ -994,7 +1054,19 @@ static long long binder_write_read(Ctx* c, BinderFile& f, BinderPipe& p, bool no
     size_t cmds = r.fds >> 8;
     memcpy((void*)(w->read_buffer + w->read_consumed), out.data(), cmds);
     w->read_consumed += cmds;
+    u64 buffer = 0; // that came
+    for (size_t i = 0; i + 4 <= cmds; i += 4 + (*(u32*)(out.data() + i) >> 16 & 0x3FFF)) {
+        u32 cmd = *(u32*)(out.data() + i);
+        if (cmd == BR_TRANSACTION || cmd == BR_TRANSACTION_SEC || cmd == BR_REPLY) buffer = ((TransactionData*)(out.data() + i + 4))->buffer;
+    }
     for (auto& x : get_fds(out.data() + cmds, out.data() + out.size(), r.fds & 0xFF)) {
+        if (x.first.at & RAW_FD) {
+            int fd = unpack_fd(x.first, x.second);
+            *(i32*)(f.view + (x.first.at & ~RAW_FD)) = fd;
+            std::lock_guard<std::mutex> lk(g_fda_mu);
+            g_fda_fds[buffer].push_back(fd);
+            continue;
+        }
         FlatObject* o = (FlatObject*)(f.view + x.first.at);
         o->binder = (u32)unpack_fd(x.first, x.second);
     }

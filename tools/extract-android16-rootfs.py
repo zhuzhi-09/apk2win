@@ -298,7 +298,7 @@ def overlay_digitalis(digitalis_dir: str, out_root: str) -> None:
 # has, and waits forever for a service that is promised here but never comes.
 MISSING_HARDWARE = {
     "vendor/etc/vintf/manifest": (
-        "sensors", "camera", "biometrics", "gnss", "radio", "wifi", "audio@", "media.c2", "bluetooth", "usb-service", "identity-default"),
+        "sensors", "camera", "biometrics", "gnss", "radio", "wifi", "media.c2", "bluetooth", "usb-service", "identity-default"),
     "vendor/etc/permissions": ("bluetooth", "camera", "fingerprint", "uwb", "wifi", "identity_credential", "android.virt"),
     "apex": ("contexthub", "dumpstate", "threadnetwork", "uwb", "neuralnetworks", "authsecret", "cas", "rebootescrow"),
 }

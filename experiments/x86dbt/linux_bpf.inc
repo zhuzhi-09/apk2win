@@ -47,7 +47,7 @@ static long long bpf_new(HANDLE h, u32 kind) {
     if (id >= MAX_BPF) return -28;
     HANDLE kept = nullptr;
     if (h) DuplicateHandle(GetCurrentProcess(), h, root_process(), &kept, 0, FALSE, DUPLICATE_SAME_ACCESS);
-    g_sh->bpf[id] = {kept, kind, 0};
+    g_sh->bpf[id] = {kept, kind, 0, 0, 0};
     return bpf_fd((u32)id, h, kind);
 }
 

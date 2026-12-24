@@ -629,6 +629,6 @@ static long long set_ids(u64 nr, u32 a, u32 b, u32 s) {
     if (root && g_cred.uid[1]) {
         g_caps[0] = 0;
         if (!g_keep_caps && g_cred.uid[0] && g_cred.uid[2]) g_caps[1] = 0;
-    }
+    } else if (!root && !g_cred.uid[1]) g_caps[0] = g_caps[1]; // root again
     return 0;
 }
