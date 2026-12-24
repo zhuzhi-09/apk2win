@@ -56,8 +56,13 @@ struct InputEvent { i64 us; u16 type, code; i32 value; };
 static const int INPUT_RING = 1024;
 struct InputRing { volatile LONG mu, head; InputEvent ev[INPUT_RING]; }; // see linux_input.inc
 struct Screen { u32 width, height; volatile LONG fb, seq; ScreenFb fbs[MAX_FBS]; }; // see linux_drm.inc
+struct GlOpen { volatile LONG state; DWORD winpid; HANDLE section, host_ev, guest_ev; }; // a new ring for the helper: 0 free, 1 being filled in, 2 ready
+static const int MAX_GL_OPEN = 32;
 struct Shared {
     Screen screen;
+    DWORD helper_pid;          // Windows' number of the process with the window
+    volatile LONG gl_state;    // see linux_gl.inc: 0 not known yet, 1 the graphics card draws, below 0 it does not
+    GlOpen gl_open[MAX_GL_OPEN];
     volatile LONG next_id;     // last pid/tid handed out
     volatile LONG fg_pgid;     // foreground process group of the terminal
     volatile float load[3];    // see load_sampler
@@ -628,6 +633,7 @@ static void set_up_shm(bool first);
 static bool is_android();
 static void start_binder_server();
 static void load_vulkan();
+static void find_heap_lock();
 static void start_display(HANDLE section);
 
 static void init_session() {
@@ -647,6 +653,7 @@ static void init_session() {
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
         AssignProcessToJobObject(job, GetCurrentProcess());
     }
+    find_heap_lock();
     start_net_server();
     if (HANDLE t = CreateThread(nullptr, 64 << 10, memory_guard, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)) CloseHandle(t);
     if (is_android()) {
@@ -820,6 +827,7 @@ static void set_up_new_dir(const std::string& hp, u32 mode) {
     CloseHandle(h);
 }
 
+static bool gl_wanted();
 #include "linux_android.inc"
 
 // /dev/shm of a normal Linux: a directory for all, empty after each start.
@@ -2034,6 +2042,33 @@ struct XlateLock { // for std::lock
     void unlock() { ReleaseSRWLockExclusive(&g_xlate_lock); }
 };
 
+// Threads of the parent may have been waiting when the memory was copied. Their entries in the lists
+// of waiters (in ntdll, and in the locks themselves) come along, and then a wake-up goes to a thread
+// that this process does not have, while one of its own goes on waiting. So this forgets them all.
+// The process has only one thread yet, so no lock is held.
+static size_t g_heap_lock_at = 0; // where a heap has its critical section, 0 = not known
+static void find_heap_lock() {
+    u8* h = (u8*)GetProcessHeap();
+    if (!HeapLock(h)) return;
+    for (size_t i = 0x40; i < 0x800 && !g_heap_lock_at; i += 8) {
+        auto* cs = (CRITICAL_SECTION*)(h + i);
+        if (cs->OwningThread == (HANDLE)(uintptr_t)GetCurrentThreadId() && cs->RecursionCount == 1) g_heap_lock_at = i;
+    }
+    HeapUnlock(h);
+}
+static void forget_waiters() {
+    auto fresh = [](CRITICAL_SECTION* cs) { WakeByAddressAll(cs); cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = nullptr; };
+    u8* peb = (u8*)__readgsqword(0x60);
+    fresh(*(CRITICAL_SECTION**)(peb + 0x38));  // FastPebLock
+    fresh(*(CRITICAL_SECTION**)(peb + 0x110)); // LoaderLock
+    u8** heaps = *(u8***)(peb + 0xF0);
+    for (DWORD i = 0; g_heap_lock_at && i < *(DWORD*)(peb + 0xE8); i++) if (*(u32*)(heaps[i] + 0x10) == 0xFFEEFFEE) fresh((CRITICAL_SECTION*)(heaps[i] + g_heap_lock_at));
+    for (Ctx* t : g_threads) if (void* at = t->futex_addr.load()) WakeByAddressAll(at);
+    InitializeSRWLock(&g_xlate_lock);
+    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu, &g_links_sync, &g_fda_mu, &g_drm_mu, &g_vk_names_mu}) new (m) std::mutex;
+    new (&g_symlinks.mu) decltype(g_symlinks.mu);
+}
+
 static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls) {
     static auto clone_fn = (RtlCloneUserProcessFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCloneUserProcess");
     if (!clone_fn) return -38;
@@ -2067,6 +2102,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     sync.unlock();
 
     if (st == STATUS_PROCESS_CLONED) {
+        forget_waiters();
         // The console handle in the process parameters is not inherited, and its number may mean
         // a pipe here before long: Windows talks to it whenever a thread starts, which then hung.
         *(HANDLE*)(*(u8**)(__readgsqword(0x60) + 0x20) + 0x10) = nullptr; // Peb->ProcessParameters->ConsoleHandle
@@ -2214,7 +2250,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     g_caps[0] = g_caps[1] = g_cred.uid[1] ? 0 : ALL_CAPS;
     g_caps[2] = 0;
     g_keep_caps = false;
-    g_slabs.clear(); g_slab_holes.clear(); g_blocks.clear(); g_host_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
+    g_slabs.clear(); g_pads.clear(); g_slab_holes.clear(); g_blocks.clear(); g_host_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
     g_translated_pages.clear(); g_checked_ro_pages.clear(); g_rw_to_rx_pages.clear();
     for (PicSite* ps : g_pic_sites) delete ps;
     g_pic_sites.clear();
@@ -3108,6 +3144,10 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(0);
     case 0x7747: c->vk_last = a0; RET(vk_call(a0, (const u64*)a1, a2 != 0));                       // see linux_vulkan.inc
     case 0x774A: RET(make_fence());
+    case 0x774B: RET(gl_open());                           // these: see linux_gl.inc
+    case 0x774C: RET(gl_signal((GlRing*)a0, a1 != 0));
+    case 0x774D: RET(gl_share((int)a0, (GlShare*)a1));
+    case 0x774E: gl_close((GlRing*)a0); RET(0);
     case 0x7749: { // the next request to init (buffer, size, ms)
         i64 end = (i64)GetTickCount64() + (i64)a2;
         for (;;) {

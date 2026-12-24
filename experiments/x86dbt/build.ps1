@@ -61,6 +61,11 @@ Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O1 -o "$out\x86db
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\test-unix" (Join-Path $here 'test-unix.c')
 Run python (Join-Path $here 'gen_vulkan_icd.py') "$sysroot\usr\include" "$out\vulkan-icd.inc"
 Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O2 -Wno-unused-function -shared -fPIC -fvisibility=hidden "-I$out" -o "$out\vulkan.x86dbt.so" (Join-Path $here 'vulkan-icd.c') -lnativewindow '-Wl,--unresolved-symbols=ignore-all'
+# Android's OpenGL ES driver, which passes everything on to the graphics card; and the other end of it, for dbt.exe.
+# That end needs ANGLE for Windows (libEGL.dll, libGLESv2.dll, d3dcompiler_47.dll) beside dbt.exe; without it Android draws on the CPU.
+Run python (Join-Path $here 'gen_gl.py') "$sysroot\usr\include" (Join-Path $here 'gl-driver.c') "$out\gl-driver.inc" "$out\gl-host.inc"
+Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O2 -Wno-unused-function -shared -fPIC -fvisibility=hidden "-I$out" -o "$out\libGLES_x86dbt.so" (Join-Path $here 'gl-driver.c') -lnativewindow -llog '-Wl,--unresolved-symbols=ignore-all'
+Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O1 -o "$out\test-gl" (Join-Path $here 'test-gl.c') -ldl
 # Native Windows baseline, same compiler (the NDK has no lld-link: MSVC's linker links it).
 Run $clang --target=x86_64-pc-windows-msvc -O2 -c -o "$out\bench-native.obj" $bench
 Run "$msvc\bin\HostX64\x64\link.exe" /nologo "/OUT:$out\bench-native.exe" "$out\bench-native.obj" libcmt.lib

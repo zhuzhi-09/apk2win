@@ -160,6 +160,10 @@ static void write_properties() {
         {"ro.vendor.hwcomposer.mode", "client"}, {"ro.vendor.hwcomposer.display_finder_mode", "drm"},
     };
     for (auto& m : more) props[m[0]] = m[1];
+    if (gl_wanted()) { // the graphics card draws, see linux_gl.inc
+        static const char* const gl[][2] = {{"ro.hardware.egl", "x86dbt"}, {"ro.opengles.version", "196608"}, {"ro.hwui.use_vulkan", "false"}, {"debug.hwui.renderer", "skiagl"}, {"debug.renderengine.backend", "skiaglthreaded"}};
+        for (auto& m : gl) props[m[0]] = m[1];
+    }
     // The time zone and language of Windows. Its copy of ICU knows the usual name of the zone.
     if (HMODULE icu = LoadLibraryExA("icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         typedef i32 (*DefaultZone)(wchar_t*, i32, i32*);

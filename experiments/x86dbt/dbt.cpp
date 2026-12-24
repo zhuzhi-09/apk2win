@@ -199,6 +199,7 @@ struct CodeSlab {
     u64 thunk_pad; // 14-byte `jmp qword ptr [rip+0]; dq THUNK`
 };
 static const u64 SLAB_SIZE = 32ull << 20;    // 32 MiB reserved per nearby slab
+static const i64 SLAB_FULL = 256 << 10;       // no more blocks when only so much is left: it is for far jumps
 static const u64 SLAB_COMMIT_CHUNK = 256ull << 10; // commit lazily in 256 KiB chunks
 static std::vector<CodeSlab> g_slabs;
 static std::mutex g_hole_mu;
@@ -371,7 +372,7 @@ static void ensure_slab_committed(CodeSlab& s, size_t need) {
 // memory operands can be patched with a single 32-bit displacement (zero extra instructions).
 static CodeSlab& get_slab_for(u64 guest) {
     for (auto& s : g_slabs) {
-        if (s.end - s.cur < 16384) continue;
+        if (s.end - s.cur < SLAB_FULL) continue;
         i64 dist = (i64)s.base - (i64)guest;
         if (dist > -(i64)0x50000000 && dist < (i64)0x50000000) {
             ensure_slab_committed(s, 16384);
@@ -396,7 +397,7 @@ static CodeSlab& get_slab_for(u64 guest) {
         }
     }
     // No room near: any slab will do, only that instructions with RIP-relative operands get longer.
-    for (auto& s : g_slabs) if (!mem && s.end - s.cur >= 16384) { ensure_slab_committed(s, 16384); return s; }
+    for (auto& s : g_slabs) if (!mem && s.end - s.cur >= SLAB_FULL) { ensure_slab_committed(s, 16384); return s; }
     if (!mem) mem = (u8*)VirtualAlloc(nullptr, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     if (!mem) die("VirtualAlloc reserve code slab near %llx failed (%lu)", (unsigned long long)guest, GetLastError());
     if (!VirtualAlloc(mem, SLAB_COMMIT_CHUNK, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
@@ -409,26 +410,37 @@ static CodeSlab& get_slab_for(u64 guest) {
     return g_slabs.back();
 }
 
-static void patch_rel32(u8* field, u64 target) {
+// Pads for jumps out of a slab, by slab and target: many blocks jump to the same ones.
+struct PadKey { u8* slab; u64 target; bool operator==(const PadKey& o) const { return slab == o.slab && target == o.target; } };
+struct PadHash { size_t operator()(const PadKey& k) const { return (size_t)((k.target ^ (u64)k.slab) * 0x9E3779B97F4A7C15ull >> 20); } };
+static std::unordered_map<PadKey, u8*, PadHash> g_pads;
+
+// False: no room for a way there; the jump stays as it was (to its stub, which asks the dispatcher).
+static bool patch_rel32(u8* field, u64 target) {
     i64 rel = (i64)target - (i64)(field + 4);
     if (rel == (i32)rel) {
         i32 r = (i32)rel;
         memcpy(field, &r, 4);
-        return;
+        return true;
     }
     // Cross-slab far jump (> 2 GiB): emit a 14-byte `jmp qword ptr [rip+0]; dq target` pad in field's slab.
     CodeSlab* slab = find_slab_containing(field);
-    if (!slab || slab->end - slab->cur < 16) die("far jump pad out of space (%llx -> %llx)", (unsigned long long)field, (unsigned long long)target);
-    ensure_slab_committed(*slab, 16);
-    u8* pad = slab->cur;
-    pad[0] = 0xFF; pad[1] = 0x25;
-    memset(pad + 2, 0, 4);
-    memcpy(pad + 6, &target, 8);
-    slab->cur += 16;
+    if (!slab) die("a jump outside of the translated code (%llx)", (unsigned long long)field);
+    u8*& pad = g_pads[{slab->base, target}];
+    if (!pad) {
+        if (slab->end - slab->cur < 16) { g_pads.erase({slab->base, target}); return false; }
+        ensure_slab_committed(*slab, 16);
+        pad = slab->cur;
+        pad[0] = 0xFF; pad[1] = 0x25;
+        memset(pad + 2, 0, 4);
+        memcpy(pad + 6, &target, 8);
+        slab->cur += 16;
+    }
     i64 prel = (i64)pad - (i64)(field + 4);
     if (prel != (i32)prel) die("far pad rel32 out of range");
     i32 r = (i32)prel;
     memcpy(field, &r, 4);
+    return true;
 }
 
 #define COFF(f) ((u32)offsetof(Ctx, f))
@@ -991,7 +1003,7 @@ static u64 translate_locked(u64 guest) {
         slab.cur = se.p;
         auto it = g_blocks.find(p.target);
         if (it != g_blocks.end()) {
-            patch_rel32(p.field, it->second);
+            if (!patch_rel32(p.field, it->second)) patch_rel32(p.field, (u64)s);
             g_page_in_edges[p.target & ~0xFFFull].push_back({p.field, (u64)s});
             st_links++;
         } else {
@@ -2851,9 +2863,8 @@ extern "C" u64 dispatch(Ctx* c) {
                 memcpy(&existing, ps->slots[k].guest_imm, 8);
                 if (existing == g) { dup = true; break; }
             }
-            if (!dup && ps->count < ps->max_slots) {
+            if (!dup && ps->count < ps->max_slots && patch_rel32(ps->slots[ps->count].jmp_rel, h)) {
                 int k = ps->count++;
-                patch_rel32(ps->slots[k].jmp_rel, h);
                 memcpy(ps->slots[k].guest_imm, &g, 8);
                 st_links++;
             }

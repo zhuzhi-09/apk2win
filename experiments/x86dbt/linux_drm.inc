@@ -331,6 +331,7 @@ static HWND g_window = nullptr;
 struct ScreenView { u64 id = 0; void* p = nullptr; };
 static ScreenView g_views[MAX_FBS];
 static HANDLE g_source = nullptr; // the process that has the handles
+#include "linux_gl.inc"
 
 static const u8* screen_pixels(int i) {
     ScreenFb& b = g_sh->screen.fbs[i];
@@ -356,7 +357,8 @@ static void save_screen(const char* path) { // as a BMP file
     int i = g_sh->screen.fb - 1;
     if (i < 0) return;
     ScreenFb& b = g_sh->screen.fbs[i];
-    const u8* p = screen_pixels(i);
+    const u8* p = screen_from_card(i);
+    if (!p) p = screen_pixels(i);
     if (!p) return;
     ScreenInfo info = screen_info(b);
     BITMAPFILEHEADER h{0x4D42, 0, 0, 0, sizeof h + sizeof info};
@@ -374,6 +376,7 @@ static int display_main(char** argv) { // section, event name's process id
     g_root_winpid = strtoul(argv[1], nullptr, 10);
     g_source = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, g_root_winpid);
     if (!g_sh || !g_source) return 1;
+    std::thread(gl_main).detach();
     const char* shot = getenv("X86DBT_SHOT"); // instead of a window: the picture goes to this file
     HANDLE hs[] = {screen_event(), g_source};
     LONG seen = 0;
@@ -424,9 +427,11 @@ static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         PAINTSTRUCT ps;
         HDC dc = m == WM_PAINT ? BeginPaint(w, &ps) : (HDC)a;
         int i = g_sh->screen.fb - 1;
-        const u8* p = i >= 0 ? screen_pixels(i) : nullptr;
         g_window = w;
         RECT r = screen_rect(), c;
+        if (m == WM_PAINT && gl_show(w, r)) { EndPaint(w, &ps); return 0; }
+        const u8* p = i >= 0 ? screen_from_card(i) : nullptr;
+        if (!p && i >= 0) p = screen_pixels(i);
         GetClientRect(w, &c);
         if (p) {
             ScreenFb& f = g_sh->screen.fbs[i];
@@ -449,7 +454,14 @@ static void start_display(HANDLE section) {
     SetHandleInformation(section, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     snprintf(cmd, sizeof cmd, "\"%s\" --display %llu %lu", exe, (unsigned long long)section, GetCurrentProcessId());
     STARTUPINFOA si{sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES; // for messages
+    DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(), &si.hStdError, 0, TRUE, DUPLICATE_SAME_ACCESS);
+    si.hStdOutput = si.hStdError;
     PROCESS_INFORMATION pi;
-    if (CreateProcessA(exe, cmd, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    if (CreateProcessA(exe, cmd, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        g_sh->helper_pid = pi.dwProcessId;
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    else g_sh->gl_state = -1;
+    if (si.hStdError) CloseHandle(si.hStdError);
     SetHandleInformation(section, HANDLE_FLAG_INHERIT, 0);
 }
