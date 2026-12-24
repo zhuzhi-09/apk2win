@@ -2143,10 +2143,13 @@ struct FineClock {
     ~FineClock() { if (on && InterlockedDecrement(&g_fine_clock) == 0) set(FALSE); }
 };
 
+// "For ever" comes as the largest number there is, which must not run over: adbd would wait 0 ms, again and again.
+static i64 whole_seconds(i64 s) { return std::min<i64>(s, 1000000000000ll); }
+
 static DWORD futex_timeout(int op, bool realtime, u64 timespec) {
     if (!timespec) return INFINITE;
     auto* ts = (const i64*)timespec;
-    i64 us = ts[0] * 1000000 + (ts[1] + 999) / 1000;
+    i64 us = whole_seconds(ts[0]) * 1000000 + (ts[1] + 999) / 1000;
     if (op == 9) {
         if (realtime) {
             FILETIME ft;
@@ -2764,6 +2767,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             }
             fprintf(stderr, "\n");
             fflush(stderr);
+            if (g_sh->logd_up) write_log((const u64*)a1, a2);
             long long tot = 0;
             for (u64 i = 0; i < a2; i++) tot += (long long)((iov*)a1)[i].len;
             return tot;
@@ -3432,6 +3436,7 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     g_exe_guest_path = guest_path;
     size_t slash = guest_path.rfind('/');
     snprintf(g_comm, sizeof g_comm, "%s", guest_path.c_str() + (slash == std::string::npos ? 0 : slash + 1));
+    if (const char* only = getenv("X86DBT_TRACE")) g_trace = !strcmp(only, g_comm); // the system calls of one program
     publish_name(args);
 
     static const u64 VDSO_AT = SIGRET_PAGE + 0x1000, VDSO_LEN = (sizeof VDSO + 0xFFF) & ~0xFFFull;

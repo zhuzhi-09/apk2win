@@ -2295,7 +2295,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 ### M5.1 压缩上下文前的状态（12-24 21:05）
 
-**正在做：adb（代码一行都没改，只看了资料）**
+**adb（已完成，见 M5.2）**
 - `adbd` 在镜像里：`/apex/com.android.adbd/bin/adbd`，服务定义在 `apex/com.android.adbd/etc/init.rc`（`adbd`，`disabled`，`socket adbd seqpacket 660 system system`，参数 `--root_seclabel=u:r:su:s0`）。属性里 `ro.adb.secure=0`（不用在手机上确认）。
 - **用户的要求（21:08）：和真机一样，要手动开启。** 默认不启动；在"开发者选项"打开"USB 调试"（`settings global adb_enabled=1`，系统随后设置 `persist.sys.usb.config`/`sys.usb.config` 含 `adb`）才启动 `adbd`，关掉就停；`ro.adb.secure=1`，第一次连接弹窗确认电脑的密钥（`AdbDebuggingManager`，要 `/dev/socket/adbd`）；"USB 调试"只监听本机，局域网要另外手动开"无线调试"。先验证 `ro.debuggable=0` 时开发者选项能不能正常打开。
 - 最初的计划（开机就启动、不确认，已被上一条取代，端口和监听的做法仍可用）：`write_properties` 加 `service.adb.tcp.port=5555`；`android-init.c` 开机完成后像 `x86dbt-desktop` 那样启动 `adbd`；**只监听本机**：`net_sys` 的 bind 里，`adbd` 绑定任意地址时换成 127.0.0.1（IPv6 双栈套接字换成 ::ffff:127.0.0.1），因为不需要认证，不能让局域网连进来。
@@ -2318,4 +2318,16 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 用户自己启动：`experiments\x86dbt\android.ps1`，日志 `%TEMP%\x86dbt-android.log`。用户开着窗口时不要启动第二个，也不要在同一个根文件系统上跑别的 dbt（会改写属性文件）；测试用 `ubuntu-rootfs-amd64`。
 - 回归约 6 分钟，期间不能启动安卓，也不能重编译 `out/dbt.exe`。先 `git add`，通过后再提交。从不推送。
 - 真机对比：`D:\claude-work\ssh\phone.sh <脚本>`（只读，不用 su）。用户可能已关掉 SSH。
+
+### M5.2 adb、伪终端、logcat（12-24 21:25，已实测）
+
+- **用法和真机一样，默认关**：设置 → 关于 → 连点 7 次"版本号" → 系统 → 开发者选项 → 打开"USB 调试"。然后 `adb connect 127.0.0.1:5555`，安卓里弹窗点"允许"。重启后开关保持，关掉就停。
+- 实现：系统（`AdbService`）发 `ctl.start/stop adbd`，`android-init.c` 照做，并记到 `persist.sys.usb.config`（真机上由 USB 管理器写，它在这里不启动）。`persist.adb.*` 和这一条保存在 `/data/property/<名字>`（安卓 9 以前的格式），其他 `persist.*` 仍然不保存。`ro.adb.secure=1`；`service.adb.listen_addrs=tcp:localhost:5555` 让 adbd 只监听本机，网络层没改。
+- **"无线调试"打不开**：安卓要求先连上 Wi-Fi，我们给它的是以太网。所以现在局域网连不进来。
+- **伪终端**（`linux_pty.inc`）：`/dev/ptmx`、`/dev/pts/<n>`，Ubuntu 也能用。两端是根进程里的一种"套接字"（`HostSock::pty`），引用计数、等待、继承、跨进程传递都沿用套接字的；行规程（回显、退格、Ctrl+C/Z、^D、窗口大小、挂断）在根进程。每个会话的控制终端在 `ProcSlot::ctty`，前台进程组在 `Shared::pty_pgrp`。测试 `ubuntu-pty.py`（20 项，已进回归）。
+- **logcat**：真的 `logd` 只在打开调试时运行（省内存），之前的日志看不到；`write_log` 把每条日志加上发送者的 pid/uid 交给它，同时照旧写到 stderr。
+- **顺带修掉的老 bug**：（1）断网时 `netd` 死循环，占满一个核并锁住全部网络命令：netlink 删除规则永远回答成功，现在记着规则，删完回答 ENOENT（`routing_rule`）；（2）"无限久"的等待换算溢出变成 0，调用者空转（`whole_seconds`）；（3）补了 `splice`、`sendfile`。
+- 诊断：`X86DBT_TRACE=<程序名>` 只跟踪一个程序的系统调用（按实际文件名，toybox 的命令都叫 toybox）。
+- 没解决：`uiautomator` 退出时卡死过 1 次（约 10 次里），停在虚拟机关闭阶段，不占 CPU，可能是丢了一次唤醒，也许和 PiliPlus 的偶发问题有关；`signalfd` 没有实现（Ubuntu 的 `script` 要用）；`adb shell` 的 SELinux 标签是 `su`（真机是 `shell`）。
+- 真机对照的说明：`adb root` 不能用（`ro.debuggable=0`），和正式版手机一样。
 

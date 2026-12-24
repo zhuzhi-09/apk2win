@@ -205,6 +205,11 @@ if (Test-Path $ubuntu) {
     $tl = $rT.Lines -join "`n"
     if ($rS.Code -ne 0 -or $tl -notmatch 'ALL THREAD TESTS PASSED' -or $tl -match '\[FAIL\]') { throw "thread tests failed`n$tl" }
     Write-Host "  PASS: $(@($rT.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) thread checks"
+    Copy-Item (Join-Path $here 'ubuntu-pty.py') (Join-Path $ubuntu 'tmp\ubuntu-pty.py') -Force
+    $rP = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '-c', '! which python3 >/dev/null || timeout 60 python3 /tmp/ubuntu-pty.py')
+    Remove-Item (Join-Path $ubuntu 'tmp\ubuntu-pty.py')
+    if ($rP.Code -ne 0 -or ($rP.Lines -join "`n") -match 'FAIL') { throw "terminal tests failed`n$($rP.Lines -join "`n")" }
+    Write-Host "  $(@($rP.Lines)[-1])"
 } else {
     Write-Host "[6/6] Skipped: no ubuntu-rootfs-amd64 (tools\fetch-ubuntu.ps1 -Arch amd64)"
 }

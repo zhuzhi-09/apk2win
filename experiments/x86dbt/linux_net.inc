@@ -9,7 +9,7 @@
 
 enum NetOp : u32 {
     N_HELLO, N_SOCKET, N_PAIR, N_CLOSE, N_SHARE, N_BIND, N_CONNECT, N_LISTEN, N_ACCEPT, N_NAME, N_PEER,
-    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS, N_BOUND, N_PUT_RIGHTS, N_GET_RIGHTS,
+    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS, N_BOUND, N_PUT_RIGHTS, N_GET_RIGHTS, N_PTY, N_LOG,
 };
 struct NetReq { u32 op; i32 id; i64 a, b, c; u32 addr_len, data_len; };
 struct NetRep { i64 ret, extra; u32 addr_len, data_len; };
@@ -49,6 +49,8 @@ struct HostSock {
     bool packet = false;
     std::shared_ptr<Channel> in, out; // AF_UNIX, once connected
     std::atomic<SOCKET> base{INVALID_SOCKET}; // for wait_sockets
+    bool log = false;                         // logd's: each message begins with its sender's struct ucred
+    std::shared_ptr<struct Pty> pty;          // see linux_pty.inc
 };
 static std::mutex g_net_mu;                             // guards the maps, not the calls
 static std::map<int, std::shared_ptr<HostSock>> g_socks;
@@ -56,6 +58,7 @@ static std::map<int, std::multiset<int>> g_sock_owners; // guest pid -> ids it h
 static std::map<Bytes, std::weak_ptr<HostSock>> g_unix_names; // host address -> bound socket
 static std::map<int, int> g_net_conns;                  // guest pid -> open connections
 static int g_next_sock = 1;
+static std::weak_ptr<HostSock> g_log_sock; // of logd, while it runs; see write_log
 // Windows has no local datagram sockets. Such a socket is one for UDP that only listens to this machine, with a name in g_unix_names.
 static std::map<u16, std::weak_ptr<HostSock>> g_local_ports;
 
@@ -122,9 +125,14 @@ static int add_sock(SOCKET s, int family, bool dgram, int pid) {
     return id;
 }
 
+static void pty_closed_locked(HostSock& h, int refs);
 static void drop_ref_locked(int id) {
     auto it = g_socks.find(id);
-    if (it == g_socks.end() || --it->second->refs > 0) return;
+    if (it == g_socks.end()) return;
+    std::shared_ptr<HostSock> h = it->second;
+    int left = --h->refs;
+    if (h->pty) pty_closed_locked(*h, left);
+    if (left > 0) return;
     for (auto& c : {it->second->in, it->second->out}) if (c) c->gone = true;
     closesocket(it->second->s);
     g_socks.erase(it);
@@ -170,7 +178,9 @@ static Bytes guest_addr(const u8* h, int len) {
     return g;
 }
 
+#include "linux_pty.inc"
 static int host_poll(const HostSock& h, int events) {
+    if (h.pty) return pty_poll(h, events);
     int r = h.rd_shut ? (POLLIN_ | POLLRDHUP_) : 0;
     WSAPOLLFD p{h.s, POLLRDNORM | POLLWRNORM, 0};
     if (WSAPoll(&p, 1, 0) > 0) {
@@ -222,7 +232,9 @@ static void wait_sockets(const std::vector<std::shared_ptr<HostSock>>& hs, const
             hs[i]->base = b;
         }
         // receive, disconnect, accept; send; abort, closed here, connection failed
-        ULONG ev = ((p[i].events & (POLLIN_ | POLLRDHUP_)) ? 0x01 | 0x08 | 0x80 : 0) | ((p[i].events & POLLOUT_) ? 0x04 : 0) | 0x10 | 0x20 | 0x100;
+        bool pty = hs[i]->pty != nullptr;
+        if (pty && (p[i].events & POLLOUT_)) us = us < 0 || us > 2000 ? 2000 : us; // full: nothing tells when it is not any more
+        ULONG ev = ((p[i].events & (POLLIN_ | POLLRDHUP_)) ? 0x01 | 0x08 | 0x80 : 0) | (!pty && (p[i].events & POLLOUT_) ? 0x04 : 0) | 0x10 | 0x20 | 0x100;
         q->items[q->n++] = {(HANDLE)b, ev, 0};
     }
     HANDLE w[3];
@@ -349,6 +361,21 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         auto it = host_addr(addr, &ha) ? g_unix_names.find(ha) : g_unix_names.end();
         return fail(it != g_unix_names.end() && it->second.lock() != nullptr);
     }
+    if (q.op == N_LOG) {
+        {
+            std::lock_guard<std::mutex> lk(g_net_mu);
+            h = g_log_sock.lock();
+        }
+        sockaddr_in to{};
+        int n = sizeof to;
+        if (!h || getsockname(h->s, (sockaddr*)&to, &n)) { h.reset(); g_sh->logd_up = 0; return r; }
+        PeerCred from{pid, (i32)q.a, (i32)q.b};
+        Bytes m((u8*)&from, (u8*)&from + sizeof from);
+        m.insert(m.end(), data.begin(), data.end());
+        sendto(h->s, (char*)m.data(), (int)m.size(), 0, (sockaddr*)&to, n);
+        return r;
+    }
+    if (q.op == N_PTY && !q.id) { r.ret = q.a < 0 ? pty_new(pid, &r.extra) : pty_open_slave(pid, (int)q.a); return r; }
     if (q.op == N_PAIR) { r.ret = host_pair(pid, q.a != 0, &r.extra); return r; }
     if (q.op == N_POLL) {
         *rdata = data;
@@ -374,6 +401,12 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         auto it = g_socks.find(q.id);
         if (it == g_socks.end()) return fail(-9);
         h = it->second;
+    }
+    if (h->pty) switch (q.op) {
+        case N_SEND: return fail(pty_write(*h, data));
+        case N_RECV: { i64 got = pty_read(*h, (size_t)std::min<i64>(q.b, NET_MAX_IO), rdata, &r.extra); return fail(got); }
+        case N_PTY: return fail(pty_ioctl(*h, (u32)q.a, q.b, data, rdata));
+        default: return fail(-88);
     }
     SOCKET s = h->s;
     // Windows reports "port unreachable" on UDP as a reset; Linux only on connected sockets,
@@ -403,7 +436,13 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         if (addr.size() >= 2 && *(const u16*)addr.data() == 0 && q.op == N_CONNECT) return r; // AF_UNSPEC
         if (!host_addr(addr, &ha)) return fail(-22);
         if (local) {
-            if (q.op == N_BIND) { std::lock_guard<std::mutex> lk(g_net_mu); g_unix_names[ha] = h; return r; }
+            if (q.op == N_BIND) {
+                std::lock_guard<std::mutex> lk(g_net_mu);
+                g_unix_names[ha] = h;
+                std::string name((char*)ha.data() + 2);
+                if (name.size() > 5 && !name.compare(name.size() - 5, 5, "logdw")) { h->log = true; g_log_sock = h; g_sh->logd_up = 1; }
+                return r;
+            }
             sockaddr_in to{};
             if (!port_of(&to)) return fail(-111);
             return connect(s, (sockaddr*)&to, sizeof to) ? fail(wsa_errno()) : r;
@@ -603,6 +642,13 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
                 }
             }
             rdata->resize(n);
+            if (h->log) {
+                if (n < (int)sizeof h->peer) { rdata->assign((size_t)std::min<i64>(q.b, NET_MAX_IO), 0); continue; }
+                memcpy(&h->peer, rdata->data(), sizeof h->peer);
+                rdata->erase(rdata->begin(), rdata->begin() + sizeof h->peer);
+                *raddr = Bytes{1, 0};
+                return fail((i64)rdata->size());
+            }
             if (local) { // from a program of Windows, or one of ours?
                 std::lock_guard<std::mutex> lk(g_net_mu);
                 auto it = g_local_ports.find(((sockaddr_in*)&ss)->sin_port);
@@ -749,6 +795,7 @@ static NetRep net_call(NetReq q, const Bytes& addr = {}, const Bytes& data = {},
         }
         if (!rpc(pack(q, addr, data))) return lost;
     }
+    if (g_trace) fprintf(stderr, "[net] op %d of %d (%lld) = %lld\n", q.op, q.id, (long long)q.a, (long long)r.ret);
     if (raddr) raddr->swap(ra);
     if (rdata) rdata->swap(rd);
     return r;
@@ -840,6 +887,30 @@ static long long interface_ioctl(u32 op, u64 arg) {
     }
     return -25;
 }
+// Which network a packet takes is up to Windows, but netd adds rules for it and takes rules away until the kernel
+// has no more (ENOENT), with all of its commands waiting. So the rules are noted. netd is the only one that has any.
+static i32 routing_rule(bool add, const u8* p, size_t n) { // struct fib_rule_hdr and attributes
+    struct Rule { u8 family, table, action; std::map<u16, Bytes> attrs; };
+    static std::mutex mu;
+    static std::vector<Rule> rules;
+    if (n < 12) return -22;
+    Rule r{p[0], p[4], p[7]};
+    for (size_t at = 12; at + 4 <= n;) {
+        u16 len = *(const u16*)(p + at), type = *(const u16*)(p + at + 2) & 0x3FFF;
+        if (len < 4 || at + len > n) break;
+        r.attrs[type] = Bytes(p + at + 4, p + at + len);
+        at += (len + 3) & ~3u;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    if (add) { rules.push_back(std::move(r)); return 0; }
+    for (size_t i = 0; i < rules.size(); i++) { // the first one that has all that was asked for
+        const Rule& x = rules[i];
+        bool same = x.family == r.family && (!r.table || x.table == r.table) && (!r.action || x.action == r.action);
+        for (auto& a : r.attrs) { auto it = x.attrs.find(a.first); same = same && it != x.attrs.end() && it->second == a.second; }
+        if (same) { rules.erase(rules.begin() + i); return 0; }
+    }
+    return -2;
+}
 static void netlink_request(NetSock& s, const Bytes& d) {
     struct Head { u32 len; u16 type, flags; u32 seq, pid; };
     std::lock_guard<std::mutex> lk(s.reply_mu);
@@ -855,11 +926,13 @@ static void netlink_request(NetSock& s, const Bytes& d) {
             continue;
         }
         if (dump && s.route && (h.type == 18 || h.type == 22)) netlink_list(s, h.type, h.len > sizeof h ? d[at + sizeof h] : 0, h.seq);
-        if (dump || (h.flags & 4)) { // NLM_F_DUMP: NLMSG_DONE; NLM_F_ACK: NLMSG_ERROR with error 0, and the request's head
+        i32 error = 0;
+        if (s.route && !dump && (h.type == 32 || h.type == 33) && at + h.len <= d.size()) error = routing_rule(h.type == 32, d.data() + at + sizeof h, h.len - sizeof h);
+        if (dump || error || (h.flags & 4)) { // NLM_F_DUMP: NLMSG_DONE; NLM_F_ACK: NLMSG_ERROR with the error or 0, and the request's head
             Head r{(u32)(sizeof h + 4 + (dump ? 0 : sizeof h)), (u16)(dump ? 3 : 2), (u16)(dump ? 2 : 0), h.seq, h.pid ? h.pid : (u32)g_pid};
             Bytes b(r.len);
             memcpy(b.data(), &r, sizeof r);
-            if (!dump) memcpy(b.data() + sizeof r + 4, &h, sizeof h);
+            if (!dump) { memcpy(b.data() + sizeof r, &error, 4); memcpy(b.data() + sizeof r + 4, &h, sizeof h); }
             s.replies.push_back(b);
         }
         at += (h.len + 3) & ~3u;
@@ -1022,10 +1095,24 @@ static long long net_recv(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblo
     if (s->props) { data->assign((u8*)&s->result, (u8*)&s->result + std::min<u64>(len, 4)); return (long long)data->size(); }
     for (;;) {
         Bytes part;
+        if (s->family >= PTY_FAMILY && (s->family & 1) && g_me->ctty == (s->family - PTY_FAMILY) / 2 + 1 && g_me->pgid != g_sh->pty_pgrp[g_me->ctty - 1]) {
+            // Only the foreground group may read, as in read_tty.
+            if (g_sigactions[21].handler == 1 || (c->sigmask & (1ull << 20))) return -5;
+            signal_group(g_me->pgid, 21);
+            Sleep(1);
+            if (interrupted(c)) return -4;
+            continue;
+        }
         NetRep r = net_call({N_RECV, s->id, (i64)(flags & 3), (i64)(len - data->size())}, {}, {}, from, &part);
         if (s->family == 1 && s->dgram && getenv("X86DBT_DG")) fprintf(stderr, "[dg] %s got %lld of %llu\n", c->comm, (long long)r.ret, (unsigned long long)len);
         long long n = r.ret;
         if (extra) *extra |= (int)r.extra;
+        if (n == -11 && s->family >= PTY_FAMILY && r.extra) { // VTIME
+            if (nonblock) return n;
+            long long e = net_wait(c, *s, 1, (r.extra >> 8) * 100);
+            if (e) return e == -11 ? 0 : e;
+            continue;
+        }
         if (n == -11 && !nonblock) {
             if (long long e = net_wait(c, *s, 1, s->rcv_ms)) return data->empty() ? e : (long long)data->size();
             continue;
@@ -1079,6 +1166,13 @@ static long long net_send(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblo
 
 static Bytes guest_bytes(u64 p, u64 n) { return p && n ? Bytes((u8*)p, (u8*)p + n) : Bytes(); }
 
+// A line for the log. It always goes where dbt.exe's own messages go; here to logd, too, which runs while somebody debugs.
+static void write_log(const u64* iov, u64 n) {
+    Bytes m;
+    for (u64 i = 0; i < n; i++) m.insert(m.end(), (u8*)iov[2 * i], (u8*)iov[2 * i] + iov[2 * i + 1]);
+    net_call({N_LOG, 0, g_cred.uid[1], g_cred.gid[1]}, {}, m);
+}
+
 static void put_addr(const Bytes& a, u64 addr, u64 lenp) {
     if (!addr || !lenp) return;
     memcpy((void*)addr, a.data(), std::min<size_t>(a.size(), *(u32*)lenp));
@@ -1129,6 +1223,7 @@ static void local_dgram(u64 nr, int fd, u64 addr, u64 len) {
     FdObj& o = g_fds[fd];
     o.net = std::make_shared<NetSock>();
     o.net->id = (int)id; o.net->family = 1; o.net->dgram = true;
+    o.net->passcred = nr == 49 && name.rfind("/dev/socket/logdw", 0) == 0; // it asked before there was a socket
     o.guest_path = "socket:[" + std::to_string(id) + "]";
     o.is_logd = false;
     o.acc = 2;
@@ -1148,6 +1243,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         ep = it->second.ep;
         nb = it->second.nonblock;
         if ((nr >= 232 && nr <= 281) || nr == 441) { if (!ep) RET(-22); }
+        else if (s && s->family >= PTY_FAMILY) RET(-88);
         else if (!s) {
             if (!it->second.is_logd) RET(-88);
             if (nr == 54) RET(0);
@@ -1586,4 +1682,65 @@ static void write_resolv_conf() {
         for (IP_ADDR_STRING* a = &fi->DnsServerList; a; a = a->Next)
             if (a->IpAddress.String[0]) text += "nameserver " + std::string(a->IpAddress.String) + "\n";
     if (text != old) std::ofstream(path, std::ios::binary) << text;
+}
+
+// Opens /dev/ptmx (n < 0) or /dev/pts/<n>. `noctty`: O_NOCTTY.
+static long long pty_open(int n, bool noctty, FdObj* o) {
+    NetRep r = net_call({N_PTY, 0, n});
+    if (r.ret < 0) return r.ret;
+    bool master = n < 0;
+    if (master) n = (int)r.extra;
+    o->net = std::make_shared<NetSock>();
+    o->net->id = (int)r.ret;
+    o->net->family = PTY_FAMILY + 2 * n + !master;
+    std::string file = "/dev/pts/" + std::to_string(n);
+    if (master) { // a file has its name, owner and mode
+        CreateDirectoryA(guest_to_host("/dev/pts").c_str(), nullptr);
+        HANDLE f = CreateFileA(guest_to_host(file).c_str(), GENERIC_READ | GENERIC_WRITE, 7, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) { set_mode_new(f, 0100600); CloseHandle(f); }
+    } else if (!noctty && g_me->sid == (i32)g_pid && !g_me->ctty && !net_call({N_PTY, o->net->id, 0x540E, g_me->sid}).ret) {
+        g_me->ctty = n + 1;
+        g_sh->pty_pgrp[n] = g_me->pgid;
+    }
+    return 0;
+}
+
+static long long pty_ioctl_guest(const std::shared_ptr<NetSock>& s, u32 op, u64 arg) {
+    int n = (s->family - PTY_FAMILY) / 2, slave = s->family & 1;
+    Bytes in, out;
+    switch (op) {
+    case 0x5409: case 0x540A: case 0x5425: case 0x540C: case 0x540D: case 0x5437: return 0; // TCSBRK, TCXONC, TCSBRKP, TIOCEXCL, TIOCNXCL, TIOCVHANGUP
+    case 0x540F: if (slave && g_me->ctty != n + 1) return -25; *(i32*)arg = g_sh->pty_pgrp[n]; return 0;
+    case 0x5410: if (g_me->ctty != n + 1) return -25; g_sh->pty_pgrp[n] = *(i32*)arg; return 0;
+    case 0x540E: {
+        if (g_me->ctty == n + 1) return 0;
+        if (g_me->sid != (i32)g_pid || g_me->ctty) return -1;
+        long long e = net_call({N_PTY, s->id, op, g_me->sid}).ret;
+        if (!e) { g_me->ctty = n + 1; g_sh->pty_pgrp[n] = g_me->pgid; }
+        return e;
+    }
+    case 0x5422: if (g_me->ctty != n + 1) return -25; g_me->ctty = 0; return 0; // TIOCNOTTY
+    case 0x5441: { // TIOCGPTPEER: the slave, whatever its name is here
+        FdObj o;
+        o.guest_path = "/dev/pts/" + std::to_string(n);
+        o.acc = (u32)arg & 3;
+        o.nonblock = (arg & 04000) != 0;
+        o.cloexec = (arg & 02000000) != 0;
+        if (long long e = pty_open(n, (arg & 0400) != 0, &o)) return e;
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        return alloc_fd_locked(std::move(o));
+    }
+    case 0x5402: case 0x5403: case 0x5404: in = guest_bytes(arg, 36); break;
+    case 0x5414: in = guest_bytes(arg, 8); break;
+    case 0x40045431: in = guest_bytes(arg, 4); break;
+    }
+    long long e = net_call({N_PTY, s->id, (i64)op, (i64)(op == 0x540B ? arg : 0)}, {}, in, nullptr, &out).ret;
+    if (!e && !out.empty()) memcpy((void*)arg, out.data(), out.size());
+    return e;
+}
+
+static int poll_now(int fd, int events) {
+    std::vector<PollItem> one{{fd, events, 0}};
+    poll_round(one, 0);
+    return one[0].revents;
 }

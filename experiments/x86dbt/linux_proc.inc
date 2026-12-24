@@ -23,6 +23,7 @@ struct ProcSlot {
     volatile DWORD main_winid; // Windows id of the main thread
     volatile LONG paged;       // see linux_pager.inc
     volatile LONG oom_adj;     // /proc/<pid>/oom_score_adj; for lmkd
+    volatile LONG ctty;        // the terminal of its session: 1 + n for /dev/pts/<n>, else 0
 };
 struct ThreadSlot {            // every thread but the main ones, for /proc/<pid>/task
     volatile LONG pid;         // 0 free, -1 being filled in
@@ -63,6 +64,7 @@ struct Screen { u32 width, height; volatile LONG fb, seq; ScreenFb fbs[MAX_FBS];
 struct GlOpen { volatile LONG state; DWORD winpid; HANDLE section, host_ev, guest_ev; }; // a new ring for the helper: 0 free, 1 being filled in, 2 ready
 static const int MAX_GL_OPEN = 32;
 struct SoundRing { volatile LONG run, format; volatile ULONGLONG alive; u32 rate, channels; volatile LONG64 written, played; u8 data[256 << 10]; }; // frames since the start; see linux_sound.inc
+static const int MAX_PTYS = 256;
 struct Shared {
     SoundRing sound;
     Screen screen;
@@ -71,7 +73,9 @@ struct Shared {
     volatile LONG gl_state;    // see linux_gl.inc: 0 not known yet, 1 the graphics card draws, below 0 it does not
     GlOpen gl_open[MAX_GL_OPEN];
     volatile LONG next_id;     // last pid/tid handed out
+    volatile LONG logd_up;     // see write_log
     volatile LONG fg_pgid;     // foreground process group of the terminal
+    volatile LONG pty_pgrp[MAX_PTYS]; // and of the pseudo terminals, see linux_pty.inc
     volatile float load[3];    // see load_sampler
     u8 termios[36];
     volatile LONG tty_lock;    // guards the two below
@@ -157,6 +161,7 @@ static ProcSlot* new_proc(int pid, int ppid, int pgid, int sid) {
         p.pid = pid; p.ppid = ppid; p.pgid = pgid; p.sid = sid;
         p.status = 0; p.pending = 0; p.stop = 0; p.stop_news = 0; p.no_zombies = 0; p.winpid = p.main_winid = 0; p.utime = p.stime = 0;
         p.oom_adj = g_me ? g_me->oom_adj : 0;
+        p.ctty = g_me ? g_me->ctty : 0;
         memcpy(p.uid, g_cred.uid, sizeof p.uid); memcpy(p.gid, g_cred.gid, sizeof p.gid);
         return &p;
     }
@@ -1464,6 +1469,29 @@ static int poll_fd(int fd, int events) {
     return r | (events & 1);
 }
 
+static int poll_now(int fd, int events); // see linux_net.inc
+// splice and sendfile: from one descriptor to another. `off_in`, `off_out`: 0, or where the position is that moves instead of the file's.
+static long long copy_between(Ctx* c, int in, u64 off_in, int out, u64 off_out, u64 len, bool nonblock) {
+    FdView v;
+    if (!fd_view(in, &v) || !fd_view(out, &v)) return -9;
+    // What was read has to be written, so first there must be room.
+    if (int ready = nonblock || v.nonblock ? poll_now(out, 4) : 4; !ready) return -11;
+    std::vector<u8> room((size_t)std::min<u64>(len, 1 << 16));
+    if (room.empty()) return 0;
+    if (nonblock && !poll_now(in, 1)) return -11;
+    long long n = off_in ? sys(c, 17, in, (u64)room.data(), room.size(), *(u64*)off_in, 0, 0) : sys(c, 0, in, (u64)room.data(), room.size(), 0, 0, 0);
+    if (n <= 0) return n;
+    for (long long done = 0; done < n;) {
+        long long k = off_out ? sys(c, 18, out, (u64)room.data() + done, (u64)(n - done), *(u64*)off_out + done, 0, 0) : sys(c, 1, out, (u64)room.data() + done, (u64)(n - done), 0, 0, 0);
+        if (k == -11 || k == -4) { Sleep(1); if (g_exec_ctx || g_me->state != 1) return k; continue; }
+        if (k < 0) return done ? done : k;
+        done += k;
+    }
+    if (off_in) *(u64*)off_in += n;
+    if (off_out) *(u64*)off_out += n;
+    return n;
+}
+
 // Runs `ready` until it returns non-zero, the time is over (0) or a signal comes (-EINTR).
 template <class F> static long long wait_for(Ctx* c, i64 timeout_ms, F ready) {
     i64 end = timeout_ms < 0 ? -1 : (i64)GetTickCount64() + timeout_ms;
@@ -1476,8 +1504,8 @@ template <class F> static long long wait_for(Ctx* c, i64 timeout_ms, F ready) {
     }
 }
 
-static i64 ts_us(u64 p) { return ((i64*)p)[0] * 1000000 + (((i64*)p)[1] + 999) / 1000; }
-static i64 ts_ms(u64 p) { return ((i64*)p)[0] * 1000 + (((i64*)p)[1] + 999999) / 1000000; }
+static i64 ts_us(u64 p) { return whole_seconds(((i64*)p)[0]) * 1000000 + (((i64*)p)[1] + 999) / 1000; }
+static i64 ts_ms(u64 p) { return whole_seconds(((i64*)p)[0]) * 1000 + (((i64*)p)[1] + 999999) / 1000000; }
 
 static long long do_sleep(Ctx* c, i64 us, u64 rem = 0) {
     i64 end = now_us() + std::max<i64>(us, 0);
@@ -1949,8 +1977,8 @@ static bool proc_file(const std::string& gp, std::string& out) {
     }
     if (rest == "/stat") {
         // Field 28 is startstack, which bionic looks up in /proc/self/maps.
-        snprintf(buf, sizeof buf, "%d (%.15s) %c %d %d %d 34816 %ld 4194304 100 0 0 0 %lld %lld 0 0 20 0 %d 0 %lld %llu %llu 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                 id, comm, zombie ? 'Z' : p->stop ? 'T' : p == g_me ? 'R' : 'S', p->ppid, p->pgid, p->sid, g_sh->fg_pgid,
+        snprintf(buf, sizeof buf, "%d (%.15s) %c %d %d %d %d %ld 4194304 100 0 0 0 %lld %lld 0 0 20 0 %d 0 %lld %llu %llu 18446744073709551615 0 0 %llu 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                 id, comm, zombie ? 'Z' : p->stop ? 'T' : p == g_me ? 'R' : 'S', p->ppid, p->pgid, p->sid, p->ctty ? 34815 + (int)p->ctty : is_android() ? 0 : 34816, p->ctty ? g_sh->pty_pgrp[p->ctty - 1] : is_android() ? -1 : g_sh->fg_pgid,
                  (long long)u.utime / 100000, (long long)u.stime / 100000, (int)threads_of(p).size(), (long long)u.start, (unsigned long long)u.size,
                  (unsigned long long)u.rss / 4096, (unsigned long long)(STACK_TOP - 4096));
     } else if (rest == "/statm") {
@@ -2038,6 +2066,21 @@ static long long set_file_size(HANDLE h, u64 size) {
     return 0;
 }
 
+static int pts_number(const std::string& gp) { // of /dev/pts/<n>, or -2
+    if (!starts(gp, "/dev/pts/") || gp.size() < 10 || gp.size() > 12 || gp.find_first_not_of("0123456789", 9) != std::string::npos) return -2;
+    return atoi(gp.c_str() + 9);
+}
+static long long pty_open(int n, bool noctty, FdObj* o);
+static long long pty_ioctl_guest(const std::shared_ptr<NetSock>& s, u32 op, u64 arg);
+static bool pty_stat(const std::string& gp, LinuxStat64* st) { // the same for the name as for a descriptor: ttyname() compares
+    int n = gp == "/dev/ptmx" || gp == "/dev/pts/ptmx" ? -1 : pts_number(gp);
+    if (n < -1) return false;
+    if (n < 0) { memset(st, 0, sizeof *st); st->st_mode = 0666; st->st_nlink = 1; st->st_blksize = 4096; st->st_ino = fnv1a("/dev/ptmx"); }
+    else if (!fill_stat(gp, true, st)) return false;
+    st->st_mode = 0020000 | (st->st_mode & 0777);
+    st->st_rdev = n < 0 ? 0x502 : 0x8800 + n;
+    return true;
+}
 static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     const u64 O_CREAT_ = 0100, O_EXCL_ = 0200, O_TRUNC_ = 01000, O_APPEND_ = 02000, O_NONBLOCK_ = 04000,
               O_DIRECTORY_ = 0200000, O_NOFOLLOW_ = 0400000, O_CLOEXEC_ = 02000000;
@@ -2106,7 +2149,11 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
         d.cloexec = cloexec;
         return alloc_fd_locked(std::move(d));
     }
-    if (gp == "/dev/null") obj.is_devnull = true;
+    if (gp == "/dev/pts/ptmx") gp = "/dev/ptmx";
+    if (int pts = gp == "/dev/ptmx" ? -1 : gp == "/dev/tty" && g_me->ctty ? g_me->ctty - 1 : pts_number(gp); pts >= -1) {
+        if (long long e = pty_open(pts, (flags & 0400) != 0, &obj)) return e;
+        obj.guest_path = pts < 0 ? "/dev/ptmx" : "/dev/pts/" + std::to_string(pts);
+    } else if (gp == "/dev/null") obj.is_devnull = true;
     else if (gp == "/proc/self/mem" || gp == "/proc/self/pagemap") obj.is_mem = true; // see mem_sys
     else if (gp == "/dev/zero") obj.is_zero = true;
     else if (gp == "/dev/urandom" || gp == "/dev/random") obj.is_random = true;
@@ -2204,6 +2251,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         if (o.is_dir && virtual_dir(o.guest_path, nullptr)) { st->st_mode = 0040555; st->st_ino = fnv1a(o.guest_path); return 0; }
         if (o.is_tty) { st->st_mode = 0020620; st->st_rdev = 0x8800; st->st_ino = 3; return 0; }
         if (o.is_devnull) { st->st_mode = 0020666; st->st_rdev = 0x103; st->st_ino = 4; return 0; }
+        if (o.net && pty_stat(o.guest_path, st)) return 0;
         if (o.net) { st->st_mode = 0140777; st->st_ino = 5; return 0; }
         if (o.is_pipe) { st->st_mode = 0010600; st->st_ino = (u64)o.h; return 0; }
         if (o.is_vfile) { st->st_mode = 0100444; return 0; }
@@ -2232,6 +2280,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
     if (gp == "/dev/stderr") gp = "/dev/fd/2";
     if (gp.rfind("/dev/fd/", 0) == 0) return file_stat(atoi(gp.c_str() + 8), "", 0x1000, st);
     if (gp.rfind("/proc/self/fd/", 0) == 0) return file_stat(atoi(gp.c_str() + 14), "", 0x1000, st);
+    if (pty_stat(gp, st)) return 0;
     if (gp == "/dev/tty") { // the same as fstat says of a terminal descriptor: ttyname() compares
         memset(st, 0, sizeof *st);
         st->st_nlink = 1; st->st_blksize = 4096;
@@ -3021,6 +3070,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             g_fds[(int)a0].nonblock = *(i32*)a2 != 0;
             RET(0);
         }
+        if (v.net && v.net->family >= PTY_FAMILY) RET(pty_ioctl_guest(v.net, (u32)a1, a2));
         if (v.net && a1 >= 0x8910 && a1 <= 0x8933) RET(is_android() ? interface_ioctl((u32)a1, a2) : -25);
         if (v.net && a1 == 0x541B) {
             long long n = net_call({N_AVAIL, v.net->id}).ret;
@@ -3132,7 +3182,9 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (own) CloseHandle(h);
         RET(r);
     }
-    case 326: case 40: RET(-22); // copy_file_range, sendfile: callers fall back to plain writes
+    case 326: RET(-22); // copy_file_range: callers fall back to plain writes
+    case 40: RET(copy_between(c, (int)a1, a2, (int)a0, 0, a3, false)); // sendfile(out, in, offset, n)
+    case 275: RET(copy_between(c, (int)a0, a1, (int)a2, a3, a4, (a5 & 2) != 0)); // splice(in, offset, out, offset, n, flags)
     case 285: { // fallocate
         FdView v;
         if (!fd_view((int)a0, &v)) RET(-9);
@@ -3586,7 +3638,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         p->pgid = a1 ? (i32)a1 : p->pid;
         RET(0);
     }
-    case 112: g_me->sid = g_me->pgid = (i32)g_pid; RET(g_pid); // setsid
+    case 112: g_me->ctty = 0; g_me->sid = g_me->pgid = (i32)g_pid; RET(g_pid); // setsid
     case 102: RET(g_cred.uid[0]);
     case 104: RET(g_cred.gid[0]);
     case 107: RET(g_cred.uid[1]);

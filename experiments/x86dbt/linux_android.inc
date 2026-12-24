@@ -110,6 +110,10 @@ static void ctl_push(const std::string& m) { // a request to android-init.c
     InterlockedExchange(&g_sh->prop_mu, 0);
 }
 
+// Properties that outlive the session, each in a file of its own in /data/property, as Android had it until version 9.
+// Only those that say whether somebody turned debugging on: the others are the same at each start here.
+static bool prop_stays(const std::string& name) { return name == "persist.sys.usb.config" || name.compare(0, 12, "persist.adb.") == 0; }
+
 // What init's property service does: any process may ask for a property to be set. True: done.
 static bool set_property(const std::string& name, const std::string& value) {
     if (g_trace) fprintf(stderr, "[dbt] setprop %s=%s\n", name.c_str(), value.c_str());
@@ -122,6 +126,7 @@ static bool set_property(const std::string& name, const std::string& value) {
     if (at) { ((volatile u32*)view.area.d)[1]++; if (all.area.d) ((volatile u32*)all.area.d)[1]++; }
     InterlockedExchange(&g_sh->prop_mu, 0);
     if (!at) return false;
+    if (prop_stays(name) && name.find('/') == std::string::npos) std::ofstream(guest_to_host("/data/property/" + name), std::ios::binary) << value;
     if (changed) shared_futex_wake(view.key + 128 + at, ~0u, ~0u);
     shared_futex_wake(all.key + 4, ~0u, ~0u); // whoever waits for any change
     return true;
@@ -205,6 +210,20 @@ static void write_properties() {
     if (gl_wanted()) { // the graphics card draws, see linux_gl.inc
         static const char* const gl[][2] = {{"ro.hardware.egl", "x86dbt"}, {"ro.opengles.version", "196608"}, {"ro.hwui.use_vulkan", "false"}, {"debug.hwui.renderer", "skiagl"}, {"debug.renderengine.backend", "skiaglthreaded"}};
         for (auto& m : gl) props[m[0]] = m[1];
+    }
+    // Debugging over adb is off until somebody turns it on in the developer options, asks who connects, and is for
+    // this computer only. (Wireless debugging is a switch of its own there, and listens for others.)
+    props["ro.adb.secure"] = "1";
+    props["persist.sys.usb.config"] = "none";
+    props["service.adb.listen_addrs"] = "tcp:localhost:5555";
+    CreateDirectoryA(guest_to_host("/data/property").c_str(), nullptr);
+    WIN32_FIND_DATAA found;
+    if (HANDLE f = FindFirstFileA((guest_to_host("/data/property") + "\\persist.*").c_str(), &found); f != INVALID_HANDLE_VALUE) {
+        do {
+            std::ifstream in(guest_to_host(std::string("/data/property/") + found.cFileName), std::ios::binary);
+            if (std::string v; prop_stays(found.cFileName)) { std::getline(in, v, '\0'); props[found.cFileName] = v; }
+        } while (FindNextFileA(f, &found));
+        FindClose(f);
     }
     if (const char* e = getenv("X86DBT_PROPS")) { // for trying things out: "name=value;name=value"
         std::istringstream in(e);

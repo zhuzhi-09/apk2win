@@ -186,6 +186,14 @@ static void start(Service *s) {
     execv(args[0], args);
     _exit(127);
 }
+static Service *find(const char *name);
+// logd keeps what "adb logcat" shows. Without a debugger nobody reads it, so it runs with adbd only.
+static void debugging(bool on) {
+    Service *s = find("logd");
+    if (!s) return;
+    if (on) { if (!s->pid) start(s); }
+    else if (s->pid) { s->disabled = 1; kill(s->pid, SIGKILL); __system_property_set("logd.ready", "false"); }
+}
 static Service *find(const char *name) { for (Service *s = services; s; s = s->next) if (!strcmp(s->name, name)) return s; return NULL; }
 
 int main(int argc, char **argv) {
@@ -282,6 +290,7 @@ int main(int argc, char **argv) {
     DIR *d = opendir("/apex");
     struct dirent *e;
     while (d && (e = readdir(d))) { char p[300]; if (e->d_name[0] == '.') continue; snprintf(p, sizeof p, "/apex/%s/etc", e->d_name); read_dir(p); }
+    if (__system_property_get("persist.sys.usb.config", val) && !strcmp(val, "adb")) { debugging(true); if (find("adbd")) start(find("adbd")); } // as init.usb.rc says
     for (int i = 1; i < argc; i++) {
         if (!strncmp(argv[i], "wait:", 5)) { // until a property has a value
             char v[PROP_VALUE_MAX];
@@ -350,6 +359,12 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 s = find(name);
+                if (!strcmp(name, "adbd")) { // the switch in the developer options, for which AdbService asks
+                    debugging(!strcmp(m, "start"));
+                    // It outlives a restart by a property, which Android's manager of USB devices sets. That one does not run without such devices.
+                    if (!strcmp(m, "stop")) __system_property_set("persist.sys.usb.config", "none");
+                    else if (!fork()) { execl("/system/bin/sh", "sh", "-c", "[ \"$(settings get global adb_enabled)\" = 1 ] && setprop persist.sys.usb.config adb", NULL); _exit(127); }
+                }
                 say("[init] ctl %s", m, 0); say(" %s\n", name, 0);
                 if (s && !strcmp(m, "stop") && s->pid) { s->disabled = 1; kill(s->pid, SIGKILL); }
                 else if (s && !strcmp(m, "start")) start(s);
