@@ -50,7 +50,34 @@ static void ready(const char *what, int with_socket, int by_socket) {
     pthread_join(t, NULL);
     result(what, sum / ROUNDS, 0, 2);
 }
+static pthread_mutex_t pi;
+static int inside, broken;
+static long counted;
+static void *pi_user(void *p) {
+    for (int i = 0; i < 20000; i++) {
+        pthread_mutex_lock(&pi);
+        if (inside++) broken = 1;
+        counted++;
+        if (i % 512 == 0) usleep(100);
+        inside--;
+        pthread_mutex_unlock(&pi);
+    }
+    return p;
+}
+static void pi_mutex(void) { // Android's audio server has these
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&pi, &a);
+    pthread_t t[4];
+    double t0 = now();
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, pi_user, NULL);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+    if (broken || counted != 80000) { bad++; printf("[FAIL] two threads had a priority inheritance mutex\n"); }
+    result("80000 rounds with a priority inheritance mutex", now() - t0, 0, 10000);
+}
 int main(void) {
+    pi_mutex();
     ev = eventfd(0, 0);
     socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sp);
     ready("eventfd", 0, 0);

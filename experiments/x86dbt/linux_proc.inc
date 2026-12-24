@@ -481,19 +481,16 @@ static void poke_thread(Ctx* c) {
     ctx.ContextFlags = CONTEXT_CONTROL;
     if (GetThreadContext(c->thread, &ctx) && TryAcquireSRWLockShared(&g_xlate_lock)) {
         u64 pc = ctx.Rip;
-        auto it = g_host_blocks.upper_bound(pc);
-        if (it != g_host_blocks.begin()) {
-            const BlockInfo& bi = (--it)->second;
-            if (pc >= bi.host_start && pc < bi.host_end) {
-                for (const auto& im : bi.insns) {
-                    if (im.host_off != pc - bi.host_start) continue;
-                    c->next_rip = bi.guest_start + im.guest_off;
-                    c->site = 0;
-                    c->kind = K_ASYNC;
-                    ctx.Rip = THUNK;
-                    SetThreadContext(c->thread, &ctx);
-                    break;
-                }
+        if (const BlockHead* b = block_at(pc)) {
+            for (int i = 0; i < b->insns; i++) {
+                const InsnMap& im = b->map()[i];
+                if (im.host_off != pc - b->host()) continue;
+                c->next_rip = b->guest + im.guest_off;
+                c->site = 0;
+                c->kind = K_ASYNC;
+                ctx.Rip = THUNK;
+                SetThreadContext(c->thread, &ctx);
+                break;
             }
         }
         ReleaseSRWLockShared(&g_xlate_lock);
@@ -2299,10 +2296,10 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     g_caps[0] = g_caps[1] = g_cred.uid[1] ? 0 : ALL_CAPS;
     g_caps[2] = 0;
     g_keep_caps = false;
-    g_slabs.clear(); g_pads.clear(); g_slab_holes.clear(); g_blocks.clear(); g_host_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
+    g_slabs.clear(); g_pads.clear(); g_slab_holes.clear(); g_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
     g_translated_pages.clear(); g_checked_ro_pages.clear(); g_rw_to_rx_pages.clear();
-    for (PicSite* ps : g_pic_sites) delete ps;
     g_pic_sites.clear();
+    g_pic_count = 0;
     ReleaseSRWLockExclusive(&g_xlate_lock);
     for (auto& v : g_memfd_views) CloseHandle(v.section);
     g_memfd_views.clear(); g_simple_vmas.clear(); remove_lazy_range(0, ~0ull);
@@ -2310,7 +2307,6 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     g_mmap32_cursor = 0x10000000ull;
     g_brk_base = g_brk_cur = 0;
     clear_table();
-    memset((void*)c->shadow_top, 0, 16);
     TlsSetValue(g_tls_srsp_slot, nullptr);
     c->fs_base = c->gs_base = 0;
     TlsSetValue(g_tls_fs_slot, nullptr);

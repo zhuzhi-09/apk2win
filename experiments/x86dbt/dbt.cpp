@@ -128,8 +128,6 @@ struct alignas(64) Ctx {
     u64 fault_rip;
     u64 fault_err;
     u64 xsave_ptr;        // points to 64B-aligned xsave area right after Ctx
-    u8* shadow_base;      // per-thread shadow return stack (128 KiB, bottom 4K guard)
-    u64 shadow_top;       // initial shadow_rsp (points at 16B zero sentinel)
     HANDLE thread;              // this thread
     HANDLE wake_ev;             // ends its waits when a signal comes, see poke_thread
     HANDLE io_ev;               // for its pipe reads and writes, see pipe_io
@@ -150,7 +148,6 @@ struct alignas(64) Ctx {
     u64 vk_last;                // the Vulkan function it called last
 };
 
-static const size_t SHADOW_STACK_SIZE = 128ull << 10;
 static const size_t CTX_ALLOC_SIZE = 0x4000; // Ctx, and from the second page on what xsave stores
 static const size_t XSAVE_OFF_IN_ALLOC = 0x1000;
 
@@ -166,7 +163,7 @@ static u32 TEB_TLS_TMP;
 static u32 TEB_TLS_JMP;
 static u32 TEB_TLS_SRSP;
 static u32 TEB_TLS_GRSP;
-static DWORD g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_tls_gs_slot, g_tls_srsp_slot;
+static DWORD g_tls_s3_slot, g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_tls_gs_slot, g_tls_srsp_slot;
 
 // ---- Statistics ----
 static std::atomic<u64> st_blocks{0}, st_guest_bytes{0}, st_host_bytes{0}, st_syscalls{0}, st_links{0}, st_jit_inval{0};
@@ -203,6 +200,8 @@ struct CodeSlab {
     u8* committed_end;
     u8* end;
     u64 thunk_pad; // 14-byte `jmp qword ptr [rip+0]; dq THUNK`
+    u64 direct_pad, miss_pad;   // see emit_pads
+    std::vector<u32> blocks;    // where they begin, from base; in order
 };
 static const u64 SLAB_SIZE = 32ull << 20;    // 32 MiB reserved per nearby slab
 static const i64 SLAB_FULL = 256 << 10;       // no more blocks when only so much is left: it is for far jumps
@@ -215,30 +214,77 @@ static u64 THUNK = 0, ENTER = 0;
 static ZydisDecoder decoder;
 static u64 g_pid = 100;
 
-struct InEdge { u8* site; u64 stub_addr; };
-static std::unordered_map<u64, std::vector<InEdge>> g_page_in_edges; // target_page -> incoming direct-link sites
-struct InsnMap { u16 host_off; u16 guest_off; };
-struct BlockInfo {
-    u64 host_start;
-    u64 host_end;
-    u64 guest_start;
-    u64 guest_end;
-    std::vector<InsnMap> insns;
-    std::vector<u8*> out_sites;  // rel32 patch sites inside this block
+// A direct jump out of a block: the rel32 field (48 bits), and how far behind it its stub is.
+struct InEdge {
+    u64 v;
+    u8* site() const { return (u8*)(v & 0xFFFFFFFFFFFFull); }
+    u64 stub() const { return (v & 0xFFFFFFFFFFFFull) + (v >> 48); }
 };
-
-static std::unordered_map<u64, u64> g_blocks;              // guest -> host
-static std::map<u64, BlockInfo> g_host_blocks;             // host_start -> BlockInfo
-static std::unordered_map<u64, std::vector<u64>> g_page_blocks; // guest_page -> list of guest block starts
+static std::unordered_map<u64, std::vector<InEdge>> g_page_in_edges; // target_page -> incoming direct-link sites
+// Every process has all of this for some hundred thousand blocks, so it is kept small. This stands
+// right before a block's code, and behind the code one InsnMap for each of the guest's instructions.
+struct InsnMap { u16 host_off; u16 guest_off; };
+struct BlockHead {
+    u32 host_len;  // of the code with its stubs
+    u16 guest_len, insns;
+    u64 guest;     // see g_table
+    u64 host() const { return (u64)(this + 1); }
+    const InsnMap* map() const { return (const InsnMap*)(host() + host_len); }
+};
+static BlockHead* head_of(u64 host) { return (BlockHead*)host - 1; }
+struct BlockSet { // guest address -> block: a hash table of the blocks' addresses; 1: one was removed here
+    std::vector<u64> slots;
+    size_t used = 0;
+    static size_t hash(u64 g) { return (size_t)((g * 0x9E3779B97F4A7C15ull) >> 20); }
+    u64* find_slot(u64 g) {
+        if (slots.empty()) return nullptr;
+        for (size_t i = hash(g) & (slots.size() - 1);; i = (i + 1) & (slots.size() - 1)) {
+            if (!slots[i]) return nullptr;
+            if (slots[i] != 1 && head_of(slots[i])->guest == g) return &slots[i];
+        }
+    }
+    u64 find(u64 g) { u64* s = find_slot(g); return s ? *s : 0; }
+    void erase(u64 g) { if (u64* s = find_slot(g)) *s = 1; }
+    void put(u64 h) {
+        u64* p = &slots[hash(head_of(h)->guest) & (slots.size() - 1)];
+        while (*p > 1) if (++p == slots.data() + slots.size()) p = slots.data();
+        used += !*p;
+        *p = h;
+    }
+    void insert(u64 h) { // there is none with this address
+        if ((used + 1) * 10 > slots.size() * 7) {
+            size_t live = 0;
+            for (u64 x : slots) live += x > 1;
+            std::vector<u64> old(std::max<size_t>(1024, live * 3 > slots.size() ? slots.size() * 2 : slots.size()));
+            old.swap(slots);
+            used = 0;
+            for (u64 x : old) if (x > 1) put(x);
+        }
+        put(h);
+    }
+    void clear() { std::vector<u64>().swap(slots); used = 0; }
+};
+static BlockSet g_blocks;
+static std::unordered_map<u64, std::vector<i16>> g_page_blocks; // guest page -> starts of the blocks with code in it, from there
 static std::unordered_set<u64> g_translated_pages;         // guest pages currently write-protected
 static std::unordered_set<u64> g_checked_ro_pages;         // guest pages already verified non-writable
 struct MemfdView { HANDLE section; u64 base, len, off, prot, id; }; // a handle of its own: the descriptor may be closed; id: of the memfd
 static std::mutex g_memfd_mu;
 static std::vector<MemfdView> g_memfd_views;
 static std::unordered_map<u64, std::vector<u64>> g_rw_to_rx_pages;
-struct PicSlot { u8* guest_imm; u8* jmp_rel; bool is32; };
-struct PicSite { PicSlot slots[4]; int count; int max_slots; };
-static std::vector<PicSite*> g_pic_sites;
+struct PicSite { // up to four targets that an indirect jump compares with first
+    u8* base = nullptr;
+    u8 imm[4], rel[4]; // from base: the target's guest address, the jump to it
+    u8 count = 0, max_slots = 0;
+};
+static std::vector<std::unique_ptr<PicSite[]>> g_pic_sites; // 256 each
+static size_t g_pic_count = 0;
+static PicSite* new_pic() {
+    if (g_pic_count % 256 == 0) g_pic_sites.push_back(std::make_unique<PicSite[]>(256));
+    PicSite* p = &g_pic_sites[g_pic_count / 256][g_pic_count % 256];
+    g_pic_count++;
+    return p;
+}
 static std::string g_exe_guest_path;
 static std::mutex g_threads_mu;
 static std::vector<Ctx*> g_threads;
@@ -247,11 +293,10 @@ static Ctx* g_old_main = nullptr;   // see end_other_threads
 static void print_stats() {
     if (!g_stats) return;
     u64 b = st_blocks.load();
-    Ctx* mc = g_threads.empty() ? nullptr : g_threads[0];
     fprintf(stderr,
             "[dbt] %llu blocks, %llu guest bytes -> %llu host bytes, translation %.2f ms (%.2f us/block)\n"
             "[dbt] exits: direct %llu, indirect miss %llu, syscall %llu; links %llu; jit_inval %llu (%.2f ms)\n"
-            "[dbt] addrs: teb=%llx slab0=%llx table=%llx shadow=%llx\n",
+            "[dbt] addrs: teb=%llx slab0=%llx table=%llx\n",
             (unsigned long long)b, (unsigned long long)st_guest_bytes.load(),
             (unsigned long long)st_host_bytes.load(), qpc_ms(st_xlate_ticks.load()),
             b ? qpc_ms(st_xlate_ticks.load()) * 1000.0 / b : 0.0,
@@ -260,8 +305,7 @@ static void print_stats() {
             (unsigned long long)st_jit_inval.load(), qpc_ms(st_inval_ticks.load()),
             (unsigned long long)NtCurrentTeb(),
             (unsigned long long)(g_slabs.empty() ? 0 : (u64)g_slabs[0].base),
-            (unsigned long long)(u64)g_table,
-            (unsigned long long)(mc ? (u64)mc->shadow_base : 0));
+            (unsigned long long)(u64)g_table);
     fflush(stderr);
 }
 
@@ -271,14 +315,6 @@ static Ctx* alloc_ctx() {
     memset(mem, 0, XSAVE_OFF_IN_ALLOC + 0x2000);
     Ctx* c = reinterpret_cast<Ctx*>(mem);
     c->xsave_ptr = (u64)mem + XSAVE_OFF_IN_ALLOC;
-    // Per-thread shadow return stack (128 KiB, bottom 4 KiB PAGE_NOACCESS guard page).
-    u8* sh = (u8*)VirtualAlloc(nullptr, SHADOW_STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!sh) die("VirtualAlloc shadow stack failed (%lu)", GetLastError());
-    DWORD old_p;
-    VirtualProtect(sh, 4096, PAGE_NOACCESS, &old_p);
-    c->shadow_base = sh;
-    c->shadow_top = (u64)(sh + SHADOW_STACK_SIZE - 16);
-    memset((void*)c->shadow_top, 0, 16); // sentinel {host=0, guest=0}
     c->wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     return c;
 }
@@ -303,7 +339,6 @@ static void free_ctx(Ctx* c) {
     if (c->poll_ev) CloseHandle(c->poll_ev);
     if (c->thread) CloseHandle(c->thread);
     if (c->net_pipe) CloseHandle(c->net_pipe);
-    if (c->shadow_base) VirtualFree(c->shadow_base, 0, MEM_RELEASE);
     VirtualFree(c, 0, MEM_RELEASE);
 }
 
@@ -316,6 +351,8 @@ static void bind_thread_ctx(Ctx* c) {
 }
 
 // ---- Code emission ----
+#define COFF(f) ((u32)offsetof(Ctx, f))
+#define CGPR(i) ((u32)(offsetof(Ctx, gpr) + 8 * (i)))
 struct Emit {
     u8* p;
     void b(u8 x) { *p++ = x; }
@@ -363,6 +400,15 @@ static CodeSlab* find_slab_containing(u8* addr) {
     return nullptr;
 }
 
+static const BlockHead* block_at(u64 pc) { // the one with this translated code; g_xlate_lock held. Allocates nothing.
+    CodeSlab* s = find_slab_containing((u8*)pc);
+    if (!s) return nullptr;
+    auto it = std::upper_bound(s->blocks.begin(), s->blocks.end(), (u32)(pc - (u64)s->base));
+    if (it == s->blocks.begin()) return nullptr;
+    const BlockHead* b = head_of((u64)s->base + *--it);
+    return pc < b->host() + b->host_len ? b : nullptr;
+}
+
 static void ensure_slab_committed(CodeSlab& s, size_t need) {
     if (s.committed_end - s.cur >= (ptrdiff_t)need) return;
     u64 want = ((u64)(s.cur + need) - (u64)s.committed_end + SLAB_COMMIT_CHUNK - 1) & ~(SLAB_COMMIT_CHUNK - 1);
@@ -374,6 +420,26 @@ static void ensure_slab_committed(CodeSlab& s, size_t need) {
 
 // Allocate or reuse a 32 MiB code cache slab within ±1.25 GiB of `guest` so RIP-relative
 // memory operands can be patched with a single 32-bit displacement (zero extra instructions).
+// What the stubs of a slab have in common. They come with the guest's r11 in gs:[TMP].
+static void emit_pads(Emit& e, CodeSlab& s) {
+    // The end of a block: r11 = its data {guest address of the next one, distance of the rel32 field}.
+    s.direct_pad = (u64)e.p;
+    e.gs_store(TEB_TLS_S3, 11);
+    e.gs_load(11, TEB_TLS_CTX);
+    e.store_r11_imm64(COFF(kind), K_DIRECT);
+    e.gs_load(11, TEB_TLS_TMP);
+    e.jmp(s.thunk_pad);
+    // An indirect jump that found nothing: rax = the guest address, r11 = its PicSite or 0, guest rax in gs:[S1].
+    s.miss_pad = (u64)e.p;
+    e.gs_store(TEB_TLS_S3, 11);
+    e.gs_load(11, TEB_TLS_CTX);
+    e.store_r11(COFF(next_rip), 0);
+    e.gs_load(0, TEB_TLS_S1);
+    e.store_r11_imm64(COFF(kind), K_INDIRECT);
+    e.gs_load(11, TEB_TLS_TMP);
+    e.jmp(s.thunk_pad);
+}
+
 static CodeSlab& get_slab_for(u64 guest) {
     for (auto& s : g_slabs) {
         if (s.end - s.cur < SLAB_FULL) continue;
@@ -406,11 +472,12 @@ static CodeSlab& get_slab_for(u64 guest) {
     if (!mem) die("VirtualAlloc reserve code slab near %llx failed (%lu)", (unsigned long long)guest, GetLastError());
     if (!VirtualAlloc(mem, SLAB_COMMIT_CHUNK, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
         die("VirtualAlloc commit initial code slab failed (%lu)", GetLastError());
-    // Emit a 14-byte per-slab THUNK trampoline at base: `jmp qword ptr [rip + 0]; dq THUNK`
-    mem[0] = 0xFF; mem[1] = 0x25;
-    memset(mem + 2, 0, 4);
-    memcpy(mem + 6, &THUNK, 8);
-    g_slabs.push_back({mem, mem + 16, mem + SLAB_COMMIT_CHUNK, mem + SLAB_SIZE, (u64)mem});
+    Emit e{mem};
+    CodeSlab slab{mem, nullptr, mem + SLAB_COMMIT_CHUNK, mem + SLAB_SIZE, (u64)mem};
+    e.b(0xFF); e.b(0x25); e.d32(0); e.d64(THUNK); // a 14-byte `jmp qword ptr [rip + 0]; dq THUNK`
+    emit_pads(e, slab);
+    slab.cur = e.p;
+    g_slabs.push_back(std::move(slab));
     return g_slabs.back();
 }
 
@@ -447,8 +514,6 @@ static bool patch_rel32(u8* field, u64 target) {
     return true;
 }
 
-#define COFF(f) ((u32)offsetof(Ctx, f))
-#define CGPR(i) ((u32)(offsetof(Ctx, gpr) + 8 * (i)))
 
 extern "C" u64 dispatch(Ctx* c);
 
@@ -511,40 +576,51 @@ static u8* emit_stub(Emit& e, u64 thunk_pad, u64 next, u64 kind, u8* site) {
     return s;
 }
 
+struct DirectData { u64 next; i32 site; }; // site: from here, 0 = not to be linked
+static u8* emit_direct_stub(Emit& e, const CodeSlab& slab, u64 next, u8* site) {
+    u8* s = e.p;
+    e.gs_store(TEB_TLS_TMP, 11);
+    e.b(0x4C); e.b(0x8D); e.b(0x1D); e.d32(5);  // lea r11, [rip + 5]: the data behind the jump
+    e.jmp(slab.direct_pad);
+    i64 back = site - e.p;
+    e.d64(next);
+    e.d32(s - site < 0x10000 ? (u32)(i32)back : 0);
+    return s;
+}
+
 // Inline per-thread hash lookup using direct TEB TLS slots (zero Ctx indirection on hit!).
 // If `pic_slots > 0` and `flags_dead` is true (indirect CALL), uses macro-fused `cmp + jne`
 // direct-jump PIC slots (no rcx save, no microcoded jrcxz).
 // rax = guest target, guest rax is in gs:[TEB_TLS_S1].
-static void emit_lookup(Emit& e, u64 thunk_pad, int pic_slots = 0, bool flags_dead = false) {
+static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool flags_dead = false) {
+    u64 thunk_pad = slab.thunk_pad;
     static_assert(TABLE_BITS == 16, "movzx ecx, ax is the 16-bit hash");
     PicSite* pic = nullptr;
     if (pic_slots > 0) {
         if (pic_slots > 4) pic_slots = 4;
-        pic = new PicSite{};
-        pic->max_slots = pic_slots;
-        g_pic_sites.push_back(pic);
+        pic = new_pic();
+        pic->max_slots = (u8)pic_slots;
+        pic->base = e.p;
         if (flags_dead) {
             for (int k = 0; k < pic_slots; k++) {
                 // movabs r11? No, avoid clobbering any reg except rax (already saved in S1) + rcx (saved below):
                 // Wait: for 64-bit guest targets, save rcx once outside loop, then `movabs rcx, guest_k; cmp rax, rcx; jne skip` (macro-fused!)
                 if (k == 0) e.gs_store(TEB_TLS_S2, 1);         // save rcx once
                 e.b(0x48); e.b(0xB9);                          // movabs rcx, guest_k
-                pic->slots[k].guest_imm = e.p;
-                pic->slots[k].is32 = false;
+                pic->imm[k] = (u8)(e.p - pic->base);
                 e.d64(0);
                 e.b(0x48); e.b(0x39); e.b(0xC8);               // cmp rax, rcx
                 e.b(0x75); u8* skip = e.p; e.b(0);             // jne short .next_slot (MACRO-FUSED!)
                 e.gs_load(1, TEB_TLS_S2);                      // restore rcx
                 e.gs_load(0, TEB_TLS_S1);                      // restore rax
-                pic->slots[k].jmp_rel = e.jmp(thunk_pad);      // direct jmp host_k
+                pic->rel[k] = (u8)(e.jmp(thunk_pad) - pic->base); // direct jmp host_k
                 *skip = (u8)(e.p - (skip + 1));
             }
         } else {
             e.gs_store(TEB_TLS_S2, 1);                         // save rcx once
             for (int k = 0; k < pic_slots; k++) {
                 e.b(0x48); e.b(0xB9);
-                pic->slots[k].guest_imm = e.p;
-                pic->slots[k].is32 = false;
+                pic->imm[k] = (u8)(e.p - pic->base);
                 e.d64(0);
                 e.b(0x48); e.b(0xF7); e.b(0xD1);               // not rcx (no flags)
                 e.b(0x48); e.b(0x8D); e.b(0x4C); e.b(0x01); e.b(0x01); // lea rcx, [rcx+rax+1]
@@ -552,7 +628,7 @@ static void emit_lookup(Emit& e, u64 thunk_pad, int pic_slots = 0, bool flags_de
                 e.b(0xEB); u8* skip = e.p; e.b(0);             // jmp short .next_slot
                 e.gs_load(1, TEB_TLS_S2);
                 e.gs_load(0, TEB_TLS_S1);
-                pic->slots[k].jmp_rel = e.jmp(thunk_pad);
+                pic->rel[k] = (u8)(e.jmp(thunk_pad) - pic->base);
                 *skip = (u8)(e.p - (skip + 1));
             }
         }
@@ -573,13 +649,8 @@ static void emit_lookup(Emit& e, u64 thunk_pad, int pic_slots = 0, bool flags_de
     // miss:
     e.gs_load(1, TEB_TLS_S2);                                  // restore rcx
     e.gs_store(TEB_TLS_TMP, 11);
-    e.gs_load(11, TEB_TLS_CTX);
-    e.store_r11(COFF(next_rip), 0);                            // next_rip = rax (guest target)
-    e.gs_load(0, TEB_TLS_S1);                                  // restore guest rax
-    e.store_r11_imm64(COFF(site), (u64)pic);                   // PicSite* (or 0)
-    e.store_r11_imm64(COFF(kind), K_INDIRECT);
-    e.gs_load(11, TEB_TLS_TMP);
-    e.jmp(thunk_pad);
+    if (pic) e.mov_imm64(11, (u64)pic); else { e.b(0x41); e.b(0xBB); e.d32(0); } // mov r11d, 0 (no flags)
+    e.jmp(slab.miss_pad);
     *hit = (u8)(e.p - (hit + 1));
     // hit:
     e.gs_load(1, TEB_TLS_S2);                                  // restore rcx
@@ -592,6 +663,9 @@ static int reg_index(ZydisRegister r) {
     if (big >= ZYDIS_REGISTER_RAX && big <= ZYDIS_REGISTER_R15) return big - ZYDIS_REGISTER_RAX;
     return -1;
 }
+
+// A jump through a fixed place in memory, as those of the PLT, mostly has one target.
+static bool one_target(const ZydisDecodedOperand& op) { return op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP; }
 
 static int pick_scratch(const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, int forbid = -1) {
     bool used[16] = {};
@@ -833,13 +907,13 @@ static u64 translate_locked(u64 guest) {
     QueryPerformanceCounter(&t0);
     CodeSlab& slab = get_slab_for(guest);
     // 16-byte align block starts for consistent I-cache / Op-cache / BTB alignment. The guest's address stands before.
-    slab.cur = (u8*)(((u64)slab.cur + 8 + 15) & ~15ull);
-    memcpy(slab.cur - 8, &guest, 8);
+    slab.cur = (u8*)(((u64)slab.cur + sizeof(BlockHead) + 15) & ~15ull);
+    static InsnMap insns[200];
+    u32 insn_count = 0;
     Emit e{slab.cur};
     u64 host = (u64)e.p;
-    BlockInfo bi{};
-    bi.host_start = host;
-    bi.guest_start = guest;
+    BlockHead* head = head_of(host);
+    head->guest = guest;
 
     std::vector<Pending> pend;
     u64 ip = guest;
@@ -848,7 +922,7 @@ static u64 translate_locked(u64 guest) {
         protect_code_page(ip);
         u64 h_off = (u64)e.p - host;
         u64 g_off = ip - guest;
-        if (h_off < 0x10000 && g_off < 0x10000) bi.insns.push_back({(u16)h_off, (u16)g_off});
+        if (h_off < 0x10000 && g_off < 0x10000) insns[insn_count++] = {(u16)h_off, (u16)g_off};
 
         ZydisDecodedInstruction in;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
@@ -870,7 +944,7 @@ static u64 translate_locked(u64 guest) {
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
-                emit_lookup(e, slab.thunk_pad, 4);
+                emit_lookup(e, slab, one_target(ops[0]) ? 1 : 4);
             }
             ended = true;
             break;
@@ -895,6 +969,12 @@ static u64 translate_locked(u64 guest) {
                     e.gs_store(TEB_TLS_TMP, 11);
                     e.mov_imm64(11, next);
                     e.gs_store(TEB_TLS_SRSP, 11);
+                    if ((u64)e.p >> 31) {
+                        e.b(0x4C); e.b(0x8D); e.b(0x1D); ret_stub_disp = e.p; e.d32(0);
+                        e.gs_store(TEB_TLS_GRSP, 11);
+                        e.gs_load(11, TEB_TLS_TMP);
+                        return;
+                    }
                     e.gs_load(11, TEB_TLS_TMP);
                 }
                 if (((u64)e.p >> 31) == 0) {
@@ -917,7 +997,7 @@ static u64 translate_locked(u64 guest) {
                 emit_mov_rax_operand(e, in, ops[0], ip);
                 emit_push_ret();
                 emit_shadow_push();
-                emit_lookup(e, slab.thunk_pad, 4, true);
+                emit_lookup(e, slab, one_target(ops[0]) ? 1 : 4, true);
             }
             u8* ret_stub = e.p;
             if (ret_stub_imm) {
@@ -942,7 +1022,7 @@ static u64 translate_locked(u64 guest) {
             e.gs_load(0, TEB_TLS_S1);                                           // restore guest rax
             e.gs_jmp(TEB_TLS_GRSP);                                             // jmp qword ptr gs:[RET_H]
             *miss_rel = (u8)(e.p - (miss_rel + 1));
-            emit_lookup(e, slab.thunk_pad, 0, true);
+            emit_lookup(e, slab, 0, true);
             ended = true;
             break;
         }
@@ -1000,25 +1080,24 @@ static u64 translate_locked(u64 guest) {
     // Advance slab.cur before patching so far-jump pads (if any) never overlap stubs.
     slab.cur = e.p;
     for (Pending& p : pend) {
-        bi.out_sites.push_back(p.field);
         Emit se{slab.cur};
-        u8* s = emit_stub(se, slab.thunk_pad, p.target, K_DIRECT, p.field);
+        u8* s = emit_direct_stub(se, slab, p.target, p.field);
         slab.cur = se.p;
-        auto it = g_blocks.find(p.target);
-        if (it != g_blocks.end()) {
-            if (!patch_rel32(p.field, it->second)) patch_rel32(p.field, (u64)s);
-            g_page_in_edges[p.target & ~0xFFFull].push_back({p.field, (u64)s});
-            st_links++;
-        } else {
-            patch_rel32(p.field, (u64)s);
-            g_page_in_edges[p.target & ~0xFFFull].push_back({p.field, (u64)s});
-        }
+        patch_rel32(p.field, (u64)s);
+        if (s - p.field >= 0x10000) continue;
+        g_page_in_edges[p.target & ~0xFFFull].push_back({(u64)p.field | (u64)(s - p.field) << 48});
+        if (u64 to = g_blocks.find(p.target)) st_links += patch_rel32(p.field, to);
     }
-    bi.host_end = (u64)slab.cur;
-    bi.guest_end = ip;
-    g_blocks[guest] = host;
-    for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks[pg].push_back(guest);
-    g_host_blocks[host] = std::move(bi);
+    slab.cur = (u8*)(((u64)slab.cur + 3) & ~3ull);
+    head->host_len = (u32)((u64)slab.cur - host);
+    head->guest_len = (u16)(ip - guest);
+    head->insns = (u16)insn_count;
+    memcpy(slab.cur, insns, insn_count * sizeof(InsnMap));
+    slab.cur += insn_count * sizeof(InsnMap);
+    slab.blocks.push_back((u32)(host - (u64)slab.base));
+    g_blocks.erase(guest);
+    g_blocks.insert(host);
+    for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks[pg].push_back((i16)(i64)(guest - pg));
 
     st_blocks++;
     st_guest_bytes += ip - guest;
@@ -1029,9 +1108,13 @@ static u64 translate_locked(u64 guest) {
 }
 
 static u64 lookup_or_translate(u64 guest) {
+    AcquireSRWLockShared(&g_xlate_lock);
+    u64 h = g_blocks.find(guest);
+    ReleaseSRWLockShared(&g_xlate_lock);
+    if (h) return h;
     AcquireSRWLockExclusive(&g_xlate_lock);
-    auto it = g_blocks.find(guest);
-    u64 h = (it != g_blocks.end()) ? it->second : translate_locked(guest);
+    h = g_blocks.find(guest);
+    if (!h) h = translate_locked(guest);
     ReleaseSRWLockExclusive(&g_xlate_lock);
     return h;
 }
@@ -1063,7 +1146,8 @@ static void invalidate_code_page(u64 page, bool writable = false) {
         auto pit = g_page_blocks.find(tp);
         if (pit != g_page_blocks.end()) {
             any = true;
-            for (u64 g : pit->second) {
+            for (i16 from : pit->second) {
+                u64 g = tp + (i64)from;
                 g_blocks.erase(g);
                 // It may begin on the page before, which is where the ways into it are listed:
                 // Berberis changes jumps at the end of its code, and the old ones went on being used.
@@ -1074,7 +1158,7 @@ static void invalidate_code_page(u64 page, bool writable = false) {
         }
         auto eit = g_page_in_edges.find(tp);
         if (eit != g_page_in_edges.end()) {
-            for (const auto& edge : eit->second) patch_rel32(edge.site, edge.stub_addr);
+            for (const auto& edge : eit->second) patch_rel32(edge.site(), edge.stub());
             // Keep edges registered so re-linking can be unlinked again later if needed
         }
     }
@@ -1088,11 +1172,12 @@ static void invalidate_code_page(u64 page, bool writable = false) {
             u64& en = g_table[(tp & 0xF000) + i];
             if ((((u64*)en)[-1] & ~0xFFFull) == tp) en = (u64)&g_no_block[1];
         }
-        for (PicSite* ps : g_pic_sites) {
-            for (int k = 0; k < ps->count; k++) {
+        for (size_t i = 0; i < g_pic_count; i++) {
+            PicSite& ps = g_pic_sites[i / 256][i % 256];
+            for (int k = 0; k < ps.count; k++) {
                 u64 g = 0;
-                memcpy(&g, ps->slots[k].guest_imm, 8);
-                if (is_hit(g)) { u64 zero = 0; memcpy(ps->slots[k].guest_imm, &zero, 8); }
+                memcpy(&g, ps.base + ps.imm[k], 8);
+                if (is_hit(g)) { u64 zero = 0; memcpy(ps.base + ps.imm[k], &zero, 8); }
             }
         }
         TlsSetValue(g_tls_srsp_slot, nullptr);
@@ -1515,9 +1600,9 @@ static void vm_decommit(u64 addr, u64 len) {
 static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bool map32 = false) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
     u64 sz = (len + 0xFFFF) & ~0xFFFFull;
-    if (map32 || (hint >= 0x10000000ull && hint < 0x100000000ull)) {
+    if (map32 || (hint >= 0x10000 && hint < 0x100000000ull)) { // ART looks for room below 4 GiB, from any place on, page by page if it gets other addresses
         u64 h = hint ? ((hint + 0xFFFF) & ~0xFFFFull) : 0;
-        if (h >= 0x10000000ull && h + sz <= 0xF0000000ull) {
+        if (h >= 0x10000 && h + sz <= 0xF0000000ull) {
             void* p = VirtualAlloc((void*)h, sz, MEM_RESERVE, PAGE_NOACCESS);
             if (p) {
                 if (prot && !lazy) {
@@ -2788,7 +2873,34 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             if (a4) WakeByAddressAll((void*)a4);
             return (long long)val;
         }
-        return 0;
+        if (op == 6 || op == 8 || op == 13) { // FUTEX_LOCK_PI, _TRYLOCK_PI, _LOCK_PI2: the word is the owner's tid, the top bit says that others wait
+            const u32 WAITERS = 0x80000000u, TID = 0x3FFFFFFFu;
+            bool own_process = (a1 & 0x80) != 0, waited = false;
+            for (;;) {
+                u32 v = *(volatile u32*)uaddr;
+                if (!(v & TID)) { // free; whoever waited cannot know if there are more, so the unlock has to ask us
+                    if (InterlockedCompareExchange(uaddr, (u32)c->tid | (v & WAITERS) | (waited ? WAITERS : 0), v) == v) return 0;
+                    continue;
+                }
+                if ((v & TID) == (u32)c->tid) return -35; // EDEADLK
+                if (op == 8) return L_EAGAIN;
+                DWORD left = futex_timeout(9, op == 6 || is_realtime, a3);
+                if (!left) return -110;
+                if (!(v & WAITERS) && InterlockedCompareExchange(uaddr, v | WAITERS, v) != v) continue;
+                v |= WAITERS;
+                waited = true;
+                left = std::min<DWORD>(left, own_process ? 1000 : 5); // WaitOnAddress knows nothing of other processes
+                FineClock fine(left);
+                WaitOnAddress(uaddr, &v, 4, left);
+            }
+        }
+        if (op == 7) { // FUTEX_UNLOCK_PI
+            if ((*(volatile u32*)uaddr & 0x3FFFFFFFu) != (u32)c->tid) return -1;
+            InterlockedExchange(uaddr, 0);
+            WakeByAddressAll(uaddr);
+            return 0;
+        }
+        return L_ENOSYS;
     }
     case 217: { // getdents64
         std::lock_guard<std::mutex> lk(g_fd_mu);
@@ -2904,6 +3016,9 @@ extern "C" u64 dispatch(Ctx* c) {
     st_exits[c->kind]++;
     switch (c->kind) {
     case K_DIRECT: {
+        auto* d = (DirectData*)TlsGetValue(g_tls_s3_slot);
+        c->next_rip = d->next;
+        c->site = d->site ? (u64)d + (i64)d->site : 0;
         u64 h = lookup_or_translate(c->next_rip);
         if (c->site) {
             AcquireSRWLockExclusive(&g_xlate_lock);
@@ -2914,6 +3029,7 @@ extern "C" u64 dispatch(Ctx* c) {
         return h;
     }
     case K_INDIRECT: {
+        c->site = (u64)TlsGetValue(g_tls_s3_slot);
         u64 g = c->next_rip, h = lookup_or_translate(g);
         if (c->site) {
             AcquireSRWLockExclusive(&g_xlate_lock);
@@ -2921,12 +3037,11 @@ extern "C" u64 dispatch(Ctx* c) {
             bool dup = false;
             for (int k = 0; k < ps->count; k++) {
                 u64 existing = 0;
-                memcpy(&existing, ps->slots[k].guest_imm, 8);
+                memcpy(&existing, ps->base + ps->imm[k], 8);
                 if (existing == g) { dup = true; break; }
             }
-            if (!dup && ps->count < ps->max_slots && patch_rel32(ps->slots[ps->count].jmp_rel, h)) {
-                int k = ps->count++;
-                memcpy(ps->slots[k].guest_imm, &g, 8);
+            if (!dup && ps->count < ps->max_slots && patch_rel32(ps->base + ps->rel[ps->count], h)) {
+                memcpy(ps->base + ps->imm[ps->count++], &g, 8);
                 st_links++;
             }
             ReleaseSRWLockExclusive(&g_xlate_lock);
@@ -2981,21 +3096,12 @@ extern "C" u64 dispatch(Ctx* c) {
 // ---- VEH: JIT write-protection invalidation + guest signal delivery ----
 static bool find_guest_rip(u64 host_pc, u64* out_guest_rip) {
     AcquireSRWLockShared(&g_xlate_lock);
-    auto it = g_host_blocks.upper_bound(host_pc);
-    if (it != g_host_blocks.begin()) {
-        --it;
-        const BlockInfo& bi = it->second;
-        if (host_pc >= bi.host_start && host_pc < bi.host_end) {
-            u64 off = host_pc - bi.host_start;
-            u64 g_off = 0;
-            for (const auto& im : bi.insns) {
-                if (im.host_off <= off) g_off = im.guest_off;
-                else break;
-            }
-            *out_guest_rip = bi.guest_start + g_off;
-            ReleaseSRWLockShared(&g_xlate_lock);
-            return true;
-        }
+    if (const BlockHead* b = block_at(host_pc)) {
+        u64 off = host_pc - b->host(), g_off = 0;
+        for (int i = 0; i < b->insns && b->map()[i].host_off <= off; i++) g_off = b->map()[i].guest_off;
+        *out_guest_rip = b->guest + g_off;
+        ReleaseSRWLockShared(&g_xlate_lock);
+        return true;
     }
     ReleaseSRWLockShared(&g_xlate_lock);
     return false;
@@ -3005,26 +3111,6 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code < 0x80000000u || code == 0xE06D7363) return EXCEPTION_CONTINUE_SEARCH; // debug output, thread names, C++ in a host library
     u64 host_pc = ep->ContextRecord->Rip;
-
-    // 0. Check shadow return stack guard page overflow (deep unmatched calls / longjmp leak)
-    if (code == EXCEPTION_ACCESS_VIOLATION) {
-        Ctx* c = reinterpret_cast<Ctx*>(TlsGetValue(g_tls_ctx_slot));
-        u64 addr = ep->ExceptionRecord->ExceptionInformation[1];
-        if (c && c->shadow_base && addr >= (u64)c->shadow_base && addr < (u64)c->shadow_base + 4096) {
-            AcquireSRWLockExclusive(&g_xlate_lock);
-            for (PicSite* ps : g_pic_sites) {
-                for (int k = 0; k < ps->count; k++) {
-                    u64 zero = 0;
-                    memcpy(ps->slots[k].guest_imm, &zero, 8);
-                }
-                ps->count = 0;
-            }
-            ReleaseSRWLockExclusive(&g_xlate_lock);
-            TlsSetValue(g_tls_srsp_slot, nullptr);
-            ep->ContextRecord->Rcx = c->shadow_top - 16;
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-    }
 
     // 1. Check JIT / self-modifying code write to a write-protected translated code page
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
@@ -3280,6 +3366,7 @@ int main(int argc, char** argv) {
     TEB_TLS_S1    = 0x1480 + s_s1 * 8;
     TEB_TLS_S2    = 0x1480 + s_s2 * 8;
     TEB_TLS_S3    = 0x1480 + s_s3 * 8;
+    g_tls_s3_slot = s_s3;
     TEB_TLS_TMP   = 0x1480 + s_tmp * 8;
     TEB_TLS_JMP   = 0x1480 + s_jmp * 8;
     TEB_TLS_SRSP  = 0x1480 + s_srsp * 8;
