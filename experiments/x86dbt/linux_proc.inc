@@ -49,6 +49,8 @@ struct FutexWait {             // a futex wait in shared memory, which WaitOnAdd
 static const int MAX_FUTEX_WAITS = 1024;
 struct ScreenFb { volatile LONG used; u32 width, height, format, pitch, offset; u64 size, id; HANDLE section; }; // handle of the first process
 static const int MAX_FBS = 64;
+static const int MAX_BPF = 1024;
+struct BpfSlot { HANDLE section; u32 kind; volatile LONG lock; };
 struct InputEvent { i64 us; u16 type, code; i32 value; };
 static const int INPUT_RING = 1024;
 struct InputRing { volatile LONG mu, head; InputEvent ev[INPUT_RING]; }; // see linux_input.inc
@@ -72,6 +74,7 @@ struct Shared {
     volatile LONG64 next_key;  // see SharedView
     volatile LONG prop_mu;     // writers of the Android properties
     volatile LONG ctl_head, ctl_tail; char ctl[32][128]; // "ctl." properties, for android-init.c; under prop_mu
+    volatile LONG bpf_top; BpfSlot bpf[MAX_BPF]; // see linux_bpf.inc
     InputRing input[2];        // see linux_input.inc
     volatile LONG futex_top;   // one past the highest slot used
     FutexWait futexes[MAX_FUTEX_WAITS];
@@ -966,6 +969,7 @@ static long long input_ioctl(InputFile& f, u32 cmd, u64 arg);
 static long long drm_read(DrmFile& f, u64 buf, u64 len);
 static void start_display(HANDLE section);
 static bool net_is_silent(const NetSock& s);
+static bool net_has_reply(NetSock& s);
 static bool binder_has_work(Ctx* c, BinderFile& f);
 static HANDLE binder_event(BinderFile& f);
 static int binder_device(const std::string& gp);
@@ -1219,7 +1223,7 @@ static int poll_fd(int fd, int events) {
     if (v.fence) return events & 1;
     if (v.drm) return r | (drm_has_event(*v.drm) ? events & 1 : 0);
     if (v.input) return r | (input_ready(*v.input) ? events & 1 : 0);
-    if (v.net && net_is_silent(*v.net)) return r;
+    if (v.net && net_is_silent(*v.net)) return r | (net_has_reply(*v.net) ? events & 1 : 0);
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
     if (v.timer) {
         std::lock_guard<std::mutex> lk(v.timer->mu);
@@ -1337,7 +1341,26 @@ static void drop_file_locks() {
     g_fd_mu.unlock();
 }
 
+// Locks on a BPF map, which Android's network daemons take to be the only ones to write to it.
+// In the slot: -1 is one writer, n are n readers. type: 0 read, 1 write, 2 none.
+static bool bpf_lock(FdObj& o, int type) {
+    volatile LONG& l = g_sh->bpf[o.id].lock;
+    if (o.bpf_lock == 2) InterlockedCompareExchange(&l, 0, -1);
+    else if (o.bpf_lock) InterlockedDecrement(&l);
+    o.bpf_lock = 0;
+    if (type == 2) return true;
+    for (LONG v = l;; ) {
+        if (type ? v != 0 : v < 0) return false;
+        LONG was = InterlockedCompareExchange(&l, type ? -1 : v + 1, v);
+        if (was == v) break;
+        v = was;
+    }
+    o.bpf_lock = type ? 2 : 1;
+    return true;
+}
 static void close_obj(FdObj& o) {
+    if (o.bpf_lock) bpf_lock(o, 2);
+    if (o.section != INVALID_HANDLE_VALUE) CloseHandle(o.section);
     release_desc(o);
     if (!g_locks.empty() && o.h != INVALID_HANDLE_VALUE && !o.is_pipe) // closing any descriptor of a file ends its locks
         if (u64 ino = ino_of(o.h)) set_lock(o.h, ino, 0, LOCK_END, 2);
@@ -1351,8 +1374,10 @@ static FdObj dup_obj(const FdObj& o) {
     FdObj n = o;
     n.is_std = false;
     n.cloexec = false;
+    n.bpf_lock = 0;
     if (n.desc) InterlockedIncrement(&g_sh->descs[n.desc].refs);
     HANDLE me = GetCurrentProcess();
+    if (o.section != INVALID_HANDLE_VALUE) DuplicateHandle(me, o.section, me, &n.section, 0, TRUE, DUPLICATE_SAME_ACCESS);
     if (o.h != INVALID_HANDLE_VALUE) DuplicateHandle(me, o.h, me, &n.h, 0, TRUE, DUPLICATE_SAME_ACCESS);
     if (o.hw != INVALID_HANDLE_VALUE) DuplicateHandle(me, o.hw, me, &n.hw, 0, TRUE, DUPLICATE_SAME_ACCESS);
     return n;
@@ -1753,6 +1778,11 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     else if (gp == "/dev/tty") {
         if (g_con_in == INVALID_HANDLE_VALUE || g_con_out == INVALID_HANDLE_VALUE) return -6; // ENXIO
         obj.is_tty = true;
+    } else if (is_android() && obj.acc && gp.compare(0, 10, "/proc/sys/") == 0) { // settings of the kernel
+        obj.is_devnull = true;
+    } else if (is_android() && gp == "/dev/kmsg") { // the kernel's log goes where ours goes
+        if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(), &obj.h, 0, FALSE, DUPLICATE_SAME_ACCESS)) { obj.h = INVALID_HANDLE_VALUE; obj.is_devnull = true; }
+        obj.append = false;
     } else if (is_android() && gp.compare(0, 11, "/dev/ashmem") == 0) {
         obj.is_memfd = true;
         obj.id = new_shared_key();
@@ -1850,7 +1880,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         st->st_mode = 0100666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; st->st_size = (i64)v.size();
         return 0;
     }
-    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0) && is_android())) {
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0 || gp == "/dev/kmsg") && is_android())) {
         memset(st, 0, sizeof *st);
         if (gp.compare(0, 9, "/dev/dri/") == 0 && gp != "/dev/dri/card0" && gp != "/dev/dri/renderD128") return -2;
         st->st_rdev = gp == "/dev/dri/card0" ? 226 << 8 : gp == "/dev/dri/renderD128" ? 226 << 8 | 128 : 0;
@@ -1888,6 +1918,7 @@ static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 
 #include "linux_net.inc"
 #include "linux_binder.inc"
 #include "linux_input.inc"
+#include "linux_bpf.inc"
 #include "linux_drm.inc"
 #include "linux_vulkan.inc"
 
@@ -2007,6 +2038,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         g_children.clear(); // the handles belong to the parent
         g_me->no_zombies = parent_no_zombies;
         g_locks.clear();    // and so do fcntl locks
+        for (auto& kv : g_fds) kv.second.bpf_lock = 0;
         g_child_utime = g_child_stime = 0;
         g_watch_lost = true;
         g_alarm_at.store(0);
@@ -2129,6 +2161,9 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     }
     AcquireSRWLockExclusive(&g_xlate_lock);
     release_guest_memory();
+    g_caps[0] = g_caps[1] = g_cred.uid[1] ? 0 : ALL_CAPS;
+    g_caps[2] = 0;
+    g_keep_caps = false;
     g_slabs.clear(); g_slab_holes.clear(); g_blocks.clear(); g_host_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear();
     g_translated_pages.clear(); g_checked_ro_pages.clear(); g_rw_to_rx_pages.clear();
     for (PicSite* ps : g_pic_sites) delete ps;
@@ -2571,6 +2606,11 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(dst);
     }
     case 72: { // fcntl
+        if ((a1 == 6 || a1 == 7 || a1 == 37 || a1 == 38) && is_android()) {
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find((int)a0);
+            if (it != g_fds.end() && it->second.bpf) RET(bpf_lock(it->second, *(short*)a2) ? 0 : -11);
+        }
         if ((a1 >= 5 && a1 <= 7) || (a1 >= 36 && a1 <= 38)) RET(do_fcntl_lock(c, (int)a0, a1, a2));
         std::lock_guard<std::mutex> lk(g_fd_mu);
         auto it = g_fds.find((int)a0);
@@ -2737,6 +2777,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         CloseHandle(h);
         RET(0);
     }
+    case 321: RET(is_android() ? bpf_call((u32)a0, a1, (u32)a2) : -1);
     case 188: case 189: case 190: // setxattr; Android labels its files for SELinux, which never looks at them here
         RET(is_android() && (!strncmp((const char*)a1, "security.", 9) || !strncmp((const char*)a1, "user.", 5)) ? 0 : -95);
     case 197: case 198: case 199: RET(-95); // removexattr
@@ -3014,10 +3055,12 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 145: case 252: RET(0);                            // sched_getscheduler, ioprio_get
     case 146: RET(a0 == 1 || a0 == 2 ? 99 : 0);            // sched_get_priority_max
     case 147: RET(a0 == 1 || a0 == 2 ? 1 : 0);             // sched_get_priority_min
-    case 126: RET(0); // capset
+    case 126: // capset: low and high halves of the three
+        for (int i = 0; a1 && i < 3; i++) g_caps[i] = (((u32*)a1)[i] | (u64)((u32*)a1)[i + 3] << 32) & ALL_CAPS;
+        RET(0);
     // The zygote gives every app its own view of the mounts. There is one for all here.
     case 165: case 166: case 272: case 308: RET(g_cred.uid[1] ? -1 : 0); // mount, umount2, unshare, setns
-    case 125: if (a1) memset((void*)a1, g_cred.uid[1] ? 0 : 0xFF, 24); RET(0); // capget
+    case 125: for (int i = 0; a1 && i < 3; i++) { ((u32*)a1)[i] = (u32)g_caps[i]; ((u32*)a1)[i + 3] = (u32)(g_caps[i] >> 32); } RET(0); // capget
     case 135: RET(0); // personality
     case 98: case 100: { // getrusage, times
         i64 u, s;
@@ -3043,6 +3086,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         }
         RET(0);
     }
+    case 160: RET(0); // setrlimit
     case 99: { // sysinfo
         MEMORYSTATUSEX ms{sizeof ms};
         GlobalMemoryStatusEx(&ms);
@@ -3064,6 +3108,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 157: // prctl
         if (a0 == 15) { set_thread_name(c, (const char*)a1); RET(0); }
         if (a0 == 16) { memcpy((void*)a1, c->comm, 16); RET(0); }
+        if (a0 == 8) { g_keep_caps = a1 != 0; RET(0); }
+        if (a0 == 7) RET(g_keep_caps);
         if (a0 == 23 || a0 == 24) RET(a1 > 40 ? -22 : a0 == 23); // PR_CAPBSET_READ, PR_CAPBSET_DROP: until there are no more
         return false;
     }

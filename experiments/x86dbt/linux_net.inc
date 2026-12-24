@@ -659,10 +659,31 @@ struct NetSock { // one guest process's reference to a host socket
     bool props = false;           // connected to Android's property service, which is set_property()
     Bytes request;
     i32 result = -1;
-    bool silent = false;          // netlink: takes everything, never says anything
+    bool silent = false;          // netlink (and inotify): agrees to everything, has nothing to tell
+    std::mutex reply_mu;
+    std::deque<Bytes> replies;    // netlink: the answers to what was sent
     ~NetSock() { if (id) net_call({N_CLOSE, id}); }
 };
 static bool net_is_silent(const NetSock& s) { return s.silent; }
+static bool net_has_reply(NetSock& s) { std::lock_guard<std::mutex> lk(s.reply_mu); return !s.replies.empty(); }
+static void netlink_request(NetSock& s, const Bytes& d) {
+    struct Head { u32 len; u16 type, flags; u32 seq, pid; };
+    std::lock_guard<std::mutex> lk(s.reply_mu);
+    for (size_t at = 0; at + sizeof(Head) <= d.size();) {
+        Head h;
+        memcpy(&h, d.data() + at, sizeof h);
+        if (h.len < sizeof h) return;
+        bool dump = (h.flags & 0x300) == 0x300;
+        if (dump || (h.flags & 4)) { // NLM_F_DUMP: NLMSG_DONE; NLM_F_ACK: NLMSG_ERROR with error 0, and the request's head
+            Head r{(u32)(sizeof h + 4 + (dump ? 0 : sizeof h)), (u16)(dump ? 3 : 2), (u16)(dump ? 2 : 0), h.seq, h.pid ? h.pid : (u32)g_pid};
+            Bytes b(r.len);
+            memcpy(b.data(), &r, sizeof r);
+            if (!dump) memcpy(b.data() + sizeof r + 4, &h, sizeof h);
+            s.replies.push_back(b);
+        }
+        at += (h.len + 3) & ~3u;
+    }
+}
 struct EpollSet { std::map<int, std::pair<u32, u64>> watch; }; // fd -> events, data
 
 struct PollItem { int fd; int events; int revents; };
@@ -734,6 +755,23 @@ static long long net_recv(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblo
     nonblock |= (flags & 0x40) != 0; // MSG_DONTWAIT
     bool all = (flags & 0x100) && !nonblock && !s->dgram && !s->packet && !(flags & 2); // MSG_WAITALL, MSG_PEEK
     data->clear();
+    if (s->silent) {
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(s->reply_mu);
+                if (!s->replies.empty()) {
+                    Bytes& b = s->replies.front();
+                    data->assign(b.begin(), b.begin() + std::min<u64>(len, b.size()));
+                    if (from) *from = Bytes{16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    if (!(flags & 2)) s->replies.pop_front();
+                    return (long long)data->size();
+                }
+            }
+            if (nonblock) return -11;
+            if (interrupted(c)) return -4;
+            Sleep(5);
+        }
+    }
     if (s->props) { data->assign((u8*)&s->result, (u8*)&s->result + std::min<u64>(len, 4)); return (long long)data->size(); }
     for (;;) {
         Bytes part;
@@ -769,6 +807,7 @@ static long long property_request(NetSock& s, const Bytes& data) {
 }
 
 static long long net_send(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblock, const Bytes& data, u64 flags, const Bytes& to) {
+    if (s->silent) { netlink_request(*s, data); return (long long)data.size(); }
     if (s->props) return property_request(*s, data);
     nonblock |= (flags & 0x40) != 0;
     size_t done = 0;
@@ -841,14 +880,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         if ((nr >= 232 && nr <= 281) || nr == 441) { if (!ep) RET(-22); }
         else if (!s) { if (it->second.is_logd) return false; RET(-88); }
     }
-    if (s && s->silent) {
-        if (nr == 44) RET(a2);
-        if (nr == 46) { u64 n = 0; auto* m = (GuestMsg*)a1; for (u64 k = 0; k < m->iovlen; k++) n += ((u64*)(m->iov + k * 16))[1]; RET(n); }
-        if (nr == 45 || nr == 47) {
-            if (nb || ((nr == 45 ? a3 : a2) & 0x40)) RET(-11);
-            while (!interrupted(c)) WaitForSingleObject(c->wake_ev, 1000);
-            RET(-4);
-        }
+    if (s && s->silent && (nr < 44 || nr > 47)) {
         if (nr == 51 && a1 && a2) { memset((void*)a1, 0, std::min<u32>(*(u32*)a2, 12)); *(u16*)a1 = 16; ((u32*)a1)[1] = (u32)g_pid; *(u32*)a2 = 12; }
         if (nr == 55 && a3 && a4) memset((void*)a3, 0, *(u32*)a4);
         RET(0);

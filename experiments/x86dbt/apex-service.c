@@ -16,7 +16,7 @@
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "apexd", __VA_ARGS__)
 // The methods in the order of the interface.
 enum { SUBMIT_STAGED = 1, MARK_READY, MARK_SUCCESSFUL, GET_SESSIONS, GET_STAGED_SESSION, GET_STAGED_INFOS, GET_ACTIVE, GET_ALL };
-static struct Module { char name[128], path[192]; long long version; } mods[128];
+static struct Module { char name[128], path[192]; long long version; bool vendor; } mods[128];
 static int count;
 
 // apex_manifest.pb: field 1 is the name, field 2 the version.
@@ -48,6 +48,8 @@ static void find_modules(void) {
         if (e->d_name[0] == '.') continue;
         snprintf(p, sizeof p, "/apex/%s/apex_manifest.pb", e->d_name);
         snprintf(m->path, sizeof m->path, "/system/apex/%s.apex", e->d_name);
+        m->vendor = access(m->path, R_OK) != 0;
+        if (m->vendor) snprintf(m->path, sizeof m->path, "/vendor/apex/%s.apex", e->d_name);
         if (!access(m->path, R_OK) && read_manifest(m, p)) count++;
     }
     if (d) closedir(d);
@@ -55,8 +57,8 @@ static void find_modules(void) {
     if (!f) return;
     fputs("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<apex-info-list>\n", f);
     for (int i = 0; i < count; i++)
-        fprintf(f, "    <apex-info moduleName=\"%s\" modulePath=\"%s\" preinstalledModulePath=\"%s\" versionCode=\"%lld\" versionName=\"\" isFactory=\"true\" isActive=\"true\" lastUpdateMillis=\"1230768000\" provideSharedApexLibs=\"false\" partition=\"SYSTEM\"/>\n",
-                mods[i].name, mods[i].path, mods[i].path, mods[i].version);
+        fprintf(f, "    <apex-info moduleName=\"%s\" modulePath=\"%s\" preinstalledModulePath=\"%s\" versionCode=\"%lld\" versionName=\"\" isFactory=\"true\" isActive=\"true\" lastUpdateMillis=\"1230768000\" provideSharedApexLibs=\"false\" partition=\"%s\"/>\n",
+                mods[i].name, mods[i].path, mods[i].path, mods[i].version, mods[i].vendor ? "VENDOR" : "SYSTEM");
     fputs("</apex-info-list>\n", f);
     fclose(f);
 }
@@ -74,7 +76,10 @@ static void put_modules(AParcel *p) {
         AParcel_writeInt64(p, mods[i].version);
         put_string(p, "");
         AParcel_writeBool(p, true); // isFactory
-        AParcel_writeBool(p, true); // isActive; the rest keeps its default values
+        AParcel_writeBool(p, true); // isActive
+        AParcel_writeBool(p, false); // hasClassPathJars
+        AParcel_writeBool(p, false); // activeApexChanged
+        AParcel_writeInt32(p, mods[i].vendor ? 3 : 0); // partition
         int end = AParcel_getDataPosition(p);
         AParcel_setDataPosition(p, start);
         AParcel_writeInt32(p, end - start);

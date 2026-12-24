@@ -34,7 +34,7 @@ struct FdWire {
     u64 memfd_size;
     i32 sock, family, desc;
     u32 acc, path_len, data_len;
-    u8 dgram, append, nonblock, dir, null, zero, random, memfd, vfile, pipe, outside, fence;
+    u8 dgram, append, nonblock, dir, null, zero, random, memfd, vfile, pipe, outside, fence, bpf;
     u64 id;
 };
 
@@ -889,7 +889,7 @@ static bool pack_fd(int fd, u64 at, std::pair<FdWire, Bytes>* out) {
     if (o.desc) { w.desc = o.desc; InterlockedIncrement(&g_sh->descs[o.desc].refs); }
     w.memfd_size = o.memfd_size; w.acc = o.acc;
     w.append = o.append; w.nonblock = o.nonblock; w.dir = o.is_dir; w.null = o.is_devnull || o.is_tty || o.is_logd; w.zero = o.is_zero; w.random = o.is_random;
-    w.memfd = o.is_memfd; w.vfile = o.is_vfile; w.pipe = o.is_pipe; w.outside = o.outside; w.fence = o.fence; w.id = o.id;
+    w.memfd = o.is_memfd; w.vfile = o.is_vfile; w.pipe = o.is_pipe; w.outside = o.outside; w.fence = o.fence; w.bpf = o.bpf; w.id = o.id;
     w.path_len = (u32)o.guest_path.size(); w.data_len = (u32)o.vdata.size();
     Bytes b(o.guest_path.begin(), o.guest_path.end());
     b.insert(b.end(), o.vdata.begin(), o.vdata.end());
@@ -905,7 +905,7 @@ static int unpack_fd(const FdWire& w, const Bytes& b) {
     if (w.sock) { o.net = std::make_shared<NetSock>(); o.net->id = w.sock; o.net->family = w.family; o.net->dgram = w.dgram & 1; o.net->packet = w.dgram >> 1 & 1; }
     o.desc = w.desc; o.memfd_size = w.memfd_size; o.acc = w.acc;
     o.append = w.append; o.nonblock = w.nonblock; o.is_dir = w.dir; o.is_devnull = w.null; o.is_zero = w.zero; o.is_random = w.random;
-    o.is_memfd = w.memfd; o.is_vfile = w.vfile; o.is_pipe = w.pipe; o.outside = w.outside; o.fence = w.fence; o.id = w.id;
+    o.is_memfd = w.memfd; o.is_vfile = w.vfile; o.is_pipe = w.pipe; o.outside = w.outside; o.fence = w.fence; o.bpf = w.bpf; o.id = w.id;
     o.cloexec = true;
     if (o.is_dir) o.dir_entries = list_dir(o.guest_path);
     std::lock_guard<std::mutex> lk(g_fd_mu);

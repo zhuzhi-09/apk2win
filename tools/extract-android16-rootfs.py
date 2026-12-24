@@ -168,6 +168,10 @@ def extract_ext4_stream(raw_f, off: int, out_root: str, guest_prefix: str, symli
 
 
 def canonical_apex_name(fname: str, zf: zipfile.ZipFile) -> str:
+    if "apex_manifest.pb" in zf.namelist(): # field 1, a string
+        b = zf.read("apex_manifest.pb")
+        if len(b) > 2 and b[0] == 0x0A and b[1] < 128:
+            return b[2 : 2 + b[1]].decode()
     if "apex_manifest.json" in zf.namelist():
         try:
             m = json.loads(zf.read("apex_manifest.json").decode("utf-8", "ignore"))
@@ -203,7 +207,7 @@ def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict) -> 
             print(f"[apex] Extracting {fname} -> /apex/{cname} ({len(payload)/(1024*1024):.1f} MiB)")
             extract_ext4_stream(io.BytesIO(payload), 0, out_root, f"/apex/{cname}", symlinks)
             # The package manager parses the module file itself; apex-service.c names it.
-            keep = os.path.join(out_root, "system", "apex", cname + ".apex")
+            keep = os.path.join(os.path.dirname(fpath), cname + ".apex")
             if inner_buf:
                 with open(keep, "wb") as f:
                     f.write(inner_buf.getvalue())
@@ -288,6 +292,30 @@ def overlay_digitalis(digitalis_dir: str, out_root: str) -> None:
             shutil.copy2(os.path.join(root, fn), os.path.join(dst_dir, fn))
             count += 1
     print(f"[digitalis] Overlaid {count} prebuilt artifacts")
+
+
+# Hardware whose services need the emulator's host. Android learns from these files what a device
+# has, and waits forever for a service that is promised here but never comes.
+MISSING_HARDWARE = {
+    "vendor/etc/vintf/manifest": (
+        "sensors", "camera", "biometrics", "gnss", "radio", "wifi", "audio@", "media.c2", "bluetooth", "usb-service", "identity-default"),
+    "vendor/etc/permissions": ("bluetooth", "camera", "fingerprint", "uwb", "wifi", "identity_credential", "android.virt"),
+    "apex": ("contexthub", "dumpstate", "threadnetwork", "uwb", "neuralnetworks", "authsecret", "cas", "rebootescrow"),
+}
+
+
+def drop_missing_hardware(out_root: str) -> None:
+    for d, words in MISSING_HARDWARE.items():
+        d = os.path.join(out_root, *d.split("/"))
+        for name in os.listdir(d) if os.path.isdir(d) else []:
+            if d.endswith("apex"):
+                if name in ["com.android.hardware." + w for w in words]:
+                    shutil.rmtree(os.path.join(d, name))
+                    module = os.path.join(out_root, "vendor", "apex", name + ".apex")
+                    if os.path.exists(module):
+                        os.remove(module)
+            elif any(w in name for w in words):
+                os.remove(os.path.join(d, name))
 
 
 def write_linkerconfig(out_root: str) -> None:
@@ -396,8 +424,8 @@ def main() -> None:
         "com.android.resolv",
         "com.android.wifi",
     )
-    if os.path.isdir(apex_dir):
-        for fname in sorted(os.listdir(apex_dir)):
+    for apex_dir in (apex_dir, os.path.join(args.out, "vendor", "apex")): # the latter: power, vibrator, ...
+        for fname in sorted(os.listdir(apex_dir)) if os.path.isdir(apex_dir) else []:
             fpath = os.path.join(apex_dir, fname)
             if (fname.endswith(".apex") or fname.endswith(".capex")) and os.path.isfile(fpath):
                 extract_apex_file(fpath, fname, args.out, symlinks)
@@ -406,6 +434,7 @@ def main() -> None:
             elif os.path.isdir(fpath):
                 shutil.rmtree(fpath)
 
+    drop_missing_hardware(args.out)
     missing = [w for w in required_apexes if not os.path.isdir(os.path.join(args.out, "apex", w))]
     if missing:
         raise SystemExit(f"[apex] missing from the image: {', '.join(missing)}")

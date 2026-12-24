@@ -4,3 +4,11 @@ service apexd /vendor/bin/x86dbt-apexd
     user root
     group system
     disabled
+
+# As in netbpfload.35rc, a name that init takes for this version of Android.
+service bpfloader /apex/com.android.tethering/bin/netbpfload
+    file /dev/kmsg w
+    user root
+    group root graphics network_stack net_admin net_bw_acct net_bw_stats net_raw system
+    oneshot
+    disabled

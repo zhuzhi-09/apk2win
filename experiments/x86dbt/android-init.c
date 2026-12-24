@@ -25,7 +25,8 @@
 typedef struct Service {
     struct Service *next;
     char *args[MAX_ARGS]; char *name;
-    int argc, uid, gid, oneshot, disabled, sockets, envs, fails, faces;
+    int argc, uid, gid, oneshot, disabled, sockets, envs, fails, faces, files;
+    char *file[4][2]; // opened for it: path, mode
     char *face[8]; // "aidl/<name>": started when somebody waits for this interface
     struct { char *name; int type, perm, uid, gid; } socket[6];
     char *env[8][2];
@@ -84,6 +85,7 @@ static void read_rc(const char *path) {
         else if (!strcmp(w[0], "group") && n > 1) s->gid = id_of(w[1]);
         else if (!strcmp(w[0], "oneshot")) s->oneshot = 1;
         else if (!strcmp(w[0], "disabled")) s->disabled = 1;
+        else if (!strcmp(w[0], "file") && n > 2 && s->files < 4) { s->file[s->files][0] = strdup(w[1]); s->file[s->files++][1] = strdup(w[2]); }
         else if (!strcmp(w[0], "interface") && n > 2 && s->faces < 8) asprintf(&s->face[s->faces++], "%s/%s", w[1], w[2]);
         else if (!strcmp(w[0], "setenv") && n > 2 && s->envs < 8) { s->env[s->envs][0] = strdup(w[1]); s->env[s->envs++][1] = strdup(w[2]); }
         else if (!strcmp(w[0], "socket") && n > 3 && s->sockets < 6) {
@@ -157,6 +159,14 @@ static void start(Service *s) {
         snprintf(val, sizeof val, "%d", fd);
         setenv(key, val, 1);
     }
+    for (int i = 0; i < s->files; i++) {
+        char key[128], val[16];
+        int fd = open(s->file[i][0], strchr(s->file[i][1], 'w') ? (strchr(s->file[i][1], 'r') ? O_RDWR : O_WRONLY) : O_RDONLY);
+        snprintf(key, sizeof key, "ANDROID_FILE_%s", s->file[i][0]);
+        for (char *c = key; *c; c++) if (!(*c >= '0' && *c <= '9') && !(*c >= 'a' && *c <= 'z') && !(*c >= 'A' && *c <= 'Z')) *c = '_';
+        snprintf(val, sizeof val, "%d", fd);
+        setenv(key, val, 1);
+    }
     for (int i = 0; i < s->envs; i++) setenv(s->env[i][0], s->env[i][1], 1);
     char *args[MAX_ARGS + 1] = {0};
     int n = 0;
@@ -175,14 +185,20 @@ static void start(Service *s) {
 static Service *find(const char *name) { for (Service *s = services; s; s = s->next) if (!strcmp(s->name, name)) return s; return NULL; }
 
 int main(int argc, char **argv) {
-    static const char *const roots[] = {"/mnt", "/storage", "/data", "/data_mirror", "/metadata", "/config", "/dev/socket", "/dev/input", "/sys/fs", "/sys/fs/cgroup", "/sys/fs/cgroup/apps", "/sys/fs/cgroup/system"};
+    static const char *const roots[] = {"/mnt", "/storage", "/data", "/data_mirror", "/metadata", "/config", "/dev/socket", "/dev/input", "/sys/class", "/sys/class/net", "/sys/fs", "/sys/fs/cgroup", "/sys/fs/cgroup/apps", "/sys/fs/cgroup/system"};
     signal(SIGPIPE, SIG_IGN);
     umask(0);
     for (unsigned i = 0; i < sizeof roots / sizeof *roots; i++) mkdir(roots[i], 0755);
     directories("/system/etc/init/hw/init.rc");
     mkdir("/data/user", 0711);
-    for (int i = 0; i < 2; i++) close(open(i ? "/dev/input/event1" : "/dev/input/event0", O_CREAT | O_RDWR, 0660)); // for their names
-    mkdir("/data/user/0", 0771);
+    static const char *const user0[] = {"user", "user_de", "system_ce", "system_de", "misc_ce", "misc_de", "vendor_ce", "vendor_de", "media", "storage_area", "misc/profiles/cur"}; // as "init_user0" does
+    for (unsigned i = 0; i < sizeof user0 / sizeof *user0; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "/data/%s", user0[i]);
+        mkdir(p, 0771);
+        strcat(p, "/0");
+        mkdir(p, 0771);
+    }
     static const char *const env[][2] = {{"ANDROID_BOOTLOGO", "1"}, {"ANDROID_ROOT", "/system"}, {"ANDROID_ASSETS", "/system/app"}, {"ANDROID_DATA", "/data"}, {"ANDROID_STORAGE", "/storage"},
         {"ANDROID_ART_ROOT", "/apex/com.android.art"}, {"ANDROID_I18N_ROOT", "/apex/com.android.i18n"}, {"ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"}, {"EXTERNAL_STORAGE", "/sdcard"},
         {"PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"}};
@@ -192,6 +208,8 @@ int main(int argc, char **argv) {
     char line[512], key[128], val[256];
     while (f && fgets(line, sizeof line, f)) if (sscanf(line, " export %127s %255s", key, val) == 2) setenv(key, val, 1);
     if (f) fclose(f);
+    system("rm -rf /sys/fs/bpf/*"); // of the last session
+    mkdir("/sys/fs/bpf", 0755);
     class_paths();
     read_rc("/system/etc/init/hw/init.rc");
     read_rc("/system/etc/init/hw/init.zygote64.rc");
@@ -241,6 +259,7 @@ int main(int argc, char **argv) {
             say("[init] %s ended", s->name, 0); say("%s with status %#lx\n", "", st);
             s->pid = 0;
             state(s, "stopped");
+            if (!strcmp(s->name, "bpfloader")) __system_property_set("bpf.progs_loaded", "1");
             if (!s->oneshot && !s->disabled && ++s->fails < 4) { if (now() - s->started < 1) usleep(300000); start(s); }
         }
     }

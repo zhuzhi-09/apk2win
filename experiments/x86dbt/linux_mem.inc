@@ -599,6 +599,10 @@ struct Creds {
     std::vector<u32> groups;
 };
 static Creds g_cred;
+// Nothing here checks capabilities, but Android's system server insists on having some of them.
+static const u64 ALL_CAPS = (1ull << 41) - 1;
+static u64 g_caps[3] = {ALL_CAPS, ALL_CAPS, 0}; // effective, permitted, inheritable
+static bool g_keep_caps = false;                // PR_SET_KEEPCAPS
 
 // setuid 105, setgid 106, setreuid 113, setregid 114, setresuid 117, setresgid 119
 static long long set_ids(u64 nr, u32 a, u32 b, u32 s) {
@@ -622,5 +626,9 @@ static long long set_ids(u64 nr, u32 a, u32 b, u32 s) {
         for (int i = 0; i < 3; i++) if (want[i] != KEEP) { if (!may(want[i])) return -1; n[i] = want[i]; }
     }
     memcpy(id, n, sizeof n);
+    if (root && g_cred.uid[1]) {
+        g_caps[0] = 0;
+        if (!g_keep_caps && g_cred.uid[0] && g_cred.uid[2]) g_caps[1] = 0;
+    }
     return 0;
 }

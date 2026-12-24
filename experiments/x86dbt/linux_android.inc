@@ -133,11 +133,11 @@ static void write_properties() {
     for (const char* k : {"", "32", "64"}) props.emplace(std::string("ro.product.cpu.abilist") + k, props[std::string("ro.system.product.cpu.abilist") + k]);
     props.emplace("ro.build.fingerprint", props["ro.system.build.fingerprint"]);
     static const char* const more[][2] = {
-        {"ro.hardware", "x86dbt"}, {"ro.board.platform", "x86dbt"}, {"ro.bootmode", "normal"}, {"ro.zygote", "zygote64"},
+        {"ro.hardware", "x86dbt"}, {"ro.vendor.api_level", "202504"}, {"ro.board.platform", "x86dbt"}, {"ro.bootmode", "normal"}, {"ro.zygote", "zygote64"},
         {"ro.vndk.version", ""}, {"ro.sf.lcd_density", "240"}, {"ro.opengles.version", "196610"}, {"ro.kernel.version", "6.6"},
         {"ro.config.low_ram", "false"}, {"dalvik.vm.heapsize", "512m"},
         {"dalvik.vm.heapgrowthlimit", "192m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
-        {"apexd.status", "ready"}, {"odsign.verification.done", "1"}, {"odsign.verification.success", "1"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
+        {"apexd.status", "ready"}, {"apex.all.ready", "true"}, {"odsign.verification.done", "1"}, {"odsign.verification.success", "1"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
         // Graphics: everything through Vulkan, buffers from minigbm, composed on the CPU.
         {"hwservicemanager.disabled", "true"}, {"sys.use_memfd", "true"}, {"ro.hardware.vulkan", "x86dbt"}, {"ro.hardware.egl", "angle"}, {"ro.hardware.gralloc", "minigbm"},
         {"ro.vendor.hwcomposer.mode", "client"}, {"ro.vendor.hwcomposer.display_finder_mode", "drm"},
@@ -149,6 +149,11 @@ static void write_properties() {
     for (auto& kv : props) a.set(kv.first, kv.second);
     std::string path = guest_to_host(PROP_FILE);
     CreateDirectoryA(guest_to_host("/dev").c_str(), nullptr);
+    CreateDirectoryA(guest_to_host("/dev/input").c_str(), nullptr);
+    for (const char* dev : {"/dev/input/event0", "/dev/input/event1"}) { // for their names; see linux_input.inc
+        HANDLE d = CreateFileA(guest_to_host(dev).c_str(), GENERIC_WRITE, 7, nullptr, OPEN_ALWAYS, 0, nullptr);
+        if (d != INVALID_HANDLE_VALUE) CloseHandle(d);
+    }
     HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 7, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "[dbt] cannot write %s (%lu)\n", path.c_str(), GetLastError()); return; }
     file_at(h, true, (u64)mem.data(), mem.size(), 0);

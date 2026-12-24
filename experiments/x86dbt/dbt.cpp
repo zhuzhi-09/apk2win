@@ -48,6 +48,16 @@
 #include <deque>
 #include <set>
 
+// Windows enlarges its page file when memory runs short, but refuses some requests until it has.
+static LPVOID patient_alloc(LPVOID at, SIZE_T n, DWORD type, DWORD prot) {
+    for (int i = 0;; i++) {
+        LPVOID p = VirtualAlloc(at, n, type, prot);
+        if (p || !(type & MEM_COMMIT) || i == 150 || (GetLastError() != ERROR_COMMITMENT_LIMIT && GetLastError() != ERROR_NOT_ENOUGH_MEMORY && GetLastError() != ERROR_NO_SYSTEM_RESOURCES)) return p;
+        Sleep(20);
+    }
+}
+#define VirtualAlloc patient_alloc
+
 #pragma comment(lib, "synchronization.lib")
 #pragma comment(lib, "advapi32.lib")
 
@@ -1261,6 +1271,7 @@ struct FdObj {
     std::shared_ptr<TimerFd> timer;
     std::shared_ptr<DrmFile> drm;
     std::shared_ptr<struct InputFile> input;
+    u8 bpf = 0, bpf_lock = 0;              // see linux_bpf.inc
     bool fence = false;                    // a signalled sync file; `id` is the time
     u64 id = 0;                            // of a memfd or graphics buffer, the same in all processes
     int desc = 0;                          // slot of the open file description, see flock
@@ -1458,6 +1469,7 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
             if (p) {
                 if (prot && !lazy) {
                     if (!VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
+                        fprintf(stderr, "[dbt] no memory for %llx bytes (%lu)\n", (unsigned long long)len, GetLastError());
                         VirtualFree(p, 0, MEM_RELEASE);
                         return 0;
                     }
@@ -1466,16 +1478,17 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
             }
         }
         u64 lim = map32 ? 0x7E000000ull : 0xF0000000ull;
-        while (g_mmap32_cursor + sz <= lim) {
-            u64 cand = g_mmap32_cursor;
-            g_mmap32_cursor += sz;
-            void* p = VirtualAlloc((void*)cand, sz, MEM_RESERVE, PAGE_NOACCESS);
-            if (p) {
-                if (prot && !lazy) {
-                    if (!VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
-                        VirtualFree(p, 0, MEM_RELEASE);
-                        return 0;
-                    }
+        for (int pass = 0; pass < 2; pass++) { // from the last place on, then from the start
+            for (u64 cand = pass ? 0x10000000ull : g_mmap32_cursor; cand + sz <= lim;) {
+                MEMORY_BASIC_INFORMATION mi;
+                if (!VirtualQuery((void*)cand, &mi, sizeof mi)) break;
+                u64 end = (u64)mi.BaseAddress + mi.RegionSize;
+                void* p = mi.State == MEM_FREE && end >= cand + sz ? VirtualAlloc((void*)cand, sz, MEM_RESERVE, PAGE_NOACCESS) : nullptr;
+                if (!p) { cand = std::max((end + 0xFFFF) & ~0xFFFFull, cand + 0x10000); continue; }
+                g_mmap32_cursor = cand + sz;
+                if (prot && !lazy && !VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
+                    VirtualFree(p, 0, MEM_RELEASE);
+                    return 0;
                 }
                 return (u64)p;
             }
@@ -1510,6 +1523,7 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
             if (p) {
                 if (prot && !lazy) {
                     if (!VirtualAlloc(p, (len + 0xFFF) & ~0xFFFull, MEM_COMMIT, win_prot(prot))) {
+                        fprintf(stderr, "[dbt] no memory for %llx bytes (%lu)\n", (unsigned long long)len, GetLastError());
                         VirtualFree(p, 0, MEM_RELEASE);
                         return 0;
                     }
@@ -1520,6 +1534,7 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
         }
         g_mmap_cursor = MMAP_MIN_ADDR;
     }
+    fprintf(stderr, "[dbt] no room for %llx bytes (%lu)\n", (unsigned long long)len, GetLastError());
     return 0;
 }
 
@@ -2845,6 +2860,8 @@ extern "C" u64 dispatch(Ctx* c) {
             return h ? h : back;
         }
         u64 nr = r[0];
+        static const bool show = getenv("X86DBT_SEGV") != nullptr;
+        if (show && ((nr == 234 || nr == 297) ? r[2] : (nr == 200 || nr == 62 || nr == 129) ? r[6] : 0) == 6) { c->fault_rip = c->next_rip; c->fault_addr = 0; show_crash(c); } // abort()
         long long ret = sys(c, nr, r[7], r[6], r[2], r[10], r[8], r[9]);
         if (ret == EXEC_DONE) return lookup_or_translate(c->next_rip);
         r[0] = (u64)ret;
@@ -2867,7 +2884,7 @@ extern "C" u64 dispatch(Ctx* c) {
         return lookup_or_translate(c->next_rip);
     }
     case K_SIGDELIVER:
-        if (static const bool show = getenv("X86DBT_SEGV") != nullptr; show && c->pending_sig == 11 && c->fault_addr >= 0x10000) show_crash(c);
+        if (static const bool show_it = getenv("X86DBT_SEGV") != nullptr; show_it && c->pending_sig == 11 && c->fault_addr >= 0x10000) show_crash(c);
         return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, 0);
     case K_ASYNC: {
         u64 h = take_signal(c);
