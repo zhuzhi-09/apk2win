@@ -3,7 +3,13 @@
 // ---- SELinux ----
 // Enabled, as Android insists, but permissive and without classes: then everything is allowed.
 static const char SELINUX_ACCESS[] = "/sys/fs/selinux/access"; // a question is written, then the answer read
+// Files that are asked and answer, or are told what to watch, over one descriptor.
+static bool written_vfile(const std::string& gp) { return gp == SELINUX_ACCESS || gp.compare(0, 15, "/proc/pressure/") == 0; }
 static bool selinux_file(const std::string& gp, std::string& out) {
+    if (gp == "/proc/pressure/memory" || gp == "/proc/pressure/io" || gp == "/proc/pressure/cpu") { // lmkd watches these; it never has to end anything
+        for (const char* k : {"some", "full"}) out += std::string(k) + " avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        return is_android();
+    }
     if (gp.size() > 13 && gp.compare(0, 6, "/proc/") == 0 && gp.compare(gp.size() - 13, 13, "/attr/current") == 0) out = std::string("u:r:su:s0", 10);
     else if (gp.compare(0, 16, "/sys/fs/selinux/") != 0 || GetFileAttributesA(guest_to_host("/system/bin").c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     else if (gp == "/sys/fs/selinux/status") { u32 s[5] = {1, 0, 0, 1, 0}; out.assign((char*)s, sizeof s); } // version, sequence, enforcing, policy loads, deny_unknown

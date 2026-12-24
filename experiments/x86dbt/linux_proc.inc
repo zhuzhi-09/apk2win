@@ -19,6 +19,7 @@ struct ProcSlot {
     volatile LONG stop_news;   // 1 stopped, 2 continued: not yet reported by wait4
     volatile LONG no_zombies;  // SIGCHLD ignored or SA_NOCLDWAIT: children vanish at once
     volatile DWORD winpid;     // 0 until the process is up
+    u32 uid[3], gid[3];        // real, effective, saved
     volatile DWORD main_winid; // Windows id of the main thread
 };
 struct ThreadSlot {            // every thread but the main ones, for /proc/<pid>/task
@@ -143,6 +144,7 @@ static ProcSlot* new_proc(int pid, int ppid, int pgid, int sid) {
         if (InterlockedCompareExchange(&p.state, 1, 0)) continue;
         p.pid = pid; p.ppid = ppid; p.pgid = pgid; p.sid = sid;
         p.status = 0; p.pending = 0; p.stop = 0; p.stop_news = 0; p.no_zombies = 0; p.winpid = p.main_winid = 0; p.utime = p.stime = 0;
+        memcpy(p.uid, g_cred.uid, sizeof p.uid); memcpy(p.gid, g_cred.gid, sizeof p.gid);
         return &p;
     }
     return nullptr;
@@ -1675,8 +1677,9 @@ static bool proc_file(const std::string& gp, std::string& out) {
     } else if (rest == "/statm") {
         snprintf(buf, sizeof buf, "%llu %llu 0 0 0 %llu 0\n", (unsigned long long)u.size / 4096, (unsigned long long)u.rss / 4096, (unsigned long long)u.size / 4096);
     } else if (rest == "/status") {
-        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nThreads:\t%d\n",
+        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nThreads:\t%d\n",
                  comm, g_umask, zombie ? "Z (zombie)" : p->stop ? "T (stopped)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, id, p->ppid,
+                 p->uid[0], p->uid[1], p->uid[2], p->uid[1], p->gid[0], p->gid[1], p->gid[2], p->gid[1],
                  (unsigned long long)u.size >> 10, (unsigned long long)u.rss >> 10, (int)threads_of(p).size());
     } else if (rest == "/io") {
         IO_COUNTERS io{};
@@ -1803,7 +1806,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     else if (is_android() && gp.compare(0, 16, "/dev/input/event") == 0) { if (!(obj.input = input_open(gp))) return -19; }
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
         if (!(obj.binder = binder_open(dev))) return -12;
-    } else if (selinux_file(gp, obj.vdata)) (flags & 3 && gp != SELINUX_ACCESS ? obj.is_devnull : obj.is_vfile) = true; // any context will do
+    } else if (selinux_file(gp, obj.vdata)) (flags & 3 && !written_vfile(gp) ? obj.is_devnull : obj.is_vfile) = true; // any context will do
     else if (gp.compare(0, 15, "/sys/fs/cgroup/") == 0 && !path_exists(gp) && path_exists(gp.substr(0, gp.rfind('/')))) {
         // The control files that a cgroup has. There is nothing to control: writes are accepted.
         std::string file = gp.substr(gp.rfind('/') + 1);
@@ -1926,6 +1929,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         if (vdir || (at_flags & 0x100)) {
             memset(st, 0, sizeof *st);
             st->st_mode = vdir ? 0040555 : 0120777; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
+            if (p) { st->st_uid = p->uid[1]; st->st_gid = p->gid[1]; }
             return 0;
         }
         gp = g_sh->names[p - g_sh->procs].exe;
@@ -2370,7 +2374,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (v.old && nr == 1) { // pthread_setname_np writes /proc/self/task/<tid>/comm
             std::string path, rest;
             { std::lock_guard<std::mutex> lk(g_fd_mu); FdObj& o = g_fds[(int)a0]; if (o.is_vfile) path = o.guest_path; }
-            if (path == SELINUX_ACCESS) RET(a2);
+            if (written_vfile(path)) RET(a2);
             TaskRef ref;
             if (!path.empty() && proc_of(path, &rest, &ref) == g_me && rest == "/comm") {
                 std::string name((const char*)a1, (size_t)std::min<u64>(a2, 15));
@@ -3064,7 +3068,12 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 104: RET(g_cred.gid[0]);
     case 107: RET(g_cred.uid[1]);
     case 108: RET(g_cred.gid[1]);
-    case 105: case 106: case 113: case 114: case 117: case 119: RET(set_ids(nr, (u32)a0, (u32)a1, (u32)a2));
+    case 105: case 106: case 113: case 114: case 117: case 119: {
+        long long r = set_ids(nr, (u32)a0, (u32)a1, (u32)a2);
+        memcpy(g_me->uid, g_cred.uid, sizeof g_me->uid);
+        memcpy(g_me->gid, g_cred.gid, sizeof g_me->gid);
+        RET(r);
+    }
     case 118: case 120: { // getresuid, getresgid
         const u32* id = nr == 118 ? g_cred.uid : g_cred.gid;
         *(u32*)a0 = id[0]; *(u32*)a1 = id[1]; *(u32*)a2 = id[2];
