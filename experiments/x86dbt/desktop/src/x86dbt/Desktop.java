@@ -1,6 +1,10 @@
 package x86dbt;
 
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.net.ConnectivityManager;
 import android.net.IpPrefix;
 import android.net.LinkAddress;
@@ -10,16 +14,26 @@ import android.net.NetworkAgentConfig;
 import android.net.NetworkCapabilities;
 import android.net.NetworkProvider;
 import android.net.RouteInfo;
+import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
+import android.os.Process;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
+import java.io.FileDescriptor;
 import java.net.InetAddress;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The part of the desktop that has to run inside Android, with the rights of the system: a program
- * of its own, started by android-init.c with app_process. For now it tells Android of the network
- * of Windows, as an Ethernet. dbt.exe has put its addresses into properties (linux_android.inc).
+ * The part of the desktop that has to run inside Android: a program of its own, started by android-init.c
+ * with app_process. It begins as root, for the network, and goes on as the shell. For now it tells Android of the network
+ * of Windows, as an Ethernet (dbt.exe has put its addresses into properties, see linux_android.inc),
+ * and shares the clipboard with it.
  */
 public final class Desktop {
     static final String TAG = "x86dbt-desktop";
@@ -66,6 +80,69 @@ public final class Desktop {
         return nc;
     }
 
+    // ---- The line to the window, see linux_link.inc ----
+    static final int CLIP = 1, CLIP_SECRET = 2;
+    static final int CLIP_MAX = 300000;
+    static FileDescriptor link;
+    static ClipboardManager clipboard;
+    static String shared; // what both sides have
+
+    static void send(int type, String text) {
+        byte[] b = text.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer m = ByteBuffer.allocateDirect(4 + b.length).order(ByteOrder.LITTLE_ENDIAN);
+        m.putInt(type).put(b).flip();
+        try { Os.write(link, m); } catch (Exception e) { Log.w(TAG, "cannot send", e); }
+    }
+
+    static void listen(Handler main) {
+        ByteBuffer m = ByteBuffer.allocateDirect(1 << 20).order(ByteOrder.LITTLE_ENDIAN);
+        for (;;) {
+            m.clear();
+            try {
+                if (Os.read(link, m) < 4) continue;
+            } catch (Exception e) { Log.w(TAG, "the window is gone", e); return; }
+            m.flip();
+            int type = m.getInt();
+            String text = StandardCharsets.UTF_8.decode(m).toString();
+            main.post(() -> { if (type == CLIP) copiedInWindows(text); });
+        }
+    }
+
+    static void copiedInWindows(String text) {
+        ClipData clip = ClipData.newPlainText("Windows", text);
+        PersistableBundle extras = new PersistableBundle();
+        extras.putBoolean("com.android.systemui.SUPPRESS_CLIPBOARD_OVERLAY", true); // it was not copied here just now; SystemUI heeds this from the shell
+        clip.getDescription().setExtras(extras);
+        shared = text;
+        clipboard.setPrimaryClip(clip);
+    }
+
+    static void copiedInAndroid() {
+        ClipData clip = clipboard.getPrimaryClip();
+        CharSequence text = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
+        if (text == null || text.length() == 0 || text.length() > CLIP_MAX || text.toString().equals(shared)) return;
+        PersistableBundle extras = clip.getDescription().getExtras();
+        shared = text.toString();
+        send(extras != null && extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) ? CLIP_SECRET : CLIP, shared);
+    }
+
+    static void shareClipboard(Context context) {
+        try {
+            link = Os.open("/dev/x86dbt", OsConstants.O_RDWR | OsConstants.O_CLOEXEC, 0);
+            // From here on this is the shell, which may see the clipboard without having a window, and little else.
+            Os.class.getMethod("setgid", int.class).invoke(null, Process.SHELL_UID);
+            Os.class.getMethod("setuid", int.class).invoke(null, Process.SHELL_UID);
+            Context shell = new ContextWrapper(context) {
+                @Override public String getPackageName() { return "com.android.shell"; }
+                @Override public String getOpPackageName() { return "com.android.shell"; }
+            };
+            clipboard = ClipboardManager.class.getConstructor(Context.class, Handler.class).newInstance(shell, new Handler(Looper.getMainLooper()));
+            clipboard.addPrimaryClipChangedListener(Desktop::copiedInAndroid);
+            Handler main = new Handler(Looper.getMainLooper());
+            new Thread(() -> listen(main), "link").start();
+        } catch (Exception e) { Log.w(TAG, "no clipboard", e); }
+    }
+
     public static void main(String[] args) throws Exception {
         Looper.prepareMainLooper();
         Context context = systemContext();
@@ -79,6 +156,7 @@ public final class Desktop {
             Log.i(TAG, "network " + agent.register() + " with " + lp);
             agent.markConnected();
         }
+        shareClipboard(context);
         Looper.loop();
     }
 }

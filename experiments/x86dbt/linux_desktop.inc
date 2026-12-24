@@ -62,6 +62,80 @@ static void desktop_tick() { // now and then
     if (!g_installs.empty()) show_title(L"\u6b63\u5728\u5b89\u88c5 " + g_installs.front().name, 0);
 }
 
+// ---- The clipboard ----
+// Text goes both ways, but only while somebody uses the window. When it comes to the front it brings along what
+// was copied elsewhere; what is copied in between stays outside, and so does what a password manager marks as
+// not for others. What an app of Android copies in the background does not replace the clipboard of Windows.
+static DWORD g_clip_seen = 0;       // GetClipboardSequenceNumber of what Android knows
+static ULONGLONG g_front_until = 0; // when the window was last in front
+static const size_t CLIP_MAX = 300000; // characters: what Android can pass on
+static bool in_front() {
+    static bool always = getenv("X86DBT_FRONT") != nullptr; // for tests
+    if (always || (g_frame && GetForegroundWindow() == g_frame)) g_front_until = GetTickCount64() + 3000; // an app may take a moment
+    return GetTickCount64() < g_front_until;
+}
+static bool open_clipboard() { // another program may have it open just now
+    for (int i = 0; i < 10; i++) { if (OpenClipboard(g_frame)) return true; Sleep(10); }
+    return false;
+}
+static bool clip_flag(const char* name, bool zero) { // is it there; or, there and 0
+    UINT f = RegisterClipboardFormatA(name);
+    if (!IsClipboardFormatAvailable(f)) return false;
+    if (!zero) return true;
+    HANDLE h = GetClipboardData(f);
+    DWORD* p = h && GlobalSize(h) >= 4 ? (DWORD*)GlobalLock(h) : nullptr;
+    bool r = p && !*p;
+    if (p) GlobalUnlock(h);
+    return r;
+}
+static void clip_to_android() {
+    DWORD now = GetClipboardSequenceNumber();
+    if (now == g_clip_seen || !IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
+    if (!open_clipboard()) return; // the next time
+    g_clip_seen = GetClipboardSequenceNumber();
+    std::wstring text;
+    if (!clip_flag("ExcludeClipboardContentFromMonitorProcessing", false) && !clip_flag("Clipboard Viewer Ignore", false) && !clip_flag("CanIncludeInClipboardHistory", true)) {
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (const wchar_t* p = h ? (const wchar_t*)GlobalLock(h) : nullptr) { text.assign(p, wcsnlen(p, GlobalSize(h) / 2)); GlobalUnlock(h); }
+    }
+    CloseClipboard();
+    text.erase(std::remove(text.begin(), text.end(), L'\r'), text.end());
+    if (text.empty()) return;
+    if (text.size() > CLIP_MAX) { show_title(L"\u526a\u8d34\u677f\u5185\u5bb9\u592a\u957f\uff0c\u6ca1\u6709\u4f20\u5165", 6); return; } // too long, not passed on
+    std::string s(WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0, nullptr, nullptr), 0);
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), s.data(), (int)s.size(), nullptr, nullptr);
+    link_put(LINK_IN, MSG_CLIP, s.data(), (u32)s.size());
+}
+static void clip_from_android(const std::string& s, bool secret) {
+    if (!in_front()) return;
+    std::wstring text;
+    for (wchar_t ch : wide(s)) { if (ch == L'\n') text += L'\r'; text += ch; }
+    auto give = [](UINT format, const void* p, size_t n) {
+        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, n);
+        if (!h) return;
+        memcpy(GlobalLock(h), p, n);
+        GlobalUnlock(h);
+        if (!SetClipboardData(format, h)) GlobalFree(h);
+    };
+    if (!open_clipboard()) return;
+    EmptyClipboard();
+    give(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * 2);
+    if (secret) {
+        DWORD no = 0;
+        for (const char* f : {"ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"}) give(RegisterClipboardFormatA(f), &no, 4);
+    }
+    CloseClipboard();
+    g_clip_seen = GetClipboardSequenceNumber(); // Android has it
+}
+
+static void link_tick() { // what Android says
+    static std::vector<u8> room(sizeof(LinkRing::data));
+    u32 type;
+    for (long long n; (n = link_get(LINK_OUT, &type, room.data(), room.size())) >= 0;)
+        if (type == MSG_CLIP || type == MSG_CLIP_SECRET) clip_from_android(std::string((char*)room.data(), (size_t)n), type == MSG_CLIP_SECRET);
+    if (g_frame && in_front() && (GetForegroundWindow() == g_frame || getenv("X86DBT_FRONT"))) clip_to_android();
+}
+
 // ---- The window: a bar with Android's three keys below the picture ----
 struct NavKey { wchar_t icon; int code; const wchar_t* tip; };
 static const NavKey nav_keys[] = {{0xE72B, 158, L"Back"}, {0xE80F, 172, L"Home"}, {0xE7C4, 580, L"Recents"}}; // icons of "Segoe MDL2 Assets"; Linux' key codes

@@ -65,8 +65,10 @@ struct GlOpen { volatile LONG state; DWORD winpid; HANDLE section, host_ev, gues
 static const int MAX_GL_OPEN = 32;
 struct SoundRing { volatile LONG run, format; volatile ULONGLONG alive; u32 rate, channels; volatile LONG64 written, played; u8 data[256 << 10]; }; // frames since the start; see linux_sound.inc
 static const int MAX_PTYS = 256;
+struct LinkRing { volatile LONG mu, head, tail; u8 data[1 << 20]; }; // see linux_link.inc
 struct Shared {
     SoundRing sound;
+    LinkRing link[2];
     Screen screen;
     DWORD helper_pid;          // Windows' number of the process with the window
     volatile LONG maps_lock, maps_pid; u32 maps_len; HANDLE maps_section; // /proc/<pid>/maps: a process answers for itself, see answer_maps
@@ -1170,10 +1172,15 @@ struct FdView {
     u64 id;
     int pidfd;
     std::shared_ptr<struct SoundFile> snd;
+    std::shared_ptr<struct LinkFile> link;
 };
 
 static std::shared_ptr<DrmFile> drm_open(bool card);
 static std::shared_ptr<SoundFile> sound_open(const std::string& gp);
+static std::shared_ptr<struct LinkFile> link_open();
+static bool link_ready();
+static long long link_read(Ctx* c, bool nonblock, u64 buf, u64 len);
+static long long link_write(u64 buf, u64 len);
 static long long sound_ioctl(Ctx* c, SoundFile& f, bool nonblock, u32 op, u64 arg);
 static const char DMA_HEAP[] = "/dev/dma_heap/system"; // where the codecs get their buffers
 static long long dma_heap_ioctl(int fd, u64 arg);
@@ -1207,7 +1214,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd, o.link};
     return true;
 }
 
@@ -1443,6 +1450,7 @@ static int poll_fd(int fd, int events) {
     if (v.pidfd) { ProcSlot* p = find_proc(v.pidfd); return !p || p->state != 1 ? events & 1 : 0; }
     if (v.drm) return r | (drm_has_event(*v.drm) ? events & 1 : 0);
     if (v.input) return r | (input_ready(*v.input) ? events & 1 : 0);
+    if (v.link) return r | (link_ready() ? events & 1 : 0);
     if (v.net && net_is_silent(*v.net)) return r | (net_has_reply(*v.net) ? events & 1 : 0);
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
     if (v.timer) {
@@ -2171,6 +2179,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     } else if (is_android() && gp == DMA_HEAP) obj.is_devnull = true; // see dma_heap_ioctl
     else if (is_android() && gp.compare(0, 9, "/dev/snd/") == 0) { if (getenv("X86DBT_MISSING")) fprintf(stderr, "[dbt] sound: open %s\n", gp.c_str()); if (!(obj.snd = sound_open(gp))) return -2; }
     else if (is_android() && (gp == "/dev/dri/card0" || gp == "/dev/dri/renderD128")) obj.drm = drm_open(gp == "/dev/dri/card0");
+    else if (is_android() && gp == "/dev/x86dbt") { if (!(obj.link = link_open())) return -2; }
     else if (is_android() && gp.compare(0, 16, "/dev/input/event") == 0) { if (!(obj.input = input_open(gp))) return -19; }
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
         if (!(obj.binder = binder_open(dev))) return -12;
@@ -2338,6 +2347,7 @@ static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 
 #include "linux_input.inc"
 #include "linux_sound.inc"
 #include "linux_bpf.inc"
+#include "linux_link.inc"
 #include "linux_drm.inc"
 #include "linux_vulkan.inc"
 
@@ -2893,6 +2903,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             }
             RET(n);
         }
+        if (v.link) RET(rd ? link_read(c, v.nonblock, iov[0].base, iov[0].len) : link_write(iov[0].base, iov[0].len));
         if (v.input) {
             if (!rd) RET(input_write(*v.input, iov[0].base, iov[0].len));
             for (;;) {

@@ -429,6 +429,7 @@ static int display_main(char** argv) { // section, event name's process id, root
             UpdateWindow(g_window);
         }
         desktop_tick();
+        link_tick();
         for (MSG m; PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE);) {
             if (m.message == WM_QUIT) { TerminateProcess(OpenProcess(PROCESS_TERMINATE, FALSE, g_root_winpid), 0); return 0; }
             TranslateMessage(&m);

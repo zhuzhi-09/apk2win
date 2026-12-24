@@ -2331,3 +2331,13 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 没解决：`uiautomator` 退出时卡死过 1 次（约 10 次里），停在虚拟机关闭阶段，不占 CPU，可能是丢了一次唤醒，也许和 PiliPlus 的偶发问题有关；`signalfd` 没有实现（Ubuntu 的 `script` 要用）；`adb shell` 的 SELinux 标签是 `su`（真机是 `shell`）。
 - 真机对照的说明：`adb root` 不能用（`ro.debuggable=0`），和正式版手机一样。
 
+### M5.3 剪贴板、电量（12-24 21:50，已实测）
+
+- **通道** `linux_link.inc`：共享内存里两个 1 MB 的环，一条消息是 {类型, 长度, UTF-8 文字}；安卓里是设备 `/dev/x86dbt`（只有 root 和 system 能打开，对别人不存在），窗口进程里是 `link_put/link_get`，每轮消息循环看一次（最多晚 100 毫秒）。**输入法也用它。**
+- **剪贴板**（`linux_desktop.inc`，`Desktop.java`）：只传文字，最多 30 万字。Windows → 安卓：窗口在前台时才传，切回来时传当前内容；带 `ExcludeClipboardContentFromMonitorProcessing` 等标记的不传。安卓 → Windows：窗口在前台或刚离开 3 秒内才传（用户没要求，防止后台应用冲掉 Windows 的剪贴板）；安卓标为敏感的加上不进历史、不上云的标记。
+- 助手 `x86dbt.desktop` 现在以 root 启动，登记网络、打开通道后降成 `shell`（uid 2000）：安卓只让 `shell` 和 SystemUI 在后台读剪贴板。用 `shell` 名义写剪贴板，SystemUI 才认"不要弹浮层"。改了 `x86dbt.rc`，要拷到 `/vendor/etc/init/`。
+- 测试：`ClipTest.java`（`app_process` 跑），脚本 `cliptest.sh`、`clip.ps1`（先 `save` 再测，最后 `restore`；只存图片）。`X86DBT_FRONT=1` 让窗口总算作在前台。
+- **电量始终显示 67（用户要求）**：`cmd battery set present 1` 去掉问号；电池百分比默认打开（用户自己关掉后不再改）。
+- 音乐测试：`/sdcard/Music/`，MT 管理器的 `bin.mt.plus/.MusicPlayerActivity` 能直接放。播放整首歌，安卓一侧 0 次断流；最后一段由用户听，还没反馈。
+- **要修**：媒体库报 `Volume external_primary not found`，相册、音乐类应用看不到内部存储的文件。
+

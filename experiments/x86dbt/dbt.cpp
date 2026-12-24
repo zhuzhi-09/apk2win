@@ -1451,6 +1451,7 @@ struct FdObj {
     int pidfd = 0;                         // the process that it stands for
     bool is_mem = false;                   // /proc/self/mem, or pagemap
     std::shared_ptr<struct SoundFile> snd; // see linux_sound.inc
+    std::shared_ptr<struct LinkFile> link; // see linux_link.inc
     std::string vdata;
     size_t vpos = 0;
     bool cloexec = false;

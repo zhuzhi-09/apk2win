@@ -15,6 +15,6 @@ service bpfloader /apex/com.android.tethering/bin/netbpfload
 
 # See desktop/src/x86dbt/Desktop.java; started when the system is up.
 service x86dbt-desktop /system/bin/app_process -Djava.class.path=/system/framework/x86dbt-desktop.jar /system/bin --nice-name=x86dbt.desktop x86dbt.Desktop
-    user system
-    group system inet net_admin net_raw
+    user root
+    group root
     disabled
