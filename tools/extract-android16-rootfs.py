@@ -3,6 +3,7 @@
 
 import argparse
 import glob
+import gzip
 import io
 import json
 import os
@@ -218,9 +219,24 @@ def extract_apex_file(fpath: str, fname: str, out_root: str, symlinks: dict) -> 
                 inner_zf.close()
 
 
+# WebView, which many applications need, and the library with most of it. They are packed; with stubs in
+# their places, Android would unpack them to /data at its first start. Here they are unpacked at once.
+PACKED_APPS = ("WebViewGoogle", "TrichromeLibrary")
+
+
+def unpack_apps(out_root: str) -> None:
+    for name in PACKED_APPS:
+        apk = os.path.join(out_root, "product", "app", name, name + ".apk")
+        if os.path.isfile(apk + ".gz"):
+            with gzip.open(apk + ".gz", "rb") as src, open(apk, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.remove(apk + ".gz")
+            print(f"[extract] Unpacked {name}.apk")
+
+
 # Of the other partitions everything but big applications that no part of the system needs.
 def other_partitions(raw_f, out_root: str, symlinks: dict) -> None:
-    keep_product_apps = {"ModuleMetadataGoogle", "PixelThemesStub"}
+    keep_product_apps = {"ModuleMetadataGoogle", "PixelThemesStub", *PACKED_APPS}
     for part in ("system_ext", "product", "vendor"):
         off = find_ext4_offset(raw_f, names=(part, part + "_a"))
         vol = ext4.Volume(OffsetStream(raw_f, off), ignore_flags=True, ignore_checksum=True)
@@ -447,6 +463,7 @@ def main() -> None:
             elif os.path.isdir(fpath):
                 shutil.rmtree(fpath)
 
+    unpack_apps(args.out)
     drop_missing_hardware(args.out)
     missing = [w for w in required_apexes if not os.path.isdir(os.path.join(args.out, "apex", w))]
     if missing:

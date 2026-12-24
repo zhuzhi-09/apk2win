@@ -2203,3 +2203,14 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 测试脚本：`wu.sh` 启动窗口版，`win.ps1 -nav 0/1/2` 按三大键，`-drop <文件>` 模拟拖放。
 **下一步：Windows 输入法。**
 
+### M4.3 和真机比对，补缺口（12-24 16:45，进行中）
+
+**用户的办法：** 不分析加固壳，只比较我们和真机的区别，把真正缺的补上。山寨机都能跑网易云，所以不是"认证"问题。**不伪造机型或认证身份。**
+- `tools/probe/probe.sh`（只读，按关键词滤掉序列号、地址、账号）在手机和我们这边各跑一次，`compare.py <phone.txt> <ours.txt>` 比较。我们的结果在 `D:\claude-work\ours.txt`；手机的等用户给（`D:\claude-work\phone.txt`）。
+- 已发现的缺口：没有网络（NetworkAgent 0 个）；没有传感器；没有解码器（`media.c2`、`media.player` 没起）；`/proc` 缺三十多项（`self/limits`、`cgroup`、`mountinfo`、`oom_score_adj`、`environ`、`auxv`、`net/*`、`vmstat`、`sys/kernel/*` 等）；`/proc/self/maps` 没有偏移、设备号、inode；`/sys/class/*` 基本是空的。
+- **WebView 已补**：提取脚本原来把 `/product/app` 几乎全跳过，现在留下 `WebViewGoogle` 和 `TrichromeLibrary` 并解压（`unpack_apps`），已放进当前 rootfs（来自 `D:\claude-work\sysimg36full\system.img`）。系统已认出 134 版。
+- 有 WebView 后 zygote 会中止：`accept` 出来的连接 `getsockname` 必须返回监听方的路径，已修（`linux_net.inc`）。
+- 网易云仍然退出。没有 WebView 之外的线索，继续补缺口。
+- 开机不久量到 3.7 GB，是装着的 Breezy Weather（arm64）在后台更新，单它就 740 MB：Berberis 的 `memfd:child` 占 384 MB（写时复制的表，实际在内存 298 MB）。系统本身没变。**arm64 应用的这张表以后要省**；量空载内存前先卸载测试应用。
+**下一步：** 1) 上面的内存；2) `/proc` 缺项和 maps 的偏移、inode；3) 联网（netd 的 DNS、ConnectivityService 要有一个网络）；4) 解码器服务；5) 传感器；6) Windows 输入法、多窗口、两种模式；7) 伪终端、PiliPlus、"文件"应用打不开内容。
+

@@ -1053,7 +1053,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             if (id < 0) RET(id);
             put_addr(from, a1, a2);
             int fd = add_net_fd((int)id, s->family, false, nr == 288 ? a3 : 0, s->packet);
-            if (s->passcred) { std::lock_guard<std::mutex> lk(g_fd_mu); g_fds[fd].net->passcred = true; }
+            { std::lock_guard<std::mutex> lk(g_fd_mu); g_fds[fd].net->passcred = s->passcred; g_fds[fd].net->path = s->path; } // it has the address of the one that listens
             RET(fd);
         }
     case 50: RET(net_call({N_LISTEN, s->id, (i64)(i32)a1}).ret);
