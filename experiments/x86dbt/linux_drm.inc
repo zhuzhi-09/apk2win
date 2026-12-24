@@ -406,6 +406,7 @@ static int display_main(char** argv) { // section, event name's process id, root
     g_source = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, g_root_winpid);
     if (!g_sh || !g_source) return 1;
     std::thread(gl_main).detach();
+    if (HANDLE t = CreateThread(nullptr, 0, sound_thread, getenv("X86DBT_SHOT") ? (void*)1 : nullptr, 0, nullptr)) CloseHandle(t);
     const char* shot = getenv("X86DBT_SHOT"); // instead of a window: the picture goes to this file
     HANDLE hs[] = {screen_event(), g_source};
     LONG seen = 0;

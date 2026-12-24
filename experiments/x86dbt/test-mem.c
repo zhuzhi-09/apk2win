@@ -2,6 +2,10 @@
 // Built and run by test-mem.ps1. The file mapping cases are those of the wkernel test.
 #define _GNU_SOURCE
 #define main net_mmap_main
+#include <sys/wait.h>
+#include <time.h>
+#include <string.h>
+#include <errno.h>
 #include "../../tools/guest-tests/net_mmap.c"
 #undef main
 #include <grp.h>
@@ -154,6 +158,55 @@ static void private_maps(void) {
     p[0] = 'g'; p[(24 << 20) - 1] = 'h';
     p = mremap(p, 24 << 20, 25 << 20, MREMAP_MAYMOVE);
     CHECK("mremap grows a big mapping", p != MAP_FAILED && p[0] == 'g' && p[(24 << 20) - 1] == 'h' && !p[(25 << 20) - 1], "%p", p);
+    { // a part of a memfd that begins at any page, as Android's message queues map it
+        int m = syscall(SYS_memfd_create, "queue", 0), good = 1;
+        ftruncate(m, 200000);
+        char *all = mmap(0, 200000, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+        for (int i = 0; i < 3000 && good; i++) {
+            size_t off = 4096 * (1 + i % 40);
+            char *part = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, m, off);
+            if (part == MAP_FAILED) { good = 0; break; }
+            all[off + 5000] = (char)i;
+            good &= part[5000] == (char)i;
+            part[7] = (char)(i + 1);
+            good &= all[off + 7] == (char)(i + 1);
+            good &= !munmap(part, 8192);
+        }
+        CHECK("memfd mapped from any page, 3000 times", good, "%s", strerror(errno));
+        munmap(all, 200000);
+        close(m);
+    }
+    { // another process is woken through a memfd that it maps from another page
+        int m = syscall(SYS_memfd_create, "wake", 0);
+        ftruncate(m, 65536);
+        int *a = mmap(0, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+        if (!fork()) {
+            int *b = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, m, 8192);
+            for (int i = 1; i <= 200; i++) {
+                while (__atomic_load_n(&b[1], __ATOMIC_ACQUIRE) < i) syscall(SYS_futex, &b[1], 0 /* FUTEX_WAIT */, i - 1, 0, 0, 0);
+                __atomic_store_n(&b[9], i, __ATOMIC_RELEASE);
+                syscall(SYS_futex, &b[9], 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+            }
+            _exit(0);
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 1; i <= 200; i++) {
+            struct timespec limit = {2, 0};
+            __atomic_store_n(&a[2048 + 1], i, __ATOMIC_RELEASE);
+            syscall(SYS_futex, &a[2048 + 1], 1, 1, 0, 0, 0);
+            while (__atomic_load_n(&a[2048 + 9], __ATOMIC_ACQUIRE) < i) if (syscall(SYS_futex, &a[2048 + 9], 0, i - 1, &limit, 0, 0) && errno == ETIMEDOUT) goto late;
+        }
+    late:
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+        CHECK("processes wake each other through a memfd", a[2048 + 9] == 200 && ms < 1000, "%d in %.0f ms", a[2048 + 9], ms);
+        a[2048 + 1] = 1000;
+        syscall(SYS_futex, &a[2048 + 1], 1, 1, 0, 0, 0);
+        waitpid(-1, 0, 0);
+        munmap(a, 65536);
+        close(m);
+    }
     { // of a file, too: storage libraries of apps do that
         int f = open("test-mem.big", O_RDWR | O_CREAT | O_TRUNC, 0600);
         ftruncate(f, 300000);

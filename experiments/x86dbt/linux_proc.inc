@@ -62,7 +62,9 @@ struct InputRing { volatile LONG mu, head; InputEvent ev[INPUT_RING]; }; // see 
 struct Screen { u32 width, height; volatile LONG fb, seq; ScreenFb fbs[MAX_FBS]; }; // see linux_drm.inc
 struct GlOpen { volatile LONG state; DWORD winpid; HANDLE section, host_ev, guest_ev; }; // a new ring for the helper: 0 free, 1 being filled in, 2 ready
 static const int MAX_GL_OPEN = 32;
+struct SoundRing { volatile LONG run, format; volatile ULONGLONG alive; u32 rate, channels; volatile LONG64 written, played; u8 data[256 << 10]; }; // frames since the start; see linux_sound.inc
 struct Shared {
+    SoundRing sound;
     Screen screen;
     DWORD helper_pid;          // Windows' number of the process with the window
     volatile LONG maps_lock, maps_pid; u32 maps_len; HANDLE maps_section; // /proc/<pid>/maps: a process answers for itself, see answer_maps
@@ -1162,9 +1164,12 @@ struct FdView {
     bool fence;
     u64 id;
     int pidfd;
+    std::shared_ptr<struct SoundFile> snd;
 };
 
 static std::shared_ptr<DrmFile> drm_open(bool card);
+static std::shared_ptr<SoundFile> sound_open(const std::string& gp);
+static long long sound_ioctl(Ctx* c, SoundFile& f, bool nonblock, u32 op, u64 arg);
 static const char DMA_HEAP[] = "/dev/dma_heap/system"; // where the codecs get their buffers
 static long long dma_heap_ioctl(int fd, u64 arg);
 static bool drm_has_event(DrmFile& f);
@@ -1197,7 +1202,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd};
     return true;
 }
 
@@ -2117,6 +2122,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
         obj.is_memfd = true;
         obj.id = new_shared_key();
     } else if (is_android() && gp == DMA_HEAP) obj.is_devnull = true; // see dma_heap_ioctl
+    else if (is_android() && gp.compare(0, 9, "/dev/snd/") == 0) { if (getenv("X86DBT_MISSING")) fprintf(stderr, "[dbt] sound: open %s\n", gp.c_str()); if (!(obj.snd = sound_open(gp))) return -2; }
     else if (is_android() && (gp == "/dev/dri/card0" || gp == "/dev/dri/renderD128")) obj.drm = drm_open(gp == "/dev/dri/card0");
     else if (is_android() && gp.compare(0, 16, "/dev/input/event") == 0) { if (!(obj.input = input_open(gp))) return -19; }
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
@@ -2237,7 +2243,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         st->st_mode = 0100666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; st->st_size = (i64)v.size();
         return 0;
     }
-    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0 || gp == "/dev/kmsg" || gp == DMA_HEAP) && is_android())) {
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0 || gp == "/dev/kmsg" || gp == DMA_HEAP || gp == "/dev/snd/pcmC0D0p" || gp == "/dev/snd/controlC0") && is_android())) {
         memset(st, 0, sizeof *st);
         if (gp.compare(0, 9, "/dev/dri/") == 0 && gp != "/dev/dri/card0" && gp != "/dev/dri/renderD128") return -2;
         st->st_rdev = gp == "/dev/dri/card0" ? 226 << 8 : gp == "/dev/dri/renderD128" ? 226 << 8 | 128 : 0;
@@ -2281,6 +2287,7 @@ static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 
 #include "linux_net.inc"
 #include "linux_binder.inc"
 #include "linux_input.inc"
+#include "linux_sound.inc"
 #include "linux_bpf.inc"
 #include "linux_drm.inc"
 #include "linux_vulkan.inc"
@@ -2300,8 +2307,12 @@ static HANDLE futex_event(int slot) {
 
 // Names the word at `addr` for all processes that map the memory; 0: it is private.
 static u64 shared_futex_key(u64 addr) {
-    std::lock_guard<std::mutex> lk(g_map_mu);
-    for (auto& v : g_shared_views) if (addr >= v.lo && addr < v.hi) return v.key + (addr - v.base);
+    {
+        std::lock_guard<std::mutex> lk(g_map_mu);
+        for (auto& v : g_shared_views) if (addr >= v.lo && addr < v.hi) return v.key + (addr - v.base);
+    }
+    std::lock_guard<std::mutex> lk(g_memfd_mu); // Android's message queues wake each other in these
+    for (auto& v : g_memfd_views) if (v.id && addr >= v.base && addr < v.base + v.len) return v.id + v.off + (addr - v.base);
     return 0;
 }
 
@@ -3000,6 +3011,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (v.fence) RET(fence_ioctl(v.id, (u32)a1, a2));
         if (v.drm) RET(drm_ioctl(*v.drm, (u32)a1, a2));
         if (v.input) RET(input_ioctl(*v.input, (u32)a1, a2));
+        if (v.snd) { long long e = sound_ioctl(c, *v.snd, v.nonblock, (u32)a1, a2); if (e && getenv("X86DBT_MISSING")) fprintf(stderr, "[dbt] sound: %llx -> %lld\n", (unsigned long long)a1, e); RET(e); }
         if (a1 == 0x40086200 || a1 == 0x40046201 || a1 == 0x40086201) RET(0); // DMA_BUF_IOCTL_SYNC, DMA_BUF_SET_NAME
         if (v.null && a1 == 0xC0184800) RET(dma_heap_ioctl((int)a0, a2));
         if (v.binder) RET(binder_ioctl(c, *v.binder, v.nonblock, (u32)a1, a2));

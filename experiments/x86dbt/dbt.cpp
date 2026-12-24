@@ -16,6 +16,9 @@
 #include <afunix.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#undef small // of rpcndr.h
 #include <psapi.h>
 #include <io.h>
 #include <fcntl.h>
@@ -75,6 +78,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "ole32.lib")
 
 typedef int16_t i16;
 typedef int32_t i32;
@@ -1446,6 +1450,7 @@ struct FdObj {
     int desc = 0;                          // slot of the open file description, see flock
     int pidfd = 0;                         // the process that it stands for
     bool is_mem = false;                   // /proc/self/mem, or pagemap
+    std::shared_ptr<struct SoundFile> snd; // see linux_sound.inc
     std::string vdata;
     size_t vpos = 0;
     bool cloexec = false;
@@ -2571,6 +2576,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             FdObj obj;
             { std::lock_guard<std::mutex> lk(g_fd_mu); auto it = g_fds.find(fd); if (it == g_fds.end()) return L_EBADF; obj = it->second; }
             if (obj.drm && drm_map(*obj.drm, off, &obj)) off = 0;
+            if (obj.snd) return -6; // its state is asked for with SYNC_PTR then
             if (obj.is_memfd) {
                 // Section-backed dual-view mmap (e.g. Berberis / ART JIT RW + RX views of the same memfd)
                 if (obj.section == INVALID_HANDLE_VALUE) {
@@ -2589,7 +2595,10 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 MemfdView prefix_to_restore{};
                 bool has_prefix = false;
                 void* view = nullptr;
-                if (!fixed) VirtualFree((void*)base, 0, MEM_RELEASE);
+                if (!fixed && (off & 0xFFFF)) { // Android's message queues: Windows takes such an offset only with a placeholder
+                    view = map_section_at(obj.section, base, len, off, prot, shared);
+                    if (!view) { VirtualFree((void*)base, 0, MEM_RELEASE); return L_ENOMEM; }
+                } else if (!fixed) VirtualFree((void*)base, 0, MEM_RELEASE);
                 else if ((base | off) & 0xFFFF) view = map_section_at(obj.section, base, len, off, prot, shared); // Berberis: the code of arm64 programs, in the middle of a library
                 if (fixed && !view) {
                     MEMORY_BASIC_INFORMATION mi{};
