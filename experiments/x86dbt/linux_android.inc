@@ -117,6 +117,8 @@ static bool prop_stays(const std::string& name) { return name == "persist.sys.us
 // What init's property service does: any process may ask for a property to be set. True: done.
 static bool set_property(const std::string& name, const std::string& value) {
     if (g_trace) fprintf(stderr, "[dbt] setprop %s=%s\n", name.c_str(), value.c_str());
+    if (name == "sys.powerctl") { ctl_push("powerctl " + value); return true; } // Android has shut down
+    if (name == "sys.boot_completed") g_sh->booted = value == "1";
     if (name.compare(0, 4, "ctl.") == 0) { ctl_push(name.substr(4) + " " + value); return true; }
     const std::string& label = prop_contexts().of(name);
     while (InterlockedCompareExchange(&g_sh->prop_mu, 1, 0)) SwitchToThread();

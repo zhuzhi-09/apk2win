@@ -76,6 +76,7 @@ struct Shared {
     GlOpen gl_open[MAX_GL_OPEN];
     volatile LONG next_id;     // last pid/tid handed out
     volatile LONG logd_up;     // see write_log
+    volatile LONG booted;      // Android is up, and can be asked to shut down
     volatile LONG fg_pgid;     // foreground process group of the terminal
     volatile LONG pty_pgrp[MAX_PTYS]; // and of the pseudo terminals, see linux_pty.inc
     volatile float load[3];    // see load_sampler

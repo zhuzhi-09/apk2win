@@ -194,6 +194,21 @@ static void debugging(bool on) {
     if (on) { if (!s->pid) start(s); }
     else if (s->pid) { s->disabled = 1; kill(s->pid, SIGKILL); __system_property_set("logd.ready", "false"); }
 }
+// Android has saved everything and asks for the power to go: "shutdown,..." or "reboot,...". The services get
+// a moment to end; then this process does, and with it all others. android.ps1 starts anew after status 75.
+static void power_off(const char *how) {
+    say("[init] powerctl %s\n", how, 0);
+    for (Service *s = services; s; s = s->next) { s->disabled = 1; if (s->pid && strcmp(s->name, "surfaceflinger")) kill(s->pid, SIGTERM); } // the picture stays until the end
+    for (int i = 0; i < 20; i++) {
+        int left = 0;
+        for (pid_t k; (k = waitpid(-1, NULL, WNOHANG)) > 0;) for (Service *s = services; s; s = s->next) if (s->pid == k) s->pid = 0;
+        for (Service *s = services; s; s = s->next) left += s->pid && strcmp(s->name, "surfaceflinger");
+        if (!left) break;
+        usleep(50000);
+    }
+    for (Service *s = services; s; s = s->next) if (s->pid && strcmp(s->name, "surfaceflinger")) say("[init] %s did not end\n", s->name, 0);
+    exit(strncmp(how, "reboot", 6) ? 0 : 75);
+}
 static Service *find(const char *name) { for (Service *s = services; s; s = s->next) if (!strcmp(s->name, name)) return s; return NULL; }
 
 int main(int argc, char **argv) {
@@ -347,6 +362,11 @@ int main(int argc, char **argv) {
                     if (!s || strcmp(m, "interface_start") || s->pid) continue;
                     say("[init] %s is wanted\n", name, 0);
                     start(s);
+                    continue;
+                }
+                if (!strcmp(m, "powerctl")) power_off(name);
+                if (!strcmp(m, "shutdown")) { // the window was closed
+                    if (!fork()) { execl("/system/bin/svc", "svc", "power", "shutdown", NULL); _exit(127); }
                     continue;
                 }
                 if (!strcmp(m, "install")) { // from the window, see linux_desktop.inc; `name` is a number

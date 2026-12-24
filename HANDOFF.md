@@ -2341,3 +2341,11 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 音乐测试：`/sdcard/Music/`，MT 管理器的 `bin.mt.plus/.MusicPlayerActivity` 能直接放。播放整首歌，安卓一侧 0 次断流；最后一段由用户听，还没反馈。
 - **要修**：媒体库报 `Volume external_primary not found`，相册、音乐类应用看不到内部存储的文件。
 
+### M5.4 正常关机（12-24 22:10，已实测）
+
+- **点窗口的 ×**：窗口发 `shutdown` 给 `android-init.c`，它执行 `svc power shutdown`；安卓存好状态后设 `sys.powerctl`，init 给各服务发 SIGTERM、最多等 1 秒，然后退出，整个会话随之结束。实测 2.6 秒。在安卓里关机走后半段。以前点 × 是直接结束所有进程。
+- **重启**：init 以状态 75 退出，`android.ps1` 看到 75 就重新启动。
+- **强制结束**：再点一次 ×；或 20 秒没关完；或安卓还没启动完（`Shared::booted`）时点 ×。用冻住 `system_server` 的办法测过。
+- 测试脚本 `close.sh x|power|reboot|twice`。
+- 教训：`cmd battery` 的顺序，`present` 必须最后设，否则安卓看到一块空电池会自动关机（用户看到过一次）。
+

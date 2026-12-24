@@ -8,6 +8,17 @@ static void show_title(const std::wstring& text, int seconds) {
     g_title_until = seconds ? GetTickCount64() + seconds * 1000 : 0;
 }
 
+// Closing the window shuts Android down, so that the apps can save what they have. android-init.c ends the session
+// when that is done. Who closes it again, or an Android that does not answer, gets the hard way.
+static ULONGLONG g_closing = 0;
+static void end_session() { TerminateProcess(OpenProcess(PROCESS_TERMINATE, FALSE, g_root_winpid), 0); }
+static void close_window() {
+    if (g_closing || !g_sh->booted) { end_session(); return; }
+    g_closing = GetTickCount64();
+    show_title(L"\u6b63\u5728\u5173\u673a\uff0c\u518d\u70b9\u4e00\u6b21\u5173\u95ed\u5f3a\u5236\u7ed3\u675f", 0); // shutting down; close again to end it at once
+    ctl_push("shutdown window");
+}
+
 // Files dropped on the window: packages get installed. android-init.c does it, and leaves its answer
 // in a file "<n>.txt" beside the copy.
 struct Install { int n; std::wstring name; };
@@ -43,6 +54,7 @@ static void desktop_tick() { // now and then
     static ULONGLONG last = 0;
     if (!g_window || GetTickCount64() - last < 300) return;
     last = GetTickCount64();
+    if (g_closing && last - g_closing > 20000) end_session();
     if (g_title_until && last > g_title_until) { g_title_until = 0; SetWindowTextA(g_frame, "Android"); }
     if (g_installs.empty()) return;
     Install i = g_installs.front();
@@ -207,6 +219,7 @@ static LRESULT CALLBACK frame_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         if (g_nav_down >= 0) { key(nav_keys[g_nav_down].code, false); nav_state(w, g_nav_over, -1); if (m == WM_LBUTTONUP) ReleaseCapture(); }
         return 0;
     case WM_DROPFILES: files_dropped((HANDLE)a); return 0;
+    case WM_CLOSE: close_window(); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcA(w, m, a, b);
