@@ -124,6 +124,9 @@ if (Test-Path $rootfs) {
         $rJ = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', '/data/local/tmp/test-jit; true')
         if (($rJ.Lines -join "`n") -notmatch 'ALL JIT TESTS PASSED') { throw "test-jit failed`n$($rJ.Lines -join "`n")" }
         Write-Host "  PASS [changing code]: $(@($rJ.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks"
+        $rF = Run-Capture $dbt @((Join-Path $out 'test-flags')) # assembly that returns something in the flags
+        if ($rF.Code -ne 0 -or ($rF.Lines -join "`n") -notmatch 'PASS') { throw "test-flags failed`n$($rF.Lines -join "`n")" }
+        Write-Host "  $(@($rF.Lines)[-1])"
         # OpenGL ES on the graphics card.
         if (Test-Path (Join-Path $out 'libGLESv2.dll')) {
             New-Item -ItemType Directory -Force (Join-Path $rootfs 'vendor\lib64\egl') | Out-Null

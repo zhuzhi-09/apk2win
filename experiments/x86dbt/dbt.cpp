@@ -932,6 +932,38 @@ static void protect_code_page(u64 guest_addr) {
 
 struct Pending { u8* field; u64 target; };
 
+// Nothing that a compiler makes uses the flags after a call, so the fast RET compares with them, and so does an
+// indirect CALL. Assembly may return something in the carry flag: the decompressor of UPX does. Where a call is
+// followed by an instruction that wants the flags, all code nearby (the same library) gets a RET that leaves them alone.
+static std::set<u64> g_flag_regions;    // guest address >> 20; under g_xlate_lock
+static std::vector<u64> g_flag_news;    // of these, those whose blocks are still the old ones
+static std::atomic<bool> g_flag_any{false};
+static bool keeps_flags(u64 guest) { return g_flag_any && g_flag_regions.count(guest >> 20); }
+static bool wants_flags(u64 ip) { // the code after a call
+    u32 left = ZYDIS_CPUFLAG_CF | ZYDIS_CPUFLAG_PF | ZYDIS_CPUFLAG_AF | ZYDIS_CPUFLAG_ZF | ZYDIS_CPUFLAG_SF | ZYDIS_CPUFLAG_OF;
+    u64 page = (ip - 1) >> 12;
+    for (int n = 0; n < 8; n++) {
+        size_t room = (size_t)(4096 - (ip & 4095));
+        if (ip >> 12 != page || room < 15) { // is there more?
+            MEMORY_BASIC_INFORMATION mi;
+            u64 at = (ip >> 12 != page ? ip : ip + room) & ~4095ull;
+            bool more = VirtualQuery((void*)at, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+            if (ip >> 12 != page) { if (!more) return false; page = ip >> 12; }
+            else if (more) room = 15;
+        }
+        ZydisDecodedInstruction in;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (const void*)ip, std::min<size_t>(room, 15), &in, ops))) return false;
+        if (in.cpu_flags) {
+            if (in.cpu_flags->tested & left) return true;
+            left &= ~(in.cpu_flags->modified | in.cpu_flags->set_0 | in.cpu_flags->set_1 | in.cpu_flags->undefined);
+        }
+        if (!left || in.meta.category == ZYDIS_CATEGORY_CALL || in.meta.category == ZYDIS_CATEGORY_RET || in.meta.category == ZYDIS_CATEGORY_UNCOND_BR || in.meta.category == ZYDIS_CATEGORY_SYSCALL) return false;
+        ip += in.length;
+    }
+    return false;
+}
+
 // Caller must hold g_xlate_lock exclusively.
 static u64 translate_locked(u64 guest) {
     LARGE_INTEGER t0, t1;
@@ -991,6 +1023,12 @@ static u64 translate_locked(u64 guest) {
                 }
             };
             // 2-instruction TEB shadow return slot: stores {guest_next, host_ret_stub} for RET fast path.
+            if (!keeps_flags(ip) && wants_flags(next)) {
+                static const bool tell = getenv("X86DBT_MISSING") != nullptr;
+                if (tell) fprintf(stderr, "[dbt] flags are used after the call at %llx\n", (unsigned long long)ip);
+                for (u64 r = (ip >> 20) - 1; r <= (ip >> 20) + 1; r++) if (g_flag_regions.insert(r).second) g_flag_news.push_back(r);
+                g_flag_any = true;
+            }
             u8* ret_stub_imm = nullptr;
             u8* ret_stub_disp = nullptr;
             auto emit_shadow_push = [&]() {
@@ -1028,7 +1066,7 @@ static u64 translate_locked(u64 guest) {
                 emit_mov_rax_operand(e, in, ops[0], ip);
                 emit_push_ret();
                 emit_shadow_push();
-                emit_lookup(e, slab, one_target(ops[0]) ? 1 : 4, true);
+                emit_lookup(e, slab, one_target(ops[0]) ? 1 : 4, !keeps_flags(ip));
             }
             u8* ret_stub = e.p;
             if (ret_stub_imm) {
@@ -1047,6 +1085,7 @@ static u64 translate_locked(u64 guest) {
             e.gs_store(TEB_TLS_S1, 0);                                          // save guest rax
             e.b(0x48); e.b(0x8B); e.b(0x04); e.b(0x24);                         // mov rax, [rsp] (guest target)
             e.b(0x48); e.b(0x8D); e.b(0xA4); e.b(0x24); e.d32(8 + extra);       // lea rsp, [rsp+8+n]
+            if (keeps_flags(ip)) { emit_lookup(e, slab); ended = true; break; }
             // Macro-fused shadow return slot check (zero rcx save, zero jrcxz, zero table lookup!):
             e.b(0x65); e.b(0x48); e.b(0x3B); e.gs_abs(0, TEB_TLS_SRSP);         // cmp rax, gs:[RET_G]
             e.b(0x75); u8* miss_rel = e.p; e.b(0);                              // jne short .miss (MACRO-FUSED!)
@@ -1159,6 +1198,7 @@ static u64 take_back(u64 guest) { // g_xlate_lock held exclusively
     return p.host;
 }
 
+static void forget_region(u64 mib);
 static u64 lookup_or_translate(u64 guest) {
     AcquireSRWLockShared(&g_xlate_lock);
     u64 h = g_blocks.find(guest);
@@ -1168,7 +1208,10 @@ static u64 lookup_or_translate(u64 guest) {
     h = g_blocks.find(guest);
     if (!h) h = take_back(guest);
     if (!h) h = translate_locked(guest);
+    std::vector<u64> news;
+    if (!g_flag_news.empty()) news.swap(g_flag_news);
     ReleaseSRWLockExclusive(&g_xlate_lock);
+    for (u64 r : news) forget_region(r);
     return h;
 }
 
@@ -1246,6 +1289,17 @@ static void invalidate_code_page(u64 page, bool writable = false) {
 }
 
 // The memory in [addr, end) is about to change: forgets what was translated from it.
+static void forget_region(u64 mib) { // its blocks were made for flags that nobody wants, see wants_flags
+    std::vector<u64> pages;
+    AcquireSRWLockShared(&g_xlate_lock);
+    for (u64 p = mib << 20; p < (mib + 1) << 20; p += 4096) if (g_page_blocks.count(p)) pages.push_back(p);
+    ReleaseSRWLockShared(&g_xlate_lock);
+    for (u64 p : pages) invalidate_code_page(p);
+    AcquireSRWLockExclusive(&g_xlate_lock);
+    for (auto it = g_parked.begin(); it != g_parked.end();) if (it->first >> 20 == mib) it = g_parked.erase(it); else ++it;
+    ReleaseSRWLockExclusive(&g_xlate_lock);
+}
+
 static void drop_code_range(u64 addr, u64 end) {
     std::vector<u64> hit;
     auto each = [&](std::unordered_set<u64>& set, auto f) {
