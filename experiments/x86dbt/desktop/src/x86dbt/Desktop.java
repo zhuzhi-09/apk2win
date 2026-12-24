@@ -1,5 +1,6 @@
 package x86dbt;
 
+import android.content.AttributionSource;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
@@ -29,6 +30,8 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -88,6 +91,8 @@ public final class Desktop {
     static FileDescriptor link;
     static ClipboardManager clipboard;
     static String shared; // what both sides have
+    static Windows windows;
+    static final ExecutorService scans = Executors.newSingleThreadExecutor();
 
     static void send(int type, String text) {
         byte[] b = text.getBytes(StandardCharsets.UTF_8);
@@ -105,8 +110,9 @@ public final class Desktop {
             } catch (Exception e) { Log.w(TAG, "the window is gone", e); return; }
             m.flip();
             int type = m.getInt();
+            if (windows != null && windows.message(type, m)) continue;
             String text = StandardCharsets.UTF_8.decode(m).toString();
-            if (type == SCAN) scan(text);
+            if (type == SCAN) scans.execute(() -> scan(text));
             else main.post(() -> { if (type == CLIP) copiedInWindows(text); });
         }
     }
@@ -117,7 +123,7 @@ public final class Desktop {
         try {
             java.lang.Process scan = new ProcessBuilder("/system/bin/content", "call", "--uri", "content://media", "--method", all ? "scan_volume" : "scan_file", "--arg", all ? "external_primary" : path)
                     .redirectErrorStream(true).redirectOutput(new File("/dev/null")).start();
-            if (!scan.waitFor(30, TimeUnit.SECONDS)) scan.destroy(); // the clipboard waits for this thread, too
+            if (!scan.waitFor(30, TimeUnit.SECONDS)) scan.destroy();
         } catch (Exception e) { Log.w(TAG, "cannot scan " + path, e); }
     }
 
@@ -148,10 +154,12 @@ public final class Desktop {
             Context shell = new ContextWrapper(context) {
                 @Override public String getPackageName() { return "com.android.shell"; }
                 @Override public String getOpPackageName() { return "com.android.shell"; }
+                @Override public AttributionSource getAttributionSource() { return new AttributionSource.Builder(Process.SHELL_UID).setPackageName("com.android.shell").build(); }
             };
             clipboard = ClipboardManager.class.getConstructor(Context.class, Handler.class).newInstance(shell, new Handler(Looper.getMainLooper()));
             clipboard.addPrimaryClipChangedListener(Desktop::copiedInAndroid);
             Handler main = new Handler(Looper.getMainLooper());
+            try { windows = new Windows(shell, main, link); } catch (Exception | LinkageError e) { Log.w(TAG, "no windows for apps", e); }
             new Thread(() -> listen(main), "link").start();
         } catch (Exception e) { Log.w(TAG, "no clipboard", e); }
     }

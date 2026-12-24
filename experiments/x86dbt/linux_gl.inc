@@ -742,20 +742,17 @@ static const u8* screen_from_card(int i) { // for pictures; as wide as the frame
     g_shot.resize((size_t)f.pitch * f.height);
     return from_card(*b, g_shot.data(), f.pitch) ? g_shot.data() : nullptr;
 }
-static bool gl_show(HWND w, RECT r) { // the thread of the window
-    static EglHandle ctx = nullptr, surf = nullptr;
+static EglHandle g_show_ctx = nullptr, g_show_surf = nullptr; // of the thread of the windows; the surface is the one it drew to last
+static bool gl_draw(HWND w, RECT r, const BufferRef& b, EglHandle* own) { // shows a texture in a window, whose surface is *own
     static u32 tex = 0;
-    int i = g_sh->screen.fb - 1;
-    BufferRef b = i >= 0 ? screen_buffer(i) : nullptr;
-    if (!b) return false;
+    EglHandle &ctx = g_show_ctx, &surf = *own;
     GlTurn turn;
     bool other = turn.take(&ctx);
+    static const i32 at[] = {0x3098, 3, 0x3038}, none[] = {0x3038};
+    if (!surf && !(surf = egl.eglCreateWindowSurface(g_dpy, g_configs[2], w, none))) { fprintf(stderr, "[gl] no surface: %x\n", egl.eglGetError()); return false; }
     if (!ctx) {
-        static const i32 at[] = {0x3098, 3, 0x3038}, none[] = {0x3038};
         ctx = egl.eglCreateContext(g_dpy, nullptr, nullptr, at);
-        surf = egl.eglCreateWindowSurface(g_dpy, g_configs[2], w, none);
-        if (!ctx || !surf || !egl.eglMakeCurrent(g_dpy, surf, surf, ctx)) { fprintf(stderr, "[gl] no window: %x\n", egl.eglGetError()); g_sh->gl_state = -2; return false; }
-        egl.eglSwapInterval(g_dpy, 0); // the desktop's composer shows whole pictures
+        if (!ctx || !egl.eglMakeCurrent(g_dpy, surf, surf, ctx)) { fprintf(stderr, "[gl] no window: %x\n", egl.eglGetError()); g_sh->gl_state = -2; return false; }
         static const char* const src[] = {
             "#version 300 es\nout vec2 uv;void main(){vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1);uv=vec2(p.x,1.0-p.y);gl_Position=vec4(p*2.0-1.0,0,1);}",
             "#version 300 es\nprecision highp float;in vec2 uv;out vec4 o;uniform sampler2D t;void main(){o=vec4(texture(t,uv).rgb,1);}"};
@@ -763,8 +760,9 @@ static bool gl_show(HWND w, RECT r) { // the thread of the window
         for (int k = 0; k < 2; k++) { u32 s = egl.glCreateShader(k ? 0x8B30 : 0x8B31); egl.glShaderSource(s, 1, &src[k], nullptr); egl.glCompileShader(s); egl.glAttachShader(p, s); }
         egl.glLinkProgram(p);
         egl.glUseProgram(p);
-    }
-    if (other) { egl.eglMakeCurrent(g_dpy, nullptr, nullptr, nullptr); egl.eglMakeCurrent(g_dpy, surf, surf, ctx); }
+    } else if (other || g_show_surf != surf) { egl.eglMakeCurrent(g_dpy, nullptr, nullptr, nullptr); egl.eglMakeCurrent(g_dpy, surf, surf, ctx); }
+    if (g_show_surf != surf) egl.eglSwapInterval(g_dpy, 0); // the desktop's composer shows whole pictures
+    g_show_surf = surf;
     if (b->cpu_writes()) to_card(*b);
     RECT c;
     GetClientRect(w, &c);
@@ -782,4 +780,16 @@ static bool gl_show(HWND w, RECT r) { // the thread of the window
     egl.glDeleteTextures(1, &tex);
     egl.eglSwapBuffers(g_dpy, surf);
     return true;
+}
+static bool gl_show(HWND w, RECT r) { // the main screen
+    static EglHandle surf = nullptr;
+    int i = g_sh->screen.fb - 1;
+    BufferRef b = i >= 0 ? screen_buffer(i) : nullptr;
+    return b && gl_draw(w, r, b, &surf);
+}
+static void gl_forget(EglHandle surf) { // its window goes
+    GlTurn turn;
+    turn.take(&g_show_ctx);
+    if (g_show_surf == surf) { egl.eglMakeCurrent(g_dpy, nullptr, nullptr, nullptr); g_show_surf = nullptr; }
+    egl.eglDestroySurface(g_dpy, surf);
 }

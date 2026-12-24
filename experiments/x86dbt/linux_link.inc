@@ -8,6 +8,17 @@ enum { MSG_CLIP = 1, MSG_CLIP_SECRET = 2 }; // text was copied; and is not for t
 enum { MSG_SCAN = 3 };                          // a file that the media library should look at, or "*"
 enum { MSG_FOCUS = 10, MSG_CURSOR = 11 };       // from the input method: i32 0 nothing, 1 text, 2 a password; i32 x, top, bottom on the screen, or -1
 enum { MSG_COMPOSE = 20, MSG_COMMIT = 21 };     // to it: the text that is being composed; text that is done
+// Windows for apps, see linux_windows.inc and desktop/src/x86dbt/Windows.java. All i32; most begin with the number of the display.
+enum { // from Android:
+    MSG_WIN_OPEN = 30, // width, height, length of the package's name; package, label
+    MSG_WIN_ICON = 31, // size; ARGB
+    MSG_WIN_CLOSED = 32, MSG_WIN_FRONT = 33, MSG_WIN_TURN = 34 /* 1: the app wants to lie, 0: not any more */, MSG_WIN_MODE = 35 /* only: on */, MSG_WIN_HIDE = 36,
+    // to Android:
+    MSG_WIN_TOUCH = 40, // MotionEvent's action, x, y
+    MSG_WIN_FOCUS = 41, MSG_WIN_CLOSE = 42, MSG_WIN_RESIZE = 43 /* width, height, dpi */, MSG_WIN_CONFIG = 44 /* only: these for new ones */,
+    MSG_WIN_WHEEL = 45, // x, y, delta
+    MSG_WIN_SET_MODE = 46, // only: on
+};
 struct LinkFile { int in; };
 static const char LINK_DEVICE[] = "/dev/x86dbt";
 static const u64 LINK_KEY = ~0ull - 64; // for shared_futex_wait; no memory has this one
@@ -55,6 +66,50 @@ static long long link_get(int way, u32* type, void* data, u64 room) {
     }
     InterlockedExchange(&r.mu, 0);
     return n;
+}
+
+// ---- Pictures of the apps' displays ----
+static void app_screen_free(AppScreen& s) { // from any process
+    HANDLE root = OpenProcess(PROCESS_DUP_HANDLE, FALSE, g_root_winpid);
+    while (InterlockedCompareExchange(&s.mu, 1, 0)) SwitchToThread();
+    for (AppBuffer& b : s.buffers) {
+        HANDLE h = nullptr;
+        if (b.section && root && DuplicateHandle(root, b.section, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) CloseHandle(h);
+        b = {};
+    }
+    s.display = 0;
+    InterlockedExchange(&s.mu, 0);
+    if (root) CloseHandle(root);
+}
+static long long app_present(const i32* a) { // display, descriptor of the buffer, width, height, stride, format
+    HANDLE section = nullptr;
+    u64 id, size;
+    {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find(a[1]);
+        if (it == g_fds.end() || !it->second.is_memfd || it->second.section == INVALID_HANDLE_VALUE) return -9;
+        section = it->second.section; id = it->second.id; size = it->second.memfd_size;
+    }
+    AppScreen* s = nullptr;
+    for (AppScreen& x : g_sh->apps) if (x.display == a[0]) s = &x;
+    for (AppScreen& x : g_sh->apps) if (!s && !InterlockedCompareExchange(&x.display, a[0], 0)) { x.next = 0; s = &x; }
+    if (!s) return -28;
+    while (InterlockedCompareExchange(&s->mu, 1, 0)) SwitchToThread();
+    int i = 0;
+    while (i < 6 && s->buffers[i].id != id) i++;
+    if (i == 6) { // there are only a few, which come again
+        AppBuffer& b = s->buffers[i = (int)(s->next++ % 6)];
+        HANDLE h = nullptr;
+        if (b.section && DuplicateHandle(root_process(), b.section, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) CloseHandle(h);
+        h = nullptr;
+        DuplicateHandle(GetCurrentProcess(), section, root_process(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        b = {id, size, h, (u32)a[2], (u32)a[3], (u32)a[4]};
+    }
+    s->current = i;
+    s->seq = s->seq + 1;
+    InterlockedExchange(&s->mu, 0);
+    if (HANDLE e = screen_event()) { SetEvent(e); CloseHandle(e); }
+    return 0;
 }
 
 // ---- The device ----

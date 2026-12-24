@@ -449,6 +449,7 @@ static RECT screen_rect() { // of the picture in the window, which keeps its pro
 }
 static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) SetFocus(w);
+    if (m == WM_SETFOCUS) ime_window(w);
     if (LRESULT r; ime_message(w, m, a, b, &r)) return r;
     if (input_message(w, m, a, b)) return 0;
     switch (m) {

@@ -7,7 +7,8 @@ static int g_ime_focus = 0;               // 0 nothing, 1 text, 2 a password
 static RECT g_ime_cursor = {-1, 0, 0, 0}; // on Android's screen: left, top, bottom; left < 0: not known
 static bool g_ime_inline = false;         // the app shows what is being composed
 static bool g_composing = false;
-static HWND g_ime_window = nullptr;
+static HWND g_ime_window = nullptr;       // the one with the keyboard: the main screen or an app
+static bool app_map(HWND w, RECT* r, SIZE* size, POINT* tapped); // see linux_windows.inc
 
 struct Imm { // loaded here, as a cloned process could not have it
     HMODULE lib = LoadLibraryA("imm32.dll");
@@ -24,10 +25,13 @@ static void ime_send(u32 type, const std::wstring& text) {
     link_put(IME_IN, type, s.data(), (u32)s.size());
 }
 static RECT ime_cursor() { // in the window
-    RECT r = screen_rect();
-    LONG sw = std::max<LONG>(g_sh->screen.width, 1), sh = std::max<LONG>(g_sh->screen.height, 1);
+    RECT r;
+    SIZE size{(LONG)g_sh->screen.width, (LONG)g_sh->screen.height};
+    POINT tapped = g_tapped;
+    if (!app_map(g_ime_window, &r, &size, &tapped)) r = screen_rect();
+    LONG sw = std::max<LONG>(size.cx, 1), sh = std::max<LONG>(size.cy, 1);
     RECT at = g_ime_cursor;
-    if (at.left < 0 && g_tapped.x >= 0) at = {std::max<LONG>(g_tapped.x - 40, 0), g_tapped.y - 24, 0, g_tapped.y + 24}; // the app does not say: probably where the user tapped
+    if (at.left < 0 && tapped.x >= 0) at = {std::max<LONG>(tapped.x - 40, 0), tapped.y - 24, 0, tapped.y + 24}; // the app does not say: probably where the user tapped
     if (at.left < 0) return {r.left + 16, r.bottom - 60, r.left + 18, r.bottom - 36};
     LONG x = r.left + at.left * (r.right - r.left) / sw;
     return {x, r.top + at.top * (r.bottom - r.top) / sh, x + 2, r.top + at.bottom * (r.bottom - r.top) / sh};
@@ -41,6 +45,10 @@ static void ime_place() {
     imm().ImmSetCompositionWindow(c, &f);
     imm().ImmSetCandidateWindow(c, &l);
     imm().ImmReleaseContext(g_ime_window, c);
+}
+static void ime_window(HWND w) { // this one has the keyboard now
+    g_ime_window = w;
+    imm().ImmAssociateContextEx(w, nullptr, g_ime_focus == 1 ? IACE_DEFAULT : 0);
 }
 static void ime_from_android(u32 type, const i32* v, size_t n) {
     if (!g_ime_window) return;

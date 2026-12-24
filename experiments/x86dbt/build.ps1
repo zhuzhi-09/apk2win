@@ -61,6 +61,7 @@ if ((Test-Path $d8) -and $A2W.JdkBin -and (Test-Path $platform)) {
     Run $d8 --min-api 34 --lib $platform --classpath $stubs --output "$out\x86dbt-desktop.jar" @(Get-ChildItem -Recurse -Filter *.class $cls | ForEach-Object { $_.FullName })
 }
 if ((Test-Path $d8) -and $A2W.JdkBin -and (Test-Path $platform)) { & (Join-Path $here 'ime\build.ps1') -Out $out }
+Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O2 -shared -fPIC '-Wl,-soname,libx86dbt_desktop.so' -o "$out\libx86dbt_desktop.so" (Join-Path $here 'desktop\native.c') -landroid -lnativewindow -ldl
 # fork for ZygoteTest, and what init does for the zygote.
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -shared -fPIC -o "$out\libzygotetest.so" (Join-Path $here 'zygotetest.c')
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -static -o "$out\zygote-init" (Join-Path $here 'zygote-init.c')

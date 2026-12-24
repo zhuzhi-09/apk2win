@@ -112,7 +112,7 @@ static void ctl_push(const std::string& m) { // a request to android-init.c
 
 // Properties that outlive the session, each in a file of its own in /data/property, as Android had it until version 9.
 // Only those that say whether somebody turned debugging on: the others are the same at each start here.
-static bool prop_stays(const std::string& name) { return name == "persist.sys.usb.config" || name.compare(0, 12, "persist.adb.") == 0; }
+static bool prop_stays(const std::string& name) { return name == "persist.sys.usb.config" || name == "persist.x86dbt.windows" || name.compare(0, 12, "persist.adb.") == 0; }
 
 // What init's property service does: any process may ask for a property to be set. True: done.
 static bool set_property(const std::string& name, const std::string& value) {

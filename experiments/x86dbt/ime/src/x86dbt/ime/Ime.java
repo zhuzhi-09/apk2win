@@ -27,24 +27,33 @@ public final class Ime extends InputMethodService {
     static final int FOCUS = 10, CURSOR = 11, COMPOSE = 20, COMMIT = 21; // as in linux_link.inc
     static final int NONE = 0, TEXT = 1, SECRET = 2; // what has the focus
 
-    private final Handler main = new Handler(Looper.getMainLooper());
-    private FileDescriptor link;
+    // One for the process. Android makes the service anew when the focus goes to another display (another window),
+    // and there is only one line to read from.
+    private static final Handler main = new Handler(Looper.getMainLooper());
+    private static FileDescriptor link;
+    private static Ime current;
     private int focus = NONE;
     private boolean composing;
 
     @Override public void onCreate() {
         super.onCreate();
-        try {
+        current = this;
+        if (link == null) try {
             link = Os.open("/dev/x86dbt", OsConstants.O_RDWR | OsConstants.O_CLOEXEC, 0);
-            new Thread(this::listen, "link").start();
+            new Thread(Ime::listen, "link").start();
         } catch (Exception e) { Log.w(TAG, "no window", e); }
+    }
+
+    @Override public void onDestroy() {
+        if (current == this) current = null;
+        super.onDestroy();
     }
 
     @Override public boolean onEvaluateInputViewShown() { super.onEvaluateInputViewShown(); return false; }
     @Override public boolean onEvaluateFullscreenMode() { return false; }
 
     private void send(int type, int... values) {
-        if (link == null) return;
+        if (link == null || current != this) return;
         ByteBuffer m = ByteBuffer.allocateDirect(4 + 4 * values.length).order(ByteOrder.LITTLE_ENDIAN);
         m.putInt(type);
         for (int v : values) m.putInt(v);
@@ -52,7 +61,7 @@ public final class Ime extends InputMethodService {
         try { Os.write(link, m); } catch (Exception e) { Log.w(TAG, "cannot send", e); }
     }
 
-    private void listen() {
+    private static void listen() {
         ByteBuffer m = ByteBuffer.allocateDirect(1 << 16).order(ByteOrder.LITTLE_ENDIAN);
         for (;;) {
             m.clear();
@@ -62,7 +71,7 @@ public final class Ime extends InputMethodService {
             m.flip();
             int type = m.getInt();
             String text = StandardCharsets.UTF_8.decode(m).toString();
-            main.post(() -> typed(type, text));
+            main.post(() -> { if (current != null) current.typed(type, text); });
         }
     }
 

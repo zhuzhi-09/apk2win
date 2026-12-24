@@ -66,8 +66,11 @@ static const int MAX_GL_OPEN = 32;
 struct SoundRing { volatile LONG run, format; volatile ULONGLONG alive; u32 rate, channels; volatile LONG64 written, played; u8 data[256 << 10]; }; // frames since the start; see linux_sound.inc
 static const int MAX_PTYS = 256;
 struct LinkRing { volatile LONG mu, head, tail; u8 data[1 << 20]; }; // see linux_link.inc
+struct AppBuffer { u64 id, size; HANDLE section; u32 width, height, stride; }; // handle of the first process
+struct AppScreen { volatile LONG display, mu, seq; int current; u32 next; AppBuffer buffers[6]; }; // see linux_windows.inc
 struct Shared {
     SoundRing sound;
+    AppScreen apps[32];
     LinkRing link[4];
     Screen screen;
     DWORD helper_pid;          // Windows' number of the process with the window
@@ -1183,6 +1186,7 @@ static std::shared_ptr<DrmFile> drm_open(bool card);
 static std::shared_ptr<SoundFile> sound_open(const std::string& gp);
 static std::shared_ptr<struct LinkFile> link_open();
 static u64 fuse_open();
+static long long app_present(const i32* a);
 static bool fuse_ready(u64 id);
 static long long fuse_read(Ctx* c, u64 id, bool nonblock, u64 buf, u64 len);
 static void fuse_mount(Ctx* c, const char* at, bool on);
@@ -3097,6 +3101,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             g_fds[(int)a0].nonblock = *(i32*)a2 != 0;
             RET(0);
         }
+        if (v.link && a1 == 0x5801) RET(app_present((i32*)a2));
         if (v.fuse && (u32)a1 == 0x8004E500) { // FUSE_DEV_IOC_CLONE: another descriptor for the same mount
             std::lock_guard<std::mutex> lk(g_fd_mu);
             auto it = g_fds.find((int)*(u32*)a2);
