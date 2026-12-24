@@ -88,17 +88,12 @@ static long long drm_read(DrmFile& f, u64 buf, u64 len) {
     f.events.pop_front();
     return 32;
 }
-static HANDLE screen_event() { // tells the helper to look
-    static HANDLE h = nullptr;
-    static DWORD owner = 0;
-    if (owner != GetCurrentProcessId()) { h = sig_event(-1000000, true); owner = GetCurrentProcessId(); }
-    return h;
-}
+static HANDLE screen_event() { return sig_event(-1000000, true); } // tells the helper to look
 static void drm_show(u32 fb) {
     if (!fb || fb > MAX_FBS || !g_sh->screen.fbs[fb - 1].id) return;
     g_sh->screen.fb = (LONG)fb;
     InterlockedIncrement(&g_sh->screen.seq);
-    SetEvent(screen_event());
+    if (HANDLE e = screen_event()) { SetEvent(e); CloseHandle(e); }
 }
 static void drm_flip_event(DrmFile& f, u64 user) {
     struct { u32 type, len; u64 user; u32 sec, usec, seq, crtc; } e{2, 32, user, 0, 0, (u32)g_sh->screen.seq, OBJ_CRTC};
@@ -390,9 +385,9 @@ static int display_main(char** argv) { // section, event name's process id
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     for (;;) {
-        DWORD w = MsgWaitForMultipleObjects(2, hs, FALSE, INFINITE, QS_ALLINPUT);
+        DWORD w = MsgWaitForMultipleObjects(2, hs, FALSE, 100, QS_ALLINPUT);
         if (w == WAIT_OBJECT_0 + 1) return 0;
-        if (w == WAIT_OBJECT_0 && seen != g_sh->screen.seq) {
+        if (seen != g_sh->screen.seq) {
             seen = g_sh->screen.seq;
             if (!g_window) {
                 WNDCLASSA c{CS_HREDRAW | CS_VREDRAW, screen_proc, 0, 0, GetModuleHandleA(nullptr), nullptr, LoadCursorA(nullptr, (LPCSTR)IDC_ARROW), nullptr, nullptr, "x86dbt"};
@@ -402,7 +397,7 @@ static int display_main(char** argv) { // section, event name's process id
                 LONG h = std::min<LONG>(g_sh->screen.height, (area.bottom - area.top) * 9 / 10), wd = h * g_sh->screen.width / g_sh->screen.height;
                 RECT r{0, 0, wd, h};
                 AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-                g_window = CreateWindowA("x86dbt", "Android", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, 0, r.right - r.left, r.bottom - r.top, nullptr, nullptr, c.hInstance, nullptr);
+                g_window = CreateWindowA("x86dbt", "Android", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, c.hInstance, nullptr);
             }
             InvalidateRect(g_window, nullptr, FALSE);
             UpdateWindow(g_window);
@@ -425,9 +420,9 @@ static RECT screen_rect() { // of the picture in the window, which keeps its pro
 static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     if (input_message(w, m, a, b)) return 0;
     switch (m) {
-    case WM_PAINT: {
+    case WM_PAINT: case WM_PRINTCLIENT: { // the latter: into a picture
         PAINTSTRUCT ps;
-        HDC dc = BeginPaint(w, &ps);
+        HDC dc = m == WM_PAINT ? BeginPaint(w, &ps) : (HDC)a;
         int i = g_sh->screen.fb - 1;
         const u8* p = i >= 0 ? screen_pixels(i) : nullptr;
         g_window = w;
@@ -441,7 +436,7 @@ static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
             ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
         }
         FillRect(dc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        EndPaint(w, &ps);
+        if (m == WM_PAINT) EndPaint(w, &ps);
         return 0;
     }
     case WM_DESTROY: PostQuitMessage(0); return 0;

@@ -381,6 +381,7 @@ static void drop_shared(u64 addr, u64 end, bool reuse) {
             MemfdView& v = g_memfd_views[i];
             if (reuse || v.base < addr || v.base + v.len > end) { i++; continue; }
             UnmapViewOfFile((void*)v.base);
+            CloseHandle(v.section);
             g_memfd_views.erase(g_memfd_views.begin() + i);
         }
     }

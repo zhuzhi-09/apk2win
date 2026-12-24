@@ -2070,3 +2070,9 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 用户解锁要靠干净的 `/data`：首次开机中途崩溃会留下半套锁屏密钥，之后永远解不开，这时用 `wipe.sh`。
 - 已知问题：偶尔开机卡在 `StartAudioService`（音频硬件服务没注册上）；权限控制器偶发段错误（地址 1）；图形是纯软件渲染。
 
+**目标达成（12-24 12:20）：窗口里用鼠标操作 Launcher3。** 启动：`experiments\x86dbt\android.ps1`（约 1 分钟；鼠标当手指，滚轮滚动，右键或 Esc 返回，中键回桌面，关窗口就结束）。截图 `D:\claude-work\win.png`。
+- 开机后 `android-init` 会自动：标记设备已完成设置（否则 HOME 键和设置都不理人）、关锁屏、报告满电（否则熄屏）、停用 9 个用不上的应用、让 SurfaceFlinger 自己合成全部图层（`1008`，否则合成器只输出最上面一层）。
+- 首次开机仍会出现锁屏一次，第二次起没有。
+- 换过 `/data` 或重新解包之后，要装入 `/vendor/bin/x86dbt-apexd`、`x86dbt.rc`、Vulkan 驱动、`iptables-restore`，并跑一次 `odrefresh`：现在靠 `x86dbt-scripts` 里的 `vs.sh`、`icd.sh`、`ai.sh`、`lc.sh`、`od.sh`，还没有合成一个安装脚本。
+- 接下来可做：每个应用约 350 MB 提交量，要继续压；接显卡；装第三方 APK 并试 arm64 转译；联网（DNS 走 netd）；偶发的 `StartAudioService` 卡住。
+

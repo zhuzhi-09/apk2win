@@ -226,7 +226,7 @@ static std::map<u64, BlockInfo> g_host_blocks;             // host_start -> Bloc
 static std::unordered_map<u64, std::vector<u64>> g_page_blocks; // guest_page -> list of guest block starts
 static std::unordered_set<u64> g_translated_pages;         // guest pages currently write-protected
 static std::unordered_set<u64> g_checked_ro_pages;         // guest pages already verified non-writable
-struct MemfdView { HANDLE section; u64 base, len, off, prot; };
+struct MemfdView { HANDLE section; u64 base, len, off, prot, id; }; // a handle of its own: the descriptor may be closed; id: of the memfd
 static std::mutex g_memfd_mu;
 static std::vector<MemfdView> g_memfd_views;
 static std::unordered_map<u64, std::vector<u64>> g_rw_to_rx_pages;
@@ -784,7 +784,7 @@ static void protect_code_page(u64 guest_addr) {
             if (page >= rx.base && page < rx.base + rx.len) {
                 u64 file_off = rx.off + (page - rx.base);
                 for (const auto& rw : g_memfd_views) {
-                    if (rw.section == rx.section && (rw.prot & 2) &&
+                    if (rw.id == rx.id && (rw.prot & 2) &&
                         file_off >= rw.off && file_off < rw.off + rw.len) {
                         u64 rw_page = rw.base + (file_off - rw.off);
                         DWORD old;
@@ -2368,7 +2368,9 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                     record_vma((u64)view, (u64)view + len, prot, obj.guest_path);
                 } else {
                     std::lock_guard<std::mutex> lk(g_memfd_mu);
-                    g_memfd_views.push_back({obj.section, (u64)view, len, off, prot});
+                    HANDLE own = nullptr;
+                    DuplicateHandle(GetCurrentProcess(), obj.section, GetCurrentProcess(), &own, 0, TRUE, DUPLICATE_SAME_ACCESS);
+                    g_memfd_views.push_back({own, (u64)view, len, off, prot, obj.id});
                 }
                 return (long long)(u64)view;
             }

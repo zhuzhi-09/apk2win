@@ -2219,6 +2219,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     for (PicSite* ps : g_pic_sites) delete ps;
     g_pic_sites.clear();
     ReleaseSRWLockExclusive(&g_xlate_lock);
+    for (auto& v : g_memfd_views) CloseHandle(v.section);
     g_memfd_views.clear(); g_simple_vmas.clear(); g_lazy_regions.clear();
     g_mmap_cursor = MMAP_MIN_ADDR;
     g_mmap32_cursor = 0x10000000ull;

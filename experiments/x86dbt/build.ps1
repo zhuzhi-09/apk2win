@@ -56,6 +56,9 @@ Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O2 -static -o "$o
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -o "$out\test-binder" (Join-Path $here 'test-binder.c') -lbinder_ndk -ldl
 # Android: a small init, and the Vulkan driver that passes everything on to SwiftShader.
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\android-init" (Join-Path $here 'android-init.c')
+Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O1 -o "$out\x86dbt-apexd" (Join-Path $here 'apex-service.c') -lbinder_ndk -llog
+Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O1 -o "$out\x86dbt-iptables-restore" (Join-Path $here 'iptables-restore.c')
+Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\test-unix" (Join-Path $here 'test-unix.c')
 Run python (Join-Path $here 'gen_vulkan_icd.py') "$sysroot\usr\include" "$out\vulkan-icd.inc"
 Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O2 -Wno-unused-function -shared -fPIC -fvisibility=hidden "-I$out" -o "$out\vulkan.x86dbt.so" (Join-Path $here 'vulkan-icd.c') -lnativewindow '-Wl,--unresolved-symbols=ignore-all'
 # Native Windows baseline, same compiler (the NDK has no lld-link: MSVC's linker links it).

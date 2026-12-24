@@ -109,6 +109,11 @@ if (Test-Path $rootfs) {
         $rZ = Run-Capture $dbt @('--rootfs', $rootfs, '/apex/com.android.art/bin/dalvikvm64', "-Xbootclasspath:$bcp", '-Xnoimage-dex2oat', '-Xzygote', '-cp', '/data/local/tmp/zygotetest.jar', 'ZygoteTest', '/data/local/tmp/libzygotetest.so')
         if ($rZ.Code -ne 0 -or ($rZ.Lines -join "`n") -notmatch 'ALL ZYGOTE TESTS PASSED') { throw "ZygoteTest failed (rc=$($rZ.Code))`n$($rZ.Lines -join "`n")" }
         Write-Host "  PASS [forked ART]: $(@($rZ.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks"
+        # Local sockets: message boundaries, descriptors on the way, abstract names.
+        Copy-Item (Join-Path $out 'test-unix') $tmp -Force
+        $rU = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', 'cd /data/local/tmp; ./test-unix')
+        if (($rU.Lines -join "`n") -notmatch 'ALL UNIX SOCKET TESTS PASSED') { throw "test-unix failed`n$($rU.Lines -join "`n")" }
+        Write-Host "  PASS [local sockets]: $(@($rU.Lines | Where-Object { $_ -match '^ok' }).Count) checks"
         # Android's own service manager and libbinder over our driver.
         $rB = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', '/system/bin/servicemanager & sleep 0.5; timeout 40 /data/local/tmp/test-binder; service list')
         $bl = $rB.Lines -join "`n"

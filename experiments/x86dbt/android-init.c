@@ -262,6 +262,12 @@ int main(int argc, char **argv) {
             s->pid = 0;
         } else if (s) start(s); else say("[init] there is no service %s\n", argv[i], 0);
     }
+    // "Disable HW overlays", as in the developer options: the composer shows one buffer, so
+    // SurfaceFlinger has to put all layers into it.
+    if (find("surfaceflinger") && find("surfaceflinger")->pid && !fork()) {
+        execl("/system/bin/sh", "sh", "-c", "while ! service check SurfaceFlinger | grep -q ': found'; do sleep 0.5; done; service call SurfaceFlinger 1008 i32 1", NULL);
+        _exit(127);
+    }
     for (bool booted = false;;) {
         char m[128], up[PROP_VALUE_MAX];
         if (!booted && __system_property_get("sys.boot_completed", up) && up[0] == '1') {
@@ -269,8 +275,13 @@ int main(int argc, char **argv) {
             // There is no setup wizard, which would say so; until then neither the home key nor the settings work.
             // Every app that Android keeps in the background costs 300 MB here.
             if (!fork()) {
-                execl("/system/bin/sh", "sh", "-c", "device_config put activity_manager max_cached_processes 4; settings put global device_provisioned 1; "
-                      "settings put secure user_setup_complete 1; settings put system screen_off_timeout 2147483647", NULL);
+                execl("/system/bin/sh", "sh", "-c", "for x in 'set ac 1' 'set level 100' 'set status 2'; do cmd battery $x; done; " // there is none, which it takes for an empty one
+                      "settings put global stay_on_while_plugged_in 7; locksettings set-disabled true; input keyevent WAKEUP; "
+                      "device_config put activity_manager max_cached_processes 4; settings put global device_provisioned 1; "
+                      "settings put secure user_setup_complete 1; settings put system screen_off_timeout 2147483647; "
+                      "for p in com.google.android.healthconnect.controller com.google.android.federatedcompute com.google.android.ondevicepersonalization.services "
+                      "com.google.android.rkpdapp com.google.android.cellbroadcastreceiver com.android.managedprovisioning com.android.dynsystem "
+                      "com.android.providers.calendar com.android.devicelockcontroller; do pm disable-user --user 0 $p; done", NULL);
                 _exit(127);
             }
         }
