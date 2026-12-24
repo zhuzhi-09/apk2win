@@ -2214,3 +2214,8 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 开机不久量到 3.7 GB，是装着的 Breezy Weather（arm64）在后台更新，单它就 740 MB：Berberis 的 `memfd:child` 占 384 MB（写时复制的表，实际在内存 298 MB）。系统本身没变。**arm64 应用的这张表以后要省**；量空载内存前先卸载测试应用。
 **下一步：** 1) 上面的内存；2) `/proc` 缺项和 maps 的偏移、inode；3) 联网（netd 的 DNS、ConnectivityService 要有一个网络）；4) 解码器服务；5) 传感器；6) Windows 输入法、多窗口、两种模式；7) 伪终端、PiliPlus、"文件"应用打不开内容。
 
+**进度（12-24 17:00）：`/proc` 补齐**（`linux_procfs.inc`）：limits、cgroup、mountinfo、mounts、environ、auxv、oom_score_adj（可写，lmkd 能设优先级了）、sys/kernel、sys/vm、sys/fs、net/*（只有表头）、vmstat、swaps、devices 等；status 补全；maps 有偏移、设备号、inode，和 stat 一致。采集脚本里的缺项从三十多个降到 10 个。
+- `X86DBT_MISSING=1` 打印没实现的系统调用。系统服务用到但缺的：27 mincore、222 timer_create（lmkd 的看门狗）、434 pidfd_open、448 process_mrelease、323 userfaultfd；54、55、49、51、44 是个别套接字种类。网易云启动后没有碰到新的未实现调用，它仍然退出。
+- 主程序（ELF 加载器放的段）在 maps 里还没有名字，应该是 `/system/bin/app_process64`。
+- **接着做：** 上面几个调用、主程序的 maps 名字、联网、解码器服务、传感器。
+

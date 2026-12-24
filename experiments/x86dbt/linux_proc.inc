@@ -22,6 +22,7 @@ struct ProcSlot {
     u32 uid[3], gid[3];        // real, effective, saved
     volatile DWORD main_winid; // Windows id of the main thread
     volatile LONG paged;       // see linux_pager.inc
+    volatile LONG oom_adj;     // /proc/<pid>/oom_score_adj; for lmkd
 };
 struct ThreadSlot {            // every thread but the main ones, for /proc/<pid>/task
     volatile LONG pid;         // 0 free, -1 being filled in
@@ -152,6 +153,7 @@ static ProcSlot* new_proc(int pid, int ppid, int pgid, int sid) {
         if (InterlockedCompareExchange(&p.state, 1, 0)) continue;
         p.pid = pid; p.ppid = ppid; p.pgid = pgid; p.sid = sid;
         p.status = 0; p.pending = 0; p.stop = 0; p.stop_news = 0; p.no_zombies = 0; p.winpid = p.main_winid = 0; p.utime = p.stime = 0;
+        p.oom_adj = g_me ? g_me->oom_adj : 0;
         memcpy(p.uid, g_cred.uid, sizeof p.uid); memcpy(p.gid, g_cred.gid, sizeof p.gid);
         return &p;
     }
@@ -1599,7 +1601,7 @@ static bool virtual_dir(const std::string& gp, std::vector<std::string>* names) 
     std::string rest;
     if (ProcSlot* p = proc_of(gp, &rest)) {
         if (rest.empty())
-            for (const char* n : {"\10cmdline", "\10comm", "\12cwd", "\12exe", "\4fd", "\10io", "\12root", "\10stat", "\10statm", "\10status", "\4task"}) v.push_back(n);
+            for (const char* n : {"\10auxv", "\10cgroup", "\10cmdline", "\10comm", "\12cwd", "\10environ", "\12exe", "\4fd", "\10io", "\10limits", "\10maps", "\10mountinfo", "\10mounts", "\10oom_score", "\10oom_score_adj", "\10personality", "\10wchan", "\12root", "\10stat", "\10statm", "\10status", "\4task"}) v.push_back(n);
         else if (rest == "/task") for (int tid : threads_of(p)) v.push_back("\4" + std::to_string(tid));
         else if (rest == "/fd" && p == g_me) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
@@ -1708,7 +1710,9 @@ static DWORD WINAPI load_sampler(LPVOID) {
     }
 }
 
+#include "linux_procfs.inc"
 static bool proc_file(const std::string& gp, std::string& out) {
+    if (system_file(gp, out)) return true;
     if (gp == "/proc/stat") {
         std::vector<CpuTimes> v = cpu_usage();
         CpuTimes sum{};
@@ -1758,6 +1762,7 @@ static bool proc_file(const std::string& gp, std::string& out) {
     char buf[1024];
     ProcUsage u;
     if ((rest == "/maps" || rest == "/smaps") && p != g_me) return ask_maps(p, out);
+    if (process_file(p, rest, out) || (rest.rfind("/net/", 0) == 0 && system_file("/proc" + rest, out))) return true;
     if (rest == "/stat" || rest == "/statm" || rest == "/status") {
         u = proc_usage(p);
         if (ref.task) if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, ref.thread ? ref.thread->winid : p->main_winid)) {
@@ -1784,6 +1789,8 @@ static bool proc_file(const std::string& gp, std::string& out) {
                  comm, g_umask, zombie ? "Z (zombie)" : p->stop ? "T (stopped)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, id, p->ppid,
                  p->uid[0], p->uid[1], p->uid[2], p->uid[1], p->gid[0], p->gid[1], p->gid[2], p->gid[1],
                  (unsigned long long)u.size >> 10, (unsigned long long)u.rss >> 10, (int)threads_of(p).size());
+        out = buf + status_rest(p, (int)threads_of(p).size(), u.rss);
+        return true;
     } else if (rest == "/io") {
         IO_COUNTERS io{};
         if (HANDLE h = p->state == 1 && p->winpid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p->winpid) : nullptr) {
@@ -2535,7 +2542,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (v.old && nr == 1) { // pthread_setname_np writes /proc/self/task/<tid>/comm
             std::string path, rest;
             { std::lock_guard<std::mutex> lk(g_fd_mu); FdObj& o = g_fds[(int)a0]; if (o.is_vfile) path = o.guest_path; }
-            if (written_vfile(path)) RET(a2);
+            if (written_vfile(path) || (!path.empty() && write_proc_file(path, std::string((const char*)a1, (size_t)std::min<u64>(a2, 64))))) RET(a2);
             TaskRef ref;
             if (!path.empty() && proc_of(path, &rest, &ref) == g_me && rest == "/comm") {
                 std::string name((const char*)a1, (size_t)std::min<u64>(a2, 15));

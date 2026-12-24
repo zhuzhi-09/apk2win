@@ -1215,6 +1215,8 @@ static void drop_code_range(u64 addr, u64 end) {
 // ---- VFS & Rootfs ----
 static std::string g_rootfs;
 static u64 g_args = 0, g_args_end = 0; // the program's arguments, on its stack
+static u64 g_env_end = 0; // the environment begins where the arguments end
+static std::string g_auxv;
 static void publish_args();
 static std::string g_cwd = "/";
 // Guest path of each symlink and its target. Threads resolve paths while others change links.
@@ -1440,7 +1442,7 @@ static u64 g_brk_cur = 0;
 // Simple VMA list for /proc/self/maps (needed by bionic stack detection & ART)
 // and what madvise needs to know. Sorted, without overlaps.
 enum : u8 { VMA_FILE, VMA_ANON, VMA_SHARED }; // private file or other, private anonymous, MAP_SHARED
-struct SimpleVma { u64 start, end, prot; std::string label; u8 kind = VMA_FILE; };
+struct SimpleVma { u64 start, end, prot; std::string label; u8 kind = VMA_FILE; u64 off = 0, ino = 0; }; // off, ino: of a file
 static std::vector<SimpleVma> g_simple_vmas;
 
 // Makes `addr` a border between entries and returns the first entry above it. g_vm_mu held.
@@ -1449,6 +1451,7 @@ static size_t split_vma(u64 addr) {
                                [](u64 a, const SimpleVma& v) { return a < v.end; });
     if (it != g_simple_vmas.end() && it->start < addr) {
         SimpleVma low = *it;
+        if (it->ino) it->off += addr - it->start;
         low.end = it->start = addr;
         it = g_simple_vmas.insert(it, std::move(low)) + 1;
     }
@@ -1466,10 +1469,10 @@ static void erase_vma(u64 start, u64 end) {
     erase_vma_locked(start, end);
 }
 
-static void record_vma(u64 start, u64 end, u64 prot, const std::string& label, u8 kind = VMA_FILE) {
+static void record_vma(u64 start, u64 end, u64 prot, const std::string& label, u8 kind = VMA_FILE, u64 off = 0, u64 ino = 0) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
     size_t i = erase_vma_locked(start, end);
-    g_simple_vmas.insert(g_simple_vmas.begin() + i, SimpleVma{start, end, prot, label, kind});
+    g_simple_vmas.insert(g_simple_vmas.begin() + i, SimpleVma{start, end, prot, label, kind, off, ino});
 }
 
 static bool find_vma(u64 addr, SimpleVma* out) {
@@ -1487,7 +1490,7 @@ static void protect_vma(u64 start, u64 end, u64 prot) {
     for (size_t k = i; k < j; k++) v[k].prot = prot;
     for (size_t k = std::min(j, v.size() - 1); k > 0 && k >= i; k--) {
         SimpleVma &a = v[k - 1], &b = v[k];
-        if (a.end != b.start || a.prot != b.prot || a.kind != b.kind || a.label != b.label) continue;
+        if (a.end != b.start || a.prot != b.prot || a.kind != b.kind || a.label != b.label || a.ino != b.ino || (a.ino && a.off + (a.end - a.start) != b.off)) continue;
         a.end = b.end;
         v.erase(v.begin() + k);
     }
@@ -2119,12 +2122,12 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
                 char r = (v.prot & 1) ? 'r' : '-';
                 char w = (v.prot & 2) ? 'w' : '-';
                 char x = (v.prot & 4) ? 'x' : '-';
-                snprintf(line, sizeof line, "%012llx-%012llx %c%c%c%c 00000000 00:00 0          %s\n",
-                         (unsigned long long)v.start, (unsigned long long)v.end, r, w, x, v.kind == VMA_SHARED ? 's' : 'p', v.label.c_str());
+                snprintf(line, sizeof line, "%llx-%llx %c%c%c%c %08llx %s %-26llu %s\n",
+                         (unsigned long long)v.start, (unsigned long long)v.end, r, w, x, v.kind == VMA_SHARED ? 's' : 'p', (unsigned long long)v.off, v.ino ? "00:01" : "00:00", (unsigned long long)v.ino, v.label.substr(0, 180).c_str());
                 oss << line;
             }
         }
-        snprintf(line, sizeof line, "%012llx-%012llx rw-p 00000000 00:00 0          [stack]\n",
+        snprintf(line, sizeof line, "%llx-%llx rw-p 00000000 00:00 0                          [stack]\n",
                  (unsigned long long)(STACK_TOP - g_stack_size), (unsigned long long)STACK_TOP);
         oss << line;
         out = oss.str();
@@ -2391,6 +2394,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         HANDLE shm = nullptr, image = nullptr;
         std::shared_ptr<BinderFile> binder;
         std::string name; // for /proc/<pid>/maps
+        u64 name_ino = 0;
         if (!anon) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
             auto it = g_fds.find(fd);
@@ -2398,6 +2402,8 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             const FdObj& o = it->second;
             binder = o.binder;
             name = o.guest_path;
+            if (o.is_memfd) name_ino = o.id >> 40;
+            else if (o.h != INVALID_HANDLE_VALUE) { BY_HANDLE_FILE_INFORMATION bi; if (GetFileInformationByHandle(o.h, &bi)) name_ino = ((u64)bi.nFileIndexHigh << 32) | bi.nFileIndexLow; }
             bool file = !o.is_memfd && !o.is_std && o.h != INVALID_HANDLE_VALUE;
             if (file && (o.acc == 1 || (shared && (prot & 2) && o.acc != 2))) return L_EACCES;
             write_back = file && shared && o.acc == 2;
@@ -2420,7 +2426,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                         file_at(image, false, at + full, len - full, off + full);
                         vm_commit(at + full, len - full, prot);
                     }
-                    record_vma(at, at + len, prot, name, shared ? VMA_SHARED : VMA_FILE);
+                    record_vma(at, at + len, prot, name, shared ? VMA_SHARED : VMA_FILE, off, name_ino);
                     return (long long)at;
                 }
                 if (!fixed) VirtualFree((void*)at, 0, MEM_RELEASE);
@@ -2580,7 +2586,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 vm_commit(base, len, prot);
             }
         }
-        record_vma(base, base + len, prot, name, anon ? VMA_ANON : shared ? VMA_SHARED : VMA_FILE);
+        record_vma(base, base + len, prot, name, anon ? VMA_ANON : shared ? VMA_SHARED : VMA_FILE, anon ? 0 : a5, name_ino);
         return (long long)base;
     }
     case 10: { // mprotect
@@ -3042,8 +3048,9 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         static std::mutex mu;
         static std::unordered_set<u64> seen;
         std::lock_guard<std::mutex> lk(mu);
-        if (seen.insert(nr).second && g_trace)
-            fprintf(stderr, "[dbt] unimplemented syscall %llu\n", (unsigned long long)nr);
+        static const bool tell = g_trace || getenv("X86DBT_MISSING");
+        if (seen.insert(nr).second && tell)
+            fprintf(stderr, "[dbt] unimplemented syscall %llu (%llx, %llx, %llx) in %s\n", (unsigned long long)nr, (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2, c->comm);
         return L_ENOSYS;
     }
     }
@@ -3334,7 +3341,10 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     auto push_str = [&](const char* s) { size_t n = strlen(s) + 1; sp -= n; memcpy(sp, s, n); return (u64)sp; };
     // In this order in memory, without gaps: programs that rename themselves write over it.
     std::vector<u64> av(args.size()), ev(env.size());
+    static const char* const machine = "x86_64";
+    u64 platform = push_str(machine);
     u64 execfn = push_str(execfn_s.c_str());
+    g_env_end = (u64)sp;
     for (size_t i = env.size(); i-- > 0;) ev[i] = push_str(env[i].c_str());
     g_args_end = (u64)sp;
     for (size_t i = args.size(); i-- > 0;) av[i] = push_str(args[i].c_str());
@@ -3351,13 +3361,16 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     w.push_back(0);
     for (u64 e : ev) w.push_back(e);
     w.push_back(0);
+    int id1[4];
+    __cpuid(id1, 1);
     u64 aux[][2] = {
         {3, main_elf.phdr_vaddr}, {4, main_elf.phent}, {5, main_elf.phnum},
         {6, 4096}, {7, at_base}, {9, main_elf.entry},
-        {11, g_cred.uid[0]}, {12, g_cred.uid[1]}, {13, g_cred.gid[0]}, {14, g_cred.gid[1]}, {16, 0}, {17, 100},
+        {11, g_cred.uid[0]}, {12, g_cred.uid[1]}, {13, g_cred.gid[0]}, {14, g_cred.gid[1]}, {15, platform}, {16, (u32)id1[3]}, {17, 100},
         {23, 0}, {25, random}, {31, execfn}, {0, 0}
     };
     for (auto& a : aux) { w.push_back(a[0]); w.push_back(a[1]); }
+    g_auxv.assign((const char*)aux, sizeof aux);
     if (w.size() & 1) w.push_back(0);
     sp -= w.size() * 8;
     memcpy(sp, w.data(), w.size() * 8);
