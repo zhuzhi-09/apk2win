@@ -2076,3 +2076,14 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 换过 `/data` 或重新解包之后，要装入 `/vendor/bin/x86dbt-apexd`、`x86dbt.rc`、Vulkan 驱动、`iptables-restore`，并跑一次 `odrefresh`：现在靠 `x86dbt-scripts` 里的 `vs.sh`、`icd.sh`、`ai.sh`、`lc.sh`、`od.sh`，还没有合成一个安装脚本。
 - 接下来可做：每个应用约 350 MB 提交量，要继续压；接显卡；装第三方 APK 并试 arm64 转译；联网（DNS 走 netd）；偶发的 `StartAudioService` 卡住。
 
+### M3.70 硬件图形加速（12-24 用户要求）
+
+**现状（已实测）：** 这台机器是 VMware 虚拟机，显卡是 `VMware SVGA 3D`。D3D11 硬件设备可用，功能级别 11_0；**没有任何 Vulkan 驱动**（`vkCreateInstance` 返回 -9）。克隆出来的进程不能用 D3D11（`8000ffff`），必须由普通的辅助进程来画。
+**所以不走 Vulkan，走 GLES：**
+1. 辅助进程（现有的 `dbt.exe --display`）加载 Windows 版 ANGLE（`libEGL.dll`、`libGLESv2.dll`，后端 D3D11，本机 Electron 类程序自带，只供开发用，分发时要自己编译）。
+2. 客体装一套自己的 `libEGL`/`libGLESv2` 驱动（`ro.hardware.egl=x86dbt`），把调用编成命令流，经共享内存环形缓冲送给辅助进程，每个客体线程一条，需要返回值的调用才同步等待。函数表可以像 `gen_vulkan_icd.py` 那样从头文件生成。
+3. 图形缓冲：先用 minigbm 的共享段（辅助进程上传、回读），跑通后改成辅助进程里的 D3D 纹理，跨进程只传编号，避免拷贝。
+4. SurfaceFlinger 的 RenderEngine 和应用的 HWUI 都用 `skiagl`，最后一帧由辅助进程直接显示，不再经过 GDI。
+**先做的验证（决定值不值得做）：** 在普通进程里用 ANGLE/D3D11 跑一段类似桌面的负载（大图模糊、多层混合，720x1280），和 SwiftShader 比帧时间。虚拟显卡不一定快很多。
+镜像里自带 gfxstream 的客体端（`libGLESv2_enc.so`、`libEGL_emulation.so`），但它要模拟器的宿主库配合，本机没装模拟器；要用得先问用户能否下载。
+
