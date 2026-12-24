@@ -1342,16 +1342,24 @@ static void drop_file_locks() {
 }
 
 // Locks on a BPF map, which Android's network daemons take to be the only ones to write to it.
-// In the slot: -1 is one writer, n are n readers. type: 0 read, 1 write, 2 none.
+// In the slot: -pid is one writer, n are n readers. type: 0 read, 1 write, 2 none.
 static bool bpf_lock(FdObj& o, int type) {
     volatile LONG& l = g_sh->bpf[o.id].lock;
-    if (o.bpf_lock == 2) InterlockedCompareExchange(&l, 0, -1);
+    const LONG me = -(LONG)g_pid;
+    if (o.bpf_lock == 2) InterlockedCompareExchange(&l, 0, me);
     else if (o.bpf_lock) InterlockedDecrement(&l);
     o.bpf_lock = 0;
     if (type == 2) return true;
     for (LONG v = l;; ) {
-        if (type ? v != 0 : v < 0) return false;
-        LONG was = InterlockedCompareExchange(&l, type ? -1 : v + 1, v);
+        if (v < 0) { // unless the writer is gone
+            ProcSlot* p = find_proc(-v);
+            if (p && p->state == 1) return false;
+            InterlockedCompareExchange(&l, 0, v);
+            v = l;
+            continue;
+        }
+        if (type && v) return false;
+        LONG was = InterlockedCompareExchange(&l, type ? me : v + 1, v);
         if (was == v) break;
         v = was;
     }
@@ -1790,7 +1798,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     else if (is_android() && gp.compare(0, 16, "/dev/input/event") == 0) { if (!(obj.input = input_open(gp))) return -19; }
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
         if (!(obj.binder = binder_open(dev))) return -12;
-    } else if (selinux_file(gp, obj.vdata)) (flags & 3 ? obj.is_devnull : obj.is_vfile) = true; // any context will do
+    } else if (selinux_file(gp, obj.vdata)) (flags & 3 && gp != SELINUX_ACCESS ? obj.is_devnull : obj.is_vfile) = true; // any context will do
     else if (gp.compare(0, 15, "/sys/fs/cgroup/") == 0 && !path_exists(gp) && path_exists(gp.substr(0, gp.rfind('/')))) {
         // The control files that a cgroup has. There is nothing to control: writes are accepted.
         std::string file = gp.substr(gp.rfind('/') + 1);
@@ -2357,6 +2365,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (v.old && nr == 1) { // pthread_setname_np writes /proc/self/task/<tid>/comm
             std::string path, rest;
             { std::lock_guard<std::mutex> lk(g_fd_mu); FdObj& o = g_fds[(int)a0]; if (o.is_vfile) path = o.guest_path; }
+            if (path == SELINUX_ACCESS) RET(a2);
             TaskRef ref;
             if (!path.empty() && proc_of(path, &rest, &ref) == g_me && rest == "/comm") {
                 std::string name((const char*)a1, (size_t)std::min<u64>(a2, 15));

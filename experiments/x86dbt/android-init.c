@@ -4,6 +4,7 @@
 //                               starts the named services in this order, and later those that
 //                               somebody asks for with "ctl.start". Runs until the session ends.
 #include <dirent.h>
+#include <stdbool.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -97,6 +98,7 @@ static void read_rc(const char *path) {
     }
     fclose(f);
 }
+static void directories(const char *rc);
 static void read_dir(const char *dir) {
     DIR *d = opendir(dir);
     struct dirent *e;
@@ -104,7 +106,7 @@ static void read_dir(const char *dir) {
     if (!d) return;
     while ((e = readdir(d))) {
         size_t n = strlen(e->d_name);
-        if (n > 3 && !strcmp(e->d_name + n - 3, ".rc")) { snprintf(p, sizeof p, "%s/%s", dir, e->d_name); read_rc(p); }
+        if (n > 3 && !strcmp(e->d_name + n - 3, ".rc")) { snprintf(p, sizeof p, "%s/%s", dir, e->d_name); directories(p); read_rc(p); }
     }
     closedir(d);
 }
@@ -190,6 +192,22 @@ int main(int argc, char **argv) {
     umask(0);
     for (unsigned i = 0; i < sizeof roots / sizeof *roots; i++) mkdir(roots[i], 0755);
     directories("/system/etc/init/hw/init.rc");
+    directories("/system/etc/init/hw/init.usb.rc");
+    // What SELinux knows about these services; everything is allowed, but the managers complain at every call.
+    static const char *const perms[] = {"add", "find", "list"};
+    for (int c = 0; c < 2; c++) {
+        char p[128];
+        const char *name = c ? "hwservice_manager" : "service_manager";
+        mkdir("/sys/fs/selinux", 0755);
+        mkdir("/sys/fs/selinux/class", 0755);
+        for (int i = -1; i < 4; i++) {
+            if (i < 0) snprintf(p, sizeof p, "/sys/fs/selinux/class/%s", name), mkdir(p, 0755), strcat(p, "/perms"), mkdir(p, 0755);
+            if (i < 0) continue;
+            if (i == 3) snprintf(p, sizeof p, "/sys/fs/selinux/class/%s/index", name); else snprintf(p, sizeof p, "/sys/fs/selinux/class/%s/perms/%s", name, perms[i]);
+            FILE *f = fopen(p, "w");
+            if (f) { fprintf(f, "%d", i == 3 ? 130 + c : i + 1); fclose(f); }
+        }
+    }
     mkdir("/data/user", 0711);
     static const char *const user0[] = {"user", "user_de", "system_ce", "system_de", "misc_ce", "misc_de", "vendor_ce", "vendor_de", "media", "storage_area", "misc/profiles/cur"}; // as "init_user0" does
     for (unsigned i = 0; i < sizeof user0 / sizeof *user0; i++) {
@@ -232,8 +250,15 @@ int main(int argc, char **argv) {
             if (!fork()) { execl("/system/bin/sh", "sh", "-c", argv[i] + 3, NULL); _exit(127); }
             continue;
         }
-        Service *s = find(argv[i]);
-        if (s) start(s); else say("[init] there is no service %s\n", argv[i], 0);
+        bool wait = !strncmp(argv[i], "exec:", 5); // until it has ended
+        Service *s = find(argv[i] + (wait ? 5 : 0));
+        if (wait && s) {
+            int st = 0;
+            start(s);
+            waitpid(s->pid, &st, 0);
+            say("[init] %s ended", s->name, 0); say("%s with status %#lx\n", "", st);
+            s->pid = 0;
+        } else if (s) start(s); else say("[init] there is no service %s\n", argv[i], 0);
     }
     for (;;) {
         char m[128];

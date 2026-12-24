@@ -2886,7 +2886,7 @@ extern "C" u64 dispatch(Ctx* c) {
         return lookup_or_translate(c->next_rip);
     }
     case K_SIGDELIVER:
-        if (static const bool show_it = getenv("X86DBT_SEGV") != nullptr; show_it && c->pending_sig == 11 && c->fault_addr >= 0x10000) show_crash(c);
+        if (static const bool show_it = getenv("X86DBT_SEGV") != nullptr; show_it && (c->pending_sig == 4 || c->pending_sig == 8 || (c->pending_sig == 11 && c->fault_addr >= 0x10000))) show_crash(c);
         return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, 0);
     case K_ASYNC: {
         u64 h = take_signal(c);

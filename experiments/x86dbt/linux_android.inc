@@ -2,12 +2,14 @@
 
 // ---- SELinux ----
 // Enabled, as Android insists, but permissive and without classes: then everything is allowed.
+static const char SELINUX_ACCESS[] = "/sys/fs/selinux/access"; // a question is written, then the answer read
 static bool selinux_file(const std::string& gp, std::string& out) {
     if (gp.size() > 13 && gp.compare(0, 6, "/proc/") == 0 && gp.compare(gp.size() - 13, 13, "/attr/current") == 0) out = std::string("u:r:su:s0", 10);
     else if (gp.compare(0, 16, "/sys/fs/selinux/") != 0 || GetFileAttributesA(guest_to_host("/system/bin").c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     else if (gp == "/sys/fs/selinux/status") { u32 s[5] = {1, 0, 0, 1, 0}; out.assign((char*)s, sizeof s); } // version, sequence, enforcing, policy loads, deny_unknown
     else if (gp == "/sys/fs/selinux/enforce" || gp == "/sys/fs/selinux/deny_unknown") out = "0";
     else if (gp == "/sys/fs/selinux/policyvers") out = "33";
+    else if (gp == SELINUX_ACCESS) out = "ffffffff ffffffff 0 ffffffff 1 0"; // whatever the question: allowed
     else if (gp == "/sys/fs/selinux/context") out = ""; // written to: is this a valid context?
     else return false;
     return true;
@@ -137,12 +139,12 @@ static void write_properties() {
         {"ro.vndk.version", ""}, {"ro.sf.lcd_density", "240"}, {"ro.opengles.version", "196610"}, {"ro.kernel.version", "6.6"},
         {"ro.config.low_ram", "false"}, {"dalvik.vm.heapsize", "512m"},
         {"dalvik.vm.heapgrowthlimit", "192m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
-        {"apexd.status", "ready"}, {"apex.all.ready", "true"}, {"odsign.verification.done", "1"}, {"odsign.verification.success", "1"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
+        {"ro.config.isolated_compilation_enabled", "false"}, {"apexd.status", "ready"}, {"apex.all.ready", "true"}, {"odsign.verification.done", "1"}, {"odsign.verification.success", "1"}, {"ro.property_service.version", "2"}, {"ro.crypto.state", "unsupported"}, {"persist.sys.timezone", "UTC"},
         // Graphics: everything through Vulkan, buffers from minigbm, composed on the CPU.
         {"sys.use_memfd", "true"}, {"ro.hardware.vulkan", "x86dbt"}, {"ro.hardware.egl", "angle"}, {"ro.hardware.gralloc", "minigbm"},
         {"ro.vendor.hwcomposer.mode", "client"}, {"ro.vendor.hwcomposer.display_finder_mode", "drm"},
     };
-    for (auto& m : more) props.emplace(m[0], m[1]);
+    for (auto& m : more) props[m[0]] = m[1];
     std::vector<u8> mem(PROP_AREA_SIZE);
     PropArea a{mem.data()};
     a.init();

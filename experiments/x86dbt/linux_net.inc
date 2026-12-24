@@ -887,7 +887,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
     }
     switch (nr) {
     case 41: { // socket
-        if (a0 == 16 && is_android()) { // AF_NETLINK: no device ever comes or goes
+        if ((a0 == 16 || a0 == 15) && is_android()) { // AF_NETLINK: no device ever comes or goes; AF_KEY
             int fd = add_net_fd(0, 16, true, a1);
             std::lock_guard<std::mutex> lk(g_fd_mu);
             g_fds[fd].net->silent = true;
