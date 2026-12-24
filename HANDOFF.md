@@ -2102,3 +2102,5 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 应用：低内存参数（`ro.config.low_ram` 之类）逐个试，`max_cached_processes=4` 要核实是否生效。
 - 目标：提交量 5 GB 以内，物理内存 2 GB 左右。是目标，不是已证实能到。
 
+**安排（12-24 中午）：** 用户今晚会给出连接宿主机或物理机的通道和调试方法，有老的 Intel 核显机器和新的 NVIDIA 机器各一台。所以 M3.70 等真显卡到位再做：先在 NVIDIA 上开发，再到 Intel 核显上验证兼容和性能。两台都要先确认 Vulkan 版本和 `VK_EXT_external_memory_host`，以及克隆进程里能不能直接用真显卡的 Vulkan 驱动（D3D11 不行，Vulkan 没试过），再决定转发 Vulkan 还是 GLES。在那之前先做 M3.71。
+
