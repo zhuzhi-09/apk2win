@@ -67,6 +67,7 @@ Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -o "$out\test-
 # Android: a small init, and the Vulkan driver that passes everything on to SwiftShader.
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\android-init" (Join-Path $here 'android-init.c')
 Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O1 -o "$out\x86dbt-apexd" (Join-Path $here 'apex-service.c') -lbinder_ndk -llog
+Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O2 -shared -fPIC -fvisibility=hidden '-Wl,-soname,libx86dbt_bridge.so' -o "$out\libx86dbt_bridge.so" (Join-Path $here 'native-bridge.c') -llog
 Run $clang --target=x86_64-linux-android34 --sysroot=$sysroot -O1 -o "$out\x86dbt-iptables-restore" (Join-Path $here 'iptables-restore.c')
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\test-unix" (Join-Path $here 'test-unix.c')
 Run $clang --target=x86_64-linux-android30 --sysroot=$sysroot -O1 -static -o "$out\test-wait" (Join-Path $here 'test-wait.c')

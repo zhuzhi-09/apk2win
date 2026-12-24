@@ -16,7 +16,7 @@ $services = @(
     'gpu', 'idmap2d', 'statsd', 'storaged',
     'mediametrics', 'vendor.audio-hal', 'audioserver', 'lmkd',
     'installd', 'media.swcodec', 'mediaextractor', 'media',
-    'drm', 'zygote'
+    'drm', 'cameraserver', 'zygote'
 )
 Write-Host "Android starts; its window comes in a few seconds, the home screen in about 20 seconds. Log: $Log"
 $old = $ErrorActionPreference

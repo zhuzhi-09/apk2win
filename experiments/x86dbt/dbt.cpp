@@ -150,6 +150,7 @@ struct alignas(64) Ctx {
     u64 vk_last;                // the Vulkan function it called last
     std::atomic<int> timer_sig; // the signal in `tpending` that is from a timer, and the timer's value
     u64 timer_value;
+    int trap_sig;               // the one it raises for an instruction, see tgkill
 };
 
 static const size_t CTX_ALLOC_SIZE = 0x4000; // Ctx, and from the second page on what xsave stores
@@ -1892,6 +1893,7 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
 
     frame->info.si_signo = sig;
     frame->info.si_code = sender > 0 ? 0 : sender < 0 ? -6 : 1; // SI_USER, SI_TKILL, SEGV_MAPERR
+    if (sender < 0 && c->trap_sig == sig) { frame->info.si_code = 1; c->trap_sig = 0; }
     if (int from = sig; sender < 0 && c->timer_sig.compare_exchange_strong(from, 0)) { frame->info.si_code = -2; memcpy((u8*)&frame->info + 24, &c->timer_value, 8); } // SI_TIMER
     frame->info.si_addr = sender ? (u64)abs(sender) : fault_addr; // si_pid and si_uid share its place
     if (sender > 0) sender_info((i32*)&frame->info, sig, sender);

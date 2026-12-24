@@ -192,6 +192,8 @@ static void write_properties() {
     props["ro.build.characteristics"] = "default";
     // Not for debugging: with this every app has a thread that looks for adbd each second.
     props["ro.debuggable"] = "0";
+    // See native-bridge.c.
+    if (props["ro.dalvik.vm.native.bridge"] == "libberberis_arm64.so" && GetFileAttributesA(guest_to_host("/system/lib64/libx86dbt_bridge.so").c_str()) != INVALID_FILE_ATTRIBUTES) props["ro.dalvik.vm.native.bridge"] = "libx86dbt_bridge.so";
     // init derives these from the values of the partitions.
     for (const char* k : {"brand", "device", "manufacturer", "model", "name"}) props.emplace(std::string("ro.product.") + k, props[std::string("ro.product.system.") + k]);
     for (const char* k : {"", "32", "64"}) props.emplace(std::string("ro.product.cpu.abilist") + k, props[std::string("ro.system.product.cpu.abilist") + k]);

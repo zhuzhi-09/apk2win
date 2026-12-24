@@ -3367,6 +3367,30 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (!v.pidfd) RET(-9);
         RET(nr == 448 ? 0 : do_kill(v.pidfd, (int)a1));
     }
+    case 310: case 311: { // process_vm_readv, process_vm_writev(pid, local, n, remote, n, flags)
+        ProcSlot* p = find_proc((int)a0);
+        if (!p || p->state != 1) RET(-3);
+        if (a5) RET(-22);
+        if (g_cred.uid[1] && p->uid[0] != g_cred.uid[1]) RET(-1);
+        bool self = p == g_me;
+        HANDLE h = self ? GetCurrentProcess() : OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, p->winpid);
+        if (!h) RET(-1);
+        auto* l = (Iov*)a1; auto* r = (Iov*)a3;
+        u64 li = 0, ri = 0, lo = 0, ro = 0, n = 0;
+        while (li < a2 && ri < a4) {
+            if (lo == l[li].len) { li++; lo = 0; continue; }
+            if (ro == r[ri].len) { ri++; ro = 0; continue; }
+            u64 at = r[ri].base + ro, k = std::min<u64>({l[li].len - lo, r[ri].len - ro, 4096 - (at & 4095)}); // some of the other's pages may not be there
+            SIZE_T got = 0;
+            SimpleVma v;
+            BOOL ok = nr == 310 ? ReadProcessMemory(h, (void*)at, (void*)(l[li].base + lo), k, &got) : WriteProcessMemory(h, (void*)at, (void*)(l[li].base + lo), k, &got);
+            if (!ok && nr == 310 && self && find_vma(at, &v) && v.prot & 1) { memset((void*)(l[li].base + lo), 0, (size_t)k); ok = TRUE; } // no memory yet: zeros
+            if (!ok) break;
+            lo += k; ro += k; n += k;
+        }
+        if (!self) CloseHandle(h);
+        RET(n || li >= a2 || ri >= a4 ? (long long)n : -14);
+    }
     case 435: RET(-38); // clone3: callers fall back to clone
     case 59: RET(do_execve(c, (const char*)a0, (char**)a1, (char**)a2));
     case 61: RET(do_wait4(c, (int)a0, (u32*)a1, a2, a3));
@@ -3404,7 +3428,16 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             WaitForSingleObject(c->wake_ev, 20);
         }
         [[fallthrough]];
-    case 231: exit_proc((int)(a0 & 0xFF) << 8);
+    case 231:
+        if (getenv("X86DBT_EXIT") && is_android()) {
+            std::string way; // the libraries on the stack
+            SimpleVma v;
+            u64* sp = (u64*)c->gpr[4];
+            u64 top = find_vma(c->gpr[4], &v) ? v.end : STACK_TOP;
+            for (int i = 0; i < 400 && (u64)(sp + i) < top && way.size() < 500; i++) if (sp[i] >> 40 && find_vma(sp[i], &v) && v.prot & 4) { char b[160]; snprintf(b, sizeof b, " %s+%llx", v.label.substr(v.label.rfind('/') + 1).c_str(), (unsigned long long)(sp[i] - v.start + v.off)); way += b; }
+            fprintf(stderr, "[dbt] exit call %llu(%llx) from%s\n", (unsigned long long)nr, (unsigned long long)a0, way.c_str());
+        }
+        exit_proc((int)(a0 & 0xFF) << 8);
     case 62: RET(do_kill((int)a0, (int)a1));
     case 129: // rt_sigqueueinfo
         if (is_android() && a1 == 35) RET(-3); // "dump your stacks": that takes ptrace, and would end the process
@@ -3413,6 +3446,15 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         int tid = (int)(nr == 200 ? a0 : a1), sig = (int)(nr == 200 ? a1 : a2);
         if (sig < 0 || sig > 64) RET(-22);
         if (sig == 35 && is_android()) RET(-3);
+        // The translator for arm64 raises the signals of guest instructions that trap. A handler expects to be told of
+        // the instruction then (TRAP_BRKPT), not of a kill. What the guest itself raises comes through syscall().
+        if (nr == 297 && sig == 5 && is_android()) { // (SIGILL with such a code it takes for a fault of its own)
+            SimpleVma v;
+            u64* sp = (u64*)c->gpr[4];
+            u64 top = find_vma(c->gpr[4], &v) ? v.end : STACK_TOP;
+            for (int i = 1; i < 32 && (u64)(sp + i) < top && !c->trap_sig; i++) if (sp[i] >> 40 && find_vma(sp[i], &v) && v.prot & 4 && v.label.find("/libberberis_") != std::string::npos) c->trap_sig = sig;
+            if (find_vma(sp[0], &v) && v.prot & 4 && v.label.find("/libberberis_") != std::string::npos) c->trap_sig = 0;
+        }
         if (nr == 200 || a0 == g_pid) {
             std::lock_guard<std::mutex> lk(g_threads_mu);
             for (Ctx* t : g_threads) {

@@ -154,6 +154,22 @@ static void private_maps(void) {
     p[0] = 'g'; p[(24 << 20) - 1] = 'h';
     p = mremap(p, 24 << 20, 25 << 20, MREMAP_MAYMOVE);
     CHECK("mremap grows a big mapping", p != MAP_FAILED && p[0] == 'g' && p[(24 << 20) - 1] == 'h' && !p[(25 << 20) - 1], "%p", p);
+    { // of a file, too: storage libraries of apps do that
+        int f = open("test-mem.big", O_RDWR | O_CREAT | O_TRUNC, 0600);
+        ftruncate(f, 300000);
+        char *m = mmap(0, 128 << 10, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+        pwrite(f, "later", 5, 200000);
+        m[5] = 'M';
+        m = mremap(m, 128 << 10, 256 << 10, MREMAP_MAYMOVE);
+        CHECK("mremap grows a shared file mapping", m != MAP_FAILED && m[5] == 'M' && !memcmp(m + 200000, "later", 5), "%p", m);
+        m[250000] = 'E';
+        munmap(m, 256 << 10);
+        char e[2] = "";
+        pread(f, e, 1, 250000); pread(f, e + 1, 1, 5);
+        CHECK("and the file gets what is written there", e[0] == 'E' && e[1] == 'M', "%d %d", e[0], e[1]);
+        close(f);
+        unlink("test-mem.big");
+    }
     munmap(p, 25 << 20);
 
     p = mmap(NULL, 64 << 20, RW, ANON | MAP_NORESERVE, -1, 0); // lazy

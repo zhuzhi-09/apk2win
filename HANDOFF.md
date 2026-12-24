@@ -2264,3 +2264,14 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - `X86DBT_MISSING=1` 还会列出被拒绝的调用（`refused:`）。整个系统只有十来种，没有一种来自网易云。
 - **网易云**：主程序在 `maps` 里有名字之后，退出码从 28 变成 208（稳定），仍在一个后台线程里主动退出。
 
+### M4.8 arm64 一致性、系统服务、命名空间（12-24 20:00，已实测）
+
+- `tools/probe/arm64.c`：arm64 程序在真机上必然看到的行为（信号现场、寄存器、自修改代码、系统调用、libc 与文件是否一致），手机和我们各跑一遍对比。Digitalis 大部分都对。修了：`brk` 的 `si_code`（转译器用 `raise()` 自己发信号，内核里认出来改成 `TRAP_BRKPT`；SIGILL 不能这样改，它会当成自己崩溃）、`process_vm_readv/writev`。还差：`ptrace`（真机可用，我们 ENOSYS）、`hlt` 应为 SIGILL、`AT_PLATFORM` 为空、没有 ESR 信息、未知调用在真机上会被 seccomp 用 SIGSYS 终止。
+- **ABI 信息**：只有 arm64 库的应用以前看到 `Build.CPU_ABI=x86_64`，而 `os.arch=aarch64`。老版本 AOSP 会一起改，安卓 16 只剩 `os.arch`。`native-bridge.c`（`libx86dbt_bridge.so`）包在 Berberis 外面补上这一步，其余原样转发。`tools/probe/abiapp` 是检查用的最小应用。
+- **系统服务**：以前提取脚本按"电脑没有这些硬件"删掉了功能声明，结果 `WifiManager` 等是空的。`x86dbt-features.xml` 加回 Wi-Fi、电话、USB（状态如实是关闭、无卡）。蓝牙不加：`com.android.bluetooth` 没有硬件服务会反复崩溃。`cameraserver` 默认启动。
+- **链接器命名空间**：以前是手写的一个公共空间；现在开机时用安卓自带的 `linkerconfig` 生成（3072 行，手机 3151 行）。旧配置备份在 `D:\claude-work\linkerconfig-old`。
+- **修了翻译器崩溃**：较大的共享文件映射用 `mremap` 扩大时，新增部分还没有内存就去读。米游社因此退出（退出码 98 = dbt 自己崩溃，99 = `die`）。它现在走到启动页，然后被自己的 `TimeoutException` 结束（我们太慢）。
+- **酷安能正常打开。**
+- **网易云的结论**：退出是 `libnesec-x86.so`（易盾自带的 x86 原生模块，不经过转译器）在后台线程里调用 `exit`，参数是个地址，所以退出码 28、208 都没有意义。安装包和手机上的校验值相同，签名正确。公开资料：Waydroid 上用 libhoudini 能开、用 libndk 不能（一篇博客，没写版本）。是加固库自己的决定；原因要看它内部才知道，按约定不做。
+- **libhoudini**：用户同意在本机做对照。下载的版本（supremegamers 仓库，安卓 13 那份）启动时声明"仅限 Windows 版 Google Play 游戏"并对任何程序都报致命错误，没法对照，已换回。不附带、不托管、不自动下载；开源后转译器可由用户自行替换。文件在 `D:\claude-work\houdini`，`nb.sh` 切换。
+

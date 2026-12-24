@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What programs expect of every device. The services are there and say how things are: Wi-Fi off,
+     no SIM card. Without these lines there would be no such services at all, and WifiManager would be null. -->
+<permissions>
+    <feature name="android.hardware.wifi" />
+    <feature name="android.hardware.telephony" />
+    <feature name="android.hardware.telephony.radio.access" />
+    <feature name="android.hardware.telephony.subscription" />
+    <feature name="android.hardware.telephony.calling" />
+    <feature name="android.hardware.telephony.data" />
+    <feature name="android.hardware.telephony.messaging" />
+    <feature name="android.hardware.usb.host" />
+</permissions>

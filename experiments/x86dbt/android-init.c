@@ -254,6 +254,11 @@ int main(int argc, char **argv) {
         {"/dev/socket", 0777, 0, 0}, {"/dev/cpuset", 0555, 1000, 1000}, {"/dev/cpuset/top-app", 0755, 1000, 1000}, {"/dev/cpuctl", 0555, 1000, 1000}, {"/dev/memcg", 0555, 0, 0}, {"/tmp", 0771, 2000, 2000}};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
         if (!stat(modes[i].path, &st) && ((st.st_mode & 07777) != modes[i].mode || st.st_uid != modes[i].uid || st.st_gid != modes[i].gid)) { chown(modes[i].path, modes[i].uid, modes[i].gid); chmod(modes[i].path, modes[i].mode); }
+    // Which libraries see which: made by Android's own tool, as at each start of a device.
+    if (!access("/apex/com.android.runtime/bin/linkerconfig", X_OK)) {
+        mkdir("/linkerconfig", 0755);
+        system("/apex/com.android.runtime/bin/linkerconfig --target /linkerconfig 2>/dev/null");
+    }
     static const char *const env[][2] = {{"ANDROID_BOOTLOGO", "1"}, {"ANDROID_ROOT", "/system"}, {"ANDROID_ASSETS", "/system/app"}, {"ANDROID_DATA", "/data"}, {"ANDROID_STORAGE", "/storage"},
         {"ANDROID_ART_ROOT", "/apex/com.android.art"}, {"ANDROID_I18N_ROOT", "/apex/com.android.i18n"}, {"ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"}, {"EXTERNAL_STORAGE", "/sdcard"},
         {"PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"}};

@@ -711,6 +711,11 @@ static long long guest_mremap(u64 old_addr, u64 old_size, u64 new_size, u64 flag
         });
         if (!ok) return -12;
     }
+    if (big && new_len > old_len) { // what is added to a shared file mapping gets the file's content, so it needs memory now
+        bool file = false;
+        { std::lock_guard<std::mutex> lk(g_map_mu); for (auto& m : g_file_maps) file |= m.start < old_addr + old_len && m.end >= old_addr + old_len; }
+        if (file && !vm_commit(dst + old_len, new_len - old_len, 3)) return -12;
+    }
     copy_mapped(dst, old_addr, old_len);
     move_file_maps(old_addr, old_len, dst, new_len);
     if (big) {
@@ -725,7 +730,7 @@ static long long guest_mremap(u64 old_addr, u64 old_size, u64 new_size, u64 flag
         if (big) add_lazy_region(old_addr, old_addr + old_len, vma.prot);
         else vm_commit(old_addr, old_len, vma.prot);
     } else guest_munmap(old_addr, old_len);
-    record_vma(dst, dst + new_len, vma.prot, vma.label, vma.kind);
+    record_vma(dst, dst + new_len, vma.prot, vma.label, vma.kind, vma.ino ? vma.off + (old_addr - vma.start) : 0, vma.ino);
     return (long long)dst;
 }
 
