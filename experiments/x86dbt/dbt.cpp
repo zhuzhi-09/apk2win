@@ -15,6 +15,7 @@
 #include <ws2tcpip.h>
 #include <afunix.h>
 #include <windows.h>
+#include <winioctl.h>
 #include <iphlpapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -1452,6 +1453,7 @@ struct FdObj {
     bool is_mem = false;                   // /proc/self/mem, or pagemap
     std::shared_ptr<struct SoundFile> snd; // see linux_sound.inc
     std::shared_ptr<struct LinkFile> link; // see linux_link.inc
+    bool is_fuse = false;                  // `id` tells which, see linux_fuse.inc
     std::string vdata;
     size_t vpos = 0;
     bool cloexec = false;

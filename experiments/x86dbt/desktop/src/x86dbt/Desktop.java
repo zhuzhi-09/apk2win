@@ -21,6 +21,7 @@ import android.os.Process;
 import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
+import java.io.File;
 import java.io.FileDescriptor;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
@@ -28,6 +29,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The part of the desktop that has to run inside Android: a program of its own, started by android-init.c
@@ -81,7 +83,7 @@ public final class Desktop {
     }
 
     // ---- The line to the window, see linux_link.inc ----
-    static final int CLIP = 1, CLIP_SECRET = 2;
+    static final int CLIP = 1, CLIP_SECRET = 2, SCAN = 3;
     static final int CLIP_MAX = 300000;
     static FileDescriptor link;
     static ClipboardManager clipboard;
@@ -104,8 +106,19 @@ public final class Desktop {
             m.flip();
             int type = m.getInt();
             String text = StandardCharsets.UTF_8.decode(m).toString();
-            main.post(() -> { if (type == CLIP) copiedInWindows(text); });
+            if (type == SCAN) scan(text);
+            else main.post(() -> { if (type == CLIP) copiedInWindows(text); });
         }
+    }
+
+    /** Tells the media library of a file, or with "*" to look everywhere. By the command, as this program is no app. */
+    static void scan(String path) {
+        boolean all = path.equals("*");
+        try {
+            java.lang.Process scan = new ProcessBuilder("/system/bin/content", "call", "--uri", "content://media", "--method", all ? "scan_volume" : "scan_file", "--arg", all ? "external_primary" : path)
+                    .redirectErrorStream(true).redirectOutput(new File("/dev/null")).start();
+            if (!scan.waitFor(30, TimeUnit.SECONDS)) scan.destroy(); // the clipboard waits for this thread, too
+        } catch (Exception e) { Log.w(TAG, "cannot scan " + path, e); }
     }
 
     static void copiedInWindows(String text) {

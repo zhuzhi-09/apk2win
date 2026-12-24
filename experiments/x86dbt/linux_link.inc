@@ -5,6 +5,7 @@
 
 enum { LINK_IN, LINK_OUT, IME_IN, IME_OUT }; // to Android, to Windows
 enum { MSG_CLIP = 1, MSG_CLIP_SECRET = 2 }; // text was copied; and is not for the history of the clipboard
+enum { MSG_SCAN = 3 };                          // a file that the media library should look at, or "*"
 enum { MSG_FOCUS = 10, MSG_CURSOR = 11 };       // from the input method: i32 0 nothing, 1 text, 2 a password; i32 x, top, bottom on the screen, or -1
 enum { MSG_COMPOSE = 20, MSG_COMMIT = 21 };     // to it: the text that is being composed; text that is done
 struct LinkFile { int in; };

@@ -406,6 +406,7 @@ static int display_main(char** argv) { // section, event name's process id, root
     g_source = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, g_root_winpid);
     if (!g_sh || !g_source) return 1;
     std::thread(gl_main).detach();
+    std::thread(media_watcher).detach();
     if (HANDLE t = CreateThread(nullptr, 0, sound_thread, getenv("X86DBT_SHOT") ? (void*)1 : nullptr, 0, nullptr)) CloseHandle(t);
     const char* shot = getenv("X86DBT_SHOT"); // instead of a window: the picture goes to this file
     HANDLE hs[] = {screen_event(), g_source};
@@ -414,6 +415,7 @@ static int display_main(char** argv) { // section, event name's process id, root
     if (shot) for (;;) {
         DWORD w = WaitForMultipleObjects(2, hs, FALSE, 500);
         if (w == WAIT_OBJECT_0 + 1) return 0;
+        media_tick();
         if (seen != g_sh->screen.seq && GetTickCount64() - saved > 400) { seen = g_sh->screen.seq; saved = GetTickCount64(); save_screen(shot); }
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

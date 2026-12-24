@@ -76,6 +76,7 @@ struct Shared {
     GlOpen gl_open[MAX_GL_OPEN];
     volatile LONG next_id;     // last pid/tid handed out
     volatile LONG logd_up;     // see write_log
+    volatile LONG fuse_next, fuse_gone, fuse_greeted[64]; // see linux_fuse.inc
     volatile LONG booted;      // Android is up, and can be asked to shut down
     volatile LONG fg_pgid;     // foreground process group of the terminal
     volatile LONG pty_pgrp[MAX_PTYS]; // and of the pseudo terminals, see linux_pty.inc
@@ -910,9 +911,10 @@ static bool gl_wanted();
 #include "linux_android.inc"
 
 // /dev/shm of a normal Linux: a directory for all, empty after each start.
+static void join_storage();
 static void set_up_shm(bool first) {
     if (GetFileAttributesA(guest_to_host("/usr/bin").c_str()) == INVALID_FILE_ATTRIBUTES) { // Android has none
-        if (first) write_properties();
+        if (first) { write_properties(); join_storage(); }
         return;
     }
     std::string dir = guest_to_host("/dev/shm");
@@ -1174,11 +1176,16 @@ struct FdView {
     int pidfd;
     std::shared_ptr<struct SoundFile> snd;
     std::shared_ptr<struct LinkFile> link;
+    bool fuse;
 };
 
 static std::shared_ptr<DrmFile> drm_open(bool card);
 static std::shared_ptr<SoundFile> sound_open(const std::string& gp);
 static std::shared_ptr<struct LinkFile> link_open();
+static u64 fuse_open();
+static bool fuse_ready(u64 id);
+static long long fuse_read(Ctx* c, u64 id, bool nonblock, u64 buf, u64 len);
+static void fuse_mount(Ctx* c, const char* at, bool on);
 static bool link_ready(const struct LinkFile& f);
 static long long link_read(Ctx* c, const struct LinkFile& f, bool nonblock, u64 buf, u64 len);
 static long long link_write(const struct LinkFile& f, u64 buf, u64 len);
@@ -1215,7 +1222,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd, o.link};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd, o.link, o.is_fuse};
     return true;
 }
 
@@ -1451,6 +1458,7 @@ static int poll_fd(int fd, int events) {
     if (v.pidfd) { ProcSlot* p = find_proc(v.pidfd); return !p || p->state != 1 ? events & 1 : 0; }
     if (v.drm) return r | (drm_has_event(*v.drm) ? events & 1 : 0);
     if (v.input) return r | (input_ready(*v.input) ? events & 1 : 0);
+    if (v.fuse) return r | (fuse_ready(v.id) ? events & 1 : 0);
     if (v.link) return r | (link_ready(*v.link) ? events & 1 : 0);
     if (v.net && net_is_silent(*v.net)) return r | (net_has_reply(*v.net) ? events & 1 : 0);
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
@@ -2180,6 +2188,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     } else if (is_android() && gp == DMA_HEAP) obj.is_devnull = true; // see dma_heap_ioctl
     else if (is_android() && gp.compare(0, 9, "/dev/snd/") == 0) { if (getenv("X86DBT_MISSING")) fprintf(stderr, "[dbt] sound: open %s\n", gp.c_str()); if (!(obj.snd = sound_open(gp))) return -2; }
     else if (is_android() && (gp == "/dev/dri/card0" || gp == "/dev/dri/renderD128")) obj.drm = drm_open(gp == "/dev/dri/card0");
+    else if (is_android() && gp == "/dev/fuse") { obj.is_fuse = true; obj.id = fuse_open(); }
     else if (is_android() && gp == "/dev/x86dbt") { if (!(obj.link = link_open())) return -2; }
     else if (is_android() && gp.compare(0, 16, "/dev/input/event") == 0) { if (!(obj.input = input_open(gp))) return -19; }
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
@@ -2302,7 +2311,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         st->st_mode = 0100666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; st->st_size = (i64)v.size();
         return 0;
     }
-    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0 || gp == "/dev/kmsg" || gp == DMA_HEAP || gp == "/dev/snd/pcmC0D0p" || gp == "/dev/snd/controlC0") && is_android())) {
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0 || gp == "/dev/kmsg" || gp == "/dev/fuse" || gp == DMA_HEAP || gp == "/dev/snd/pcmC0D0p" || gp == "/dev/snd/controlC0") && is_android())) {
         memset(st, 0, sizeof *st);
         if (gp.compare(0, 9, "/dev/dri/") == 0 && gp != "/dev/dri/card0" && gp != "/dev/dri/renderD128") return -2;
         st->st_rdev = gp == "/dev/dri/card0" ? 226 << 8 : gp == "/dev/dri/renderD128" ? 226 << 8 | 128 : 0;
@@ -2349,6 +2358,7 @@ static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 
 #include "linux_sound.inc"
 #include "linux_bpf.inc"
 #include "linux_link.inc"
+#include "linux_fuse.inc"
 #include "linux_drm.inc"
 #include "linux_vulkan.inc"
 
@@ -2904,6 +2914,11 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             }
             RET(n);
         }
+        if (v.fuse) {
+            u64 all = 0;
+            for (u64 i = 0; i < cnt; i++) all += iov[i].len;
+            RET(rd ? fuse_read(c, v.id, v.nonblock, iov[0].base, iov[0].len) : (long long)all);
+        }
         if (v.link) RET(rd ? link_read(c, *v.link, v.nonblock, iov[0].base, iov[0].len) : link_write(*v.link, iov[0].base, iov[0].len));
         if (v.input) {
             if (!rd) RET(input_write(*v.input, iov[0].base, iov[0].len));
@@ -3082,6 +3097,13 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             g_fds[(int)a0].nonblock = *(i32*)a2 != 0;
             RET(0);
         }
+        if (v.fuse && (u32)a1 == 0x8004E500) { // FUSE_DEV_IOC_CLONE: another descriptor for the same mount
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            auto it = g_fds.find((int)*(u32*)a2);
+            if (it == g_fds.end() || !it->second.is_fuse) RET(-22);
+            g_fds[(int)a0].id = it->second.id;
+            RET(0);
+        }
         if (v.net && v.net->family >= PTY_FAMILY) RET(pty_ioctl_guest(v.net, (u32)a1, a2));
         if (v.net && a1 >= 0x8910 && a1 <= 0x8933) RET(is_android() ? interface_ioctl((u32)a1, a2) : -25);
         if (v.net && a1 == 0x541B) {
@@ -3089,6 +3111,14 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             if (n >= 0) *(i32*)a2 = (i32)n;
             RET(n < 0 ? n : 0);
         }
+        // Project numbers for quotas, and flags for files to inherit them. vold makes the directories of the apps on the
+        // shared storage, and gives up without. There are no quotas: nobody asks for the numbers again.
+        if (is_android() && (v.dir || (v.h != INVALID_HANDLE_VALUE && !v.tty && !v.pipe && !v.old)))
+            switch ((u32)a1) {
+            case 0x801C581F: touch_pages(a2, 28); memset((void*)a2, 0, 28); RET(0); // FS_IOC_FSGETXATTR
+            case 0x80086601: *(u32*)a2 = 0; RET(0);                                 // FS_IOC_GETFLAGS
+            case 0x401C5820: case 0x40086602: RET(0);                               // FSSETXATTR, SETFLAGS
+            }
         if (!v.tty) RET(-25);
         switch (a1) {
         case 0x5401: memcpy((void*)a2, g_sh->termios, 36); RET(0);
@@ -3715,8 +3745,10 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     // The zygote gives every app its own view of the mounts. There is one for all here.
     case 165:
         if (!g_cred.uid[1] && a1 && a2 && !strcmp((const char*)a2, "tmpfs")) g_tmpfs.insert(std::string((const char*)a1) + "/");
+        if (!g_cred.uid[1] && a1 && ((a2 && !strcmp((const char*)a2, "fuse")) || ((a3 & 0x1000) && a0 && !strcmp((const char*)a0, "/data/media")))) fuse_mount(c, (const char*)a1, true);
         RET(g_cred.uid[1] ? -1 : 0);
-    case 166: case 272: case 308: RET(g_cred.uid[1] ? -1 : 0); // mount, umount2, unshare, setns
+    case 166: if (!g_cred.uid[1] && a0) fuse_mount(c, (const char*)a0, false); RET(g_cred.uid[1] ? -1 : 0);
+    case 272: case 308: RET(g_cred.uid[1] ? -1 : 0); // mount, umount2, unshare, setns
     case 125: for (int i = 0; a1 && i < 3; i++) { ((u32*)a1)[i] = (u32)g_caps[i]; ((u32*)a1)[i + 3] = (u32)(g_caps[i] >> 32); } RET(0); // capget
     case 135: RET(0); // personality
     case 98: case 100: { // getrusage, times

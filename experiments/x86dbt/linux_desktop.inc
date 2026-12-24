@@ -1,6 +1,8 @@
 // What makes the window of Android a part of the Windows desktop. Included by linux_drm.inc; all of
 // this runs in the display helper.
 
+#include "linux_media.inc"
+
 static HWND g_frame = nullptr;
 static ULONGLONG g_title_until = 0; // when it is just "Android" again
 static void show_title(const std::wstring& text, int seconds) {
@@ -142,6 +144,7 @@ static void clip_from_android(const std::string& s, bool secret) {
 
 #include "linux_ime.inc"
 static void link_tick() { // what Android says
+    media_tick();
     static std::vector<u8> room(sizeof(LinkRing::data));
     u32 type;
     for (long long n; (n = link_get(LINK_OUT, &type, room.data(), room.size())) >= 0;)

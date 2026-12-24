@@ -270,6 +270,8 @@ int main(int argc, char **argv) {
         "/sys/devices/virtual", "/sys/kernel", "/sys/kernel/debug", "/sys/kernel/tracing", "/sys/class/thermal", "/sys/class/input", "/sys/class/misc", "/sys/class/leds"};
     for (unsigned i = 0; i < sizeof more / sizeof *more; i++) mkdir(more[i], 0755);
     for (unsigned i = 0; i < sizeof links / sizeof *links; i++) if (lstat(links[i][1], &st)) symlink(links[i][0], links[i][1]);
+    static const char *const mounts[] = {"/mnt/user/0/emulated", "/mnt/pass_through/0/emulated"};
+    for (int i = 0; i < 2; i++) if (!lstat(mounts[i], &st) && S_ISLNK(st.st_mode)) { unlink(mounts[i]); mkdir(mounts[i], 0700); } // mounted in the last session, see linux_fuse.inc
     // Owners and modes as on a device.
     static const struct { const char *path; int mode, uid, gid; } modes[] = {{"/data", 0771, 1000, 1000}, {"/data/app", 0771, 1000, 1000}, {"/data/data", 0771, 1000, 1000}, {"/data/local", 0751, 0, 0}, {"/data/local/tmp", 0771, 2000, 2000}, {"/data/misc", 01771, 1000, 9998},
         {"/data/system", 0775, 1000, 1000}, {"/data/user", 0511, 1000, 1000}, {"/data/user_de", 0511, 1000, 1000}, {"/data/user_de/0", 0771, 1000, 1000}, {"/data/dalvik-cache", 0771, 0, 0}, {"/mnt", 0755, 0, 1000}, {"/mnt/user", 0750, 0, 1023}, {"/storage", 0710, 2000, 9997},

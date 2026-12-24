@@ -2358,3 +2358,14 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 实测：微软拼音（组字、标点、中英切换、Esc、退格、表情）、微软日语（换字、上屏）；桌面搜索框、PiliPlus、Termux、密码框。没测：第三方输入法（搜狗等）、网页里的输入框、手写和语音。
 - 测试脚本 `keys.ps1 "zh; click 300,80; nihao; wait 500; shot 1; {SPACE}"`，只在安卓窗口位于前台时才发键。没有输入框时 Esc 就是"返回"，应用忙时会落到下一个应用上，测试时别乱发。
 
+### M5.6 内部存储和媒体库（12-24 22:25，已实测）
+
+- **原因**：`vold` 要用 `/dev/fuse` 挂 `/storage/emulated`，打不开就把主存储标成 `UNMOUNTABLE`，媒体库不建 `external_primary`，图库、音乐、选文件都是空的。
+- **做法**（`linux_fuse.inc`）：`/dev/fuse` 只完成挂载握手（发一个 `FUSE_INIT`，收下回答，之后没有请求），读写仍直接走 `/storage/emulated/0` 这个真目录，不经过媒体库，所以没有真机上"分区存储"的权限检查。`mount("fuse")` 把 `/mnt/user/0/emulated`、`/mnt/pass_through/0/emulated` 换成指向 `/storage/emulated` 的链接，`umount` 时换回，`android-init` 开机时也换回。
+- `/data/media/0` 现在是指向 `storage\emulated\0` 的 NTFS 目录联接，每次启动重做（根文件系统搬家后也对）；原来里面的东西先合并过去，两边有同名文件就不动、保持分开并打印一行。
+- **自动更新**（`linux_media.inc`）：窗口进程用 `ReadDirectoryChangesW` 盯着内部存储，安静 1.5 秒后让助手调 `content call … scan_file`，超过 4 个就 `scan_volume`。不管 `Android/` 和隐藏文件。所以从资源管理器拷进 `android-rootfs-x86_64\storage\emulated\0` 的文件会自动出现。`X86DBT_MISSING=1` 打印扫描了什么。
+- 实测：音乐带歌名歌手时长，图片带尺寸，选图界面有缩略图；从 Windows 拷入、批量、删除都会更新。**第一次测试时监视没有反应，之后三次启动都正常，没复现，原因不明**；给扫描命令加了 30 秒超时。
+- 镜像里没有相册和音乐应用，要自己装。
+- 存储挂上后，应用的 `Android/data/<包名>` 由 `vold` 创建，它要用 `FS_IOC_FSGETXATTR/FSSETXATTR` 等设置配额编号，现在接受但不起作用（没有配额）。
+- **待查：酷安启动几秒后崩溃**（`pool-9-thread-1`，SIGSEGV，地址每次以 `e7e` 结尾）。与媒体库无关：20:28 编译的旧版本也崩（`cool.sh <旧 exe>` 对照）。它在 19:36 左右还能用，所以可疑的是 `03371cd`（19:49）、`76a1e28`（19:56），或者它自己的数据变了。没有崩溃报告，因为 `crash_dump` 要 `ptrace`。不分析它的加固壳。
+
