@@ -45,7 +45,7 @@ if ((Test-Path $d8) -and $A2W.JdkBin) {
     Run $d8 --output "$out\hello.jar" "$clsDir\HelloArt.class"
     $clsDir = Join-Path $out 'zygote_cls'
     New-Item -ItemType Directory -Force $clsDir | Out-Null
-    Run $javac --release 11 -d $clsDir (Join-Path $here 'ZygoteTest.java')
+    Run $javac --release 11 -d $clsDir (Join-Path $here 'ZygoteTest.java') (Join-Path $here 'GcTest.java')
     Run $d8 --output "$out\zygotetest.jar" @(Get-ChildItem "$clsDir\*.class" | ForEach-Object { $_.FullName })
 } elseif (Test-Path (Join-Path $repoRoot '.cache\hello.jar')) {
     Copy-Item (Join-Path $repoRoot '.cache\hello.jar') "$out\hello.jar" -Force
