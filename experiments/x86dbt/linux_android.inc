@@ -160,6 +160,15 @@ static void write_properties() {
         {"ro.vendor.hwcomposer.mode", "client"}, {"ro.vendor.hwcomposer.display_finder_mode", "drm"},
     };
     for (auto& m : more) props[m[0]] = m[1];
+    // The time zone and language of Windows. Its copy of ICU knows the usual name of the zone.
+    if (HMODULE icu = LoadLibraryExA("icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        typedef i32 (*DefaultZone)(wchar_t*, i32, i32*);
+        wchar_t zone[64] = {};
+        i32 err = 0;
+        if (auto f = (DefaultZone)GetProcAddress(icu, "ucal_getDefaultTimeZone")) if (f(zone, 63, &err) > 0 && err <= 0) props["persist.sys.timezone"] = std::string(zone, zone + wcslen(zone));
+    }
+    wchar_t lang[LOCALE_NAME_MAX_LENGTH];
+    if (GetUserDefaultLocaleName(lang, LOCALE_NAME_MAX_LENGTH)) props["persist.sys.locale"] = std::string(lang, lang + wcslen(lang));
     std::vector<u8> mem(PROP_AREA_SIZE);
     PropArea a{mem.data()};
     a.init();

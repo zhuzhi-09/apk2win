@@ -262,8 +262,18 @@ int main(int argc, char **argv) {
             s->pid = 0;
         } else if (s) start(s); else say("[init] there is no service %s\n", argv[i], 0);
     }
-    for (;;) {
-        char m[128];
+    for (bool booted = false;;) {
+        char m[128], up[PROP_VALUE_MAX];
+        if (!booted && __system_property_get("sys.boot_completed", up) && up[0] == '1') {
+            booted = true;
+            // There is no setup wizard, which would say so; until then neither the home key nor the settings work.
+            // Every app that Android keeps in the background costs 300 MB here.
+            if (!fork()) {
+                execl("/system/bin/sh", "sh", "-c", "device_config put activity_manager max_cached_processes 4; settings put global device_provisioned 1; "
+                      "settings put secure user_setup_complete 1; settings put system screen_off_timeout 2147483647", NULL);
+                _exit(127);
+            }
+        }
         long n = syscall(0x7749, m, sizeof m, 200); // the next "ctl." request: "start name"; or time to look around
         if (n > 0) {
             char *name = strchr(m, ' ');
