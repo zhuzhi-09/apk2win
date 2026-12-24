@@ -49,6 +49,9 @@ struct FutexWait {             // a futex wait in shared memory, which WaitOnAdd
 static const int MAX_FUTEX_WAITS = 1024;
 struct ScreenFb { volatile LONG used; u32 width, height, format, pitch, offset; u64 size, id; HANDLE section; }; // handle of the first process
 static const int MAX_FBS = 64;
+struct InputEvent { i64 us; u16 type, code; i32 value; };
+static const int INPUT_RING = 1024;
+struct InputRing { volatile LONG mu, head; InputEvent ev[INPUT_RING]; }; // see linux_input.inc
 struct Screen { u32 width, height; volatile LONG fb, seq; ScreenFb fbs[MAX_FBS]; }; // see linux_drm.inc
 struct Shared {
     Screen screen;
@@ -69,6 +72,7 @@ struct Shared {
     volatile LONG64 next_key;  // see SharedView
     volatile LONG prop_mu;     // writers of the Android properties
     volatile LONG ctl_head, ctl_tail; char ctl[32][128]; // "ctl." properties, for android-init.c; under prop_mu
+    InputRing input[2];        // see linux_input.inc
     volatile LONG futex_top;   // one past the highest slot used
     FutexWait futexes[MAX_FUTEX_WAITS];
 };
@@ -947,12 +951,18 @@ struct FdView {
     std::shared_ptr<BinderFile> binder;
     std::shared_ptr<TimerFd> timer;
     std::shared_ptr<DrmFile> drm;
+    std::shared_ptr<struct InputFile> input;
     bool fence;
     u64 id;
 };
 
 static std::shared_ptr<DrmFile> drm_open(bool card);
 static bool drm_has_event(DrmFile& f);
+static std::shared_ptr<InputFile> input_open(const std::string& gp);
+static bool input_ready(InputFile& f);
+static long long input_read(InputFile& f, u64 buf, u64 len);
+static long long input_write(InputFile& f, u64 buf, u64 len);
+static long long input_ioctl(InputFile& f, u32 cmd, u64 arg);
 static long long drm_read(DrmFile& f, u64 buf, u64 len);
 static void start_display(HANDLE section);
 static bool net_is_silent(const NetSock& s);
@@ -976,7 +986,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.fence, o.id};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id};
     return true;
 }
 
@@ -1208,6 +1218,7 @@ static int poll_fd(int fd, int events) {
     }
     if (v.fence) return events & 1;
     if (v.drm) return r | (drm_has_event(*v.drm) ? events & 1 : 0);
+    if (v.input) return r | (input_ready(*v.input) ? events & 1 : 0);
     if (v.net && net_is_silent(*v.net)) return r;
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
     if (v.timer) {
@@ -1746,6 +1757,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
         obj.is_memfd = true;
         obj.id = new_shared_key();
     } else if (is_android() && (gp == "/dev/dri/card0" || gp == "/dev/dri/renderD128")) obj.drm = drm_open(gp == "/dev/dri/card0");
+    else if (is_android() && gp.compare(0, 16, "/dev/input/event") == 0) { if (!(obj.input = input_open(gp))) return -19; }
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
         if (!(obj.binder = binder_open(dev))) return -12;
     } else if (selinux_file(gp, obj.vdata)) (flags & 3 ? obj.is_devnull : obj.is_vfile) = true; // any context will do
@@ -1838,7 +1850,7 @@ static long long file_stat(int dirfd, const char* path, u64 at_flags, LinuxStat6
         st->st_mode = 0100666; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; st->st_size = (i64)v.size();
         return 0;
     }
-    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0) && is_android())) {
+    if (gp == "/dev/zero" || gp == "/dev/urandom" || gp == "/dev/random" || ((binder_device(gp) >= 0 || gp.compare(0, 9, "/dev/dri/") == 0 || gp.compare(0, 11, "/dev/ashmem") == 0 || gp.compare(0, 16, "/dev/input/event") == 0) && is_android())) {
         memset(st, 0, sizeof *st);
         if (gp.compare(0, 9, "/dev/dri/") == 0 && gp != "/dev/dri/card0" && gp != "/dev/dri/renderD128") return -2;
         st->st_rdev = gp == "/dev/dri/card0" ? 226 << 8 : gp == "/dev/dri/renderD128" ? 226 << 8 | 128 : 0;
@@ -1875,6 +1887,7 @@ static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 
 
 #include "linux_net.inc"
 #include "linux_binder.inc"
+#include "linux_input.inc"
 #include "linux_drm.inc"
 #include "linux_vulkan.inc"
 
@@ -1995,6 +2008,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         g_me->no_zombies = parent_no_zombies;
         g_locks.clear();    // and so do fcntl locks
         g_child_utime = g_child_stime = 0;
+        g_watch_lost = true;
         g_alarm_at.store(0);
         g_con_stale = g_con_in != INVALID_HANDLE_VALUE;
         c->tid = g_pid;
@@ -2033,6 +2047,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
 }
 
 static void release_guest_memory() {
+    g_watch_lost = false;
     static const u64 ranges[][2] = {{0x10000, 0x100000000ull}, {0x0000555000000000ull, 0x0000680000000000ull}};
     for (auto& r : ranges) {
         for (u64 a = r[0]; a < r[1];) {
@@ -2330,6 +2345,15 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             }
             RET(n);
         }
+        if (v.input) {
+            if (!rd) RET(input_write(*v.input, iov[0].base, iov[0].len));
+            for (;;) {
+                long long n = input_read(*v.input, iov[0].base, iov[0].len);
+                if (n != -11 || v.nonblock) RET(n);
+                if (interrupted(c)) RET(-4);
+                Sleep(2);
+            }
+        }
         if (v.drm) { long long n = rd ? drm_read(*v.drm, iov[0].base, iov[0].len) : -22; RET(n); }
         if (v.timer) {
             if (!rd || iov[0].len < 8) RET(-22);
@@ -2468,6 +2492,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         }
         if (v.fence) RET(fence_ioctl(v.id, (u32)a1, a2));
         if (v.drm) RET(drm_ioctl(*v.drm, (u32)a1, a2));
+        if (v.input) RET(input_ioctl(*v.input, (u32)a1, a2));
         if (a1 == 0x40086200) RET(0); // DMA_BUF_IOCTL_SYNC
         if (v.binder) RET(binder_ioctl(c, *v.binder, v.nonblock, (u32)a1, a2));
         if (a1 == 0x541B && v.pipe) { DWORD n = 0; PeekNamedPipe(v.h, nullptr, 0, nullptr, &n, nullptr); *(u32*)a2 = n; RET(0); }
@@ -2712,8 +2737,16 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         CloseHandle(h);
         RET(0);
     }
-    case 188: case 189: case 190: case 197: case 198: case 199: RET(-95); // set/removexattr
-    case 191: case 192: case 193: RET(-61);                               // getxattr: ENODATA
+    case 188: case 189: case 190: // setxattr; Android labels its files for SELinux, which never looks at them here
+        RET(is_android() && (!strncmp((const char*)a1, "security.", 9) || !strncmp((const char*)a1, "user.", 5)) ? 0 : -95);
+    case 197: case 198: case 199: RET(-95); // removexattr
+    case 191: case 192: case 193: { // getxattr
+        static const char label[] = "u:object_r:unlabeled:s0";
+        if (!is_android() || strcmp((const char*)a1, "security.selinux")) RET(-61); // ENODATA
+        if (a3 && a3 < sizeof label) RET(-34);
+        if (a3) memcpy((void*)a2, label, sizeof label);
+        RET(sizeof label);
+    }
     case 194: case 195: case 196: RET(0);                                 // listxattr
     case 95: { u32 old = g_umask; g_umask = (u32)a0 & 0777; RET(old); }
     case 217: { // getdents64: entries carry their d_type in front

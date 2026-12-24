@@ -42,6 +42,7 @@ public class ZygoteTest {
         return shared == seed ? 0 : 7;
     }
     static volatile int shared = 42;
+    static String[] gc; // the arguments for GcTest, which the child runs then
 
     static int child(int seed, boolean child) throws Exception {
         hook("preFork");
@@ -51,6 +52,7 @@ public class ZygoteTest {
             try {
                 hook("postForkChild", 0, false, false, (Object) null);
                 hook("postForkCommon");
+                if (gc != null) GcTest.main(gc);
                 r = work(seed);
                 if (r == 0 && child && Thread.getAllStackTraces().size() < 4) r = 8; // the daemons are back
             } catch (Throwable e) { e.printStackTrace(); }
@@ -63,6 +65,10 @@ public class ZygoteTest {
     public static void main(String[] args) throws Exception {
         System.load(args[0]);
         check("before the fork", work(42) == 0);
+        if (args.length > 2) {
+            gc = new String[] {args[1], args[2]};
+            exit(waitpid(child(1, true)) == 0 ? 0 : 1);
+        }
         long t0 = System.nanoTime();
         int one = waitpid(child(1, true));
         check("child of the zygote: " + one, one == 0);

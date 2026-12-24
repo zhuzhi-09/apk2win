@@ -224,7 +224,9 @@ static void carve(u64 addr, u64 end) {
 
 // The range loses all access. ART sets the unused rest of a heap aside like this: pages that were
 // never written to need no memory until it comes back.
+static bool g_watch_lost = false; // a forked child does not know what its parent wrote to
 static void drop_unwritten(u64 addr, u64 end) {
+    if (g_watch_lost) return;
     for_regions(addr, end, [](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
         if (mi.State != MEM_COMMIT || mi.Type != MEM_PRIVATE) return;
         ULONG_PTR n = (e - s) / 4096;

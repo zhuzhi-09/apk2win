@@ -1260,6 +1260,7 @@ struct FdObj {
     std::shared_ptr<BinderFile> binder;
     std::shared_ptr<TimerFd> timer;
     std::shared_ptr<DrmFile> drm;
+    std::shared_ptr<struct InputFile> input;
     bool fence = false;                    // a signalled sync file; `id` is the time
     u64 id = 0;                            // of a memfd or graphics buffer, the same in all processes
     int desc = 0;                          // slot of the open file description, see flock
@@ -2038,6 +2039,31 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
                           const std::vector<std::string>& args, const std::vector<std::string>& env);
 static bool drm_map(DrmFile& f, u64 off, FdObj* o);
 #include "linux_proc.inc"
+
+// For debugging, with X86DBT_SEGV set: registers, and what may be return addresses, each with code bytes to look it up by.
+static void show_crash(Ctx* c) {
+    std::string o;
+    char b[256];
+    auto code = [&](u64 rip, int n) {
+        SimpleVma v;
+        if (rip < 0x10000 || !find_vma(rip, &v) || !(v.prot & 4)) return false;
+        snprintf(b, sizeof b, "[C] %llx %d ", (unsigned long long)rip, n);
+        o += b;
+        for (int i = 0; i < 48 && rip + i < v.end; i++) { snprintf(b, sizeof b, "%02x", ((u8*)rip)[i]); o += b; }
+        o += "\n";
+        return true;
+    };
+    snprintf(b, sizeof b, "[P] pid %llu tid %llu fault %llx rip %llx\n", (unsigned long long)g_pid, (unsigned long long)c->tid, (unsigned long long)c->fault_addr, (unsigned long long)c->fault_rip);
+    o += b;
+    for (int i = 0; i < 16; i++) { snprintf(b, sizeof b, "%s%llx", i ? " " : "[R] ", (unsigned long long)c->gpr[i]); o += b; }
+    o += "\n";
+    code(c->fault_rip, -1);
+    MEMORY_BASIC_INFORMATION mi{};
+    VirtualQuery((void*)c->gpr[4], &mi, sizeof mi);
+    u64 end = (u64)mi.BaseAddress + mi.RegionSize;
+    for (int i = 0, n = 0; i < 600 && n < 30 && c->gpr[4] + i * 8 + 8 <= end; i++) n += code(((u64*)c->gpr[4])[i], i);
+    fputs(o.c_str(), stderr);
+}
 
 static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     const long long L_ENOENT = -2, L_EBADF = -9, L_EAGAIN = -11, L_ENOMEM = -12, L_EACCES = -13,
@@ -2841,6 +2867,7 @@ extern "C" u64 dispatch(Ctx* c) {
         return lookup_or_translate(c->next_rip);
     }
     case K_SIGDELIVER:
+        if (static const bool show = getenv("X86DBT_SEGV") != nullptr; show && c->pending_sig == 11 && c->fault_addr >= 0x10000) show_crash(c);
         return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, 0);
     case K_ASYNC: {
         u64 h = take_signal(c);

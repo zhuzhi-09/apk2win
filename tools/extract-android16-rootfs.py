@@ -220,7 +220,7 @@ def other_partitions(raw_f, out_root: str, symlinks: dict) -> None:
     for part in ("system_ext", "product", "vendor"):
         off = find_ext4_offset(raw_f, names=(part, part + "_a"))
         vol = ext4.Volume(OffsetStream(raw_f, off), ignore_flags=True, ignore_checksum=True)
-        skip = ["/system_ext/priv-app/GoogleServicesFramework", "/system_ext/priv-app/GoogleSdkSetup",
+        skip = ["/system_ext/priv-app/GoogleServicesFramework", "/product/etc/permissions/split-permissions-google.xml", "/system_ext/priv-app/GoogleSdkSetup",
                 "/system_ext/priv-app/GoogleFeedback", "/system_ext/priv-app/CFSatelliteService"]
         if part == "product":
             for d in ("app", "priv-app"):

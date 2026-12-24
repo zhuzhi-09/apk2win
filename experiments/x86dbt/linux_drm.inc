@@ -423,6 +423,7 @@ static RECT screen_rect() { // of the picture in the window, which keeps its pro
     return {x, y, x + w, y + h};
 }
 static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
+    if (input_message(w, m, a, b)) return 0;
     switch (m) {
     case WM_PAINT: {
         PAINTSTRUCT ps;

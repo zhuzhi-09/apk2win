@@ -162,8 +162,10 @@ static void start(Service *s) {
     int n = 0;
     for (int i = 0; i < s->argc; i++) {
         args[n++] = expand(s->args[i]);
-        // The boot image is compiled for this collector, which is only chosen on the command line.
-        if (!strcmp(s->args[i], "-Xzygote")) args[n++] = "-Xgc:CMC";
+        if (!strcmp(s->args[i], "-Xzygote")) {
+            char *more = getenv("X86DBT_VM"), *save; // for debugging: "-Xgc:preverify -Xint"
+            if (more) for (char *o = strtok_r(strdup(more), " ", &save); o && n < MAX_ARGS; o = strtok_r(NULL, " ", &save)) args[n++] = o;
+        }
     }
     if (s->gid) setgid(s->gid);
     if (s->uid) setuid(s->uid);
@@ -173,12 +175,13 @@ static void start(Service *s) {
 static Service *find(const char *name) { for (Service *s = services; s; s = s->next) if (!strcmp(s->name, name)) return s; return NULL; }
 
 int main(int argc, char **argv) {
-    static const char *const roots[] = {"/mnt", "/storage", "/data", "/data_mirror", "/metadata", "/config", "/dev/socket", "/sys/fs", "/sys/fs/cgroup", "/sys/fs/cgroup/apps", "/sys/fs/cgroup/system"};
+    static const char *const roots[] = {"/mnt", "/storage", "/data", "/data_mirror", "/metadata", "/config", "/dev/socket", "/dev/input", "/sys/fs", "/sys/fs/cgroup", "/sys/fs/cgroup/apps", "/sys/fs/cgroup/system"};
     signal(SIGPIPE, SIG_IGN);
     umask(0);
     for (unsigned i = 0; i < sizeof roots / sizeof *roots; i++) mkdir(roots[i], 0755);
     directories("/system/etc/init/hw/init.rc");
     mkdir("/data/user", 0711);
+    for (int i = 0; i < 2; i++) close(open(i ? "/dev/input/event1" : "/dev/input/event0", O_CREAT | O_RDWR, 0660)); // for their names
     mkdir("/data/user/0", 0771);
     static const char *const env[][2] = {{"ANDROID_BOOTLOGO", "1"}, {"ANDROID_ROOT", "/system"}, {"ANDROID_ASSETS", "/system/app"}, {"ANDROID_DATA", "/data"}, {"ANDROID_STORAGE", "/storage"},
         {"ANDROID_ART_ROOT", "/apex/com.android.art"}, {"ANDROID_I18N_ROOT", "/apex/com.android.i18n"}, {"ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"}, {"EXTERNAL_STORAGE", "/sdcard"},

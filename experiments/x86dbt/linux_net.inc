@@ -1124,6 +1124,22 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         }
         RET(0);
     }
+    case 253: case 294: { // inotify_init, inotify_init1: Android gets one that never has news
+        if (!is_android()) return false;
+        int fd = add_net_fd(0, 16, true, nr == 294 ? a0 : 0);
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        g_fds[fd].net->silent = true;
+        RET(fd);
+    }
+    case 254: { // inotify_add_watch
+        if (!is_android()) return false;
+        std::string gp;
+        if (long long e = at_path(-100, (const char*)a1, true, &gp)) RET(e);
+        if (!path_exists(gp)) RET(-2);
+        static std::atomic<int> next{0};
+        RET(++next);
+    }
+    case 255: if (!is_android()) return false; RET(0); // inotify_rm_watch
     case 284: case 290: { // eventfd, eventfd2
         FdObj o;
         o.ev = std::make_shared<EventFd>();
