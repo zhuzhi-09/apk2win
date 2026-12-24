@@ -29,7 +29,7 @@ typedef struct Service {
     int argc, uid, gid, oneshot, disabled, sockets, envs, fails, faces, files;
     char *file[4][2]; // opened for it: path, mode
     char *face[8]; // "aidl/<name>": started when somebody waits for this interface
-    struct { char *name; int type, perm, uid, gid; } socket[6];
+    struct { char *name; int type, perm, passcred, uid, gid; } socket[6];
     char *env[8][2];
     pid_t pid;
     double started;
@@ -94,6 +94,7 @@ static void read_rc(const char *path) {
             s->socket[k].name = strdup(w[1]);
             s->socket[k].type = !strncmp(w[2], "dgram", 5) ? SOCK_DGRAM : !strncmp(w[2], "seqpacket", 9) ? SOCK_SEQPACKET : SOCK_STREAM;
             s->socket[k].perm = strtol(w[3], NULL, 8);
+            s->socket[k].passcred = strstr(w[2], "+passcred") != NULL;
         }
     }
     fclose(f);
@@ -156,6 +157,7 @@ static void start(Service *s) {
         snprintf(a.sun_path, sizeof a.sun_path, "/dev/socket/%s", s->socket[i].name);
         int fd = socket(AF_UNIX, s->socket[i].type, 0);
         unlink(a.sun_path);
+        if (s->socket[i].passcred) setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &(int){1}, sizeof(int));
         bind(fd, (struct sockaddr *)&a, sizeof a);
         snprintf(key, sizeof key, "ANDROID_SOCKET_%s", s->socket[i].name);
         snprintf(val, sizeof val, "%d", fd);
@@ -243,7 +245,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strncmp(argv[i], "wait:", 5)) { // until a property has a value
             char v[PROP_VALUE_MAX];
-            for (int k = 0; k < 200 && !__system_property_get(argv[i] + 5, v); k++) usleep(50000);
+            for (int k = 0; k < 1200 && !__system_property_get(argv[i] + 5, v); k++) usleep(50000);
             continue;
         }
         if (!strncmp(argv[i], "sh:", 3)) { // a command that runs beside the services, for debugging

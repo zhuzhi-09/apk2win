@@ -4,8 +4,15 @@
 // Enabled, as Android insists, but permissive and without classes: then everything is allowed.
 static const char SELINUX_ACCESS[] = "/sys/fs/selinux/access"; // a question is written, then the answer read
 // Files that are asked and answer, or are told what to watch, over one descriptor.
-static bool written_vfile(const std::string& gp) { return gp == SELINUX_ACCESS || gp.compare(0, 15, "/proc/pressure/") == 0; }
+static bool label_file(const std::string& gp) { // the labels that a thread wants for what it makes: accepted, and forgotten
+    size_t at = gp.compare(0, 6, "/proc/") ? gp.npos : gp.rfind("/attr/");
+    if (at == gp.npos) return false;
+    std::string n = gp.substr(at + 6);
+    return n == "fscreate" || n == "keycreate" || n == "sockcreate" || n == "exec";
+}
+static bool written_vfile(const std::string& gp) { return gp == SELINUX_ACCESS || gp.compare(0, 15, "/proc/pressure/") == 0 || label_file(gp); }
 static bool selinux_file(const std::string& gp, std::string& out) {
+    if (label_file(gp)) { out.clear(); return is_android(); }
     if (gp == "/proc/pressure/memory" || gp == "/proc/pressure/io" || gp == "/proc/pressure/cpu") { // lmkd watches these; it never has to end anything
         for (const char* k : {"some", "full"}) out += std::string(k) + " avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
         return is_android();

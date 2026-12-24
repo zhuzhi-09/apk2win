@@ -300,6 +300,7 @@ MISSING_HARDWARE = {
     "vendor/etc/vintf/manifest": (
         "sensors", "camera", "biometrics", "gnss", "radio", "wifi", "media.c2", "bluetooth", "usb-service", "identity-default"),
     "vendor/etc/permissions": ("bluetooth", "camera", "fingerprint", "uwb", "wifi", "identity_credential", "android.virt"),
+    "product/etc/permissions": ("telephony.euicc",),
     "apex": ("contexthub", "dumpstate", "threadnetwork", "uwb", "neuralnetworks", "authsecret", "cas", "rebootescrow"),
 }
 
@@ -316,6 +317,13 @@ def drop_missing_hardware(out_root: str) -> None:
                         os.remove(module)
             elif any(w in name for w in words):
                 os.remove(os.path.join(d, name))
+    core = os.path.join(out_root, "vendor", "etc", "permissions", "handheld_core_hardware.xml")
+    if os.path.exists(core):
+        with open(core, encoding="utf-8") as f:
+            lines = f.readlines()
+        gone = ("hardware.bluetooth", "hardware.camera", "hardware.location.gps", "hardware.sensor.", "hardware.telephony")
+        with open(core, "w", encoding="utf-8", newline="\n") as f:
+            f.writelines(x for x in lines if not any('"android.' + w in x for w in gone))
 
 
 def write_linkerconfig(out_root: str) -> None:

@@ -9,7 +9,7 @@
 
 enum NetOp : u32 {
     N_HELLO, N_SOCKET, N_PAIR, N_CLOSE, N_SHARE, N_BIND, N_CONNECT, N_LISTEN, N_ACCEPT, N_NAME, N_PEER,
-    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS, N_PUT_RIGHTS, N_GET_RIGHTS,
+    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS, N_BOUND, N_PUT_RIGHTS, N_GET_RIGHTS,
 };
 struct NetReq { u32 op; i32 id; i64 a, b, c; u32 addr_len, data_len; };
 struct NetRep { i64 ret, extra; u32 addr_len, data_len; };
@@ -269,6 +269,12 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         std::lock_guard<std::mutex> lk(g_net_mu);
         g_socks[id]->packet = packet;
         return fail(id);
+    }
+    if (q.op == N_BOUND) { // is a socket bound to this path?
+        Bytes ha;
+        std::lock_guard<std::mutex> lk(g_net_mu);
+        auto it = host_addr(addr, &ha) ? g_unix_names.find(ha) : g_unix_names.end();
+        return fail(it != g_unix_names.end() && it->second.lock() != nullptr);
     }
     if (q.op == N_PAIR) { r.ret = host_pair(pid, q.a != 0, &r.extra); return r; }
     if (q.op == N_POLL) {
@@ -656,6 +662,7 @@ struct NetSock { // one guest process's reference to a host socket
     bool dgram = false, packet = false;
     i64 rcv_ms = -1, snd_ms = -1; // SO_RCVTIMEO, SO_SNDTIMEO
     std::string path;             // AF_UNIX: where it was bound
+    bool passcred = false;        // SO_PASSCRED: tells with every message who sent it
     bool props = false;           // connected to Android's property service, which is set_property()
     Bytes request;
     i32 result = -1;
@@ -913,8 +920,22 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         Bytes a = guest_bytes(a1, a2);
         if (s->family == 1 && a.size() > 2) {
             std::string p((char*)a.data() + 2, a.size() - 2), gp;
-            if (!p[0]) RET(nr == 42 ? -111 : -22); // abstract names
-            if (long long e = at_path(-100, p.c_str(), true, &gp)) RET(e);
+            bool abstract = !p[0]; // a name of its own kind, which ends with the socket; here a file, too
+            if (abstract) {
+                char name[48];
+                u64 h = 14695981039346656037ull;
+                for (char b : p) h = (h ^ (u8)b) * 1099511628211ull;
+                snprintf(name, sizeof name, "/dev/.abstract/%016llx", (unsigned long long)h);
+                gp = name;
+                CreateDirectoryA(guest_to_host("/dev/.abstract").c_str(), nullptr);
+                Bytes x{1, 0};
+                x.insert(x.end(), gp.begin(), gp.end());
+                x.push_back(0);
+                bool used = net_call({N_BOUND}, x).ret == 1;
+                if (nr == 42 && !used) RET(-111);
+                if (nr == 49 && used) RET(-98);
+                if (nr == 49) DeleteFileA(guest_to_host(gp).c_str()); // of an earlier one
+            } else if (long long e = at_path(-100, p.c_str(), true, &gp)) RET(e);
             if (nr == 42 && gp == "/dev/socket/property_service" && is_android()) { s->props = true; RET(0); }
             if (nr == 42 && !path_exists(gp)) RET(-2);
             if (nr == 49 && path_exists(gp)) RET(-98);
@@ -924,7 +945,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             a.push_back(0);
         }
         long long r = net_call({nr == 42 ? N_CONNECT : N_BIND, s->id, g_cred.uid[1], g_cred.gid[1]}, a).ret;
-        if (!r && nr == 49 && s->family == 1) s->path.assign((const char*)a1 + 2, strnlen((const char*)a1 + 2, a2 - 2));
+        if (!r && nr == 49 && s->family == 1) s->path.assign((const char*)a1 + 2, ((const char*)a1)[2] ? strnlen((const char*)a1 + 2, a2 - 2) : a2 - 2);
         if (r != -115 || nb) RET(r);
         if (long long e = net_wait(c, *s, 4, s->snd_ms)) RET(e == -11 ? -115 : e);
         Bytes v;
@@ -938,14 +959,16 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             if (id == -11 && !nb) { if (long long e = net_wait(c, *s, 1, s->rcv_ms)) RET(e); continue; }
             if (id < 0) RET(id);
             put_addr(from, a1, a2);
-            RET(add_net_fd((int)id, s->family, false, nr == 288 ? a3 : 0, s->packet));
+            int fd = add_net_fd((int)id, s->family, false, nr == 288 ? a3 : 0, s->packet);
+            if (s->passcred) { std::lock_guard<std::mutex> lk(g_fd_mu); g_fds[fd].net->passcred = true; }
+            RET(fd);
         }
     case 50: RET(net_call({N_LISTEN, s->id, (i64)(i32)a1}).ret);
     case 48: RET(net_call({N_SHUTDOWN, s->id, (i64)(i32)a1}).ret);
     case 51: case 52: { // getsockname, getpeername
         Bytes a;
         long long r = net_call({nr == 51 ? N_NAME : N_PEER, s->id}, {}, {}, &a).ret;
-        if (!r && nr == 51 && !s->path.empty()) { a.insert(a.end(), s->path.begin(), s->path.end()); a.push_back(0); }
+        if (!r && nr == 51 && !s->path.empty()) { a.insert(a.end(), s->path.begin(), s->path.end()); if (s->path[0]) a.push_back(0); }
         if (!r) put_addr(a, a1, a2);
         RET(r);
     }
@@ -1003,8 +1026,19 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
                 off += x;
             }
             if (m->name) { memcpy((void*)m->name, from.data(), std::min<size_t>(from.size(), m->namelen)); m->namelen = (u32)from.size(); }
-            u64 room = m->control ? m->controllen : 0;
+            u64 room = m->control ? m->controllen : 0, creds = 0;
             m->controllen = 0;
+            if (s->passcred && n > 0 && room >= 28) { // SCM_CREDENTIALS
+                Bytes v;
+                net_call({N_GETOPT, s->id, 1, 17}, {}, {}, nullptr, &v);
+                v.resize(12);
+                *(u64*)m->control = 28;
+                ((i32*)m->control)[2] = 1; ((i32*)m->control)[3] = 2;
+                memcpy((void*)(m->control + 16), v.data(), 12);
+                creds = std::min<u64>(room, 32);
+                room -= creds;
+                m->controllen = creds;
+            }
             m->flags = extra & 2 ? 0x20 : 0; // MSG_TRUNC
             if (extra & 1) {
                 Bytes b;
@@ -1014,10 +1048,11 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
                 for (size_t k = fit; k < fds.size(); k++) guest_close(fds[k]);
                 if (fit < fds.size()) m->flags |= 8; // MSG_CTRUNC
                 if (fit) {
-                    *(u64*)m->control = 16 + fit * 4;
-                    ((i32*)m->control)[2] = ((i32*)m->control)[3] = 1;
-                    memcpy((void*)(m->control + 16), fds.data(), fit * 4);
-                    m->controllen = std::min<u64>(room, 16 + ((fit * 4 + 7) & ~7ull));
+                    u64 h = m->control + creds;
+                    *(u64*)h = 16 + fit * 4;
+                    ((i32*)h)[2] = ((i32*)h)[3] = 1;
+                    memcpy((void*)(h + 16), fds.data(), fit * 4);
+                    m->controllen = creds + std::min<u64>(room, 16 + ((fit * 4 + 7) & ~7ull));
                 }
             }
             if (nr == 47) RET(n);
@@ -1026,6 +1061,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         RET(cnt);
     }
     case 54: // setsockopt
+        if (a1 == 1 && a2 == 16 && s->family == 1 && a3) { s->passcred = *(i32*)a3 != 0; RET(0); }
         if (a1 == 1 && (a2 == 20 || a2 == 21)) { // SO_RCVTIMEO, SO_SNDTIMEO
             i64* tv = (i64*)a3;
             i64 ms = tv[0] * 1000 + (tv[1] + 999) / 1000;
