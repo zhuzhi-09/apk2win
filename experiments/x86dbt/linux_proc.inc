@@ -2829,7 +2829,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     }
     case 321: RET(is_android() ? bpf_call((u32)a0, a1, (u32)a2) : -1);
     case 188: case 189: case 190: // setxattr; Android labels its files for SELinux, which never looks at them here
-        RET(is_android() && (!strncmp((const char*)a1, "security.", 9) || !strncmp((const char*)a1, "user.", 5)) ? 0 : -95);
+        RET(is_android() && (!strncmp((const char*)a1, "security.", 9) || !strncmp((const char*)a1, "user.", 5) || !strncmp((const char*)a1, "system.posix_acl_", 17)) ? 0 : -95);
     case 197: case 198: case 199: RET(-95); // removexattr
     case 191: case 192: case 193: { // getxattr
         std::string label = "u:object_r:unlabeled:s0", gp;

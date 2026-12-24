@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -90,7 +91,21 @@ int main(void) {
     check("sent before accept", get(d, b, 64, fd, &n, NULL) * 10 + n, 51);
     check("its next", read(d, b, 64), 1);
     close(c);
+    poll(&pf, 1, 1000);
+    check("POLLHUP", pf.revents & POLLHUP, POLLHUP);
     check("end", read(d, b, 64), 0);
+    // abstract names
+    struct sockaddr_un x = {.sun_family = AF_UNIX, .sun_path = "\0test-unix"};
+    socklen_t xl = offsetof(struct sockaddr_un, sun_path) + 10;
+    l = socket(AF_UNIX, SOCK_STREAM, 0); c = socket(AF_UNIX, SOCK_STREAM, 0);
+    check("nobody there", connect(c, (void *)&x, xl), -1);
+    check("abstract bind", bind(l, (void *)&x, xl), 0);
+    check("abstract listen", listen(l, 4), 0);
+    check("taken", bind(c, (void *)&x, xl), -1);
+    check("abstract connect", connect(c, (void *)&x, xl), 0);
+    close(l); close(c);
+    l = socket(AF_UNIX, SOCK_STREAM, 0);
+    check("free again", bind(l, (void *)&x, xl), 0);
     unlink(a.sun_path);
     puts(bad ? "UNIX SOCKET TESTS FAILED" : "ALL UNIX SOCKET TESTS PASSED");
     return bad;

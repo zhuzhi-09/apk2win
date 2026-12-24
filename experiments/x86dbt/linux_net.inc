@@ -35,6 +35,7 @@ struct Channel {
     std::deque<u32> sizes;           // of the messages under way
     u64 sent = 0, got = 0;           // bytes
     std::deque<Rights> rights;       // each arrives with byte `at`
+    std::atomic<bool> gone{false};   // one end is closed
     ~Channel() { for (auto& r : rights) close_rights_later(std::move(r.fds), r.count); }
 };
 struct Caller { PeerCred cred; std::shared_ptr<Channel> in, out; }; // as the accepting side sees them
@@ -121,6 +122,7 @@ static int add_sock(SOCKET s, int family, bool dgram, int pid) {
 static void drop_ref_locked(int id) {
     auto it = g_socks.find(id);
     if (it == g_socks.end() || --it->second->refs > 0) return;
+    for (auto& c : {it->second->in, it->second->out}) if (c) c->gone = true;
     closesocket(it->second->s);
     g_socks.erase(it);
 }
@@ -178,6 +180,7 @@ static int host_poll(const HostSock& h, int events) {
             if ((p.revents & POLLERR) || h.wr_shut) r |= POLLHUP_;
         }
     }
+    if (h.in && h.in->gone) r |= POLLIN_ | POLLRDHUP_ | POLLHUP_; // a local peer that is gone neither sends nor receives
     return r & (events | POLLERR_ | POLLHUP_);
 }
 
