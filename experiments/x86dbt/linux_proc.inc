@@ -1621,6 +1621,11 @@ static bool proc_file(const std::string& gp, std::string& out) {
                "\nprocs_running 1\nprocs_blocked 0\n";
         return true;
     }
+    if (gp == "/proc/config.gz" && is_android()) { // packed: CONFIG_VMAP_STACK=y, _ANDROID_BINDER_IPC, _BPF_SYSCALL, _BPF_JIT
+        static const u8 gz[] = {31,139,8,0,0,0,0,0,2,10,115,246,247,115,243,116,143,15,243,117,12,136,15,14,113,116,246,182,173,228,114,134,136,57,250,185,4,249,123,186,196,59,121,250,185,184,6,197,123,6,56,35,228,156,2,220,226,131,35,131,157,29,125,124,80,5,189,60,67,128,2,0,245,164,122,153,86,0,0,0};
+        out.assign((const char*)gz, sizeof gz);
+        return true;
+    }
     if (gp == "/proc/sys/kernel/random/boot_id") {
         char buf[64];
         snprintf(buf, sizeof buf, "%08lx-0000-4000-8000-%012llx\n", g_root_winpid, (unsigned long long)boot_time() & 0xFFFFFFFFFFFFull);
@@ -2536,7 +2541,14 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 21: case 269: case 439: { // access, faccessat
         LinuxStat64 st;
         if (long long e = nr == 21 ? file_stat(-100, (const char*)a0, 0, &st) : file_stat((int)a0, (const char*)a1, 0, &st)) RET(e);
-        RET(((nr == 21 ? a1 : a2) & 1) && !(st.st_mode & 0111) ? -13 : 0); // root may read and write anything
+        int mode = (int)(nr == 21 ? a1 : a2);
+        if ((mode & 2) && is_android() && g_cred.uid[1]) { // an app checks that nobody could have changed its code
+            std::string gp;
+            at_path(nr == 21 ? -100 : (int)a0, (const char*)(nr == 21 ? a0 : a1), true, &gp);
+            for (const char* d : {"/system/", "/system_ext/", "/product/", "/vendor/", "/apex/"}) if (gp.compare(0, strlen(d), d) == 0) RET(-30);
+            if (g_cred.uid[1] != 1000 && gp.compare(0, 10, "/data/app/") == 0) RET(-13);
+        }
+        RET((mode & 1) && !(st.st_mode & 0111) ? -13 : 0); // root may read and write anything
     }
     case 16: { // ioctl
         FdView v;
@@ -2939,7 +2951,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
                 RET(0);
             }
         }
-        if (find_proc(tid) && tid != (int)g_pid) RET(do_kill(tid, sig)); // the main thread of another process
+        if ((nr == 200 || a0 == (u64)tid) && find_proc(tid) && tid != (int)g_pid) RET(do_kill(tid, sig)); // the main thread of another process
         RET(-3);
     }
     case 202: { // futex: the waits, which signals must be able to end
@@ -3127,6 +3139,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         }
         RET(0);
     }
+    case 149: case 150: case 151: case 152: case 325: RET(0); // mlock, munlock, mlockall, munlockall, mlock2
     case 160: RET(0); // setrlimit
     case 99: { // sysinfo
         MEMORYSTATUSEX ms{sizeof ms};

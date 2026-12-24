@@ -969,7 +969,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
                 u64 len = *(u64*)(m->control + at);
                 i32* h = (i32*)(m->control + at + 8);
                 if (len < 16 || at + len > m->controllen) break;
-                if (h[0] == 1 && h[1] == 1 && !d.empty()) { // SCM_RIGHTS
+                if (h[0] == 1 && h[1] == 1 && len >= 20 && !d.empty()) { // SCM_RIGHTS
                     Bytes b;
                     u32 cnt = pack_rights(h + 2, (u32)(len - 16) / 4, &b);
                     if (!cnt) RET(-9);
