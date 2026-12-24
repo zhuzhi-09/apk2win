@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="x86dbt.ime" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35" />
+    <application android:label="@string/name" android:hasCode="true" android:allowBackup="false" android:extractNativeLibs="false">
+        <service android:name=".Ime" android:permission="android.permission.BIND_INPUT_METHOD" android:exported="true">
+            <intent-filter><action android:name="android.view.InputMethod" /></intent-filter>
+            <meta-data android:name="android.view.im" android:resource="@xml/method" />
+        </service>
+    </application>
+</manifest>

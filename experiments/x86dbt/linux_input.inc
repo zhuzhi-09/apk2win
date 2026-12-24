@@ -109,10 +109,12 @@ static long long input_ioctl(InputFile& f, u32 cmd, u64 arg) {
 
 // ---- In the window's process ----
 static bool g_touching = false;
+static POINT g_tapped = {-1, -1}; // where a finger came down last
 static void touch(int x, int y, int state) { // 1 down, 2 move, 0 up
     static int id = 0;
     x = std::clamp(x, 0, (int)g_sh->screen.width - 1);
     y = std::clamp(y, 0, (int)g_sh->screen.height - 1);
+    if (state == 1) g_tapped = {x, y};
     if (state == 1) { put_input(IN_TOUCH, 3, 0x2F, 0); put_input(IN_TOUCH, 3, 0x39, ++id & 0xFFFF); }
     if (state) { put_input(IN_TOUCH, 3, 0x35, x); put_input(IN_TOUCH, 3, 0x36, y); }
     if (state == 1) put_input(IN_TOUCH, 1, 0x14A, 1);

@@ -430,10 +430,10 @@ static int display_main(char** argv) { // section, event name's process id, root
         }
         desktop_tick();
         link_tick();
-        for (MSG m; PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE);) {
+        for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) {
             if (m.message == WM_QUIT) { end_session(); return 0; }
             TranslateMessage(&m);
-            DispatchMessageA(&m);
+            DispatchMessageW(&m);
         }
     }
 }
@@ -447,6 +447,7 @@ static RECT screen_rect() { // of the picture in the window, which keeps its pro
 }
 static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) SetFocus(w);
+    if (LRESULT r; ime_message(w, m, a, b, &r)) return r;
     if (input_message(w, m, a, b)) return 0;
     switch (m) {
     case WM_PAINT: case WM_PRINTCLIENT: { // the latter: into a picture
@@ -471,7 +472,7 @@ static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         return 0;
     }
     }
-    return DefWindowProcA(w, m, a, b);
+    return DefWindowProcW(w, m, a, b);
 }
 static void start_display(HANDLE section) {
     char exe[MAX_PATH], cmd[3 * MAX_PATH];

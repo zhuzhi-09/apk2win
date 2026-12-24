@@ -68,7 +68,7 @@ static const int MAX_PTYS = 256;
 struct LinkRing { volatile LONG mu, head, tail; u8 data[1 << 20]; }; // see linux_link.inc
 struct Shared {
     SoundRing sound;
-    LinkRing link[2];
+    LinkRing link[4];
     Screen screen;
     DWORD helper_pid;          // Windows' number of the process with the window
     volatile LONG maps_lock, maps_pid; u32 maps_len; HANDLE maps_section; // /proc/<pid>/maps: a process answers for itself, see answer_maps
@@ -1179,9 +1179,9 @@ struct FdView {
 static std::shared_ptr<DrmFile> drm_open(bool card);
 static std::shared_ptr<SoundFile> sound_open(const std::string& gp);
 static std::shared_ptr<struct LinkFile> link_open();
-static bool link_ready();
-static long long link_read(Ctx* c, bool nonblock, u64 buf, u64 len);
-static long long link_write(u64 buf, u64 len);
+static bool link_ready(const struct LinkFile& f);
+static long long link_read(Ctx* c, const struct LinkFile& f, bool nonblock, u64 buf, u64 len);
+static long long link_write(const struct LinkFile& f, u64 buf, u64 len);
 static long long sound_ioctl(Ctx* c, SoundFile& f, bool nonblock, u32 op, u64 arg);
 static const char DMA_HEAP[] = "/dev/dma_heap/system"; // where the codecs get their buffers
 static long long dma_heap_ioctl(int fd, u64 arg);
@@ -1451,7 +1451,7 @@ static int poll_fd(int fd, int events) {
     if (v.pidfd) { ProcSlot* p = find_proc(v.pidfd); return !p || p->state != 1 ? events & 1 : 0; }
     if (v.drm) return r | (drm_has_event(*v.drm) ? events & 1 : 0);
     if (v.input) return r | (input_ready(*v.input) ? events & 1 : 0);
-    if (v.link) return r | (link_ready() ? events & 1 : 0);
+    if (v.link) return r | (link_ready(*v.link) ? events & 1 : 0);
     if (v.net && net_is_silent(*v.net)) return r | (net_has_reply(*v.net) ? events & 1 : 0);
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
     if (v.timer) {
@@ -2904,7 +2904,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             }
             RET(n);
         }
-        if (v.link) RET(rd ? link_read(c, v.nonblock, iov[0].base, iov[0].len) : link_write(iov[0].base, iov[0].len));
+        if (v.link) RET(rd ? link_read(c, *v.link, v.nonblock, iov[0].base, iov[0].len) : link_write(*v.link, iov[0].base, iov[0].len));
         if (v.input) {
             if (!rd) RET(input_write(*v.input, iov[0].base, iov[0].len));
             for (;;) {

@@ -140,11 +140,13 @@ static void clip_from_android(const std::string& s, bool secret) {
     g_clip_seen = GetClipboardSequenceNumber(); // Android has it
 }
 
+#include "linux_ime.inc"
 static void link_tick() { // what Android says
     static std::vector<u8> room(sizeof(LinkRing::data));
     u32 type;
     for (long long n; (n = link_get(LINK_OUT, &type, room.data(), room.size())) >= 0;)
         if (type == MSG_CLIP || type == MSG_CLIP_SECRET) clip_from_android(std::string((char*)room.data(), (size_t)n), type == MSG_CLIP_SECRET);
+    for (long long n; (n = link_get(IME_OUT, &type, room.data(), room.size())) >= 0;) ime_from_android(type, (const i32*)room.data(), (size_t)n / 4);
     if (g_frame && in_front() && (GetForegroundWindow() == g_frame || getenv("X86DBT_FRONT"))) clip_to_android();
 }
 
@@ -222,23 +224,25 @@ static LRESULT CALLBACK frame_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     case WM_CLOSE: close_window(); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
-    return DefWindowProcA(w, m, a, b);
+    return DefWindowProcW(w, m, a, b);
 }
 static void make_windows() {
     HINSTANCE self = GetModuleHandleA(nullptr);
     HCURSOR arrow = LoadCursorA(nullptr, (LPCSTR)IDC_ARROW);
-    WNDCLASSA f{0, frame_proc, 0, 0, self, nullptr, arrow, nullptr, nullptr, "x86dbt"}, v{CS_HREDRAW | CS_VREDRAW, screen_proc, 0, 0, self, nullptr, arrow, nullptr, nullptr, "x86dbt-view"};
-    RegisterClassA(&f);
-    RegisterClassA(&v);
+    WNDCLASSW f{0, frame_proc, 0, 0, self, nullptr, arrow, nullptr, nullptr, L"x86dbt"}, v{CS_HREDRAW | CS_VREDRAW, screen_proc, 0, 0, self, nullptr, arrow, nullptr, nullptr, L"x86dbt-view"};
+    RegisterClassW(&f);
+    RegisterClassW(&v);
     RECT area;
     SystemParametersInfoA(SPI_GETWORKAREA, 0, &area, 0);
-    g_frame = CreateWindowExA(WS_EX_ACCEPTFILES, "x86dbt", "Android", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 400, 700, nullptr, nullptr, self, nullptr);
+    g_frame = CreateWindowExW(WS_EX_ACCEPTFILES, L"x86dbt", L"Android", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 400, 700, nullptr, nullptr, self, nullptr);
     int bar = nav_height(g_frame);
     LONG h = std::min<LONG>(g_sh->screen.height, (area.bottom - area.top) * 9 / 10 - bar), wd = h * g_sh->screen.width / g_sh->screen.height;
     RECT r{0, 0, wd, h + bar};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    g_window = CreateWindowA("x86dbt-view", nullptr, WS_CHILD | WS_VISIBLE, 0, 0, wd, h, g_frame, nullptr, self, nullptr);
+    g_window = CreateWindowW(L"x86dbt-view", nullptr, WS_CHILD | WS_VISIBLE, 0, 0, wd, h, g_frame, nullptr, self, nullptr);
     SetWindowPos(g_frame, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
     ShowWindow(g_frame, SW_SHOW);
     SetFocus(g_window);
+    g_ime_window = g_window;
+    imm().ImmAssociateContextEx(g_window, nullptr, 0); // until there is a text field
 }
