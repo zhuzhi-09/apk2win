@@ -507,7 +507,7 @@ static long long guest_mremap(u64 old_addr, u64 old_size, u64 new_size, u64 flag
     if (!(flags & 1)) return (flags & 2) ? -22 : -12; // never grown in place
     bool keep = (flags & 4) != 0;                     // MREMAP_DONTUNMAP: the old range stays, empty
     if (keep && new_len != old_len) return -22;
-    bool big = new_len >= LAZY_MIN;                   // only what is in use gets memory
+    bool big = new_len >= lazy_min();                  // only what is in use gets memory
     {
         std::lock_guard<std::mutex> lk(g_map_mu);
         for (auto& v : g_shared_views) if (old_addr < v.hi && old_addr + old_len > v.lo) return -12; // a view stays where it is
@@ -572,13 +572,18 @@ static void zero_anonymous(u64 addr, u64 end) {
         for (const auto& v : g_simple_vmas) if (v.kind == VMA_ANON) add(v.start, v.end, v.prot);
         if (g_brk_base) add(g_brk_base, (g_brk_cur + 0xFFF) & ~0xFFFull, 3);
     }
-    add(STACK_TOP - STACK_SIZE, STACK_TOP, 3);
+    add(STACK_TOP - g_stack_size, STACK_TOP, 3);
     for (const Range& r : rs) {
         drop_code_range(r.s, r.e);
         for_regions(r.s, r.e, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
             if (mi.State != MEM_COMMIT || mi.Type != MEM_PRIVATE || (mi.Protect & PAGE_GUARD)) return;
             bool writable = mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE;
             DWORD old;
+            if (g_paged && e - s >= 0x10000 && r.prot) { // comes back when it is used
+                add_lazy_region(s, e, r.prot);
+                VirtualFree((void*)s, e - s, MEM_DECOMMIT);
+                return;
+            }
             if (e - s >= 0x10000) { // new pages instead, which are not in memory yet
                 std::lock_guard<std::mutex> lk(g_renew_mu);
                 VirtualFree((void*)s, e - s, MEM_DECOMMIT);

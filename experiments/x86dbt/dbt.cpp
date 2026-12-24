@@ -87,18 +87,25 @@ static const u64 INTERP_BIAS   = 0x0000555600000000ull;
 static const u64 MMAP_MIN_ADDR = 0x0000600000000000ull;
 static const u64 MMAP_MAX_ADDR = 0x000067FF00000000ull;
 static const u64 STACK_TOP     = 0x000067FFFE000000ull;
-static const u64 STACK_SIZE    = 8ull << 20;
+static u64 g_stack_size = 8ull << 20; // of the main thread; all of it is committed, see start_program
 static const u64 SIGRET_PAGE   = 0x000067FFFF000000ull;
 static const u64 CACHE_ADDR    = 0x0000680000000000ull;
 static const u64 CACHE_SIZE    = 128ull << 20;
 
 static const u32 TABLE_BITS = 16;
-static const u32 TABLE_SIZE = 1u << TABLE_BITS;  // 64K entries per thread (1 MiB)
-static const u32 TABLE_MASK = TABLE_SIZE - 1;
+static const u32 TABLE_SIZE = 1u << TABLE_BITS;
 
 enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5, K_ASYNC = 6 };
 
-struct Entry { u64 guest, host; };
+// Where indirect jumps look up translated code, by the low 16 bits of the guest's address: one table
+// for all threads. An entry is the address of a block, and the block's guest address stands in the
+// 8 bytes before it. So an entry changes at once, and what was read always fits together.
+static u64* g_table = nullptr;
+static u64 g_no_block[2] = {~0ull, 0xCCCCCCCCCCCCCCCCull}; // what the unused ones point to
+static void clear_table() {
+    if (!g_table) g_table = (u64*)VirtualAlloc(nullptr, TABLE_SIZE * 8, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (g_table) for (u32 i = 0; i < TABLE_SIZE; i++) g_table[i] = (u64)&g_no_block[1];
+}
 
 struct alignas(64) Ctx {
     u64 gpr[16];          // rax rcx rdx rbx rsp rbp rsi rdi r8..r15
@@ -121,9 +128,7 @@ struct alignas(64) Ctx {
     u64 fault_rip;
     u64 fault_err;
     u64 xsave_ptr;        // points to 64B-aligned xsave area right after Ctx
-    Entry* table;         // per-thread indirect branch hash table
-    u64 table_gen;        // generation counter for JIT invalidation
-    u8* shadow_base;      // per-thread shadow return stack (256 KiB, bottom 4K guard)
+    u8* shadow_base;      // per-thread shadow return stack (128 KiB, bottom 4K guard)
     u64 shadow_top;       // initial shadow_rsp (points at 16B zero sentinel)
     HANDLE thread;              // this thread
     HANDLE wake_ev;             // ends its waits when a signal comes, see poke_thread
@@ -145,10 +150,9 @@ struct alignas(64) Ctx {
     u64 vk_last;                // the Vulkan function it called last
 };
 
-static const size_t SHADOW_STACK_SIZE = 256ull << 10;
-static const size_t CTX_ALLOC_SIZE = 0x10000 + TABLE_SIZE * sizeof(Entry); // 64 KiB (Ctx+xsave) + 1 MiB table
+static const size_t SHADOW_STACK_SIZE = 128ull << 10;
+static const size_t CTX_ALLOC_SIZE = 0x4000; // Ctx, and from the second page on what xsave stores
 static const size_t XSAVE_OFF_IN_ALLOC = 0x1000;
-static const size_t TABLE_OFF_IN_ALLOC = 0x10000;
 
 // Windows x64 TEB TLS slot offsets: gs:[0x1480 + slot * 8] for slot < 64.
 static u32 TEB_TLS_CTX;
@@ -209,7 +213,6 @@ static std::vector<u64> g_slab_holes; // address space kept for slabs next to bi
 static u8* thunk_mem = nullptr;
 static u64 THUNK = 0, ENTER = 0;
 static ZydisDecoder decoder;
-static std::atomic<u64> g_table_gen{1};
 static u64 g_pid = 100;
 
 struct InEdge { u8* site; u64 stub_addr; };
@@ -257,7 +260,7 @@ static void print_stats() {
             (unsigned long long)st_jit_inval.load(), qpc_ms(st_inval_ticks.load()),
             (unsigned long long)NtCurrentTeb(),
             (unsigned long long)(g_slabs.empty() ? 0 : (u64)g_slabs[0].base),
-            (unsigned long long)(mc ? (u64)mc->table : 0),
+            (unsigned long long)(u64)g_table,
             (unsigned long long)(mc ? (u64)mc->shadow_base : 0));
     fflush(stderr);
 }
@@ -268,9 +271,7 @@ static Ctx* alloc_ctx() {
     memset(mem, 0, XSAVE_OFF_IN_ALLOC + 0x2000);
     Ctx* c = reinterpret_cast<Ctx*>(mem);
     c->xsave_ptr = (u64)mem + XSAVE_OFF_IN_ALLOC;
-    c->table = reinterpret_cast<Entry*>((u8*)mem + TABLE_OFF_IN_ALLOC);
-    c->table_gen = g_table_gen.load(std::memory_order_relaxed);
-    // Per-thread shadow return stack (256 KiB, bottom 4 KiB PAGE_NOACCESS guard page).
+    // Per-thread shadow return stack (128 KiB, bottom 4 KiB PAGE_NOACCESS guard page).
     u8* sh = (u8*)VirtualAlloc(nullptr, SHADOW_STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!sh) die("VirtualAlloc shadow stack failed (%lu)", GetLastError());
     DWORD old_p;
@@ -308,7 +309,7 @@ static void free_ctx(Ctx* c) {
 
 static void bind_thread_ctx(Ctx* c) {
     TlsSetValue(g_tls_ctx_slot, c);
-    TlsSetValue(g_tls_table_slot, c->table);
+    TlsSetValue(g_tls_table_slot, g_table);
     TlsSetValue(g_tls_fs_slot, (LPVOID)c->fs_base);
     TlsSetValue(g_tls_gs_slot, (LPVOID)c->gs_base);
     TlsSetValue(g_tls_srsp_slot, nullptr);
@@ -561,11 +562,9 @@ static void emit_lookup(Emit& e, u64 thunk_pad, int pic_slots = 0, bool flags_de
     }
     e.gs_store(TEB_TLS_S3, 2);                                 // save rdx
     e.b(0x0F); e.b(0xB7); e.b(0xC8);                           // movzx ecx, ax (no flags)
-    e.b(0x8D); e.b(0x0C); e.b(0x09);                           // lea ecx, [rcx+rcx] (idx*2, no flags)
-    e.gs_load(2, TEB_TLS_TABLE);                               // rdx = thread's Entry* table
-    e.b(0x48); e.b(0x8D); e.b(0x14); e.b(0xCA);                // lea rdx, [rdx + rcx*8] (&table[hash], no flags)
-    e.b(0x48); e.b(0x8B); e.b(0x0A);                           // mov rcx, [rdx] (guest)
-    e.b(0x48); e.b(0x8B); e.b(0x52); e.b(0x08);                // mov rdx, [rdx + 8] (host)
+    e.gs_load(2, TEB_TLS_TABLE);                               // rdx = g_table
+    e.b(0x48); e.b(0x8B); e.b(0x14); e.b(0xCA);                // mov rdx, [rdx + rcx*8] (host)
+    e.b(0x48); e.b(0x8B); e.b(0x4A); e.b(0xF8);                // mov rcx, [rdx - 8] (guest)
     e.b(0x48); e.b(0xF7); e.b(0xD1);                           // not rcx (no flags)
     e.b(0x48); e.b(0x8D); e.b(0x4C); e.b(0x01); e.b(0x01);     // lea rcx, [rcx+rax+1] = rax - guest (no flags)
     e.gs_store(TEB_TLS_JMP, 2);                                // gs:[TLS_JMP] = host
@@ -833,8 +832,9 @@ static u64 translate_locked(u64 guest) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     CodeSlab& slab = get_slab_for(guest);
-    // 16-byte align block starts for consistent I-cache / Op-cache / BTB alignment.
-    slab.cur = (u8*)(((u64)slab.cur + 15) & ~15ull);
+    // 16-byte align block starts for consistent I-cache / Op-cache / BTB alignment. The guest's address stands before.
+    slab.cur = (u8*)(((u64)slab.cur + 8 + 15) & ~15ull);
+    memcpy(slab.cur - 8, &guest, 8);
     Emit e{slab.cur};
     u64 host = (u64)e.p;
     BlockInfo bi{};
@@ -1084,11 +1084,9 @@ static void invalidate_code_page(u64 page, bool writable = false) {
             for (u64 tp : target_pages) if (pg == tp) return true;
             return false;
         };
-        std::lock_guard<std::mutex> lk(g_threads_mu);
-        for (Ctx* tc : g_threads) {
-            for (u32 i = 0; i < TABLE_SIZE; i++) {
-                if (tc->table[i].guest && is_hit(tc->table[i].guest)) tc->table[i] = {0, 0};
-            }
+        for (u64 tp : target_pages) for (u32 i = 0; i < 4096; i++) {
+            u64& en = g_table[(tp & 0xF000) + i];
+            if ((((u64*)en)[-1] & ~0xFFFull) == tp) en = (u64)&g_no_block[1];
         }
         for (PicSite* ps : g_pic_sites) {
             for (int k = 0; k < ps->count; k++) {
@@ -1403,29 +1401,49 @@ static void protect_vma(u64 start, u64 end, u64 prot) {
     }
 }
 // Lazy demand-paged anonymous reservations (e.g. Berberis 48 GiB MAP_NORESERVE table, ART heap).
-// Only for sizes that cannot be committed up front: a page fault in guest code makes Windows
-// write its exception record right below rsp, over the 128-byte red zone where leaf functions
-// of the System V ABI keep data (liblzma's match finder broke this way).
+// In a process without a pager only for sizes that cannot be committed up front: a page fault in
+// guest code makes Windows write its exception record right below rsp, over the 128-byte red zone
+// where leaf functions of the System V ABI keep data (liblzma's match finder broke this way). With
+// one (see linux_pager.inc) for everything that is not small.
 static const u64 LAZY_MIN = 256ull << 20;
 static const u64 LAZY_CHUNK = 1ull << 20; // committed per fault, to have few of them
+static bool g_paged = false;
+static u64 lazy_min() { return g_paged ? 128ull << 10 : LAZY_MIN; }
 struct LazyRegion { u64 start, end, prot; };
-static std::vector<LazyRegion> g_lazy_regions;
+static std::vector<LazyRegion> g_lazy_regions; // by address; none next to each other with the same rights
+struct LazyExport { volatile u32 seq, n; const LazyRegion* list; }; // for the pager; an odd number: being changed
+static LazyExport g_lazy_export;
 
+struct LazyChange { // g_vm_mu held
+    LazyChange() { g_lazy_export.seq++; MemoryBarrier(); }
+    ~LazyChange() { g_lazy_export.n = (u32)g_lazy_regions.size(); g_lazy_export.list = g_lazy_regions.data(); MemoryBarrier(); g_lazy_export.seq++; }
+};
+static void remove_lazy_locked(u64 start, u64 end) {
+    auto& v = g_lazy_regions;
+    auto i = std::upper_bound(v.begin(), v.end(), start, [](u64 a, const LazyRegion& r) { return a < r.end; });
+    if (i == v.end() || i->start >= end) return;
+    LazyRegion first = *i;
+    auto j = i;
+    LazyRegion last = *i;
+    while (j != v.end() && j->start < end) last = *j++;
+    i = v.erase(i, j);
+    if (last.end > end) i = v.insert(i, {end, last.end, last.prot});
+    if (first.start < start) v.insert(i, {first.start, start, first.prot});
+}
 static void add_lazy_region(u64 start, u64 end, u64 prot) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
-    g_lazy_regions.push_back({start, end, prot});
+    LazyChange change;
+    remove_lazy_locked(start, end);
+    auto& v = g_lazy_regions;
+    auto i = std::upper_bound(v.begin(), v.end(), start, [](u64 a, const LazyRegion& r) { return a < r.end; });
+    if (i != v.end() && i->start == end && i->prot == prot) { end = i->end; i = v.erase(i); }
+    if (i != v.begin() && (i - 1)->end == start && (i - 1)->prot == prot) { (i - 1)->end = end; return; }
+    v.insert(i, {start, end, prot});
 }
-
 static void remove_lazy_range(u64 start, u64 end) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
-    std::vector<LazyRegion> out;
-    out.reserve(g_lazy_regions.size());
-    for (const auto& r : g_lazy_regions) {
-        if (r.end <= start || r.start >= end) { out.push_back(r); continue; }
-        if (r.start < start) out.push_back({r.start, start, r.prot});
-        if (r.end > end) out.push_back({end, r.end, r.prot});
-    }
-    g_lazy_regions.swap(out);
+    LazyChange change;
+    remove_lazy_locked(start, end);
 }
 
 static bool lookup_lazy_prot(u64 addr, u64* out_prot, u64* start, u64* end) {
@@ -1450,6 +1468,11 @@ static bool protect_pages(u64 addr, u64 len, u64 prot) {
     if ((prot & 2) && VirtualProtect((void*)addr, len, (prot & 4) ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY, &old)) return true;
     // Nor do views of files take the right to execute, which only the guest's translation needs.
     return (prot & 4) && VirtualProtect((void*)addr, len, (prot & 2) ? PAGE_WRITECOPY : PAGE_READONLY, &old);
+}
+
+static bool has_reserved(u64 addr, u64 end) { // or free: something that is not committed
+    for (MEMORY_BASIC_INFORMATION mi; addr < end; addr = (u64)mi.BaseAddress + mi.RegionSize) if (!VirtualQuery((void*)addr, &mi, sizeof mi) || mi.State != MEM_COMMIT) return true;
+    return false;
 }
 
 static bool vm_commit(u64 addr, u64 len, u64 prot) {
@@ -1989,7 +2012,7 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
             }
         }
         snprintf(line, sizeof line, "%012llx-%012llx rw-p 00000000 00:00 0          [stack]\n",
-                 (unsigned long long)(STACK_TOP - STACK_SIZE), (unsigned long long)STACK_TOP);
+                 (unsigned long long)(STACK_TOP - g_stack_size), (unsigned long long)STACK_TOP);
         oss << line;
         out = oss.str();
         return true;
@@ -2249,7 +2272,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool anon = (flags & 0x20) != 0;
         bool map32 = (flags & 0x40) != 0; // MAP_32BIT
         bool noreserve = (flags & 0x4000) != 0;
-        bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= LAZY_MIN);
+        bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= (((flags & 0xF) == 2) ? lazy_min() : LAZY_MIN));
         bool shared = (flags & 0xF) == 1 || (flags & 0xF) == 3; // MAP_SHARED, MAP_SHARED_VALIDATE
         bool write_back = false;
         HANDLE shm = nullptr, image = nullptr;
@@ -2445,7 +2468,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         if (!(a2 & 1)) writeback(a0, a0 + len); // not readable later
         protect_file_views(a0, a0 + len, a2);
         protect_vma(a0, a0 + len, a2);
-        if (a2 != 0 && len >= LAZY_MIN) { // what is in use changes now, the rest is committed on first use
+        if (a2 != 0 && len >= lazy_min() && has_reserved(a0, a0 + len)) { // what is in use changes now, the rest is committed on first use
             for_regions(a0, a0 + len, [&](u64 s, u64 e, const MEMORY_BASIC_INFORMATION& mi) {
                 if (mi.State == MEM_COMMIT) protect_pages(s, e - s, a2);
             });
@@ -2908,9 +2931,7 @@ extern "C" u64 dispatch(Ctx* c) {
             }
             ReleaseSRWLockExclusive(&g_xlate_lock);
         }
-        Entry& en = c->table[g & 0xFFFF];
-        en.guest = g;
-        en.host = h;
+        g_table[g & 0xFFFF] = h;
         return h;
     }
     case K_SYSCALL: {
@@ -3175,9 +3196,9 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     }
 
     // Initial stack, committed in full: Windows cannot deliver a fault on a stack that is not there.
-    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - STACK_SIZE), STACK_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    u8* stack = (u8*)VirtualAlloc((void*)(STACK_TOP - g_stack_size), g_stack_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!stack) die("cannot map guest stack (%lu)", GetLastError());
-    u8* sp = stack + STACK_SIZE;
+    u8* sp = stack + g_stack_size;
     auto push_str = [&](const char* s) { size_t n = strlen(s) + 1; sp -= n; memcpy(sp, s, n); return (u64)sp; };
     // In this order in memory, without gaps: programs that rename themselves write over it.
     std::vector<u64> av(args.size()), ev(env.size());
@@ -3275,6 +3296,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args(argv + argi, argv + argc);
     std::vector<std::string> env;
     if (GetFileAttributesA(guest_to_host("/system/bin").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        g_stack_size = 2 << 20; // for every one of its many processes
         env = {"PATH=/system/bin:/apex/com.android.art/bin:/apex/com.android.runtime/bin",
                "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "ANDROID_ART_ROOT=/apex/com.android.art",
                "ANDROID_I18N_ROOT=/apex/com.android.i18n", "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata"};
@@ -3285,6 +3307,7 @@ int main(int argc, char** argv) {
     }
 
     // Main thread Ctx
+    clear_table();
     Ctx* main_ctx = alloc_ctx();
     main_ctx->tid = g_pid;
     publish_ctx(main_ctx);

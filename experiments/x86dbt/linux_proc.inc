@@ -21,6 +21,7 @@ struct ProcSlot {
     volatile DWORD winpid;     // 0 until the process is up
     u32 uid[3], gid[3];        // real, effective, saved
     volatile DWORD main_winid; // Windows id of the main thread
+    volatile LONG paged;       // see linux_pager.inc
 };
 struct ThreadSlot {            // every thread but the main ones, for /proc/<pid>/task
     volatile LONG pid;         // 0 free, -1 being filled in
@@ -61,6 +62,7 @@ static const int MAX_GL_OPEN = 32;
 struct Shared {
     Screen screen;
     DWORD helper_pid;          // Windows' number of the process with the window
+    volatile LONG maps_lock, maps_pid; u32 maps_len; HANDLE maps_section; // /proc/<pid>/maps: a process answers for itself, see answer_maps
     volatile LONG gl_state;    // see linux_gl.inc: 0 not known yet, 1 the graphics card draws, below 0 it does not
     GlOpen gl_open[MAX_GL_OPEN];
     volatile LONG next_id;     // last pid/tid handed out
@@ -500,8 +502,40 @@ static void poke_thread(Ctx* c) {
 }
 
 // One per process: acts on incoming signals while the guest's threads are busy or blocked.
+static bool make_virtual_file(const std::string& gp, std::string& out);
+static const u32 MAPS_MAX = 4 << 20;
+static void answer_maps() { // another process reads our /proc/<pid>/maps
+    std::string out;
+    make_virtual_file("/proc/self/maps", out);
+    HANDLE h = g_sh->maps_section;
+    if (void* p = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0)) {
+        g_sh->maps_len = (u32)std::min<size_t>(out.size(), MAPS_MAX);
+        memcpy(p, out.data(), g_sh->maps_len);
+        UnmapViewOfFile(p);
+    }
+    CloseHandle(h);
+    InterlockedExchange(&g_sh->maps_pid, 0);
+}
+static bool ask_maps(ProcSlot* p, std::string& out) {
+    for (int i = 0; InterlockedCompareExchange(&g_sh->maps_lock, (LONG)g_pid, 0); i++) { if (i > 200) return false; Sleep(5); }
+    bool ok = false;
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, MAPS_MAX, nullptr), there = nullptr;
+    HANDLE proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, p->winpid), ev = sig_event(p->pid, false);
+    if (sec && proc && ev && DuplicateHandle(GetCurrentProcess(), sec, proc, &there, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        g_sh->maps_section = there;
+        InterlockedExchange(&g_sh->maps_pid, p->pid);
+        SetEvent(ev);
+        for (int i = 0; i < 400 && g_sh->maps_pid; i++) Sleep(5);
+        ok = !InterlockedExchange(&g_sh->maps_pid, 0);
+        if (ok) if (void* v = MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0)) { out.assign((char*)v, g_sh->maps_len); UnmapViewOfFile(v); }
+    }
+    for (HANDLE h : {sec, proc, ev}) if (h) CloseHandle(h);
+    InterlockedExchange(&g_sh->maps_lock, 0);
+    return ok;
+}
 static DWORD WINAPI signal_watcher(LPVOID) {
     for (;;) {
+        if (g_sh->maps_pid == (LONG)g_pid) answer_maps();
         DWORD wait = INFINITE;
         if (i64 at = g_alarm_at.load()) wait = (DWORD)std::max<i64>(0, at - (i64)GetTickCount64());
         WaitForSingleObject(g_sig_ev, wait);
@@ -634,6 +668,7 @@ static void set_up_shm(bool first);
 static bool is_android();
 static void start_binder_server();
 static void load_vulkan();
+static void start_pager();
 static void find_heap_lock();
 static void start_display(HANDLE section);
 
@@ -659,6 +694,7 @@ static void init_session() {
     if (HANDLE t = CreateThread(nullptr, 64 << 10, memory_guard, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)) CloseHandle(t);
     if (is_android()) {
         start_binder_server();
+        start_pager();
         load_vulkan();
         g_sh->screen.width = 720;
         g_sh->screen.height = 1280;
@@ -1667,6 +1703,7 @@ static bool proc_file(const std::string& gp, std::string& out) {
     bool zombie = p->state == 2;
     char buf[1024];
     ProcUsage u;
+    if ((rest == "/maps" || rest == "/smaps") && p != g_me) return ask_maps(p, out);
     if (rest == "/stat" || rest == "/statm" || rest == "/status") {
         u = proc_usage(p);
         if (ref.task) if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, ref.thread ? ref.thread->winid : p->main_winid)) {
@@ -2038,6 +2075,7 @@ static long long shared_futex_wake(u64 key, u32 count, u32 bits) {
 }
 
 // ---- fork, execve, wait ----
+#include "linux_pager.inc"
 struct XlateLock { // for std::lock
     void lock() { AcquireSRWLockExclusive(&g_xlate_lock); }
     bool try_lock() { return TryAcquireSRWLockExclusive(&g_xlate_lock) != 0; }
@@ -2097,7 +2135,11 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     }
     RtlUserProcessInfo pi{};
     pi.len = sizeof pi;
-    LONG st = clone_fn(2 /* inherit handles */, nullptr, nullptr, nullptr, &pi);
+    LONG st = clone_fn(2 | (g_debug_object ? 1 : 0) /* inherit handles; suspended */, nullptr, nullptr, nullptr, &pi);
+    if (st >= 0 && st != STATUS_PROCESS_CLONED && g_debug_object) {
+        slot->paged = pager_attach(pi.process);
+        ResumeThread(pi.thread);
+    }
     xlate.unlock();
     for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu}) m->unlock();
     g_symlinks.mu.unlock();
@@ -2113,6 +2155,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         *(HANDLE*)(*(u8**)(__readgsqword(0x60) + 0x20) + 0x10) = nullptr; // Peb->ProcessParameters->ConsoleHandle
         g_pid = (u64)pid;
         g_me = slot;
+        g_paged = slot->paged != 0;
         g_main_ctx = c;
         g_threads.assign(1, c);
         g_children.clear(); // the handles belong to the parent
@@ -2262,11 +2305,11 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     g_pic_sites.clear();
     ReleaseSRWLockExclusive(&g_xlate_lock);
     for (auto& v : g_memfd_views) CloseHandle(v.section);
-    g_memfd_views.clear(); g_simple_vmas.clear(); g_lazy_regions.clear();
+    g_memfd_views.clear(); g_simple_vmas.clear(); remove_lazy_range(0, ~0ull);
     g_mmap_cursor = MMAP_MIN_ADDR;
     g_mmap32_cursor = 0x10000000ull;
     g_brk_base = g_brk_cur = 0;
-    memset(c->table, 0, TABLE_SIZE * sizeof(Entry));
+    clear_table();
     memset((void*)c->shadow_top, 0, 16);
     TlsSetValue(g_tls_srsp_slot, nullptr);
     c->fs_base = c->gs_base = 0;
@@ -3205,7 +3248,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (out) {
             u64* v = (u64*)out;
             v[0] = v[1] = ~0ull;
-            if (res == 3) v[0] = 8 << 20;                 // RLIMIT_STACK
+            if (res == 3) v[0] = g_stack_size;            // RLIMIT_STACK
             if (res == 7) { v[0] = 1024; v[1] = 1 << 20; } // RLIMIT_NOFILE: programs close all of them
             if (res == 4) v[0] = 0;                       // RLIMIT_CORE
         }
@@ -3234,6 +3277,13 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 157: // prctl
         if (a0 == 15) { set_thread_name(c, (const char*)a1); RET(0); }
         if (a0 == 16) { memcpy((void*)a1, c->comm, 16); RET(0); }
+        if (a0 == 0x53564D41 && a1 == 0) { // PR_SET_VMA_ANON_NAME: for /proc/<pid>/maps
+            std::string name = a4 ? "[anon:" + std::string((const char*)a4) + "]" : "";
+            u64 end = (a2 + a3 + 0xFFF) & ~0xFFFull;
+            std::lock_guard<std::mutex> lk(g_vm_mu);
+            for (size_t i = split_vma(a2), j = split_vma(end); i < j; i++) if (g_simple_vmas[i].kind == VMA_ANON) g_simple_vmas[i].label = name;
+            RET(0);
+        }
         if (a0 == 8) { g_keep_caps = a1 != 0; RET(0); }
         if (a0 == 7) RET(g_keep_caps);
         if (a0 == 23 || a0 == 24) RET(a1 > 40 ? -22 : a0 == 23); // PR_CAPBSET_READ, PR_CAPBSET_DROP: until there are no more
