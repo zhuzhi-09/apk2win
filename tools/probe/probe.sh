@@ -10,6 +10,8 @@ for f in status stat statm limits cgroup oom_score_adj wchan attr/current mounti
   if [ -r /proc/self/$f ]; then echo "$f: readable, $(wc -c < /proc/self/$f 2>/dev/null) bytes"; else echo "$f: $([ -e /proc/self/$f ] && echo 'not readable' || echo missing)"; fi; done
 s status; grep -vE '^(Pid|Tgid|PPid|Ngid|Vm|Rss|voluntary|nonvoluntary|Hugetlb)' /proc/self/status
 s limits; cat /proc/self/limits
+s proc_self_more; for f in mem pagemap smaps smaps_rollup fdinfo/1 ns/mnt ns/net root cwd exe clear_refs stack syscall map_files timers net/tcp setgroups oom_adj oom_score coredump_filter; do echo "$f: $([ -r /proc/self/$f ] && echo readable || { [ -e /proc/self/$f ] && echo 'not readable' || echo missing; })"; done
+s proc_self_list; ls /proc/self | sort
 s maps_shape; awk '{n++; if ($4!="00:00") dev++; if ($5!="0") ino++; if ($3!="00000000") off++; if ($6 ~ /^\//) file++; if ($6 ~ /^\[/) named++} END {print "entries " (n>0), "with a device " (dev>0), "with an inode " (ino>0), "with an offset " (off>0), "files " (file>0), "named " (named>0)}' /proc/self/maps
 awk '{print $2, $6}' /proc/self/maps | sed 's/[0-9a-f]\{6,\}/#/g' | sort -u
 s proc_files
@@ -22,6 +24,10 @@ s sys
 for f in /sys/class/power_supply /sys/class/thermal /sys/class/net /sys/class/input /sys/class/graphics /sys/class/android_usb /sys/class/leds /sys/class/kgsl /sys/class/misc /sys/block /sys/devices/system/cpu /sys/devices/soc0 /sys/fs/selinux /sys/fs/bpf /sys/kernel/debug /sys/module /sys/devices/virtual/dmi; do echo "$f: $(ls $f 2>&1 | wc -l | awk '{print ($1>0)?"there":"empty"}') $([ -e $f ] || echo missing)"; done
 for f in /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq /sys/devices/system/cpu/possible /sys/devices/system/cpu/present /sys/class/power_supply/battery/capacity /sys/class/thermal/thermal_zone0/temp; do echo "$f: $(cat $f 2>&1 | head -1 | sed 's/.*: //')"; done
 s dev; ls /dev | sed 's/[0-9][0-9]*/N/g' | sort -u
+s paths
+for f in /sdcard /storage/emulated/0 /storage/self/primary /mnt/user/0/primary /cache /acct /odm /oem /init /bin /etc /d /dev/ptmx /dev/pts /dev/fuse /dev/tun /dev/uinput /dev/ashmem /dev/binder /dev/hwbinder /dev/vndbinder /dev/block /dev/cpuset/top-app /dev/cpuctl /dev/memcg /dev/blkio /dev/socket/logdr /dev/socket/logdw /dev/__properties__ /dev/dma_heap/system /linkerconfig/ld.config.txt /apex/apex-info-list.xml /proc/kallsyms /proc/locks /proc/softirqs /proc/schedstat /proc/buddyinfo /proc/partitions; do echo "$f: $(if [ -L $f ]; then echo "link to $(readlink $f)"; elif [ -d $f ]; then echo directory; elif [ -e $f ]; then echo there; else echo missing; fi)"; done
+s properties_dir; ls /dev/__properties__ | wc -l
+s net_interfaces; ls /sys/class/net 2>&1 | sed 's/[0-9][0-9]*/N/g' | sort -u
 s root; ls -l / | awk 'NR>1 {print $1, $3, $4, $8, $9, $10}'
 s selinux; getenforce; id -Z 2>&1
 s binaries; for d in /system/bin /system/xbin /vendor/bin; do echo "$d: $(ls $d 2>/dev/null | wc -l)"; done; for b in su busybox magisk; do command -v $b || echo "no $b"; done

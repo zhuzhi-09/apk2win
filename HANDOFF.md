@@ -2251,3 +2251,16 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - **网易云**：自己在 `Thread-5` 里以退出码 28 结束，不是崩溃（以前记的"退出状态 0"是系统没收到，不对）。易盾官方文档说检测到环境异常可以配置为退出程序，没有公开退出码的含义。已排除：缺系统调用、网络、编解码、速度、WebView、文件属主。
 - 还没解决：系统里应用的退出原因仍是 UNKNOWN；`setsockopt` 对日志套接字、`userfaultfd`、`settimeofday` 没实现；`mmap` 的程序本体在 maps 里没有名字。
 
+### M4.7 和真机逐项对比：应用沙箱、`/proc`、`/sys`、网卡（12-24 19:20，已实测）
+
+- **有真机可以对比了**：用户的手机（安卓 16，arm64），Termux 的 SSH，密钥登录，只读，不用 `su`（Termux 有 su 授权而网易云没有，和 root 有关的差异不作数）。`tools/probe/probe.sh`（总览）、`access.sh`（逐个路径：应用能不能看、列、读）、`compare.py`；我们这边要用 `asapp <uid>`（`asapp.c`，用应用的用户、组和 SELinux 标签运行程序）。
+- **应用沙箱**（`linux_access.inc`）：以前任何应用都能读系统的一切。现在按真机的答案拒绝：大部分 `/proc/*`、`/sys/class/*`、列 `/`、`/dev`、`/system/bin` 等；别的用户的进程看不见（hidepid=2，组 3009 除外）。按 **SELinux 标签**（`untrusted_app` 等）而不是 uid 判断：孵化进程的子进程先换 uid 后换标签，中间还要用孵化进程的权限。标签存在 `ProcName::label`，`ps -Z` 可见。
+- `/proc/self` 补齐：`mem`、`pagemap`（全零）、`smaps`、`smaps_rollup`、`fdinfo`、`ns`、`attr`、`sched`、`cpuset` 等；`status` 的字段和真机一样，信号掩码是真的；主程序和链接器在 `maps` 里有名字了。`/sys`：CPU 频率（来自 Windows）、拓扑、网卡、电源。
+- 网卡枚举：netlink 的 `RTM_GETLINK`/`RTM_GETADDR` 和 `SIOCGIF*`，应用拿不到硬件地址，和真机一样。
+- 根目录里真机都有的：`/sdcard`、`/storage/self/primary`、`/mnt/user/0`、`/cache`、`/odm`、`/oem`、`/dev/cpuset` 等，属主和权限照真机（`android-init.c`）。系统分区的文件默认 0644，程序 0755、组 shell。
+- 扩展属性 `user.*` 存在 NTFS 的扩展属性里：`installd` 靠它记数据位置，没有时每次开机都"迁移"，会删数据。
+- 系统如实自称 apk2win（以前带着谷歌模拟器的 `ro.kernel.qemu=1`、goldfish、品牌 google），`ro.debuggable=0`；`userdebug/dev-keys`、转译器、SELinux 未强制都照实保留。
+- 应用的退出原因能记录了（`SIGCHLD` 带上子进程的用户和状态）。开机 14 秒。
+- `X86DBT_MISSING=1` 还会列出被拒绝的调用（`refused:`）。整个系统只有十来种，没有一种来自网易云。
+- **网易云**：主程序在 `maps` 里有名字之后，退出码从 28 变成 208（稳定），仍在一个后台线程里主动退出。
+

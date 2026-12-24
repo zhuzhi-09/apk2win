@@ -766,10 +766,80 @@ struct NetSock { // one guest process's reference to a host socket
     bool silent = false;          // netlink (and inotify): agrees to everything, has nothing to tell
     std::mutex reply_mu;
     std::deque<Bytes> replies;    // netlink: the answers to what was sent
+    bool route = false;           // NETLINK_ROUTE
     ~NetSock() { if (id) net_call({N_CLOSE, id}); }
 };
 static bool net_is_silent(const NetSock& s) { return s.silent; }
 static bool net_has_reply(NetSock& s) { std::lock_guard<std::mutex> lk(s.reply_mu); return !s.replies.empty(); }
+// The network interfaces: this machine itself, and the way out through Windows (see windows_network).
+struct Interface { const char* name; int index; u32 ip, prefix, flags, mtu, type; };
+static std::vector<Interface> interfaces() {
+    std::vector<Interface> v = {{"lo", 1, 0x0100007F, 8, 0x49, 65536, 772}}; // up, loopback, running
+    if (g_net_ip) v.push_back({"eth0", 2, g_net_ip, g_net_prefix, 0x1043, 1500, 1}); // up, broadcast, running, multicast
+    return v;
+}
+static u32 netmask(u32 prefix) { return prefix ? htonl(~0u << (32 - prefix)) : 0; }
+static void netlink_list(NetSock& s, u16 type, u8 family, u32 seq) { // the answer to RTM_GETLINK (18) or RTM_GETADDR (22)
+    for (const Interface& i : interfaces()) {
+        Bytes b(16);
+        auto add = [&](const void* p, size_t n) { b.insert(b.end(), (const u8*)p, (const u8*)p + n); b.resize((b.size() + 3) & ~(size_t)3); };
+        auto attr = [&](u16 what, const void* p, size_t n) { u16 h[2] = {(u16)(4 + n), what}; add(h, 4); add(p, n); };
+        if (type == 18) {
+            struct { u8 family, pad; u16 type; i32 index; u32 flags, change; } m{0, 0, (u16)i.type, i.index, i.flags, 0};
+            static const u8 none[6] = {}, all[6] = {255, 255, 255, 255, 255, 255}, own[6] = {2};
+            add(&m, sizeof m);
+            attr(3, i.name, strlen(i.name) + 1);
+            attr(4, &i.mtu, 4);
+            attr(1, i.index == 1 ? none : own, 6);
+            attr(2, i.index == 1 ? none : all, 6);
+        } else {
+            if (family && family != 2) continue;
+            struct { u8 family, prefix, flags, scope; u32 index; } m{2, (u8)i.prefix, 0x80, (u8)(i.index == 1 ? 254 : 0), (u32)i.index};
+            u32 all = i.ip | ~netmask(i.prefix), flags = 0x80;
+            add(&m, sizeof m);
+            attr(1, &i.ip, 4);
+            attr(2, &i.ip, 4);
+            if (i.index != 1) attr(4, &all, 4);
+            attr(3, i.name, strlen(i.name) + 1);
+            attr(8, &flags, 4);
+        }
+        struct { u32 len; u16 type, flags; u32 seq, pid; } h{(u32)b.size(), (u16)(type - 2), 2, seq, (u32)g_pid};
+        memcpy(b.data(), &h, 16);
+        s.replies.push_back(b);
+    }
+}
+static long long interface_ioctl(u32 op, u64 arg) {
+    std::vector<Interface> all = interfaces();
+    char* name = (char*)arg;
+    u8* data = (u8*)arg + 16;
+    auto address = [](u8* to, u32 ip) { memset(to, 0, 16); *(u16*)to = 2; memcpy(to + 4, &ip, 4); };
+    if (op == 0x8912) { // SIOCGIFCONF: {length, buffer of struct ifreq}
+        i32* len = (i32*)arg;
+        u8* to = *(u8**)(arg + 8);
+        i32 n = 0;
+        for (const Interface& i : all) {
+            if (to && n + 40 > *len) break;
+            if (to) { memset(to + n, 0, 40); strcpy((char*)to + n, i.name); address(to + n + 16, i.ip); }
+            n += 40;
+        }
+        *len = n;
+        return 0;
+    }
+    const Interface* i = nullptr;
+    for (const Interface& x : all) if (op == 0x8910 ? x.index == *(i32*)data : !strncmp(name, x.name, 16)) i = &x;
+    if (!i) return -19;
+    switch (op) {
+    case 0x8910: strncpy(name, i->name, 16); return 0;
+    case 0x8913: *(i16*)data = (i16)i->flags; return 0;
+    case 0x8915: address(data, i->ip); return 0;
+    case 0x8919: address(data, i->index == 1 ? 0 : i->ip | ~netmask(i->prefix)); return 0;
+    case 0x891B: address(data, netmask(i->prefix)); return 0;
+    case 0x8921: *(i32*)data = (i32)i->mtu; return 0;
+    case 0x8927: if (is_app()) return -13; memset(data, 0, 16); *(u16*)data = (u16)i->type; if (i->index != 1) data[2] = 2; return 0;
+    case 0x8933: *(i32*)data = i->index; return 0;
+    }
+    return -25;
+}
 static void netlink_request(NetSock& s, const Bytes& d) {
     struct Head { u32 len; u16 type, flags; u32 seq, pid; };
     std::lock_guard<std::mutex> lk(s.reply_mu);
@@ -778,6 +848,13 @@ static void netlink_request(NetSock& s, const Bytes& d) {
         memcpy(&h, d.data() + at, sizeof h);
         if (h.len < sizeof h) return;
         bool dump = (h.flags & 0x300) == 0x300;
+        if (dump && h.type == 18 && is_app()) { // Android does not tell apps the hardware addresses
+            struct { Head h; i32 error; Head of; } r{{36, 2, 0, h.seq, (u32)g_pid}, -13, h};
+            s.replies.push_back(Bytes((u8*)&r, (u8*)&r + 36));
+            at += (h.len + 3) & ~3u;
+            continue;
+        }
+        if (dump && s.route && (h.type == 18 || h.type == 22)) netlink_list(s, h.type, h.len > sizeof h ? d[at + sizeof h] : 0, h.seq);
         if (dump || (h.flags & 4)) { // NLM_F_DUMP: NLMSG_DONE; NLM_F_ACK: NLMSG_ERROR with error 0, and the request's head
             Head r{(u32)(sizeof h + 4 + (dump ? 0 : sizeof h)), (u16)(dump ? 3 : 2), (u16)(dump ? 2 : 0), h.seq, h.pid ? h.pid : (u32)g_pid};
             Bytes b(r.len);
@@ -946,6 +1023,7 @@ static long long net_recv(Ctx* c, const std::shared_ptr<NetSock>& s, bool nonblo
     for (;;) {
         Bytes part;
         NetRep r = net_call({N_RECV, s->id, (i64)(flags & 3), (i64)(len - data->size())}, {}, {}, from, &part);
+        if (s->family == 1 && s->dgram && getenv("X86DBT_DG")) fprintf(stderr, "[dg] %s got %lld of %llu\n", c->comm, (long long)r.ret, (unsigned long long)len);
         long long n = r.ret;
         if (extra) *extra |= (int)r.extra;
         if (n == -11 && !nonblock) {
@@ -1070,7 +1148,13 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         ep = it->second.ep;
         nb = it->second.nonblock;
         if ((nr >= 232 && nr <= 281) || nr == 441) { if (!ep) RET(-22); }
-        else if (!s) { if (it->second.is_logd) return false; RET(-88); }
+        else if (!s) {
+            if (!it->second.is_logd) RET(-88);
+            if (nr == 54) RET(0);
+            if (nr == 55) { if (a3 && a4 && *(u32*)a4 >= 4) { *(u32*)a3 = a2 == 3 ? 2 : a2 == 7 || a2 == 8 ? 212992 : 0; *(u32*)a4 = 4; } RET(0); } // SO_TYPE, the buffers
+            if (nr == 51) { put_addr(Bytes{1, 0}, a1, a2); RET(0); }
+            return false;
+        }
     }
     if (s && s->silent && (nr < 44 || nr > 47)) {
         if (nr == 51 && a1 && a2) { memset((void*)a1, 0, std::min<u32>(*(u32*)a2, 12)); *(u16*)a1 = 16; ((u32*)a1)[1] = (u32)g_pid; *(u32*)a2 = 12; }
@@ -1083,6 +1167,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             int fd = add_net_fd(0, 16, true, a1);
             std::lock_guard<std::mutex> lk(g_fd_mu);
             g_fds[fd].net->silent = true;
+            g_fds[fd].net->route = a0 == 16 && a2 == 0;
             RET(fd);
         }
         static const bool android = GetFileAttributesA(guest_to_host("/system/bin").c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -1172,7 +1257,9 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             to.insert(to.end(), gp.begin(), gp.end());
             to.push_back(0);
         }
-        RET(net_send(c, s, nb, guest_bytes(a1, a2), a3, to));
+        long long sent = net_send(c, s, nb, guest_bytes(a1, a2), a3, to);
+        if (getenv("X86DBT_DG")) fprintf(stderr, "[dg] %s sends %llu to %s: %lld\n", c->comm, (unsigned long long)a2, to.size() > 2 ? (char*)to.data() + 2 : "", sent);
+        RET(sent);
     }
     case 45: { // recvfrom
         Bytes d, from;

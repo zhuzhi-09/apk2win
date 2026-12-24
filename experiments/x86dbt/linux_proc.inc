@@ -37,6 +37,7 @@ struct ProcName {              // for /proc/<pid>
     u32 cmd_len;
     char cmd[348];
     u64 args, args_end;        // where they are in the process's memory: it may write another name there
+    char label[88];            // for SELinux, as set by the process; empty: that of su
 };
 struct FileDesc {              // an open file description, for flock: which dup and fork share
     volatile LONG refs;        // descriptors in all processes, 0 = slot free
@@ -218,6 +219,17 @@ static void post_signal(ProcSlot* p, int sig) {
     if (p == g_me) { SetEvent(g_sig_ev); return; }
     HANDLE e = sig_event(p->pid, false);
     if (e) { SetEvent(e); CloseHandle(e); }
+}
+
+// The rest of a siginfo from another process: si_pid, si_uid, and of a child how it ended. The zygote tells the system.
+static void sender_info(i32* si, int sig, int sender) {
+    ProcSlot* p = find_proc(sender);
+    si[4] = sender;
+    si[5] = p ? (i32)p->uid[0] : 0;
+    if (sig != 17 || !p) return;
+    int st = p->status;
+    si[2] = p->state == 2 ? (st & 0x7F ? 2 : 1) : p->stop_news == 2 ? 6 : p->stop ? 5 : 1; // CLD_KILLED, CLD_EXITED, CLD_CONTINUED, CLD_STOPPED
+    si[6] = st & 0x7F ? st & 0x7F : st >> 8 & 0xFF;
 }
 
 static void cpu_times(i64* u, i64* s) {
@@ -961,6 +973,69 @@ static long long do_chmod(int fd, const char* path, bool follow, u32 mode) {
     return 0;
 }
 
+// Extended attributes "user.*" are extended attributes for NTFS, too. Those have names without case and no empty
+// values, so the value begins with the name as it was. Android's installd notes in one where an app has its data.
+static std::vector<u8> ea_entry(const std::string& name, const std::string* value) {
+    std::string key = "LX." + name, v = value ? std::string(1, (char)name.size()) + name + *value : "";
+    std::vector<u8> b(8 + key.size() + 1 + v.size() + 3);
+    b[5] = (u8)key.size();
+    *(u16*)&b[6] = (u16)v.size();
+    memcpy(&b[8], key.c_str(), key.size() + 1);
+    memcpy(&b[8 + key.size() + 1], v.data(), v.size());
+    return b;
+}
+static bool ea_all(HANDLE h, std::map<std::string, std::string>* out) {
+    typedef LONG(NTAPI* Fn)(HANDLE, void*, void*, ULONG, BOOLEAN, void*, ULONG, ULONG*, BOOLEAN);
+    static auto query = (Fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryEaFile");
+    alignas(4) thread_local static u8 b[66000];
+    void* iosb[2] = {};
+    if (query(h, iosb, b, sizeof b, FALSE, nullptr, 0, nullptr, TRUE) < 0 || !(ULONG_PTR)iosb[1]) return false;
+    for (u32 at = 0;;) {
+        u32 next = *(u32*)&b[at], n = b[at + 5], vn = *(u16*)&b[at + 6];
+        const u8* v = &b[at + 8 + n + 1];
+        if (n > 3 && !_strnicmp((char*)&b[at + 8], "LX.", 3) && vn > 1 && v[0] < vn) (*out)[std::string((char*)v + 1, v[0])] = std::string((char*)v + 1 + v[0], vn - 1 - v[0]);
+        if (!next) return true;
+        at += next;
+    }
+}
+static long long do_xattr(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4) { // 188 to 199: set, get, list, remove; each for a path, a path without following a link, a descriptor
+    int op = (int)(nr - 188) / 3, how = (int)(nr - 188) % 3;
+    std::string name = op == 2 ? "" : (const char*)a1;
+    if (op != 2 && (name.size() <= 5 || name.size() > 240 || name.compare(0, 5, "user."))) return op == 1 ? -61 : -95;
+    HANDLE h;
+    bool link;
+    if (long long e = open_meta(how == 2 ? (int)a0 : -100, how == 2 ? nullptr : (const char*)a0, how == 0, FILE_READ_EA | (op == 0 || op == 3 ? FILE_WRITE_EA : 0), &h, &link)) return e;
+    if (link) return op == 2 ? 0 : op == 1 ? -61 : -1;
+    std::map<std::string, std::string> all;
+    ea_all(h, &all);
+    auto it = all.find(name);
+    long long ret = 0;
+    auto give = [&](const std::string& s, u64 to, u64 size) -> long long {
+        if (size && size < s.size()) return -34;
+        if (size) memcpy((void*)to, s.data(), s.size());
+        return (long long)s.size();
+    };
+    if (op == 1) ret = it == all.end() ? -61 : give(it->second, a2, a3);
+    else if (op == 2) {
+        std::string s;
+        for (auto& kv : all) s += kv.first + '\0';
+        ret = give(s, a1, a2);
+    } else if (op == 3 && it == all.end()) ret = -61;
+    else if (op == 0 && a4 == 1 && it != all.end()) ret = -17;
+    else if (op == 0 && a4 == 2 && it == all.end()) ret = -61;
+    else if (op == 0 && a3 > 32000) ret = -7;
+    else {
+        typedef LONG(NTAPI* Fn)(HANDLE, void*, void*, ULONG);
+        static auto set_ea = (Fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetEaFile");
+        std::string v = op == 0 ? std::string((const char*)a2, a3) : "";
+        std::vector<u8> b = ea_entry(name, op == 0 ? &v : nullptr);
+        void* iosb[2];
+        if (set_ea(h, iosb, b.data(), (ULONG)b.size()) < 0) ret = -28;
+    }
+    CloseHandle(h);
+    return ret;
+}
+
 static long long do_chown(int fd, const char* path, bool follow, u32 uid, u32 gid) {
     LinuxStat64 st;
     if (long long e = file_stat(fd, path && *path ? path : "", (follow ? 0 : 0x100) | 0x1000, &st)) return e;
@@ -1646,25 +1721,31 @@ static DWORD cpu_count() {
 }
 
 // Directories that exist only here; the entries carry their d_type in front, like FdObj's.
+static bool sys_dir(const std::string& gp, std::vector<std::string>* names);
+static bool sysctl_dir(const std::string& gp, std::vector<std::string>* names);
+static bool starts(const std::string& s, const char* with);
 static bool virtual_dir(const std::string& gp, std::vector<std::string>* names) {
-    static const std::string cpus = "/sys/devices/system/cpu";
     std::vector<std::string> v = {"\4.", "\4.."};
     std::string rest;
     if (ProcSlot* p = proc_of(gp, &rest)) {
-        if (rest.empty())
-            for (const char* n : {"\10auxv", "\10cgroup", "\10cmdline", "\10comm", "\12cwd", "\10environ", "\12exe", "\4fd", "\10io", "\10limits", "\10maps", "\10mountinfo", "\10mounts", "\10oom_score", "\10oom_score_adj", "\10personality", "\10wchan", "\12root", "\10stat", "\10statm", "\10status", "\4task"}) v.push_back(n);
-        else if (rest == "/task") for (int tid : threads_of(p)) v.push_back("\4" + std::to_string(tid));
-        else if (rest == "/fd" && p == g_me) {
+        if (rest.empty()) {
+            for (const char* n : {"\4attr", "\10auxv", "\10cgroup", "\10clear_refs", "\10cmdline", "\10comm", "\10coredump_filter", "\10cpuset", "\12cwd", "\10environ", "\12exe", "\4fd", "\4fdinfo", "\10io", "\10limits", "\10loginuid", "\4map_files", "\10maps", "\10mem",
+                                  "\10mountinfo", "\10mounts", "\10mountstats", "\4net", "\4ns", "\10oom_adj", "\10oom_score", "\10oom_score_adj", "\10pagemap", "\10personality", "\12root", "\10sched", "\10schedstat", "\10sessionid", "\10smaps", "\10smaps_rollup", "\10stack",
+                                  "\10stat", "\10statm", "\10status", "\10syscall", "\4task", "\10timens_offsets", "\10timerslack_ns", "\10wchan"}) v.push_back(n);
+        } else if (rest == "/task") for (int tid : threads_of(p)) v.push_back("\4" + std::to_string(tid));
+        else if (rest == "/fd" || rest == "/fdinfo") {
+            if (p != g_me) return true; // it is there; what is in it only the process knows
             std::lock_guard<std::mutex> lk(g_fd_mu);
-            for (auto& kv : g_fds) v.push_back("\12" + std::to_string(kv.first));
-        } else return false;
-    } else if (gp == cpus) { // htop counts the CPUs here
-        for (DWORD i = 0; i < cpu_count(); i++) v.push_back("\4cpu" + std::to_string(i));
-        for (const char* n : {"\10online", "\10possible", "\10present"}) v.push_back(n);
-    } else if (gp.compare(0, cpus.size() + 4, cpus + "/cpu") == 0 && gp.size() > cpus.size() + 4 &&
-               gp.find_first_not_of("0123456789", cpus.size() + 4) == std::string::npos && (DWORD)atoi(gp.c_str() + cpus.size() + 4) < cpu_count()) {
-        v.push_back("\10online");
-    } else return false;
+            for (auto& kv : g_fds) v.push_back((rest == "/fd" ? "\12" : "\10") + std::to_string(kv.first));
+        } else if (rest == "/ns") for (const char* n : {"\12cgroup", "\12mnt", "\12net", "\12time", "\12uts"}) v.push_back(n);
+        else if (rest == "/attr") for (const char* n : {"\10current", "\10exec", "\10fscreate", "\10keycreate", "\10prev", "\10sockcreate"}) v.push_back(n);
+        else if (rest == "/net") for (const char* n : {"\10arp", "\10dev", "\10if_inet6", "\10ipv6_route", "\10route", "\10tcp", "\10tcp6", "\10udp", "\10udp6", "\10unix"}) v.push_back(n);
+        else if (rest != "/map_files") return false;
+    } else if (gp == "/proc/sys" || starts(gp, "/proc/sys/")) {
+        if (!sysctl_dir(gp, &v)) return false;
+    } else if (is_android() && (gp == "/proc/bus" || gp == "/proc/asound")) v.push_back(gp == "/proc/bus" ? "\4input" : "\10cards");
+    else if (is_android() && (gp == "/dev/dma_heap" || gp == "/dev/dri")) for (const char* n : {"\2system", "\2card0", "\2renderD128"}) { if ((n[1] == 's') == (gp == "/dev/dma_heap")) v.push_back(n); }
+    else if (!sys_dir(gp, &v)) return false; // htop counts the CPUs there
     if (names) names->swap(v);
     return true;
 }
@@ -1795,6 +1876,8 @@ static DWORD WINAPI load_sampler(LPVOID) {
     }
 }
 
+static bool virtual_dir(const std::string& gp, std::vector<std::string>* names);
+#include "linux_access.inc"
 #include "linux_procfs.inc"
 static bool proc_file(const std::string& gp, std::string& out) {
     if (system_file(gp, out)) return true;
@@ -1833,9 +1916,7 @@ static bool proc_file(const std::string& gp, std::string& out) {
         out = buf;
         return true;
     }
-    static const std::string cpu_dir = "/sys/devices/system/cpu/cpu";
-    if (gp.compare(0, cpu_dir.size(), cpu_dir) == 0 && gp.size() > 7 && gp.compare(gp.size() - 7, 7, "/online") == 0 &&
-        virtual_dir(gp.substr(0, gp.size() - 7), nullptr)) { out = "1\n"; return true; }
+    if (sys_file(gp, &out)) return true;
     std::string rest;
     TaskRef ref;
     ProcSlot* p = proc_of(gp, &rest, &ref);
@@ -1870,11 +1951,10 @@ static bool proc_file(const std::string& gp, std::string& out) {
     } else if (rest == "/statm") {
         snprintf(buf, sizeof buf, "%llu %llu 0 0 0 %llu 0\n", (unsigned long long)u.size / 4096, (unsigned long long)u.rss / 4096, (unsigned long long)u.size / 4096);
     } else if (rest == "/status") {
-        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nThreads:\t%d\n",
+        snprintf(buf, sizeof buf, "Name:\t%.15s\nUmask:\t%04o\nState:\t%s\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
                  comm, g_umask, zombie ? "Z (zombie)" : p->stop ? "T (stopped)" : p == g_me ? "R (running)" : "S (sleeping)", p->pid, id, p->ppid,
-                 p->uid[0], p->uid[1], p->uid[2], p->uid[1], p->gid[0], p->gid[1], p->gid[2], p->gid[1],
-                 (unsigned long long)u.size >> 10, (unsigned long long)u.rss >> 10, (int)threads_of(p).size());
-        out = buf + status_rest(p, (int)threads_of(p).size(), u.rss);
+                 p->uid[0], p->uid[1], p->uid[2], p->uid[1], p->gid[0], p->gid[1], p->gid[2], p->gid[1]);
+        out = buf + status_rest(p, (int)threads_of(p).size(), u.size, u.rss);
         return true;
     } else if (rest == "/io") {
         IO_COUNTERS io{};
@@ -1904,7 +1984,11 @@ static void refresh_vfile(FdObj& o) {
 static std::vector<std::string> list_dir(const std::string& gp) {
     std::set<std::string> names;
     if (std::vector<std::string> v; virtual_dir(gp, &v)) return v;
-    if (gp == "/proc") for (auto& p : g_sh->procs) if (p.state) names.insert("\4" + std::to_string(p.pid));
+    if (gp == "/proc") {
+        for (auto& p : g_sh->procs) if (p.state && (p.uid[0] == g_cred.uid[0] || sees_all_processes())) names.insert("\4" + std::to_string(p.pid));
+        for (const char* n : {"\4sys", "\12self", "\12thread-self", "\12net", "\12mounts", "\10cpuinfo", "\10meminfo", "\10stat", "\10uptime", "\10version", "\10loadavg", "\10filesystems", "\10vmstat", "\10swaps", "\10devices", "\10misc", "\10modules", "\10partitions",
+                              "\10diskstats", "\10cmdline", "\10interrupts", "\10softirqs", "\10schedstat", "\10buddyinfo", "\10locks", "\10kallsyms"}) names.insert(n);
+    }
     WIN32_FIND_DATAA fd;
     HANDLE fh = FindFirstFileA((guest_to_host(gp) + "\\*").c_str(), &fd);
     if (fh != INVALID_HANDLE_VALUE) {
@@ -1980,6 +2064,13 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     std::string gp;
     if (long long e = at_path(dirfd, path, !(flags & O_NOFOLLOW_) && !((flags & O_CREAT_) && (flags & O_EXCL_)), &gp)) return e;
     if (g_symlinks.has(gp)) return (flags & O_EXCL_) ? -17 : -40;
+    if (gp == "/proc/net" || gp.rfind("/proc/net/", 0) == 0) gp = "/proc/self" + gp.substr(5);
+    if (gp == "/proc/thread-self") gp = "/proc/self";
+    if (gp.rfind("/proc/thread-self/", 0) == 0) gp = "/proc/self/task/" + std::to_string(cur_ctx()->tid) + gp.substr(17);
+    if (is_app()) {
+        if (long long e = app_denied(gp, SEE | READ)) return e;
+        if (long long e = app_denied(gp, LIST)) if (virtual_dir(gp, nullptr) || (GetFileAttributesA(guest_to_host(gp).c_str()) & (FILE_ATTRIBUTE_DIRECTORY | 0x80000000)) == FILE_ATTRIBUTE_DIRECTORY) return e;
+    }
     if (gp == "/dev/stdin") gp = "/dev/fd/0";
     if (gp == "/dev/stdout") gp = "/dev/fd/1";
     if (gp == "/dev/stderr") gp = "/dev/fd/2";
@@ -1989,6 +2080,9 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     if (virtual_dir(gp, nullptr)) return (flags & 3) ? -21 : open_dir(gp, cloexec);
     if (ProcSlot* p = proc_of(gp, &rest)) {
         if (rest == "/exe") gp = g_sh->names[p - g_sh->procs].exe;
+        else if (rest == "/root") return do_open(-100, "/", flags, mode);
+        else if (rest == "/cwd" && p == g_me) return do_open(-100, g_cwd.c_str(), flags, mode);
+        else if (starts(rest, "/ns/") && proc_link(p, rest, nullptr)) return is_app() ? -13 : -2;
     }
     int from = -1;
     if (gp.rfind("/dev/fd/", 0) == 0) from = atoi(gp.c_str() + 8);
@@ -2008,6 +2102,7 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
         return alloc_fd_locked(std::move(d));
     }
     if (gp == "/dev/null") obj.is_devnull = true;
+    else if (gp == "/proc/self/mem" || gp == "/proc/self/pagemap") obj.is_mem = true; // see mem_sys
     else if (gp == "/dev/zero") obj.is_zero = true;
     else if (gp == "/dev/urandom" || gp == "/dev/random") obj.is_random = true;
     else if (gp == "/dev/tty") {
@@ -2027,10 +2122,10 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     else if (int dev = binder_device(gp); dev >= 0 && is_android()) {
         if (!(obj.binder = binder_open(dev))) return -12;
     } else if (selinux_file(gp, obj.vdata)) (flags & 3 && !written_vfile(gp) ? obj.is_devnull : obj.is_vfile) = true; // any context will do
-    else if (gp.compare(0, 15, "/sys/fs/cgroup/") == 0 && !path_exists(gp) && path_exists(gp.substr(0, gp.rfind('/')))) {
+    else if ((gp.compare(0, 15, "/sys/fs/cgroup/") == 0 || (is_android() && (starts(gp, "/dev/cpuset/") || starts(gp, "/dev/cpuctl/") || starts(gp, "/dev/memcg/") || starts(gp, "/dev/blkio/")))) && !path_exists(gp) && path_exists(gp.substr(0, gp.rfind('/')))) {
         // The control files that a cgroup has. There is nothing to control: writes are accepted.
         std::string file = gp.substr(gp.rfind('/') + 1);
-        if (file.find('.') == std::string::npos) return -2;
+        if (file.find('.') == std::string::npos && (gp[1] == 's' || (file != "tasks" && file != "cpus" && file != "mems"))) return -2;
         if (flags & 3) obj.is_devnull = true;
         else { obj.is_vfile = true; if (file == "cgroup.events") obj.vdata = "populated 0\nfrozen 0\n"; }
     } else if (proc_file(gp, obj.vdata) || make_virtual_file(gp, obj.vdata)) obj.is_vfile = true;
@@ -2120,6 +2215,12 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
     }
     std::string gp;
     if (long long e = at_path(dirfd, path, !(at_flags & 0x100), &gp)) return e;
+    if (is_app()) if (long long e = app_denied(gp, SEE)) return e;
+    if (is_android() && (gp == "/proc/self" || gp == "/proc/thread-self" || gp == "/proc/net" || gp == "/proc/mounts")) {
+        if (at_flags & 0x100) { memset(st, 0, sizeof *st); st->st_mode = 0120777; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096; return 0; }
+        gp = gp == "/proc/net" ? "/proc/self/net" : gp == "/proc/mounts" ? "/proc/self/mounts" : "/proc/self";
+    }
+    if (gp.rfind("/proc/thread-self/", 0) == 0) gp = "/proc/self/task/" + std::to_string(cur_ctx()->tid) + gp.substr(17);
     if (gp == "/dev/stdin") gp = "/dev/fd/0";
     if (gp == "/dev/stdout") gp = "/dev/fd/1";
     if (gp == "/dev/stderr") gp = "/dev/fd/2";
@@ -2145,10 +2246,12 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
     }
     std::string rest;
     bool vdir = virtual_dir(gp, nullptr);
-    if (ProcSlot* p = proc_of(gp, &rest); vdir || (p && rest == "/exe")) {
-        if (vdir || (at_flags & 0x100)) {
+    if (ProcSlot* p = proc_of(gp, &rest); vdir || (p && proc_link(p, rest, nullptr))) {
+        if (!vdir && !(at_flags & 0x100) && rest == "/root") return file_stat(-100, "/", 0, st);
+        if (!vdir && !(at_flags & 0x100) && rest == "/cwd") return file_stat(-100, g_cwd.c_str(), 0, st);
+        if (vdir || (at_flags & 0x100) || rest != "/exe") {
             memset(st, 0, sizeof *st);
-            st->st_mode = vdir ? 0040555 : 0120777; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
+            st->st_mode = vdir ? (rest == "/fd" || rest == "/map_files" ? 0040500 : gp[1] == 's' ? 0040755 : 0040555) : 0120777; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
             if (p) { st->st_uid = p->uid[1]; st->st_gid = p->gid[1]; }
             return 0;
         }
@@ -2162,9 +2265,12 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return -20;
     }
     std::string v;
-    if (gp.rfind("/proc/", 0) == 0 && (proc_file(gp, v) || make_virtual_file(gp, v))) {
+    ProcSlot* owner = proc_of(gp, &rest);
+    bool big = owner && (rest == "/smaps" || rest == "/smaps_rollup" || rest == "/mem" || rest == "/pagemap"); // not made just to say that it is there
+    if (big || ((gp.rfind("/proc/", 0) == 0 || gp.rfind("/sys/", 0) == 0) && (proc_file(gp, v) || make_virtual_file(gp, v)))) {
         memset(st, 0, sizeof *st);
-        st->st_mode = 0100444; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
+        if (owner) { st->st_uid = owner->uid[1]; st->st_gid = owner->gid[1]; }
+        st->st_mode = 0100000 | (rest == "/mem" ? 0600 : rest == "/pagemap" || rest == "/auxv" || rest == "/environ" || rest == "/stack" || rest == "/syscall" || rest == "/mountstats" || rest == "/personality" ? 0400 : rest == "/oom_score_adj" || rest == "/oom_adj" || rest == "/comm" || rest == "/sched" ? 0644 : 0444); st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
         return 0;
     }
     return -2;
@@ -2640,9 +2746,38 @@ static bool memfd_sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, long long* ret) {
     return true;
 }
 
+// /proc/self/mem: the process's memory by address. pagemap: nobody but root is told where pages are, so zeros.
+static bool mem_sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, long long* ret) {
+    std::lock_guard<std::mutex> lk(g_fd_mu);
+    auto it = g_fds.find((int)a0);
+    if (it == g_fds.end() || !it->second.is_mem) return false;
+    FdObj& o = it->second;
+    auto done = [&](long long r) { *ret = r; return true; };
+    if (nr == 8) { // lseek
+        if (a2 > 1) return done(-22);
+        o.memfd_pos = a2 ? o.memfd_pos + a1 : a1;
+        return done((long long)o.memfd_pos);
+    }
+    u64 at = nr == 17 || nr == 18 ? a3 : o.memfd_pos, n = 0;
+    if (o.guest_path == "/proc/self/pagemap") { if (nr & 1 && nr != 17) return done(-1); memset((void*)a1, 0, (size_t)a2); n = a2; }
+    else while (n < a2) { // in pieces, as some of it may not be there
+        u64 k = std::min<u64>(a2 - n, 4096 - ((at + n) & 4095));
+        SIZE_T got = 0;
+        SimpleVma v;
+        BOOL ok = nr == 0 || nr == 17 ? ReadProcessMemory(GetCurrentProcess(), (void*)(at + n), (void*)(a1 + n), k, &got) : WriteProcessMemory(GetCurrentProcess(), (void*)(at + n), (void*)(a1 + n), k, &got);
+        if (!ok && (nr == 0 || nr == 17) && find_vma(at + n, &v) && v.prot & 1) { memset((void*)(a1 + n), 0, (size_t)k); ok = TRUE; } // no memory yet: zeros
+        if (!ok) break;
+        n += k;
+    }
+    if (!n && a2) return done(-5);
+    if (nr < 2) o.memfd_pos += n;
+    return done((long long)n);
+}
+
 static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long long* ret) {
     (void)a5;
     struct Iov { u64 base, len; };
+    if ((nr <= 1 || nr == 8 || nr == 17 || nr == 18) && mem_sys(nr, a0, a1, a2, a3, ret)) return true;
     if (net_sys(c, nr, a0, a1, a2, a3, a4, a5, ret)) return true;
     if ((nr <= 1 || (nr >= 17 && nr <= 20) || nr == 77) && memfd_sys(nr, a0, a1, a2, a3, ret)) return true;
 #define RET(x) do { *ret = (long long)(x); return true; } while (0)
@@ -2653,6 +2788,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (v.old && nr == 1) { // pthread_setname_np writes /proc/self/task/<tid>/comm
             std::string path, rest;
             { std::lock_guard<std::mutex> lk(g_fd_mu); FdObj& o = g_fds[(int)a0]; if (o.is_vfile) path = o.guest_path; }
+            if (path.size() > 13 && path.compare(path.size() - 13, 13, "/attr/current") == 0) set_label((const char*)a1, (size_t)a2);
             if (written_vfile(path) || (!path.empty() && write_proc_file(path, std::string((const char*)a1, (size_t)std::min<u64>(a2, 64))))) RET(a2);
             TaskRef ref;
             if (!path.empty() && proc_of(path, &rest, &ref) == g_me && rest == "/comm") {
@@ -2838,6 +2974,11 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             for (const char* d : {"/system/", "/system_ext/", "/product/", "/vendor/", "/apex/"}) if (gp.compare(0, strlen(d), d) == 0) RET(-30);
             if (g_cred.uid[1] != 1000 && gp.compare(0, 10, "/data/app/") == 0) RET(-13);
         }
+        if ((mode & 4) && is_app()) {
+            std::string gp;
+            at_path(nr == 21 ? -100 : (int)a0, (const char*)(nr == 21 ? a0 : a1), true, &gp);
+            if (long long e = app_denied(gp, (st.st_mode & 0170000) == 0040000 ? LIST : READ)) RET(e);
+        }
         RET((mode & 1) && !(st.st_mode & 0111) ? -13 : 0); // root may read and write anything
     }
     case 16: { // ioctl
@@ -2868,6 +3009,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             g_fds[(int)a0].nonblock = *(i32*)a2 != 0;
             RET(0);
         }
+        if (v.net && a1 >= 0x8910 && a1 <= 0x8933) RET(is_android() ? interface_ioctl((u32)a1, a2) : -25);
         if (v.net && a1 == 0x541B) {
             long long n = net_call({N_AVAIL, v.net->id}).ret;
             if (n >= 0) *(i32*)a2 = (i32)n;
@@ -3069,13 +3211,15 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         u64 path = nr == 89 ? a0 : a1, buf = nr == 89 ? a1 : a2, len = nr == 89 ? a2 : a3;
         std::string gp, target;
         if (long long e = at_path(nr == 89 ? -100 : (int)a0, (const char*)path, false, &gp)) RET(e);
+        if (is_app()) if (long long e = app_denied(gp, SEE)) RET(e);
         std::string self = "/proc/" + std::to_string(g_pid) + "/";
         if (gp.compare(0, self.size(), self) == 0) gp = "/proc/self/" + gp.substr(self.size());
         if (gp == "/proc/self") target = std::to_string(g_pid);
+        else if (gp == "/proc/thread-self") target = std::to_string(g_pid) + "/task/" + std::to_string(c->tid);
+        else if (gp == "/proc/net") target = "self/net";
+        else if (gp == "/proc/mounts") target = "self/mounts";
         else if (gp == "/proc/self/exe") target = g_exe_guest_path;
-        else if (gp == "/proc/self/cwd") target = g_cwd;
-        else if (gp == "/proc/self/root") target = "/";
-        else if (std::string rest; proc_of(gp, &rest) && rest == "/exe") target = g_sh->names[proc_of(gp, &rest) - g_sh->procs].exe;
+        else if (std::string rest; proc_of(gp, &rest) && proc_link(proc_of(gp, &rest), rest, &target)) {}
         else if (gp.rfind("/proc/self/fd/", 0) == 0) {
             std::lock_guard<std::mutex> lk(g_fd_mu);
             auto it = g_fds.find(atoi(gp.c_str() + 14));
@@ -3121,11 +3265,12 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     }
     case 321: RET(is_android() ? bpf_call((u32)a0, a1, (u32)a2) : -1);
     case 188: case 189: case 190: // setxattr; Android labels its files for SELinux, which never looks at them here
-        RET(is_android() && (!strncmp((const char*)a1, "security.", 9) || !strncmp((const char*)a1, "user.", 5) || !strncmp((const char*)a1, "system.posix_acl_", 17)) ? 0 : -95);
-    case 197: case 198: case 199: RET(-95); // removexattr
+        if (is_android() && (!strncmp((const char*)a1, "security.", 9) || !strncmp((const char*)a1, "system.posix_acl_", 17))) RET(0);
+        RET(do_xattr(nr, a0, a1, a2, a3, a4));
+    case 194: case 195: case 196: case 197: case 198: case 199: RET(do_xattr(nr, a0, a1, a2, a3, a4)); // listxattr, removexattr
     case 191: case 192: case 193: { // getxattr
         std::string label = "u:object_r:unlabeled:s0", gp;
-        if (!is_android() || strcmp((const char*)a1, "security.selinux")) RET(-61); // ENODATA
+        if (!is_android() || strcmp((const char*)a1, "security.selinux")) RET(do_xattr(nr, a0, a1, a2, a3, a4));
         if (nr != 193 && !at_path(-100, (const char*)a0, true, &gp) && gp.compare(0, 11, "/sys/fs/bpf") == 0) // labelled by directory
             label = "u:object_r:fs_bpf" + (gp.size() > 12 ? "_" + gp.substr(12, gp.find('/', 12) - 12) : "") + ":s0";
         if (gp == CLATD) label = "u:object_r:clatd_exec:s0";
@@ -3134,7 +3279,6 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (a3) memcpy((void*)a2, label.c_str(), label.size() + 1);
         RET(label.size() + 1);
     }
-    case 194: case 195: case 196: RET(0);                                 // listxattr
     case 95: { u32 old = g_umask; g_umask = (u32)a0 & 0777; RET(old); }
     case 217: { // getdents64: entries carry their d_type in front
         std::lock_guard<std::mutex> lk(g_fd_mu);
@@ -3195,6 +3339,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (a0 & 0x00010000) return false; // CLONE_THREAD
         RET(do_fork(c, a0, a1, a2, a3, a4));
     case 222: case 223: case 224: case 225: case 226: return timer_sys(c, nr, a0, a1, a2, a3, ret);
+    case 164: RET(a0 || g_cred.uid[1] ? -1 : 0); // settimeofday: the time is that of Windows, a time zone is nothing here
     case 27: { // mincore: what is committed is in memory
         if (a0 & 0xFFF) RET(-22);
         for (u64 at = a0, end = a0 + a1; at < end;) {
@@ -3476,6 +3621,9 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             v[0] = v[1] = ~0ull;
             if (res == 3) v[0] = g_stack_size;            // RLIMIT_STACK
             if (res == 7) { v[0] = 1024; v[1] = 1 << 20; } // RLIMIT_NOFILE: programs close all of them
+            if (is_android() && res == 7) v[0] = v[1] = 32768;
+            if (is_android() && res == 8) v[0] = v[1] = 65536;
+            if (is_android() && (res == 6 || res == 11)) v[0] = v[1] = 31852;
             if (res == 4) v[0] = 0;                       // RLIMIT_CORE
         }
         RET(0);

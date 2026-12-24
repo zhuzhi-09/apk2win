@@ -10,14 +10,18 @@ static bool label_file(const std::string& gp) { // the labels that a thread want
     std::string n = gp.substr(at + 6);
     return n == "fscreate" || n == "keycreate" || n == "sockcreate" || n == "exec";
 }
-static bool written_vfile(const std::string& gp) { return gp == SELINUX_ACCESS || gp.compare(0, 15, "/proc/pressure/") == 0 || label_file(gp); }
+static bool written_vfile(const std::string& gp) { return gp == SELINUX_ACCESS || (gp.size() > 13 && gp.compare(gp.size() - 13, 13, "/attr/current") == 0) || gp.compare(0, 15, "/proc/pressure/") == 0 || label_file(gp); }
+static const char* proc_label(const std::string& gp);
 static bool selinux_file(const std::string& gp, std::string& out) {
     if (label_file(gp)) { out.clear(); return is_android(); }
     if (gp == "/proc/pressure/memory" || gp == "/proc/pressure/io" || gp == "/proc/pressure/cpu") { // lmkd watches these; it never has to end anything
         for (const char* k : {"some", "full"}) out += std::string(k) + " avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
         return is_android();
     }
-    if (gp.size() > 13 && gp.compare(0, 6, "/proc/") == 0 && gp.compare(gp.size() - 13, 13, "/attr/current") == 0) out = std::string("u:r:su:s0", 10);
+    if (gp.size() > 13 && gp.compare(0, 6, "/proc/") == 0 && gp.compare(gp.size() - 13, 13, "/attr/current") == 0) {
+        const char* l = proc_label(gp);
+        out = *l ? std::string(l, strnlen(l, 87) + 1) : std::string("u:r:su:s0", 10);
+    }
     else if (gp.compare(0, 16, "/sys/fs/selinux/") != 0 || GetFileAttributesA(guest_to_host("/system/bin").c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     else if (gp == "/sys/fs/selinux/status") { u32 s[5] = {1, 0, 0, 1, 0}; out.assign((char*)s, sizeof s); } // version, sequence, enforcing, policy loads, deny_unknown
     else if (gp == "/sys/fs/selinux/enforce" || gp == "/sys/fs/selinux/deny_unknown") out = "0";
@@ -133,6 +137,7 @@ static bool set_property(const std::string& name, const std::string& value) {
 }
 
 // The network of Windows, for desktop/src/x86dbt/Desktop.java to tell Android of: the adapter that leads outside.
+static u32 g_net_ip = 0, g_net_prefix = 0; // of Windows, for netlink; children have them from the first process
 static void windows_network(std::map<std::string, std::string>& props) {
     HMODULE lib = LoadLibraryExA("iphlpapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     auto get = lib ? (decltype(&GetAdaptersAddresses))GetProcAddress(lib, "GetAdaptersAddresses") : nullptr;
@@ -148,6 +153,8 @@ static void windows_network(std::map<std::string, std::string>& props) {
     for (auto* a = list; a; a = a->Next)
         if (a->OperStatus == IfOperStatusUp && a->FirstUnicastAddress && a->FirstGatewayAddress && (!best || a->Ipv4Metric < best->Ipv4Metric)) best = a;
     if (!best) return;
+    g_net_ip = ((sockaddr_in*)best->FirstUnicastAddress->Address.lpSockaddr)->sin_addr.s_addr;
+    g_net_prefix = best->FirstUnicastAddress->OnLinkPrefixLength;
     props["x86dbt.net.address"] = text(best->FirstUnicastAddress->Address) + "/" + std::to_string(best->FirstUnicastAddress->OnLinkPrefixLength);
     props["x86dbt.net.gateway"] = text(best->FirstGatewayAddress->Address);
     std::string dns;
@@ -167,6 +174,24 @@ static void write_properties() {
       }
     }
     if (props.empty()) return; // not Android
+    // The files come from Google's emulator, and say so. This is neither made by Google nor an emulator of
+    // that kind (there is no QEMU): it has its own name. How the files were built stays as it is.
+    for (const char* part : {"system", "system_ext", "product", "vendor", "odm", "bootimage"}) {
+        std::string p = std::string("ro.product.") + part + ".";
+        props[p + "brand"] = props[p + "manufacturer"] = props[p + "model"] = "apk2win";
+        props[p + "name"] = "apk2win_x86_64";
+        props[p + "device"] = "x86dbt";
+    }
+    for (auto& kv : props) {
+        size_t n = kv.first.size(), at = kv.second.find(':');
+        if (n > 17 && !kv.first.compare(n - 17, 17, "build.fingerprint") && at != std::string::npos) kv.second = "apk2win/apk2win_x86_64/x86dbt" + kv.second.substr(at);
+        if (kv.first == "ro.build.description" || kv.first == "ro.build.flavor") if (size_t end = kv.second.find("-userdebug"); end != std::string::npos) kv.second = "apk2win_x86_64" + kv.second.substr(end);
+    }
+    props.erase("ro.kernel.qemu");
+    props["ro.product.board"] = "x86dbt";
+    props["ro.build.characteristics"] = "default";
+    // Not for debugging: with this every app has a thread that looks for adbd each second.
+    props["ro.debuggable"] = "0";
     // init derives these from the values of the partitions.
     for (const char* k : {"brand", "device", "manufacturer", "model", "name"}) props.emplace(std::string("ro.product.") + k, props[std::string("ro.product.system.") + k]);
     for (const char* k : {"", "32", "64"}) props.emplace(std::string("ro.product.cpu.abilist") + k, props[std::string("ro.system.product.cpu.abilist") + k]);

@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -135,6 +137,26 @@ int main(void) {
     check("it stays", read(f, b, 64), 5);
     close(f);
     unlink("test-unix.file");
+    // attributes and owners
+    mkdir("test-unix.dir", 0755);
+    check("no attribute", getxattr("test-unix.dir", "user.Default", b, 64), -1);
+    check("setxattr", setxattr("test-unix.dir", "user.Default", "", 0, 0), 0);
+    check("an empty one", getxattr("test-unix.dir", "user.Default", b, 64), 0);
+    check("another", setxattr("test-unix.dir", "user.inode", "12345678", 8, 0), 0);
+    check("XATTR_CREATE", setxattr("test-unix.dir", "user.inode", "1", 1, XATTR_CREATE), -1);
+    check("getxattr", getxattr("test-unix.dir", "user.inode", b, 64), 8);
+    check("listxattr", listxattr("test-unix.dir", b, 64), 13 + 11);
+    check("removexattr", removexattr("test-unix.dir", "user.Default"), 0);
+    check("removed", getxattr("test-unix.dir", "user.Default", b, 64), -1);
+    struct stat st1;
+    check("chown", chown("test-unix.dir", 10050, 10051), 0);
+    check("owner", stat("test-unix.dir", &st1) ? -1 : (long)st1.st_uid * 100000 + st1.st_gid, 1005010051);
+    check("chmod", chmod("test-unix.dir", 0711) || stat("test-unix.dir", &st1) ? -1 : (long)st1.st_mode & 0777, 0711);
+    check("still the owner", st1.st_uid, 10050);
+    rename("test-unix.dir", "test-unix.dir2");
+    check("renamed", stat("test-unix.dir2", &st1) ? -1 : (long)st1.st_uid, 10050);
+    check("with its attribute", getxattr("test-unix.dir2", "user.inode", b, 64), 8);
+    rmdir("test-unix.dir2");
     // a process as a descriptor
     int child = fork();
     if (!child) { usleep(50000); _exit(3); }

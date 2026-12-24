@@ -221,8 +221,8 @@ int main(int argc, char **argv) {
     }
     // The data of the first user has two names. Android mounts the one on the other; here it is a link.
     mkdir("/data/data", 0771);
-    struct stat st;
-    if (!lstat("/data/user/0", &st) && S_ISDIR(st.st_mode)) // as it was until 12-24
+    struct stat st, st2;
+    if (!lstat("/data/user/0", &st) && S_ISDIR(st.st_mode) && !stat("/data/data", &st2) && st.st_ino != st2.st_ino) // as it was until 12-24
         system("cd /data/user/0 && for n in * .[!.]*; do [ -e \"$n\" ] && mv \"$n\" /data/data/; done; cd /; rmdir /data/user/0");
     if (lstat("/data/user/0", &st)) symlink("/data/data", "/data/user/0");
     // Until 12-24 files had no owners, for which Android took the data of all apps for damaged and made them
@@ -238,6 +238,22 @@ int main(int argc, char **argv) {
         if (sh) pclose(sh);
         system("chown 1000:1000 /data/data /data/user /data/user_de /data/user_de/0 /data/app /data/system /data/misc/profiles");
     }
+    // What else is in the root of every device. The shared storage has a long way to its place on a phone, too.
+    static const char *const links[][2] = {{"/storage/self/primary", "/sdcard"}, {"/storage/emulated/0", "/storage/self/primary"}, {"/storage/emulated/0", "/mnt/user/0/primary"}, {"/sys/kernel/debug", "/d"}, {"/system/bin/init", "/init"},
+        {"/data/cache", "/cache"}, {"/data/user_de/0/com.android.shell/files/bugreports", "/bugreports"}, {"/dev/binderfs/binder", "/dev/binder"}, {"/dev/binderfs/hwbinder", "/dev/hwbinder"}, {"/dev/binderfs/vndbinder", "/dev/vndbinder"}};
+    static const char *const more[] = {"/storage/self", "/storage/emulated", "/storage/emulated/0", "/mnt/user", "/mnt/user/0", "/mnt/media_rw", "/odm", "/odm/etc", "/oem", "/postinstall", "/debug_ramdisk", "/vendor_dlkm", "/data/cache", "/dev/pts", "/dev/block", "/dev/cpuset", "/dev/cpuset/top-app",
+        "/dev/cpuset/foreground", "/dev/cpuset/background", "/dev/cpuset/system-background", "/dev/cpuset/restricted", "/dev/cpuset/camera-daemon", "/dev/cpuset/foreground_window", "/dev/cpuctl", "/dev/cpuctl/top-app", "/dev/cpuctl/foreground", "/dev/cpuctl/background", "/dev/cpuctl/system-background",
+        "/dev/cpuctl/system", "/dev/cpuctl/dex2oat", "/dev/cpuctl/rt", "/dev/cpuctl/foreground_window", "/dev/cpuctl/nnapi-hal", "/dev/cpuctl/camera-daemon", "/dev/memcg", "/dev/memcg/apps", "/dev/blkio", "/dev/blkio/background", "/sys/block", "/sys/bus", "/sys/module", "/sys/power", "/sys/firmware", "/sys/devices",
+        "/sys/devices/virtual", "/sys/kernel", "/sys/kernel/debug", "/sys/kernel/tracing", "/sys/class/thermal", "/sys/class/input", "/sys/class/misc", "/sys/class/leds"};
+    for (unsigned i = 0; i < sizeof more / sizeof *more; i++) mkdir(more[i], 0755);
+    for (unsigned i = 0; i < sizeof links / sizeof *links; i++) if (lstat(links[i][1], &st)) symlink(links[i][0], links[i][1]);
+    // Owners and modes as on a device.
+    static const struct { const char *path; int mode, uid, gid; } modes[] = {{"/data", 0771, 1000, 1000}, {"/data/app", 0771, 1000, 1000}, {"/data/data", 0771, 1000, 1000}, {"/data/local", 0751, 0, 0}, {"/data/local/tmp", 0771, 2000, 2000}, {"/data/misc", 01771, 1000, 9998},
+        {"/data/system", 0775, 1000, 1000}, {"/data/user", 0511, 1000, 1000}, {"/data/user_de", 0511, 1000, 1000}, {"/data/user_de/0", 0771, 1000, 1000}, {"/data/dalvik-cache", 0771, 0, 0}, {"/mnt", 0755, 0, 1000}, {"/mnt/user", 0750, 0, 1023}, {"/storage", 0710, 2000, 9997},
+        {"/storage/emulated", 0550, 1023, 1023}, {"/storage/emulated/0", 02770, 1023, 1023}, {"/system/bin", 0751, 0, 2000}, {"/system/xbin", 0750, 0, 2000}, {"/vendor/bin", 0751, 0, 2000}, {"/product/bin", 0751, 0, 2000}, {"/system/build.prop", 0600, 0, 0}, {"/vendor/build.prop", 0600, 0, 0},
+        {"/dev/socket", 0777, 0, 0}, {"/dev/cpuset", 0555, 1000, 1000}, {"/dev/cpuset/top-app", 0755, 1000, 1000}, {"/dev/cpuctl", 0555, 1000, 1000}, {"/dev/memcg", 0555, 0, 0}, {"/tmp", 0771, 2000, 2000}};
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
+        if (!stat(modes[i].path, &st) && ((st.st_mode & 07777) != modes[i].mode || st.st_uid != modes[i].uid || st.st_gid != modes[i].gid)) { chown(modes[i].path, modes[i].uid, modes[i].gid); chmod(modes[i].path, modes[i].mode); }
     static const char *const env[][2] = {{"ANDROID_BOOTLOGO", "1"}, {"ANDROID_ROOT", "/system"}, {"ANDROID_ASSETS", "/system/app"}, {"ANDROID_DATA", "/data"}, {"ANDROID_STORAGE", "/storage"},
         {"ANDROID_ART_ROOT", "/apex/com.android.art"}, {"ANDROID_I18N_ROOT", "/apex/com.android.i18n"}, {"ANDROID_TZDATA_ROOT", "/apex/com.android.tzdata"}, {"EXTERNAL_STORAGE", "/sdcard"},
         {"PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"}};

@@ -1443,6 +1443,7 @@ struct FdObj {
     u64 id = 0;                            // of a memfd or graphics buffer, the same in all processes
     int desc = 0;                          // slot of the open file description, see flock
     int pidfd = 0;                         // the process that it stands for
+    bool is_mem = false;                   // /proc/self/mem, or pagemap
     std::string vdata;
     size_t vpos = 0;
     bool cloexec = false;
@@ -1796,6 +1797,7 @@ struct LinuxRtSigFrame {
 static u64 g_xsave_size = 0;
 
 // `sender`: process that sent the signal, negative if to this thread, 0 for a fault.
+static void sender_info(i32* si, int sig, int sender);
 static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, u64 fault_err, int sender) {
     GuestSigAction sa;
     {
@@ -1892,6 +1894,7 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
     frame->info.si_code = sender > 0 ? 0 : sender < 0 ? -6 : 1; // SI_USER, SI_TKILL, SEGV_MAPERR
     if (int from = sig; sender < 0 && c->timer_sig.compare_exchange_strong(from, 0)) { frame->info.si_code = -2; memcpy((u8*)&frame->info + 24, &c->timer_value, 8); } // SI_TIMER
     frame->info.si_addr = sender ? (u64)abs(sender) : fault_addr; // si_pid and si_uid share its place
+    if (sender > 0) sender_info((i32*)&frame->info, sig, sender);
 
     if (!(sa.flags & SA_NODEFER)) c->sigmask |= (1ull << (sig - 1));
     c->sigmask |= sa.mask;
@@ -1968,7 +1971,9 @@ struct LxStat {
 };
 static const int FILE_STAT_LX = 70;
 
+static thread_local bool t_no_mode; // the last file had none noted
 static void lx_to_stat(const LxStat& x, LinuxStat64* st) {
+    t_no_mode = !(x.flags & 4);
     bool is_dir = (x.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
     st->st_dev = 1;
     st->st_ino = (u64)x.id;
@@ -2021,6 +2026,19 @@ static int stat_by_name(const std::string& hp, LinuxStat64* st) {
     return 1;
 }
 
+// Android's own files, as they are in its images: these come without modes and owners.
+static bool is_android_file(const std::string& gp) {
+    static const bool android = GetFileAttributesA(guest_to_host("/system/bin").c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (android) for (const char* d : {"/system/", "/system_ext/", "/product/", "/vendor/", "/apex/"}) if (gp.compare(0, strlen(d), d) == 0) return true;
+    return false;
+}
+static void system_mode(const std::string& gp, LinuxStat64* st) {
+    if ((st->st_mode & 0170000) != 0100000) return;
+    bool program = gp.find("/bin/") != std::string::npos || gp.find("/xbin/") != std::string::npos;
+    st->st_mode = 0100000 | (program ? 0755 : 0644);
+    if (program && gp.compare(0, 6, "/apex/")) st->st_gid = 2000;
+}
+
 static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat64* st) {
     memset(st, 0, sizeof *st);
     std::string gp = resolve_guest_path(guest_path, follow_last);
@@ -2039,7 +2057,10 @@ static bool fill_stat(const std::string& guest_path, bool follow_last, LinuxStat
         return true;
     }
     std::string hp = guest_to_host(gp);
-    if (int found = stat_by_name(hp, st); found >= 0) return found == 1;
+    if (int found = stat_by_name(hp, st); found >= 0) {
+        if (found == 1 && t_no_mode && is_android_file(gp)) system_mode(gp, st);
+        return found == 1;
+    }
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExA(hp.c_str(), GetFileExInfoStandard, &fad)) return false;
     bool is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -2338,6 +2359,14 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         fprintf(stderr, "[tid %llu]   path %s\n", (unsigned long long)c->tid, (const char*)(nr > 200 ? a1 : a0));
     if (long long done; posix_sys(c, nr, a0, a1, a2, a3, a4, a5, &done)) {
         edge_touch(nr, a0, a2, done);
+        if (static const bool tell = getenv("X86DBT_MISSING") != nullptr; tell && (done == -38 || done == -22 || done == -25 || done == -95 || done == -92)) {
+            // What somebody asked for and did not get: each kind once per process.
+            static std::mutex mu;
+            static std::set<std::array<u64, 3>> told;
+            u64 what = nr == 16 || nr == 72 || nr == 54 || nr == 55 || nr == 28 ? a1 : nr == 157 || nr == 41 || nr == 202 || nr == 425 ? (nr == 202 ? a1 : a0) : 0, more = nr == 54 || nr == 55 || nr == 28 ? a2 : 0;
+            std::lock_guard<std::mutex> lk(mu);
+            if (told.insert({nr, what, more}).second) fprintf(stderr, "[dbt] refused: syscall %llu %llx %llx -> %lld in %s\n", (unsigned long long)nr, (unsigned long long)what, (unsigned long long)more, done, c->comm);
+        }
         if (g_trace) fprintf(stderr, "[tid %llu]   = %lld\n", (unsigned long long)c->tid, done);
         return done;
     }
@@ -3313,7 +3342,10 @@ struct MappedElf {
     std::string interp;
 };
 
-static MappedElf load_elf_file(const std::string& host_path, u64 default_bias) {
+static MappedElf load_elf_file(const std::string& guest_path, u64 default_bias) {
+    std::string host_path = guest_to_host(guest_path);
+    LinuxStat64 st{};
+    stat_by_name(host_path, &st);
     FILE* f = fopen(host_path.c_str(), "rb");
     if (!f) die("cannot open ELF %s", host_path.c_str());
     fseek(f, 0, SEEK_END);
@@ -3374,6 +3406,9 @@ static MappedElf load_elf_file(const std::string& host_path, u64 default_bias) {
         u64 prot = ((ph[i].flags & 4) ? 1 : 0) | ((ph[i].flags & 2) ? 2 : 0) | ((ph[i].flags & 1) ? 4 : 0);
         DWORD old;
         VirtualProtect((void*)s, e - s, win_prot(prot ? prot : 1), &old);
+        u64 file_end = std::min(e, (bias + ph[i].vaddr + ph[i].filesz + 0xFFF) & ~0xFFFull); // then comes .bss
+        if (file_end > s) record_vma(s, file_end, prot, guest_path, VMA_FILE, ph[i].offset & ~0xFFFull, st.st_ino);
+        if (e > file_end) record_vma(file_end, e, prot, "[anon:.bss]", VMA_ANON);
     }
     return m;
 }
@@ -3392,11 +3427,11 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     static const u8 sigret_code[] = {0xB8, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05};
     memcpy((void*)SIGRET_PAGE, sigret_code, sizeof sigret_code);
 
-    MappedElf main_elf = load_elf_file(guest_to_host(guest_path), MAIN_PIE_BIAS);
+    MappedElf main_elf = load_elf_file(guest_path, MAIN_PIE_BIAS);
     u64 start_pc = main_elf.entry;
     u64 at_base = 0;
     if (!main_elf.interp.empty()) {
-        MappedElf interp_elf = load_elf_file(guest_to_host(resolve_guest_path(main_elf.interp, true)), INTERP_BIAS);
+        MappedElf interp_elf = load_elf_file(resolve_guest_path(main_elf.interp, true), INTERP_BIAS);
         start_pc = interp_elf.entry;
         at_base = interp_elf.bias;
     }
