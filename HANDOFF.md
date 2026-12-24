@@ -2104,3 +2104,22 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 **安排（12-24 中午）：** 用户今晚会给出连接宿主机或物理机的通道和调试方法，有老的 Intel 核显机器和新的 NVIDIA 机器各一台。所以 M3.70 等真显卡到位再做：先在 NVIDIA 上开发，再到 Intel 核显上验证兼容和性能。两台都要先确认 Vulkan 版本和 `VK_EXT_external_memory_host`，以及克隆进程里能不能直接用真显卡的 Vulkan 驱动（D3D11 不行，Vulkan 没试过），再决定转发 Vulkan 还是 GLES。在那之前先做 M3.71。
 
+### M3.72 显卡加速（D3D11）已接通，60 帧（12-24 下午）
+
+**用户决定：** 先走 D3D11（虚拟机里就能测），再做 Vulkan；老的 Intel 核显机器装的是 Debian，不是 Windows。
+**验证（720x1280，桌面类负载）：** 带模糊的一帧含读回：SwiftShader 34.6 ms，D3D11 2.5 ms；每帧 CPU 时间 198 ms 对 0.6 ms。
+**结构：**
+- 客体驱动 `/vendor/lib64/egl/libGLES_x86dbt.so`（`gl-driver.c` + 生成的 `out/gl-driver.inc`）：每个客体线程一条 256 KB 命令环（`gl-protocol.h`），大块数据由辅助进程直接读写客体内存。
+- 宿主端 `linux_gl.inc`（在 `dbt.exe --display` 里）+ 生成的 `out/gl-host.inc`：每条环一个线程，用 ANGLE 的 D3D11 后端执行。ANGLE 不支持多线程同时各用一个上下文，所以轮流执行（`GlTurn`），换线程时重新绑定。
+- `gen_gl.py` 从 NDK 头文件生成两端。系统调用 0x774B 至 0x774E。
+- 图形缓冲就是 D3D 纹理，按 dmabuf 的编号在进程间识别；只有 usage 带 CPU 读写的才和共享内存同步。窗口也由 ANGLE 直接画，不走 GDI。
+- 窗口表面：先画在自己的画布上，提交时翻转拷进窗口的缓冲（ANGLE 的 pbuffer 行序与安卓相反）。缓冲到提交时才取，早取会把帧率压到 30。
+- 着色器缓存 `out/gl-cache.bin`。ANGLE 的三个 DLL 放在 `dbt.exe` 旁边（开发时从本机的 Electron 程序复制，**分发时要自己编译**）。没有这些 DLL 或设 `X86DBT_GL=0` 就退回 SwiftShader。
+- 调试：`X86DBT_GLSTAT=1` 每秒打印各函数耗时；`X86DBT_PROPS="名=值;名=值"` 改属性。
+**一起修掉的问题：**
+1. **等待和定时太粗**：`eventfd` 靠每 5 至 15 ms 看一眼，`timerfd`、`nanosleep` 只有 15.6 ms 精度。现在有登记等待者、可打断的套接字等待（AFD poll）和高精度定时器。消息循环唤醒从平均 10.5 ms 降到 0.04 ms。测试 `test-wait.c`。
+2. **分叉后唤醒丢失**：父进程线程正在等堆锁或 futex 时被复制，等待名单跟着进了子进程，之后的唤醒发给了不存在的线程。表现为某个服务起不来、开机卡住（现场看到振动服务的进程卡在堆锁上）。`forget_waiters()` 在子进程里清空。单独的压力测试没有复现过旧问题，靠多次开机观察。
+3. `far jump pad out of space` 会让整个进程退出（系统服务因此重启过一次）：跳板按目标复用，满了就不直连。
+**效果（设置里来回滚动）：** 帧时间中位数 40 ms 降到 5 ms，卡顿帧约 50% 降到 2%，合成器漏帧 62 降到 0。抽屉（带模糊）用 CPU 画时是 81 ms。
+**还没做：** GLES 3.1（本机 D3D11 功能级别只给 3.0）、YUV 缓冲（视频）、GLES 1、EGL 色彩空间；Vulkan 应用仍用 SwiftShader。内存还没降（M3.71）。
+

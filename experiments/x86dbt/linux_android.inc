@@ -164,6 +164,10 @@ static void write_properties() {
         static const char* const gl[][2] = {{"ro.hardware.egl", "x86dbt"}, {"ro.opengles.version", "196608"}, {"ro.hwui.use_vulkan", "false"}, {"debug.hwui.renderer", "skiagl"}, {"debug.renderengine.backend", "skiaglthreaded"}};
         for (auto& m : gl) props[m[0]] = m[1];
     }
+    if (const char* e = getenv("X86DBT_PROPS")) { // for trying things out: "name=value;name=value"
+        std::istringstream in(e);
+        for (std::string kv; std::getline(in, kv, ';');) if (size_t eq = kv.find('='); eq != std::string::npos) props[kv.substr(0, eq)] = kv.substr(eq + 1);
+    }
     // The time zone and language of Windows. Its copy of ICU knows the usual name of the zone.
     if (HMODULE icu = LoadLibraryExA("icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         typedef i32 (*DefaultZone)(wchar_t*, i32, i32*);

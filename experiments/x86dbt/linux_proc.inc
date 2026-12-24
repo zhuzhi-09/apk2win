@@ -468,6 +468,7 @@ static void poke_thread(Ctx* c) {
     if (!c->thread) return;
     if (c->cancellable) CancelSynchronousIo(c->thread);
     SetEvent(c->wake_ev);
+    if (c->poll_ev) SetEvent(c->poll_ev);
     if (void* at = c->futex_addr.load()) {
         c->futex_poked = true;
         WakeByAddressAll(at);
@@ -1239,7 +1240,7 @@ static int poll_fd(int fd, int events) {
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
     if (v.timer) {
         std::lock_guard<std::mutex> lk(v.timer->mu);
-        return v.timer->at && (i64)GetTickCount64() >= v.timer->at ? events & 1 : 0;
+        return v.timer->at && now_us() >= v.timer->at ? events & 1 : 0;
     }
     if (v.pipe) {
         DWORD avail = 0;
@@ -1273,20 +1274,21 @@ template <class F> static long long wait_for(Ctx* c, i64 timeout_ms, F ready) {
     }
 }
 
+static i64 ts_us(u64 p) { return ((i64*)p)[0] * 1000000 + (((i64*)p)[1] + 999) / 1000; }
 static i64 ts_ms(u64 p) { return ((i64*)p)[0] * 1000 + (((i64*)p)[1] + 999999) / 1000000; }
 
-static long long do_sleep(Ctx* c, i64 ms, u64 rem = 0) {
-    ULONGLONG end = GetTickCount64() + (ULONGLONG)std::max<i64>(ms, 0);
+static long long do_sleep(Ctx* c, i64 us, u64 rem = 0) {
+    i64 end = now_us() + std::max<i64>(us, 0);
     for (;;) {
         bool stop = interrupted(c);
-        ULONGLONG now = GetTickCount64();
+        i64 left = std::max<i64>(end - now_us(), 0);
         if (stop) {
-            i64 left = now < end ? (i64)(end - now) : 0;
-            if (rem) { ((i64*)rem)[0] = left / 1000; ((i64*)rem)[1] = left % 1000 * 1000000; }
+            if (rem) { ((i64*)rem)[0] = left / 1000000; ((i64*)rem)[1] = left % 1000000 * 1000; }
             return -4;
         }
-        if (now >= end) return 0;
-        WaitForSingleObject(c->wake_ev, (DWORD)std::min<ULONGLONG>(end - now, 1000000));
+        if (!left) return 0;
+        HANDLE hs[2] = {c->wake_ev};
+        wait_us(hs, 1, left);
     }
 }
 
@@ -2103,6 +2105,9 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
 
     if (st == STATUS_PROCESS_CLONED) {
         forget_waiters();
+        t_timer = nullptr;
+        g_fine_clock = 0;
+        for (auto& kv : g_fds) { if (kv.second.ev) { new (&kv.second.ev->mu) std::mutex; kv.second.ev->waiters.list.clear(); } if (kv.second.timer) { new (&kv.second.timer->mu) std::mutex; kv.second.timer->waiters.list.clear(); } }
         // The console handle in the process parameters is not inherited, and its number may mean
         // a pipe here before long: Windows talks to it whenever a thread starts, which then hung.
         *(HANDLE*)(*(u8**)(__readgsqword(0x60) + 0x20) + 0x10) = nullptr; // Peb->ProcessParameters->ConsoleHandle
@@ -2122,6 +2127,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         c->tpending.store(0);
         c->net_pipe = nullptr;
         c->io_ev = nullptr;
+        c->poll_ev = c->poll_ev_there = nullptr;
         memset(c->binder, 0, sizeof c->binder); // the parent's
         c->wake_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         c->thread_slot = 0;
@@ -2483,7 +2489,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             for (;;) {
                 {
                     std::lock_guard<std::mutex> lk(v.timer->mu);
-                    i64 now = (i64)GetTickCount64(), &at = v.timer->at;
+                    i64 now = now_us(), &at = v.timer->at;
                     if (at && now >= at) {
                         i64 n = v.timer->every ? 1 + (now - at) / v.timer->every : 1;
                         at = v.timer->every ? at + n * v.timer->every : 0;
@@ -2493,7 +2499,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
                 }
                 if (v.nonblock) RET(-11);
                 if (interrupted(c)) RET(-4);
-                WaitForSingleObject(c->wake_ev, 5);
+                std::vector<PollItem> one{{(int)a0, 1, 0}};
+                poll_round(one, -1);
             }
         }
         if (v.ev) {
@@ -2502,12 +2509,13 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             for (;;) {
                 {
                     std::lock_guard<std::mutex> lk(v.ev->mu);
-                    if (!rd) { v.ev->count += *val; RET(8); }
+                    if (!rd) { v.ev->count += *val; v.ev->waiters.wake(); RET(8); }
                     if (v.ev->count) { *val = v.ev->semaphore ? 1 : v.ev->count; v.ev->count -= *val; RET(8); }
                 }
                 if (v.nonblock) RET(-11);
                 if (interrupted(c)) RET(-4);
-                Sleep(1);
+                std::vector<PollItem> one{{(int)a0, 1, 0}};
+                poll_round(one, -1);
             }
         }
         long long tot = 0;
@@ -3080,11 +3088,11 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         while (!interrupted(c)) if (WaitForSingleObject(c->wake_ev, 1000) == WAIT_TIMEOUT) check_children();
         RET(-4);
     }
-    case 35: RET(do_sleep(c, ts_ms(a0), a1));
+    case 35: RET(do_sleep(c, ts_us(a0), a1));
     case 230: { // clock_nanosleep
-        i64 ms = ts_ms(a2);
-        if (a1 & 1) { i64 now[2]; sys(c, 228, a0, (u64)now, 0, 0, 0, 0); ms -= ts_ms((u64)now); }
-        RET(do_sleep(c, ms, (a1 & 1) ? 0 : a3));
+        i64 us = ts_us(a2);
+        if (a1 & 1) { i64 now[2]; sys(c, 228, a0, (u64)now, 0, 0, 0, 0); us -= ts_us((u64)now); }
+        RET(do_sleep(c, us, (a1 & 1) ? 0 : a3));
     }
     case 37: case 38: case 36: { // alarm, setitimer, getitimer
         if (nr != 37 && a0 != 0) RET(nr == 36 ? 0 : -22); // only ITIMER_REAL

@@ -60,9 +60,8 @@ typedef struct {
 typedef struct { uint64_t ahb, id; uint64_t frame; } Slot;
 typedef struct {
     ANativeWindow *win;                          // NULL: a pbuffer
-    struct ANativeWindowBuffer *buf;
     uint64_t host, frame, buf_id;
-    int config, width, height, interval, kept;   // kept: the last picture is still there
+    int config, width, height, interval, sized, kept; // kept: the last picture is still there
     int64_t time;
     Slot slots[16];
 } Surface;
@@ -600,32 +599,42 @@ static void wait_fd(int fd) { // and close it
     while (poll(&p, 1, 3000) < 0) {}
     close(fd);
 }
-static int acquire(Surface *s) { // the next buffer of the window
-    if (!s->win || s->buf) return 1;
+// The helper has a picture for every window and copies it into a buffer of the window when it is
+// done. So a buffer is only asked for then: a program that had to wait for one at the start of a
+// frame would only get half as many done.
+static int resize(Surface *s) { // to the size that the window has now
+    if (!s->win) return 1;
+    int w = ANativeWindow_getWidth(s->win), h = ANativeWindow_getHeight(s->win);
+    if (w <= 0 || h <= 0) return 0;
+    if (s->sized && s->width == w && s->height == h) return 1;
+    if (!cmd(GLC_SURFACE_SIZE, 1, 3, s->host, (uint64_t)w, (uint64_t)h, 0)) return 0;
+    s->width = w; s->height = h; s->sized = 1; s->kept = 0;
+    return 1;
+}
+static struct ANativeWindowBuffer *dequeue(Surface *s) { // the next buffer of the window, made known to the helper
+    struct ANativeWindowBuffer *b = NULL;
     int fence = -1;
-    if (ANativeWindow_dequeueBuffer(s->win, &s->buf, &fence) || !s->buf) { s->buf = NULL; return 0; }
+    if (ANativeWindow_dequeueBuffer(s->win, &b, &fence) || !b) return NULL;
     wait_fd(fence);
-    AHardwareBuffer *ahb = ANativeWindowBuffer_getHardwareBuffer(s->buf);
-    AHardwareBuffer_Desc q;
-    AHardwareBuffer_describe(ahb, &q);
-    if (s->width != (int)q.width || s->height != (int)q.height) s->kept = 0;
-    s->width = (int)q.width; s->height = (int)q.height;
+    AHardwareBuffer *ahb = ANativeWindowBuffer_getHardwareBuffer(b);
     uint64_t id = 0;
     AHardwareBuffer_getId(ahb, &id);
     Slot *at = NULL, *old = &s->slots[0];
     for (int i = 0; i < 16; i++) {
         Slot *k = &s->slots[i];
-        if (k->id && k->ahb == id) at = k;
+        if (k->id && k->ahb == id) { at = k; continue; }
+        if (k->id && k->frame + 12 < s->frame) { cmd(GLC_SURFACE_FORGET, 0, 2, s->host, k->id, 0, 0); k->id = 0; } // no longer used by the window
         if (!k->id || (old->id && k->frame < old->frame)) old = k;
-        if (k->id && k->ahb != id && k->frame + 12 < s->frame) { cmd(GLC_SURFACE_FORGET, 0, 2, s->host, k->id, 0, 0); k->id = 0; } // no longer used by the window
     }
     if (!at) {
         at = old;
         if (at->id) cmd(GLC_SURFACE_FORGET, 0, 2, s->host, at->id, 0, 0);
         *at = (Slot){id, import(ahb), 0};
+        if (at->id) cmd(GLC_SURFACE_BUFFER, 0, 2, s->host, at->id, 0, 0);
     }
+    at->frame = s->frame;
     s->buf_id = at->id;
-    return at->id && cmd(GLC_SURFACE_BUFFER, 1, 2, s->host, at->id, 0, 0);
+    return b;
 }
 static EGLSurface surface(EGLConfig cfg, ANativeWindow *win, int w, int h) {
     int i = config_index(cfg);
@@ -654,13 +663,13 @@ GL EGLSurface eglCreatePbufferSurface(EGLDisplay d, EGLConfig cfg, const EGLint 
 }
 GL EGLSurface eglCreatePixmapSurface(EGLDisplay d, EGLConfig c, EGLNativePixmapType p, const EGLint *a) { (void)d; (void)c; (void)p; (void)a; return null(EGL_BAD_NATIVE_PIXMAP); }
 static int make_current(Context *c, Surface *draw, Surface *read) {
-    if (draw && !acquire(draw)) return 0;
-    if (read && read != draw && !acquire(read)) return 0;
+    if (draw && !resize(draw)) return 0;
+    if (read && read != draw && !resize(read)) return 0;
     return (int)cmd(GLC_MAKE_CURRENT, 1, 3, c ? c->host : 0, draw ? draw->host : 0, read ? read->host : 0, 0);
 }
 GL EGLBoolean eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext x) {
     (void)d;
-    if (thr.ctx == x && thr.draw == draw && thr.read == read && (!draw || !((Surface *)draw)->win || ((Surface *)draw)->buf)) { if (thr.ring) cmd(GLC_FLUSH, 0, 0, 0, 0, 0, 0); return fine(); }
+    if (thr.ctx == x && thr.draw == draw && thr.read == read) { if (thr.ring) cmd(GLC_FLUSH, 0, 0, 0, 0, 0, 0); return fine(); }
     if (!x && !thr.ctx) return fine();
     if (!make_current(x, draw, read)) return fail(draw ? EGL_BAD_SURFACE : EGL_BAD_CONTEXT);
     thr.ctx = x; thr.draw = draw; thr.read = read;
@@ -679,7 +688,7 @@ GL EGLBoolean eglDestroySurface(EGLDisplay d, EGLSurface x) {
         thr.draw = thr.read = NULL;
     }
     cmd(GLC_DESTROY_SURFACE, 1, 1, s->host, 0, 0, 0);
-    if (s->win) { if (s->buf) ANativeWindow_cancelBuffer(s->win, s->buf, -1); ANativeWindow_release(s->win); }
+    if (s->win) ANativeWindow_release(s->win);
     free(s);
     return fine();
 }
@@ -688,8 +697,8 @@ GL EGLBoolean eglQuerySurface(EGLDisplay d, EGLSurface x, EGLint name, EGLint *v
     Surface *s = x;
     if (!s) return fail(EGL_BAD_SURFACE);
     switch (name) {
-    case EGL_WIDTH: *v = s->buf || !s->win ? s->width : ANativeWindow_getWidth(s->win); return fine();
-    case EGL_HEIGHT: *v = s->buf || !s->win ? s->height : ANativeWindow_getHeight(s->win); return fine();
+    case EGL_WIDTH: *v = s->sized || !s->win ? s->width : ANativeWindow_getWidth(s->win); return fine();
+    case EGL_HEIGHT: *v = s->sized || !s->win ? s->height : ANativeWindow_getHeight(s->win); return fine();
     case EGL_CONFIG_ID: *v = s->config + 1; return fine();
     case EGL_SWAP_BEHAVIOR: *v = EGL_BUFFER_DESTROYED; return fine();
     case EGL_RENDER_BUFFER: *v = EGL_BACK_BUFFER; return fine();
@@ -698,8 +707,6 @@ GL EGLBoolean eglQuerySurface(EGLDisplay d, EGLSurface x, EGLint name, EGLint *v
     case EGL_LARGEST_PBUFFER: case EGL_MIPMAP_TEXTURE: case EGL_MIPMAP_LEVEL: *v = 0; return fine();
     case EGL_TEXTURE_FORMAT: case EGL_TEXTURE_TARGET: *v = EGL_NO_TEXTURE; return fine();
     case EGL_BUFFER_AGE_EXT:
-        *v = 0;
-        if (s->win && !acquire(s)) return fail(EGL_BAD_SURFACE);
         *v = s->kept; // the helper draws into one picture and copies it, so this is always the last one
         return fine();
     }
@@ -720,16 +727,15 @@ GL EGLBoolean eglSwapBuffers(EGLDisplay d, EGLSurface x) {
     Surface *s = x;
     if (!s) return fail(EGL_BAD_SURFACE);
     if (!s->win) { cmd(GLC_FLUSH, 1, 0, 0, 0, 0, 0); return fine(); }
-    if (!acquire(s)) return fail(EGL_BAD_SURFACE);
-    cmd(GLC_SWAP, 1, 1, s->host, 0, 0, 0);
+    if (thr.ring) publish(thr.ring); // it can draw while we wait for a buffer
+    struct ANativeWindowBuffer *b = dequeue(s);
+    if (!b) return fail(EGL_BAD_SURFACE);
+    if (s->buf_id) cmd(GLC_SWAP, 1, 2, s->host, s->buf_id, 0, 0);
     s->kept = 1;
-    for (int i = 0; i < 16; i++) if (s->slots[i].id == s->buf_id) s->slots[i].frame = s->frame;
     s->frame++;
     if (s->time >= 0) { ANativeWindow_setBuffersTimestamp(s->win, s->time); s->time = -1; }
-    struct ANativeWindowBuffer *b = s->buf;
-    s->buf = NULL;
     if (ANativeWindow_queueBuffer(s->win, b, -1)) return fail(EGL_BAD_SURFACE);
-    acquire(s); // if the window is gone, the next call tells
+    resize(s);
     return fine();
 }
 GL EGLBoolean eglSwapBuffersWithDamageKHR(EGLDisplay d, EGLSurface s, const EGLint *r, EGLint n) { (void)r; (void)n; return eglSwapBuffers(d, s); }

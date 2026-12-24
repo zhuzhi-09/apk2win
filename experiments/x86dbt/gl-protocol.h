@@ -39,9 +39,10 @@ enum {
     GLC_MAKE_CURRENT,          // context, draw, read -> ok
     GLC_CREATE_SURFACE,        // width, height (0: of a window), depth and stencil -> surface
     GLC_DESTROY_SURFACE,
-    GLC_SURFACE_BUFFER,        // surface, buffer: the next to be filled -> ok
+    GLC_SURFACE_SIZE,          // surface, width, height: of the window -> ok
+    GLC_SURFACE_BUFFER,        // surface, buffer: one of the window's
     GLC_SURFACE_FORGET,        // surface, buffer
-    GLC_SWAP,                  // surface: its picture goes into the buffer
+    GLC_SWAP,                  // surface, buffer: the picture goes into it
     GLC_FLUSH,                 // everything so far is on its way, and in memory if the CPU reads it
     GLC_IMPORT,                // id, handle, size, width, height, stride, format, usage -> ok
     GLC_RELEASE,               // id

@@ -186,7 +186,6 @@ struct GlSurface { // a picture of its own; that of a window is copied into the 
     u32 width = 0, height = 0;
     EglHandle own = nullptr;
     std::map<u64, BufferRef> buffers;  // of the window
-    u64 now = 0;                       // the one to fill next
     bool resize(u32 w, u32 h) {
         i32 at[] = {0x3057, (i32)w, 0x3056, (i32)h, 0x3038};
         EglHandle n = egl.eglCreatePbufferSurface(g_dpy, g_configs[depth], at);
@@ -377,10 +376,36 @@ static bool current(GlThread& t) {
     EglHandle d = t.draw ? t.draw->own : nullptr, r = t.read ? t.read->own : nullptr;
     return egl.eglMakeCurrent(g_dpy, d, r ? r : d, t.ctx ? t.ctx->x : nullptr);
 }
-static void again(GlThread& t) { egl.eglMakeCurrent(g_dpy, nullptr, nullptr, nullptr); if (t.ctx) current(t); }
+// X86DBT_GLSTAT=1: where the time goes, every second.
+static bool g_gl_stat = false;
+static struct { std::atomic<u64> ticks, count; } g_gl_times[1200]; // by function; 1100: changes of turn, 1101: waiting for one, 1102: replies
+static u64 gl_ticks() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (u64)t.QuadPart; }
+struct GlTimer {
+    u32 what; u64 at;
+    GlTimer(u32 w) : what(w), at(g_gl_stat ? gl_ticks() : 0) {}
+    ~GlTimer() { if (at && what < 1200) { g_gl_times[what].ticks += gl_ticks() - at; g_gl_times[what].count++; } }
+};
+static void gl_print_times() {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    std::vector<std::pair<u64, int>> v;
+    u64 all = 0;
+    for (int i = 0; i < 1200; i++) if (u64 t = g_gl_times[i].ticks.exchange(0)) { v.push_back({t, i}); if (i < 1100) all += t; }
+    std::sort(v.rbegin(), v.rend());
+    std::string line;
+    char b[128];
+    for (size_t i = 0; i < v.size() && i < 14; i++) {
+        int k = v[i].second;
+        snprintf(b, sizeof b, " %s %.1f/%llu", k < GL_FUNCTIONS ? gl_names[k] : k == 1100 ? "TURN" : k == 1101 ? "WAIT" : ("#" + std::to_string(k)).c_str(), v[i].first * 1e3 / f.QuadPart, (unsigned long long)g_gl_times[k].count.load());
+        line += b;
+    }
+    for (auto& t : g_gl_times) t.count = 0;
+    if (!v.empty()) fprintf(stderr, "[glstat] %.0f ms:%s\n", all * 1e3 / f.QuadPart, line.c_str());
+}
+static void again(GlThread& t) { GlTimer s(1100); egl.eglMakeCurrent(g_dpy, nullptr, nullptr, nullptr); if (t.ctx) current(t); }
 
 // OpenGL's first row is the lowest one, Android's the top one.
-static void copy_flipped(GlThread& t, GlBuffer& b) {
+static void copy_flipped(GlThread& t, GlSurface& s, GlBuffer& b) {
     i32 draw = 0, read = 0, rb = 0;
     egl.glGetIntegerv(0x8CA6, &draw);
     egl.glGetIntegerv(0x8CAA, &read);
@@ -394,7 +419,7 @@ static void copy_flipped(GlThread& t, GlBuffer& b) {
     egl.glFramebufferRenderbuffer(0x8CA9, 0x8CE0, 0x8D41, t.ctx->rb);
     if (scissor) egl.glDisable(0x0C11);
     i32 w = (i32)b.width, h = (i32)b.height;
-    (t.ctx->version < 3 ? egl.glBlitFramebufferNV : egl.glBlitFramebuffer)(0, 0, w, h, 0, h, w, 0, 0x4000, 0x2600);
+    (t.ctx->version < 3 ? egl.glBlitFramebufferNV : egl.glBlitFramebuffer)(0, 0, (i32)s.width, (i32)s.height, 0, h, w, 0, 0x4000, 0x2600);
     if (scissor) egl.glEnable(0x0C11);
     egl.glBindFramebuffer(0x8CA9, (u32)draw);
     egl.glBindFramebuffer(0x8CA8, (u32)read);
@@ -446,31 +471,30 @@ static void gl_command(GlThread& t, GlCall& c) {
         if (t.p->surfaces.erase(s)) delete s;
         return;
     }
-    case GLC_SURFACE_BUFFER: {
+    case GLC_SURFACE_SIZE: {
         auto* s = (GlSurface*)a[0];
-        BufferRef b = find_buffer(a[1]);
-        if (!b) return;
-        s->buffers.emplace(a[1], b); // with the reference of the import
-        s->now = a[1];
-        c.ret = 1;
-        if (s->own && s->width == b->width && s->height == b->height) return;
         bool here = t.draw == s || t.read == s;
-        if (here) egl.eglMakeCurrent(g_dpy, nullptr, nullptr, nullptr);
-        c.ret = s->resize(b->width, b->height);
+        if (here) { flushed(t); egl.eglMakeCurrent(g_dpy, nullptr, nullptr, nullptr); }
+        c.ret = s->resize((u32)a[1], (u32)a[2]);
         if (here) c.ret &= (u64)current(t);
         return;
     }
+    case GLC_SURFACE_BUFFER:
+        if (BufferRef b = find_buffer(a[1])) ((GlSurface*)a[0])->buffers.emplace(a[1], b); // with the reference of the import
+        return;
     case GLC_SWAP: {
         auto* s = (GlSurface*)a[0];
-        if (t.draw == s && t.ctx && s->buffers.count(s->now)) copy_flipped(t, *s->buffers[s->now]);
+        auto it = s->buffers.find(a[1]);
+        if (it == s->buffers.end() || t.draw != s || !t.ctx) { flushed(t); return; }
+        copy_flipped(t, *s, *it->second);
         flushed(t);
-        if (t.draw == s && s->buffers.count(s->now) && s->buffers[s->now]->cpu_reads()) to_memory(*s->buffers[s->now]);
+        if (it->second->cpu_reads()) to_memory(*it->second);
         return;
     }
     case GLC_SURFACE_FORGET: {
         auto* s = (GlSurface*)a[0];
         auto it = s->buffers.find(a[1]);
-        if (it == s->buffers.end() || s->now == a[1]) return;
+        if (it == s->buffers.end()) return;
         it->second->refs--;
         s->buffers.erase(it);
         return;
@@ -586,7 +610,8 @@ static void gl_thread(GlOpen o) {
         GlCall c{fn & ~GL_SYNC, at, (u64*)(at + 8), 0, t.p->h};
         if (c.fn == GLC_BYE) break;
         if (turn.held && g_turn_waiters && GetTickCount64() - since > 15) { turn.give(); SwitchToThread(); }
-        if (!turn.held) { if (turn.take(&t)) again(t); since = GetTickCount64(); }
+        if (!turn.held) { bool other; { GlTimer s(1101); other = turn.take(&t); } if (other) again(t); since = GetTickCount64(); }
+        GlTimer timer(c.fn);
         if (!guarded(t, c)) { c.ret = 0; g_turn_last = nullptr; }
         if (fn & GL_SYNC) {
             c.reply(r);
@@ -690,12 +715,13 @@ static bool gl_start() {
 }
 static void gl_main() { // a thread of the helper
     HANDLE e = gl_event();
+    g_gl_stat = getenv("X86DBT_GLSTAT") != nullptr;
     InterlockedExchange(&g_sh->gl_state, gl_start() ? 1 : -1);
     if (g_sh->gl_state < 0) return;
     for (ULONGLONG last = 0;;) {
         WaitForSingleObject(e, 500);
         for (GlOpen& o : g_sh->gl_open) if (o.state == 2) { std::thread(gl_thread, o).detach(); InterlockedExchange(&o.state, 0); }
-        if (GetTickCount64() - last > 1000) { last = GetTickCount64(); collect_buffers(); }
+        if (GetTickCount64() - last > 1000) { last = GetTickCount64(); collect_buffers(); if (g_gl_stat) gl_print_times(); }
     }
 }
 

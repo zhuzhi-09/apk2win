@@ -4,8 +4,8 @@
 // state is not. So the first process of the session, which was started normally, owns every
 // host socket. It runs net_exec() directly; the others send it their requests through a named
 // pipe. A guest process holds one reference per socket, however many descriptors it has.
-// Everything on the host side is non-blocking; waiting happens in slices of at most 20 ms on
-// the guest's side, where signals can end it.
+// Everything on the host side is non-blocking, except for waiting (N_POLL), which an event of the
+// guest's thread ends: for signals, and for news from the other things it waits for.
 
 enum NetOp : u32 {
     N_HELLO, N_SOCKET, N_PAIR, N_CLOSE, N_SHARE, N_BIND, N_CONNECT, N_LISTEN, N_ACCEPT, N_NAME, N_PEER,
@@ -48,6 +48,7 @@ struct HostSock {
     std::deque<Caller> waiting;    // the connections not accepted yet
     bool packet = false;
     std::shared_ptr<Channel> in, out; // AF_UNIX, once connected
+    std::atomic<SOCKET> base{INVALID_SOCKET}; // for wait_sockets
 };
 static std::mutex g_net_mu;                             // guards the maps, not the calls
 static std::map<int, std::shared_ptr<HostSock>> g_socks;
@@ -184,6 +185,64 @@ static int host_poll(const HostSock& h, int events) {
     return r & (events | POLLERR_ | POLLHUP_);
 }
 
+// Waits until one of the sockets may be ready, `stop` is set or the time is over. This is what
+// WSAPoll does inside (a request to the driver \Device\Afd), but that knows no other events.
+static void wait_sockets(const std::vector<std::shared_ptr<HostSock>>& hs, const NetPoll* p, HANDLE stop, i64 us) {
+    struct Item { HANDLE h; ULONG events; LONG status; };
+    struct Request { LARGE_INTEGER timeout; ULONG n, exclusive; Item items[1]; };
+    struct UStr { USHORT len, max; const wchar_t* p; };
+    struct ObjAttr { ULONG len; HANDLE root; UStr* name; ULONG flags; void *sd, *qos; };
+    typedef LONG(NTAPI* CreateFn)(HANDLE*, ACCESS_MASK, ObjAttr*, void*, LARGE_INTEGER*, ULONG, ULONG, ULONG, ULONG, void*, ULONG);
+    typedef LONG(NTAPI* IoctlFn)(HANDLE, HANDLE, void*, void*, void*, ULONG, void*, ULONG, void*, ULONG);
+    static HMODULE nt = GetModuleHandleA("ntdll.dll");
+    static auto create = (CreateFn)GetProcAddress(nt, "NtCreateFile");
+    static auto ioctl = (IoctlFn)GetProcAddress(nt, "NtDeviceIoControlFile");
+    static thread_local struct Afd {
+        HANDLE dev = nullptr, ev = nullptr;
+        ~Afd() { if (dev) CloseHandle(dev); if (ev) CloseHandle(ev); }
+    } afd;
+    if (!afd.dev) {
+        static const wchar_t path[] = L"\\Device\\Afd\\x86dbt";
+        UStr name{sizeof path - 2, sizeof path, path};
+        ObjAttr oa{sizeof oa, nullptr, &name, 0, nullptr, nullptr};
+        void* io[2] = {};
+        if (create(&afd.dev, SYNCHRONIZE, &oa, io, nullptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, 1 /* open */, 0, nullptr, 0) < 0) afd.dev = nullptr;
+        afd.ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    }
+    Bytes room(sizeof(Request) + hs.size() * sizeof(Item));
+    auto* q = (Request*)room.data();
+    q->timeout.QuadPart = INT64_MAX;
+    for (size_t i = 0; i < hs.size(); i++) if (hs[i]) {
+        SOCKET b = hs[i]->base;
+        if (b == INVALID_SOCKET) {
+            DWORD got;
+            if (WSAIoctl(hs[i]->s, 0x48000022 /* SIO_BASE_HANDLE */, nullptr, 0, &b, sizeof b, &got, nullptr, nullptr)) b = hs[i]->s;
+            hs[i]->base = b;
+        }
+        // receive, disconnect, accept; send; abort, closed here, connection failed
+        ULONG ev = ((p[i].events & (POLLIN_ | POLLRDHUP_)) ? 0x01 | 0x08 | 0x80 : 0) | ((p[i].events & POLLOUT_) ? 0x04 : 0) | 0x10 | 0x20 | 0x100;
+        q->items[q->n++] = {(HANDLE)b, ev, 0};
+    }
+    HANDLE w[3];
+    DWORD n = 0;
+    struct { union { LONG status; void* p; }; ULONG_PTR info; } io{};
+    bool asked = false;
+    if (afd.dev && q->n) {
+        ResetEvent(afd.ev);
+        io.status = 0x103; // pending
+        ULONG len = (ULONG)(offsetof(Request, items) + q->n * sizeof(Item));
+        LONG st = ioctl(afd.dev, afd.ev, nullptr, nullptr, &io, 0x12024 /* IOCTL_AFD_POLL */, q, len, q, len);
+        if (st != 0x103) { if (st >= 0) return; } else { asked = true; w[n++] = afd.ev; }
+    }
+    if (stop) w[n++] = stop;
+    if (!asked) us = us < 0 || us > 5000 ? 5000 : us; // a look now and then has to do
+    if (n) wait_us(w, n, us); else Sleep((DWORD)((us + 999) / 1000));
+    if (asked && WaitForSingleObject(afd.ev, 0) != WAIT_OBJECT_0) {
+        CancelIoEx(afd.dev, (OVERLAPPED*)&io);
+        WaitForSingleObject(afd.ev, INFINITE); // it uses our memory until then
+    }
+}
+
 // Linux (level, option) -> Windows; false: accepted and ignored.
 static bool map_opt(i64 level, i64 opt, int* l, int* o) {
     static const int t[][4] = {
@@ -295,12 +354,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
                 r.ret += p[i].revents != 0;
             }
             if (r.ret || round || q.a <= 0) break;
-            std::vector<WSAPOLLFD> w;
-            for (size_t i = 0; i < n; i++) if (hs[i]) {
-                SHORT ev = (SHORT)(((p[i].events & (POLLIN_ | POLLRDHUP_)) ? POLLRDNORM : 0) | ((p[i].events & POLLOUT_) ? POLLWRNORM : 0));
-                w.push_back({hs[i]->s, ev, 0});
-            }
-            WSAPoll(w.data(), (ULONG)w.size(), (INT)q.a);
+            wait_sockets(hs, p, (HANDLE)q.b, q.a);
         }
         return r;
     }
@@ -582,6 +636,7 @@ static DWORD WINAPI net_client(LPVOID arg) {
     HANDLE pipe = (HANDLE)arg;
     int pid = 0;
     NetReq q;
+    HANDLE stop = nullptr; // the client's poll_ev
     while (read_all(pipe, &q, sizeof q)) {
         Bytes a(q.addr_len), d(q.data_len), ra, rd;
         if (!read_all(pipe, a.data(), a.size()) || !read_all(pipe, d.data(), d.size())) break;
@@ -590,12 +645,16 @@ static DWORD WINAPI net_client(LPVOID arg) {
             pid = q.id;
             std::lock_guard<std::mutex> lk(g_net_mu);
             g_net_conns[pid]++;
-        } else r = net_exec(pid, q, a, d, &ra, &rd);
+        } else {
+            if (q.op == N_POLL && q.b) stop = (HANDLE)q.b;
+            r = net_exec(pid, q, a, d, &ra, &rd);
+        }
         r.addr_len = (u32)ra.size();
         r.data_len = (u32)rd.size();
         if (!write_all(pipe, pack(r, ra, rd))) break;
     }
     CloseHandle(pipe);
+    if (stop) CloseHandle(stop);
     bool last = false;
     if (pid) {
         std::lock_guard<std::mutex> lk(g_net_mu);
@@ -698,66 +757,97 @@ struct EpollSet { std::map<int, std::pair<u32, u64>> watch; }; // fd -> events, 
 
 struct PollItem { int fd; int events; int revents; };
 
-// One look at all items, waiting up to `slice` ms if nothing is ready.
-static int poll_round(std::vector<PollItem>& items, int slice) {
+static HANDLE root_process();
+static i64 poll_event(Ctx* c) { // the thread's event, as the process with the sockets knows it
+    if (!c->poll_ev) {
+        c->poll_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        if (in_first_process()) c->poll_ev_there = c->poll_ev;
+        else DuplicateHandle(GetCurrentProcess(), c->poll_ev, root_process(), &c->poll_ev_there, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    }
+    return (i64)c->poll_ev_there;
+}
+
+// One look at all items, waiting up to `us` (< 0: any time) if nothing is ready.
+static int poll_round(std::vector<PollItem>& items, i64 us) {
+    Ctx* c = cur_ctx();
     int n = 0;
     std::vector<size_t> net;
-    std::vector<HANDLE> hs{cur_ctx()->wake_ev};
+    std::vector<HANDLE> hs{c->wake_ev};
+    std::vector<std::shared_ptr<EventFd>> evs;
+    std::vector<std::shared_ptr<TimerFd>> timers;
     Bytes req;
-    for (size_t i = 0; i < items.size(); i++) {
-        std::shared_ptr<NetSock> s;
-        {
-            std::lock_guard<std::mutex> lk(g_fd_mu);
+    bool blind = false; // something here gives no notice: look again soon
+    if (us < 0 || us > 1000000) us = 1000000;
+    {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        for (size_t i = 0; i < items.size(); i++) {
             auto it = g_fds.find(items[i].fd);
-            if (it != g_fds.end()) {
-                s = it->second.net;
-                if (it->second.binder && hs.size() < MAXIMUM_WAIT_OBJECTS) hs.push_back(binder_event(*it->second.binder));
-            }
+            if (it == g_fds.end()) continue;
+            FdObj& o = it->second;
+            if (o.net && o.net->id) {
+                NetPoll p{o.net->id, (i16)items[i].events, 0};
+                req.insert(req.end(), (u8*)&p, (u8*)&p + sizeof p);
+                net.push_back(i);
+            } else if (o.binder && hs.size() < MAXIMUM_WAIT_OBJECTS - 1) hs.push_back(binder_event(*o.binder));
+            else if (o.ev) evs.push_back(o.ev);
+            else if (o.timer) timers.push_back(o.timer);
+            else if (!o.fence && !(o.net && o.net->silent)) blind = true;
         }
-        if (s && s->id) {
-            NetPoll p{s->id, (i16)items[i].events, 0};
-            req.insert(req.end(), (u8*)&p, (u8*)&p + sizeof p);
-            net.push_back(i);
-            continue;
-        }
+    }
+    bool wait = us != 0;
+    i64 there = net.empty() ? 0 : poll_event(c);
+    HANDLE mine = net.empty() ? c->wake_ev : c->poll_ev;
+    // Listed first and looked at then, so that nothing is missed.
+    if (wait) {
+        for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.add(mine); }
+        for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.add(mine); if (t->at) us = std::min(us, std::max<i64>(t->at - now_us(), 0)); }
+    }
+    for (size_t i = 0, k = 0; i < items.size(); i++) {
+        if (k < net.size() && net[k] == i) { k++; continue; }
         items[i].revents = poll_fd(items[i].fd, items[i].events);
         n += items[i].revents != 0;
     }
+    if (blind || (!net.empty() && hs.size() > 1)) us = std::min<i64>(us, 5000);
     if (net.empty()) {
-        if (!n && slice) {
-            DWORD k = WaitForMultipleObjects((DWORD)hs.size(), hs.data(), FALSE, std::min(slice, 5)) - WAIT_OBJECT_0;
-            if (k && k < hs.size()) SetEvent(hs[k]); // for the next look, which takes it
+        if (!n && us) {
+            size_t count = hs.size();
+            hs.push_back(nullptr); // wait_us needs it
+            DWORD k = wait_us(hs.data(), (DWORD)count, us);
+            if (k && k < count) SetEvent(hs[k]); // for the next look, which takes it
         }
-        return n;
+    } else {
+        Bytes out;
+        net_call({N_POLL, 0, n ? 0 : us, there}, {}, req, nullptr, &out);
+        for (size_t k = 0; k < net.size() && (k + 1) * sizeof(NetPoll) <= out.size(); k++) {
+            items[net[k]].revents = ((NetPoll*)out.data())[k].revents;
+            n += items[net[k]].revents != 0;
+        }
     }
-    Bytes out;
-    bool only_net = net.size() == items.size();
-    net_call({N_POLL, 0, n ? 0 : std::min(slice, only_net ? 20 : 5)}, {}, req, nullptr, &out);
-    for (size_t k = 0; k < net.size() && (k + 1) * sizeof(NetPoll) <= out.size(); k++) {
-        items[net[k]].revents = ((NetPoll*)out.data())[k].revents;
-        n += items[net[k]].revents != 0;
+    if (wait) {
+        for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.remove(mine); }
+        for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.remove(mine); }
     }
     return n;
 }
 
-static long long poll_items(Ctx* c, std::vector<PollItem>& items, i64 timeout_ms) {
-    i64 end = timeout_ms < 0 ? -1 : (i64)GetTickCount64() + timeout_ms;
+static long long poll_items(Ctx* c, std::vector<PollItem>& items, i64 timeout_us) {
+    i64 end = timeout_us < 0 ? -1 : now_us() + timeout_us;
     for (bool first = true;; first = false) {
-        i64 left = end < 0 ? 20 : end - (i64)GetTickCount64();
-        if (int n = poll_round(items, first ? 0 : (int)std::clamp<i64>(left, 0, 20))) return n;
+        i64 left = end < 0 ? -1 : std::max<i64>(end - now_us(), 0);
+        if (int n = poll_round(items, first ? 0 : left)) return n;
         if (interrupted(c)) return -4;
-        if (end >= 0 && left <= 0) return 0;
+        if (!left) return 0;
     }
 }
 
 static long long net_wait(Ctx* c, const NetSock& s, int events, i64 timeout_ms) {
-    i64 end = timeout_ms < 0 ? -1 : (i64)GetTickCount64() + timeout_ms;
+    i64 end = timeout_ms < 0 ? -1 : now_us() + timeout_ms * 1000;
     NetPoll p{s.id, (i16)events, 0};
     for (;;) {
         if (interrupted(c)) return -4;
-        i64 left = end < 0 ? 20 : end - (i64)GetTickCount64();
+        i64 left = end < 0 ? 1000000 : end - now_us();
         if (left <= 0) return -11;
-        if (net_call({N_POLL, 0, std::min<i64>(left, 20)}, {}, Bytes((u8*)&p, (u8*)&p + sizeof p)).ret) return 0;
+        if (net_call({N_POLL, 0, std::min<i64>(left, 1000000), poll_event(c)}, {}, Bytes((u8*)&p, (u8*)&p + sizeof p)).ret) return 0;
     }
 }
 
@@ -1090,12 +1180,12 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         auto* p = (Pfd*)a0;
         std::vector<PollItem> items(a1);
         for (u64 i = 0; i < a1; i++) items[i] = {p[i].fd, p[i].ev, 0};
-        long long n = poll_items(c, items, nr == 7 ? (i64)(i32)a2 : a2 ? ts_ms(a2) : -1);
+        long long n = poll_items(c, items, nr == 7 ? ((i32)a2 < 0 ? -1 : (i64)(i32)a2 * 1000) : a2 ? ts_us(a2) : -1);
         if (n >= 0) for (u64 i = 0; i < a1; i++) p[i].rev = (i16)items[i].revents;
         RET(n);
     }
     case 23: case 270: { // select, pselect6
-        i64 ms = !a4 ? -1 : nr == 270 ? ts_ms(a4) : ((i64*)a4)[0] * 1000 + ((i64*)a4)[1] / 1000;
+        i64 us = !a4 ? -1 : nr == 270 ? ts_us(a4) : ((i64*)a4)[0] * 1000000 + ((i64*)a4)[1];
         u64 sets[3] = {a1, a2, a3};
         std::vector<PollItem> items;
         for (int fd = 0; fd < (int)a0; fd++) {
@@ -1103,7 +1193,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             for (int k = 0; k < 2; k++) if (sets[k] && ((u64*)sets[k])[fd / 64] >> (fd % 64) & 1) ev |= k ? 4 : 1;
             if (ev) items.push_back({fd, ev, 0});
         }
-        long long n = poll_items(c, items, ms);
+        long long n = poll_items(c, items, us);
         if (n < 0) RET(n);
         for (auto& i : items) if (i.revents & 0x20) RET(-9);
         for (u64 p : sets) if (p) memset((void*)p, 0, (a0 + 63) / 64 * 8);
@@ -1135,17 +1225,17 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
     }
     case 441: // epoll_pwait2: the time is a timespec
     case 232: case 281: { // epoll_wait, epoll_pwait
-        if (nr == 441) a3 = a3 ? (u64)std::min<i64>(ts_ms(a3), 0x7FFFFFFF) : ~0ull;
+        i64 us = nr == 441 ? (a3 ? ts_us(a3) : -1) : (i32)a3 < 0 ? -1 : (i64)(i32)a3 * 1000;
         if ((i32)a2 <= 0) RET(-22);
-        i64 end = (i32)a3 < 0 ? -1 : (i64)GetTickCount64() + (i32)a3;
+        i64 end = us < 0 ? -1 : now_us() + us;
         for (bool first = true;; first = false) {
             std::vector<PollItem> items;
             {
                 std::lock_guard<std::mutex> lk(g_fd_mu); // read afresh: other threads may change the set
                 for (auto& kv : ep->watch) if (kv.second.first != (1u << 30)) items.push_back({kv.first, (int)(kv.second.first & 0x2005), 0});
             }
-            i64 left = end < 0 ? 20 : end - (i64)GetTickCount64();
-            if (poll_round(items, first ? 0 : (int)std::clamp<i64>(left, 0, 20))) {
+            i64 left = end < 0 ? -1 : std::max<i64>(end - now_us(), 0);
+            if (poll_round(items, first ? 0 : left)) {
                 int n = 0;
                 std::lock_guard<std::mutex> lk(g_fd_mu);
                 for (auto& i : items) {
@@ -1159,7 +1249,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
                 if (n) RET(n);
             }
             if (interrupted(c)) RET(-4);
-            if (end >= 0 && left <= 0) RET(0);
+            if (!left) RET(0);
         }
     }
     case 283: { // timerfd_create
@@ -1182,16 +1272,17 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         }
         if (!t) RET(-22);
         std::lock_guard<std::mutex> lk(t->mu);
-        i64 now = (i64)GetTickCount64();
+        i64 now = now_us();
         if (i64* old = (i64*)(nr == 286 ? a3 : a1)) {
             i64 left = t->at ? std::max<i64>(t->at - now, 1) : 0;
-            old[0] = t->every / 1000; old[1] = t->every % 1000 * 1000000; old[2] = left / 1000; old[3] = left % 1000 * 1000000;
+            old[0] = t->every / 1000000; old[1] = t->every % 1000000 * 1000; old[2] = left / 1000000; old[3] = left % 1000000 * 1000;
         }
         if (nr == 286) {
-            i64 first = ts_ms(a2 + 16);
-            t->every = ts_ms(a2);
-            if (first && (a1 & 1)) { i64 clock[2]; sys(c, 228, t->realtime ? 0 : 1, (u64)clock, 0, 0, 0, 0); first = std::max<i64>(first - ts_ms((u64)clock), 1); }
+            i64 first = ts_us(a2 + 16);
+            t->every = ts_us(a2);
+            if (first && (a1 & 1)) { i64 clock[2]; sys(c, 228, t->realtime ? 0 : 1, (u64)clock, 0, 0, 0, 0); first = std::max<i64>(first - ts_us((u64)clock), 1); }
             t->at = first ? now + first : 0;
+            t->waiters.wake();
         }
         RET(0);
     }

@@ -114,6 +114,20 @@ if (Test-Path $rootfs) {
         $rU = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', 'cd /data/local/tmp; ./test-unix')
         if (($rU.Lines -join "`n") -notmatch 'ALL UNIX SOCKET TESTS PASSED') { throw "test-unix failed`n$($rU.Lines -join "`n")" }
         Write-Host "  PASS [local sockets]: $(@($rU.Lines | Where-Object { $_ -match '^ok' }).Count) checks"
+        # Waits end when they should.
+        Copy-Item (Join-Path $out 'test-wait') $tmp -Force
+        $rW = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', '/data/local/tmp/test-wait; true')
+        if (($rW.Lines -join "`n") -notmatch 'ALL WAIT TESTS PASSED') { throw "test-wait failed`n$($rW.Lines -join "`n")" }
+        Write-Host "  PASS [waits]: $(@($rW.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) checks"
+        # OpenGL ES on the graphics card.
+        if (Test-Path (Join-Path $out 'libGLESv2.dll')) {
+            New-Item -ItemType Directory -Force (Join-Path $rootfs 'vendor\lib64\egl') | Out-Null
+            Copy-Item (Join-Path $out 'libGLES_x86dbt.so') (Join-Path $rootfs 'vendor\lib64\egl') -Force
+            Copy-Item (Join-Path $out 'test-gl') $tmp -Force
+            $rG = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', '/data/local/tmp/test-gl; true')
+            if (($rG.Lines -join "`n") -notmatch '(\d+) of \1 checks passed') { throw "test-gl failed`n$($rG.Lines -join "`n")" }
+            Write-Host "  PASS [OpenGL ES]: $($rG.Lines | Where-Object { $_ -match 'checks passed' }), $($rG.Lines | Where-Object { $_ -match 'us for a uniform' })"
+        } else { Write-Host '  SKIP [OpenGL ES]: no ANGLE beside dbt.exe' }
         # Android's own service manager and libbinder over our driver.
         $rB = Run-Capture $dbt @('--rootfs', $rootfs, '/system/bin/sh', '-c', '/system/bin/servicemanager & sleep 0.5; timeout 40 /data/local/tmp/test-binder; service list')
         $bl = $rB.Lines -join "`n"

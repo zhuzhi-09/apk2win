@@ -128,6 +128,8 @@ struct alignas(64) Ctx {
     HANDLE thread;              // this thread
     HANDLE wake_ev;             // ends its waits when a signal comes, see poke_thread
     HANDLE io_ev;               // for its pipe reads and writes, see pipe_io
+    HANDLE poll_ev;             // ends a wait for sockets, see poll_round
+    HANDLE poll_ev_there;       // the same in the process that owns the sockets
     std::atomic<bool> cancellable;   // in a pipe read or write that may be cancelled
     std::atomic<void*> futex_addr;   // what it waits on, if it does
     std::atomic<bool> futex_poked;
@@ -297,6 +299,7 @@ static void free_ctx(Ctx* c) {
     close_binder_conns(c);
     if (c->wake_ev) CloseHandle(c->wake_ev);
     if (c->io_ev) CloseHandle(c->io_ev);
+    if (c->poll_ev) CloseHandle(c->poll_ev);
     if (c->thread) CloseHandle(c->thread);
     if (c->net_pipe) CloseHandle(c->net_pipe);
     if (c->shadow_base) VirtualFree(c->shadow_base, 0, MEM_RELEASE);
@@ -1263,10 +1266,17 @@ static std::string host_name_to_guest(std::string n) {
 // ---- FD table ----
 struct NetSock;
 struct EpollSet;
-struct EventFd { std::mutex mu; u64 count = 0; bool semaphore = false; };
+// Threads that poll a descriptor of this process: whoever changes it sets their events.
+struct Waiters {
+    std::vector<HANDLE> list; // under the mutex of what is waited for
+    void add(HANDLE h) { list.push_back(h); }
+    void remove(HANDLE h) { auto it = std::find(list.begin(), list.end(), h); if (it != list.end()) list.erase(it); }
+    void wake() { for (HANDLE h : list) SetEvent(h); }
+};
+struct EventFd { std::mutex mu; u64 count = 0; bool semaphore = false; Waiters waiters; };
 struct BinderFile;
 struct DrmFile;
-struct TimerFd { std::mutex mu; i64 at = 0, every = 0; bool realtime = false; }; // GetTickCount64 of the next expiry, 0 = off
+struct TimerFd { std::mutex mu; i64 at = 0, every = 0; bool realtime = false; Waiters waiters; }; // now_us() of the next expiry, 0 = off
 struct FdObj {
     HANDLE h = INVALID_HANDLE_VALUE;
     HANDLE section = INVALID_HANDLE_VALUE; // for memfd_create (pagefile-backed Section)
@@ -1882,23 +1892,50 @@ static DWORD WINAPI guest_thread_entry(LPVOID param) {
 
 // ---- Linux x86_64 system calls ----
 // How long FUTEX_WAIT (0, relative) or FUTEX_WAIT_BITSET (9, a point in time) may take, in ms.
+// Time in microseconds. GetTickCount64 and plain waits only know steps of 15.6 ms, nearly a frame.
+static i64 now_us() {
+    static i64 f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x.QuadPart; }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart / f * 1000000 + t.QuadPart % f * 1000000 / f;
+}
+static thread_local HANDLE t_timer = nullptr; // a cloned process has to make its own
+// WaitForMultipleObjects(any), with room for one more in `hs`; us < 0: no end. WAIT_TIMEOUT when the time is over.
+static DWORD wait_us(HANDLE* hs, DWORD n, i64 us) {
+    if (us == 0 || us < 0) return WaitForMultipleObjects(n, hs, FALSE, us ? INFINITE : 0);
+    if (!t_timer) t_timer = CreateWaitableTimerExW(nullptr, nullptr, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due;
+    due.QuadPart = -us * 10;
+    if (!t_timer || !SetWaitableTimer(t_timer, &due, 0, nullptr, nullptr, FALSE)) return WaitForMultipleObjects(n, hs, FALSE, (DWORD)std::min<i64>((us + 999) / 1000, 0x7FFFFFFF));
+    hs[n] = t_timer;
+    DWORD r = WaitForMultipleObjects(n + 1, hs, FALSE, INFINITE);
+    return r == WAIT_OBJECT_0 + n ? WAIT_TIMEOUT : r;
+}
+// WaitOnAddress has no such timers. While somebody waits like that for a short time, Windows' clock runs finer for this process.
+static volatile LONG g_fine_clock = 0;
+struct FineClock {
+    bool on;
+    static void set(BOOLEAN x) {
+        static auto f = (LONG(NTAPI*)(ULONG, BOOLEAN, ULONG*))GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetTimerResolution");
+        ULONG now;
+        if (f) f(5000, x, &now);
+    }
+    FineClock(DWORD ms) : on(ms && ms < 100) { if (on && InterlockedIncrement(&g_fine_clock) == 1) set(TRUE); }
+    ~FineClock() { if (on && InterlockedDecrement(&g_fine_clock) == 0) set(FALSE); }
+};
+
 static DWORD futex_timeout(int op, bool realtime, u64 timespec) {
     if (!timespec) return INFINITE;
     auto* ts = (const i64*)timespec;
-    i64 ms = ts[0] * 1000 + ts[1] / 1000000;
+    i64 us = ts[0] * 1000000 + (ts[1] + 999) / 1000;
     if (op == 9) {
         if (realtime) {
             FILETIME ft;
             GetSystemTimePreciseAsFileTime(&ft);
-            ms -= (i64)(((((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) / 10000);
-        } else {
-            LARGE_INTEGER f, now;
-            QueryPerformanceFrequency(&f);
-            QueryPerformanceCounter(&now);
-            ms -= (i64)(now.QuadPart * 1000 / f.QuadPart);
-        }
+            us -= (i64)(((((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) / 10);
+        } else us -= now_us();
     }
-    return (DWORD)std::clamp<i64>(ms, 0, 0x7FFFFFFF);
+    return (DWORD)std::clamp<i64>((us + 999) / 1000, 0, 0x7FFFFFFF);
 }
 
 // From the CPU: the state of a generator in this process would be copied by fork.
@@ -2711,6 +2748,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         u32 val = (u32)a2;
         if (op == 0 || op == 9) { // FUTEX_WAIT (relative) / FUTEX_WAIT_BITSET (absolute)
             DWORD timeout = futex_timeout(op, is_realtime, a3);
+            FineClock fine(timeout);
             if (!WaitOnAddress(uaddr, &val, 4, timeout)) {
                 return (GetLastError() == ERROR_TIMEOUT) ? -110 : L_EAGAIN;
             }
