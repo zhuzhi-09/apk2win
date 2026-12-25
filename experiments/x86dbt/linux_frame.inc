@@ -176,7 +176,7 @@ static void pop_open(HWND owner, POINT right_top, std::vector<PopItem> items) { 
 }
 
 // ---- The bar ----
-enum BarItem { BAR_NONE = -1, BAR_BACK, BAR_HOME, BAR_RECENTS, BAR_POWER, BAR_MENU, BAR_MIN, BAR_MAX, BAR_AWAY };
+enum BarItem { BAR_NONE = -1, BAR_BACK, BAR_HOME, BAR_RECENTS, BAR_POWER, BAR_MENU, BAR_MIN, BAR_MAX, BAR_AWAY, BAR_TABS = 100 /* and on: the tabs, see linux_tabs.inc */ };
 static const wchar_t bar_icons[] = {0xE72B, 0xE80F, 0xE7C4, 0xE7E8, 0xE712, 0xE921, 0xE922, 0xE70D};
 static const int bar_keys[] = {158, 172, 580}; // Linux' key codes
 static HWND g_bar_window = nullptr; // where the mouse is
@@ -184,10 +184,19 @@ static int g_bar_over = BAR_NONE, g_bar_down = BAR_NONE;
 struct BarLook { COLORREF color = RGB(28, 28, 32), next = 0; ULONGLONG looked = 0; HICON icon = nullptr; };
 static std::map<HWND, BarLook> g_bars;
 static void put_away(HWND w);     // see linux_windows.inc
+static void tabs_away(HWND w);    // see linux_tabs.inc
+static std::vector<RECT> tab_rects(HWND w);
+static void tabs_paint(HWND w, HDC dc, COLORREF back, COLORREF text, int strength);
+static void tab_down(HWND bar, int i, POINT p);
+static bool tab_move(HWND bar, POINT p);
+static void tab_menu(HWND bar, int i);
+static HWND tab_window(HWND bar, int i);
+static void tab_released();
+extern HWND g_drop;
 static void bar_menu(HWND w);
 static void power_menu(HWND w);
 static int bar_height(HWND w) { return dp(w, 36); }
-static std::vector<std::pair<int, RECT>> bar_items(HWND w) {
+static std::vector<std::pair<int, RECT>> bar_buttons(HWND w) {
     RECT c;
     GetClientRect(w, &c);
     bool main = w == g_frame;
@@ -201,7 +210,9 @@ static std::vector<std::pair<int, RECT>> bar_items(HWND w) {
     return v;
 }
 static int bar_at(HWND w, POINT p) {
-    for (auto& i : bar_items(w)) if (PtInRect(&i.second, p)) return i.first;
+    for (auto& i : bar_buttons(w)) if (PtInRect(&i.second, p)) return i.first;
+    std::vector<RECT> tabs = tab_rects(w);
+    for (size_t i = 0; i < tabs.size(); i++) if (PtInRect(&tabs[i], p)) return BAR_TABS + (int)i;
     return BAR_NONE;
 }
 static void bar_paint(HWND w, HDC to) {
@@ -216,7 +227,7 @@ static void bar_paint(HWND w, HDC to) {
     FillRect(o.dc, &c, b);
     DeleteObject(b);
     LONG from = 0, until = c.right;
-    for (auto& i : bar_items(w)) {
+    for (auto& i : bar_buttons(w)) {
         RECT r = i.second;
         if (i.first <= BAR_RECENTS) from = std::max(from, r.right); else until = std::min(until, r.left);
         bool over = g_bar_window == w && g_bar_over == i.first, down = g_bar_window == w && g_bar_down == i.first, power = i.first == BAR_POWER;
@@ -226,6 +237,11 @@ static void bar_paint(HWND w, HDC to) {
         bool small = i.first == BAR_MIN || i.first == BAR_MAX;
         put_text(o.dc, std::wstring(1, icon), r, ui_font(w, small ? 11 : 14, true), power ? over || down ? RGB(255, 255, 255) : RED : dim, DT_CENTER);
     }
+    if (g_drop == w) { // it would take the window that is being moved over it
+        RECT all{from + dp(w, 2), dp(w, 3), until - dp(w, 2), c.bottom - dp(w, 3)};
+        round_rect(o.dc, all, dp(w, 7), RGB(76, 139, 245), 90);
+    }
+    if (!tab_rects(w).empty()) { tabs_paint(w, o.dc, back, text, front ? 88 : 50); return; }
     if (look.icon) {
         int n = dp(w, 18);
         from += dp(w, 4);
@@ -328,23 +344,29 @@ static bool bar_message(HWND w, UINT m, WPARAM a, LPARAM b, LRESULT* result) { /
     case WM_MOUSEMOVE: {
         TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0};
         TrackMouseEvent(&t);
+        if (!(a & MK_LBUTTON)) tab_released();
+        else if (tab_move(w, p)) return true;
         bar_state(w, bar_at(w, p), g_bar_window == w ? g_bar_down : BAR_NONE);
         return true;
     }
+    case WM_MBUTTONUP: if (int i = bar_at(w, p); i >= BAR_TABS) put_away(tab_window(w, i - BAR_TABS)); return true;
+    case WM_RBUTTONUP: if (int i = bar_at(w, p); i >= BAR_TABS) tab_menu(w, i - BAR_TABS); return true;
     case WM_MOUSELEAVE: bar_state(w, BAR_NONE, g_bar_window == w ? g_bar_down : BAR_NONE); return true;
     case WM_LBUTTONDOWN:
-        if (int i = bar_at(w, p); i != BAR_NONE) { SetCapture(w); bar_state(w, i, i); if (i <= BAR_RECENTS) key(bar_keys[i], true); } // held down it means more to Android, too
+        if (int i = bar_at(w, p); i >= BAR_TABS) tab_down(w, i - BAR_TABS, p);
+        else if (i != BAR_NONE) { SetCapture(w); bar_state(w, i, i); if (i <= BAR_RECENTS) key(bar_keys[i], true); } // held down it means more to Android, too
         return true;
     case WM_LBUTTONUP: case WM_CAPTURECHANGED: {
+        tab_released();
         int i = g_bar_window == w ? g_bar_down : BAR_NONE;
-        if (i == BAR_NONE) return true;
+        if (i == BAR_NONE) { if (m == WM_LBUTTONUP && GetCapture() == w) ReleaseCapture(); return true; }
         bool hit = m == WM_LBUTTONUP && bar_at(w, p) == i;
         bar_state(w, m == WM_LBUTTONUP ? bar_at(w, p) : BAR_NONE, BAR_NONE);
         if (i <= BAR_RECENTS) key(bar_keys[i], false);
         if (m == WM_LBUTTONUP) ReleaseCapture();
         if (!hit) return true;
         if (i == BAR_MIN) ShowWindow(w, SW_MINIMIZE);
-        if (i == BAR_AWAY) put_away(w);
+        if (i == BAR_AWAY) tabs_away(w);
         if (i == BAR_MENU) bar_menu(w);
         if (i == BAR_POWER) power_menu(w);
         return true;
@@ -354,7 +376,7 @@ static bool bar_message(HWND w, UINT m, WPARAM a, LPARAM b, LRESULT* result) { /
 }
 static POINT bar_below(HWND w, int item) { // where its menu goes
     POINT p{};
-    for (auto& i : bar_items(w)) if (i.first == item) p = {i.second.right, i.second.bottom};
+    for (auto& i : bar_buttons(w)) if (i.first == item) p = {i.second.right, i.second.bottom};
     ClientToScreen(w, &p);
     return p;
 }

@@ -172,7 +172,8 @@ static LRESULT CALLBACK frame_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         if (g_main_quick) main_tick();
         return 0;
     case WM_ENTERSIZEMOVE: g_main_sizing = true; return 0;
-    case WM_EXITSIZEMOVE: g_main_sizing = false; g_main_quick = true; return 0;
+    case WM_EXITSIZEMOVE: g_main_sizing = false; g_main_quick = true; { POINT c; GetCursorPos(&c); tab_drop(w, c); } return 0;
+    case WM_MOVING: { POINT c; GetCursorPos(&c); drop_show(drop_at(w, c)); return FALSE; }
     case WM_GETMINMAXINFO: ((MINMAXINFO*)b)->ptMinTrackSize = {dp(w, 340), dp(w, 420)}; return 0;
     case WM_DPICHANGED: {
         RECT* r = (RECT*)b;
@@ -180,12 +181,12 @@ static LRESULT CALLBACK frame_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         app_config();
         return 0;
     }
-    case WM_ACTIVATE: if (LOWORD(a) != WA_INACTIVE && !g_apps.empty()) app_send(MSG_WIN_FOCUS, {0}); break;
+    case WM_ACTIVATE: if (LOWORD(a) != WA_INACTIVE) g_last_front = w; if (LOWORD(a) != WA_INACTIVE && !g_apps.empty()) app_send(MSG_WIN_FOCUS, {0}); break;
     case WM_SETFOCUS: if (g_window) SetFocus(g_window); return 0;
     case WM_SYSCOMMAND: if ((a & 0xFFF0) == APP_MODE_ITEM) { app_send(MSG_WIN_SET_MODE, {g_app_mode == 1 ? 0 : 1}); return 0; } break; // for tests
     case TRAY_MESSAGE: if (LOWORD(b) == WM_LBUTTONUP || LOWORD(b) == WM_RBUTTONUP || LOWORD(b) == NIN_BALLOONUSERCLICK) cards_open(); return 0;
     case WM_DROPFILES: files_dropped((HANDLE)a); return 0;
-    case WM_CLOSE: put_away(w); return 0;
+    case WM_CLOSE: tabs_away(w); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     static const UINT explorer = RegisterWindowMessageA("TaskbarCreated");
@@ -194,6 +195,7 @@ static LRESULT CALLBACK frame_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     return DefWindowProcW(w, m, a, b);
 }
 static void make_windows() {
+    g_tabs_on = GetFileAttributesA(tabs_file().c_str()) == INVALID_FILE_ATTRIBUTES;
     HINSTANCE self = GetModuleHandleA(nullptr);
     HCURSOR arrow = LoadCursorA(nullptr, (LPCSTR)IDC_ARROW);
     WNDCLASSW f{0, frame_proc, 0, 0, self, nullptr, arrow, nullptr, nullptr, L"x86dbt"}, v{CS_HREDRAW | CS_VREDRAW, screen_proc, 0, 0, self, nullptr, arrow, nullptr, nullptr, L"x86dbt-view"};

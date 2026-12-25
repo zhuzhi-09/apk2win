@@ -60,7 +60,12 @@ struct Cards {
 static Cards g_cards;
 static const int CARDS_WIDTH = 348, CARDS_HEAD = 46, CARDS_FOOT = 50, CARD_LABEL = 36, CARDS_EDGE = 14, CARDS_GAP = 10;
 static void bring_back(AppWin& a);
-static void show_main() { ShowWindow(g_frame, IsIconic(g_frame) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(g_frame); }
+static void show_main() {
+    if (tab_behind(g_frame)) { tab_show(g_frame); return; }
+    if (HWND to = g_tabs_on && !IsWindowVisible(g_frame) ? tab_home() : nullptr; to && to != g_frame) { tab_join(g_frame, to); return; }
+    ShowWindow(g_frame, IsIconic(g_frame) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g_frame);
+}
 static std::vector<AppWin*> apps_away() { // the last one first
     std::vector<AppWin*> v;
     for (auto& i : g_apps) if (i.second->away && !i.second->closing) v.push_back(i.second.get());
@@ -160,6 +165,7 @@ static void cards_paint(HWND w, HDC to) {
 }
 static void end_app(AppWin& a) {
     a.closing = true;
+    tab_leave(a.frame);
     ShowWindow(a.frame, SW_HIDE);
     app_send(MSG_WIN_CLOSE, {a.display});
 }
@@ -233,7 +239,12 @@ static void put_away(HWND w) {
         a->away = GetTickCount64();
         app_send(MSG_WIN_SLEEP, {a->display, 1});
     }
+    TabGroup* g = tabs_of(w);
+    HWND next = g && g->active == w ? w : nullptr;
+    tab_leave(w);
+    if (next) next = tab_home();
     ShowWindow(w, SW_HIDE);
+    if (next && next != w) SetForegroundWindow(next);
     cards_changed();
     std::string told = beside_exe("tray-hint"); // once is enough
     if (GetFileAttributesA(told.c_str()) == INVALID_FILE_ATTRIBUTES && tray(NIM_MODIFY, (a ? a->label : std::wstring(L"Android")) + L" \u8fd8\u5728\u540e\u53f0\uff0c\u70b9\u8fd9\u4e2a\u56fe\u6807\u53ef\u4ee5\u627e\u56de\u6216\u7ed3\u675f")) std::ofstream(told) << "1"; // still there, click here to get it back or to end it
@@ -245,7 +256,6 @@ static void bring_back(AppWin& a) {
     a.shot.shrink_to_fit();
     a.shot_w = 0;
     if (a.card) { DeleteObject(a.card); a.card = nullptr; }
-    ShowWindow(a.frame, IsIconic(a.frame) ? SW_RESTORE : SW_SHOW);
-    SetForegroundWindow(a.frame);
+    app_appear(a);
     cards_changed();
 }

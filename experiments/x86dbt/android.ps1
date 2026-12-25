@@ -1,7 +1,8 @@
 ﻿# Starts Android 16 in a window. The home screen comes after about 20 seconds; it takes about 3 GB of memory.
 #   mouse = finger, wheel = scroll, right button = long press (menus), Esc or the button at the side = back, middle button = home
 # The arrow in a window's title bar puts it away; the icon next to the clock lists what was put away. The red button shuts
-# Android down or restarts it. Only one can run at a time.
+# Android down or restarts it. Apps are tabs: pull one out for a window of its own, or change that in the menu (...).
+# Only one Android can run at a time.
 param([string]$Rootfs = (Join-Path $PSScriptRoot '..\..\android-rootfs-x86_64'), [string]$Log = (Join-Path $env:TEMP 'x86dbt-android.log'))
 $dbt = Join-Path $PSScriptRoot 'out\dbt.exe'
 $rootfs = (Resolve-Path $Rootfs).Path

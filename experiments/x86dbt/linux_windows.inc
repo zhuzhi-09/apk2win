@@ -17,12 +17,15 @@ struct AppWin {
     bool sizing = false, closing = false;
     RECT upright = {};         // where the window was before the app wanted to lie
     POINT tapped = {-1, -1};
+    ULONGLONG behind = 0;      // since when another tab is in front of it, see linux_tabs.inc
+    bool asleep = false;       // its display is, because of that
     ULONGLONG away = 0;        // since when it is put away, see linux_away.inc; its last picture, as BGRA, and that for its card
     std::vector<u32> shot;
     int shot_w = 0, shot_h = 0, card_w = 0, card_h = 0;
     HBITMAP card = nullptr;
 };
 static std::map<int, std::unique_ptr<AppWin>> g_apps; // by display
+static void app_appear(AppWin& a); // see linux_tabs.inc
 static bool g_main_sizing = false, g_main_quick = false;
 static SIZE g_main_told = {}; // the size that it was asked to have
 static int g_app_mode = -1;                          // -1: Android has not said yet
@@ -80,7 +83,7 @@ static void app_paint(AppWin& a, bool keep = false) { // `keep`: also as a.shot
         a.shot_w = c.right; a.shot_h = c.bottom;
         for (u32& x : a.shot) x = (x & 0xFF00FF00) | (x >> 16 & 255) | (x & 255) << 16;
     }
-    if (!IsWindowVisible(a.frame) && !a.closing && !a.away) { ShowWindow(a.frame, SW_SHOW); SetForegroundWindow(a.frame); }
+    if (!IsWindowVisible(a.frame) && !a.closing && !a.away && !a.behind) app_appear(a);
 }
 
 // Windows shows each app on its own in the taskbar.
@@ -102,6 +105,8 @@ static void app_identity(HWND w, const std::string& package) {
     s->Release();
 }
 
+static void end_app(AppWin& a);
+#include "linux_tabs.inc"
 #include "linux_away.inc"
 static void app_config() { // what a new window is like: that of a phone, one unit of Android is 1/96 inch
     UINT dpi = GetDpiForWindow(g_frame);
@@ -126,7 +131,9 @@ static LRESULT CALLBACK app_frame_proc(HWND w, UINT m, WPARAM p, LPARAM l) {
         a->resized = GetTickCount64();
         return 0;
     case WM_ENTERSIZEMOVE: a->sizing = true; return 0;
-    case WM_EXITSIZEMOVE: a->sizing = false; return 0;
+    case WM_EXITSIZEMOVE: { a->sizing = false; POINT c; GetCursorPos(&c); tab_drop(w, c); return 0; }
+    case WM_APP + 3: { POINT c{(short)LOWORD(l), (short)HIWORD(l)}; drop_show(drop_at(w, c)); if (p) tab_drop(w, c); return 0; } // for tests: as if the mouse had moved it there
+    case WM_MOVING: { POINT c; GetCursorPos(&c); drop_show(drop_at(w, c)); return FALSE; }
     case WM_GETMINMAXINFO: { UINT d = GetDpiForWindow(w); ((MINMAXINFO*)l)->ptMinTrackSize = {MulDiv(240, d, 96), MulDiv(280, d, 96)}; return 0; }
     case WM_DPICHANGED: {
         RECT* r = (RECT*)l;
@@ -135,9 +142,9 @@ static LRESULT CALLBACK app_frame_proc(HWND w, UINT m, WPARAM p, LPARAM l) {
         a->resized = GetTickCount64();
         return 0;
     }
-    case WM_ACTIVATE: if (LOWORD(p) != WA_INACTIVE) app_send(MSG_WIN_FOCUS, {a->display}); break;
+    case WM_ACTIVATE: if (LOWORD(p) != WA_INACTIVE) { g_last_front = w; app_send(MSG_WIN_FOCUS, {a->display}); } break;
     case WM_SETFOCUS: SetFocus(a->view); return 0;
-    case WM_CLOSE: put_away(w); return 0; // Alt+F4, or from the taskbar
+    case WM_CLOSE: tabs_away(w); return 0; // Alt+F4, or from the taskbar
     }
     if (LRESULT r; bar_message(w, m, p, l, &r)) return r;
     return DefWindowProcW(w, m, p, l);
@@ -226,6 +233,9 @@ static void app_open(int display, int w, int h, const std::string& package, cons
 static void app_gone(int display) {
     auto it = g_apps.find(display);
     if (it == g_apps.end()) return;
+    tab_leave(it->second->frame);
+    if (g_last_front == it->second->frame) g_last_front = nullptr;
+    if (g_drop == it->second->frame) g_drop = nullptr;
     std::unique_ptr<AppWin> a = std::move(it->second);
     g_apps.erase(it);
     if (AppScreen* s = app_screen(display)) app_screen_free(*s);
@@ -257,7 +267,7 @@ static void app_icon(AppWin& a, const u32* argb, int n) {
 
 static void app_turn(AppWin& a, bool lying) {
     bool was = a.upright.right > a.upright.left;
-    if (lying == was || IsZoomed(a.frame)) return;
+    if (lying == was || IsZoomed(a.frame) || tabs_of(a.frame)) return;
     if (!lying) {
         SetWindowPos(a.frame, nullptr, a.upright.left, a.upright.top, a.upright.right - a.upright.left, a.upright.bottom - a.upright.top, SWP_NOZORDER | SWP_NOACTIVATE);
         a.upright = {};
@@ -281,6 +291,8 @@ static void shade_wanted() { app_send(MSG_WIN_SHADE, {}); }
 static void bar_menu(HWND w) {
     bool top = GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOPMOST;
     std::vector<PopItem> v{{L"\u59cb\u7ec8\u7f6e\u9876", top ? L'\xE73E' : L'\0', false, [w, top] { SetWindowPos(w, top ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); }}}; // always on top
+    v.push_back({L"\u6807\u7b7e\u9875\u6a21\u5f0f", g_tabs_on ? L'\xE73E' : L'\0', false, [w] { tabs_mode(!g_tabs_on, w); }}); // tabs, or a window for each
+    if (tabs_of(w)) v.push_back({L"\u79fb\u5230\u65b0\u7a97\u53e3", L'\xE8A7', false, [w] { RECT q; GetWindowRect(w, &q); tab_out(w, {q.left + dp(w, 150), q.top + bar_height(w) / 2 + dp(w, 40)}, false); }}); // to a new window
     if (w == g_frame) v.push_back({L"\u6bcf\u4e2a\u5e94\u7528\u4e00\u4e2a\u7a97\u53e3", g_app_mode == 1 ? L'\xE73E' : L'\0', false, [] { app_send(MSG_WIN_SET_MODE, {g_app_mode == 1 ? 0 : 1}); }}); // each app in a window of its own
     else v.push_back({L"\u7ed3\u675f\u5e94\u7528", L'\xE711', true, [w] { if (AppWin* a = app_of(w)) end_app(*a); }}); // end the app
     pop_open(w, bar_below(w, BAR_MENU), v);
@@ -305,7 +317,7 @@ static void app_message(u32 type, const u8* data, size_t n) { // from Android
         break;
     case MSG_WIN_ICON: if (a && n >= 8 + (size_t)v[1] * v[1] * 4) app_icon(*a, (const u32*)(data + 8), v[1]); break;
     case MSG_WIN_CLOSED: if (n >= 4) app_gone(v[0]); break;
-    case MSG_WIN_FRONT: if (a && a->away) bring_back(*a); else if (a && IsWindowVisible(a->frame)) { if (IsIconic(a->frame)) ShowWindow(a->frame, SW_RESTORE); SetForegroundWindow(a->frame); } break;
+    case MSG_WIN_FRONT: if (a && a->away) bring_back(*a); else if (a && a->behind) tab_show(a->frame); else if (a && IsWindowVisible(a->frame)) { if (IsIconic(a->frame)) ShowWindow(a->frame, SW_RESTORE); SetForegroundWindow(a->frame); } break;
     case MSG_WIN_TURN: if (a && n >= 8) app_turn(*a, v[1] != 0); break;
     case MSG_WIN_SIZED:
         if (n >= 8 && v[0] > 0 && v[1] > 0) {
@@ -350,6 +362,10 @@ static void app_tick() {
         AppWin& a = *i.second;
         AppScreen* s = app_screen(a.display);
         if (a.away) continue;
+        if (a.behind) {
+            if (!a.asleep && GetTickCount64() - a.behind > 3000) { a.asleep = true; app_send(MSG_WIN_SLEEP, {a.display, 1}); }
+            continue;
+        }
         if (s && s->seq != a.seen && !IsIconic(a.frame)) app_paint(a);
         if (!a.resized || a.sizing || GetTickCount64() - a.resized < 80) continue;
         a.resized = 0;
