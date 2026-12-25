@@ -1,4 +1,6 @@
-# x86_64 without virtualization: translator prototype & Android 16 verification
+# x86_64 Linux and Android 16 on Windows without virtualization
+
+The measurements below are from December 2026, from the time when this began as a feasibility test.
 
 Question: wkernel runs arm64 Android and translates *everything* (bionic, ART, framework,
 apps) with dynarmic. Would an x86_64 Android, run in Windows user mode without
@@ -149,18 +151,22 @@ go through a table that all processes see.
   over the 128-byte red zone of the System V ABI. So memory is committed up front, except for
   very large reservations.
 
-`apt install` works. Not there yet: pseudo terminals (`/dev/ptmx`, so no tmux or ssh server, and
-apt prints "Can not write log"), file owners, `EPOLLET` (treated as level-triggered), multicast,
-abstract Unix sockets and passing descriptors over them.
+`apt install` works, and so do pseudo terminals (`linux_pty.inc`), owners and modes of files (kept in NTFS
+extended attributes), edge-triggered `epoll`, `inotify`, `signalfd`, named pipes, abstract Unix sockets with
+descriptors passed over them, and IPv4 multicast. `HANDOFF.md` says where each of them still differs from Linux.
 
-## Android 16 zygote
+## Android 16
 
-`app_process64 --zygote` boots from Google's boot image, preloads the framework in 0.7 s and forks
-app processes on request, about 60 ms each until framework code runs. Binder works between
-processes (`linux_binder.inc`): the first process of the session is the driver, and Android's own
-`servicemanager` runs on it. Apps get as far as asking for the activity service, which needs
-`system_server`. `zygote-init.c` stands in for init and, with `ask`, for system_server;
-`linux_android.inc` writes the system properties. `regress.ps1` runs both this and `ZygoteTest.java`.
+The whole system runs: init's work is done by `android-init.c`, then come Android's own `servicemanager`,
+`surfaceflinger`, `zygote`, `system_server`, the launcher and applications. The first process of the session
+is the binder driver (`linux_binder.inc`) and owns the sockets. A helper process (`dbt.exe --display`) has the
+windows, Direct3D 11 through ANGLE, sound, the input method and the clipboard. Each application gets a virtual
+display of its own, whose pictures go to a Windows window or tab (`desktop/`, `linux_windows.inc`,
+`linux_tabs.inc`). `linux_android.inc` writes the system properties.
+
+    powershell -File experiments\x86dbt\install.ps1    # after build.ps1: puts our parts into the rootfs
+    powershell -File experiments\x86dbt\android.ps1    # starts it; about 16 s to the home screen here
+    powershell -File experiments\x86dbt\network.ps1    # shared, nat or bridge
 
 ## Rootfs
 

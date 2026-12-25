@@ -303,6 +303,8 @@ int main(int argc, char **argv) {
         {"/dev/socket", 0777, 0, 0}, {"/dev/cpuset", 0555, 1000, 1000}, {"/dev/cpuset/top-app", 0755, 1000, 1000}, {"/dev/cpuctl", 0555, 1000, 1000}, {"/dev/memcg", 0555, 0, 0}, {"/tmp", 0771, 2000, 2000}};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
         if (!stat(modes[i].path, &st) && ((st.st_mode & 07777) != modes[i].mode || st.st_uid != modes[i].uid || st.st_gid != modes[i].gid)) { chown(modes[i].path, modes[i].uid, modes[i].gid); chmod(modes[i].path, modes[i].mode); }
+    // At the first start nobody has listed the modules yet, and linkerconfig and servicemanager want to know them.
+    if (access("/apex/apex-info-list.xml", R_OK)) system("/vendor/bin/x86dbt-apexd list");
     // Which libraries see which: made by Android's own tool, as at each start of a device.
     if (!access("/apex/com.android.runtime/bin/linkerconfig", X_OK)) {
         mkdir("/linkerconfig", 0755);

@@ -99,8 +99,9 @@ static binder_status_t on_call(AIBinder *b, transaction_code_t code, const AParc
 static void *on_create(void *a) { return a; }
 static void on_destroy(void *a) { (void)a; }
 
-int main(void) {
+int main(int argc, char **argv) {
     find_modules();
+    if (argc > 1 && !strcmp(argv[1], "list")) return 0; // only the file, for the first start: servicemanager reads it before this service runs
     LOG("%d modules", count);
     void *lib = dlopen("libbinder_ndk.so", RTLD_NOW);
     if (!lib) { LOG("%s", dlerror()); return 1; }

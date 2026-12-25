@@ -5,6 +5,16 @@ This project builds on the following third-party software. Each is fetched at bu
 time (Gradle, Cargo, or the scripts under native/) and is not redistributed in this
 repository; it remains under its own license.
 
+Android 16 on x86dbt (experiments/x86dbt/)
+  Zydis and Zycore ............... MIT; decoder and encoder, linked into dbt.exe
+  Android 16 system image ........ downloaded from Google by the user (tools/fetch-android16-x86_64.py),
+                                   under Google's terms; never part of this repository
+  Digitalis / Berberis ........... Apache License 2.0; prebuilts fetched by the same script,
+                                   see the NOTICE that comes with them
+  ANGLE (from Electron v43.9.2) .. BSD 3-Clause; fetched by native/fetch-angle.ps1
+  Khronos headers of the NDK ..... read by gen_gl.py and gen_vulkan_icd.py at build time
+  ext4 (Python) .................. used by tools/extract-android16-rootfs.py, installed with pip
+
 Java side
   Robolectric 4.18.1 ............ Apache License 2.0 (includes the Android framework jar,
                                    Apache License 2.0, from the Android Open Source Project)

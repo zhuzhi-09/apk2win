@@ -2691,3 +2691,14 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
   - `X86DBT_MISSING=1` 会列出回答了错误的 netlink 查询。测试：`test-unix.c` 的 `netlink()`。
 - 现状：能到登录页，启动约 10 秒；登录和播放没有试（要用户自己登录）。横向窗口里登录页的文字会和广告重叠，是它按细长屏幕排的。
 - 下载：`https://music.163.com/api/android/download/latest2` 是 32/64 位合包，`latest` 只有 32 位。经代理很慢，直接走网卡（`curl --interface`）2 秒。
+
+### M6.17 从零安装、README、wKernel64（12-26）
+
+- 用户同意公开推送：远端 `origin`（GitHub `zhuzhi-09/apk2win`，公开仓库）。仍然只在用户开口时推送。
+- **从零安装验证过**：解出全新的安卓目录 → `install.ps1` → `android.ps1`，第一次 43 秒到桌面，第二次 32 秒，没有崩溃的服务。以前有三样东西只在手工改过的目录里有，都补上了：
+  - `install.ps1`（新）：把 `build.ps1` 的产物放进安卓目录。`iptables-restore`、`ip6tables-restore` 在安卓里是链接，要换成我们的文件。
+  - 模块清单 `/apex/apex-info-list.xml` 以前开机中途才写，第一次开机时 `linkerconfig` 和 `servicemanager` 都读不到，系统起不来。现在 `android-init` 先运行 `x86dbt-apexd list`。
+  - `E:\DevTools\dl\sysimg36\system.img` 是早期只含 system 分区的旧文件，解包会报找不到 `app`；要用完整的（`fetch-android16-x86_64.py --extract-system-img` 得到的就是）。
+- 没有重新验证的：重新下载镜像、在另一台电脑上编译。
+- `README.md` 重写，讲现在的主线；旧的（Robolectric 路线）移到 `docs/robolectric.md`。
+- x86_64 内核单独开源为 **wKernel64**（`https://github.com/zhuzhi-09/wKernel64`），面向 Linux 发行版。引擎源码两边各有一份，改动目前在 `experiments/x86dbt` 做，再同步过去。
