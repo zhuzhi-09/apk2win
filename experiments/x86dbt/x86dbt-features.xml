@@ -10,4 +10,9 @@
     <feature name="android.hardware.telephony.data" />
     <feature name="android.hardware.telephony.messaging" />
     <feature name="android.hardware.usb.host" />
+    <!-- No Vulkan by the graphics card, see vulkan-icd.c. -->
+    <unavailable-feature name="android.hardware.vulkan.level" />
+    <unavailable-feature name="android.hardware.vulkan.version" />
+    <unavailable-feature name="android.hardware.vulkan.compute" />
+    <unavailable-feature name="android.software.vulkan.deqp.level" />
 </permissions>

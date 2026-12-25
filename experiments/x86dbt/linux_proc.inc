@@ -2810,6 +2810,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     g_small_at = g_small_end = 0;
     g_mmap_cursor = MMAP_MIN_ADDR;
     g_mmap32_cursor = 0x10000000ull;
+    g_low_unmapped.clear(); g_low_full_until = 0;
     g_brk_base = g_brk_cur = 0;
     clear_table();
     TlsSetValue(g_tls_srsp_slot, nullptr);

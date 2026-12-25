@@ -708,6 +708,7 @@ static long long guest_munmap(u64 addr, u64 size) {
     remove_lazy_range(addr, addr + len);
     vm_decommit(addr, len);
     erase_vma(addr, addr + len);
+    low_unmapped(addr, addr + len);
     return 0;
 }
 
@@ -741,6 +742,7 @@ static long long guest_mremap(u64 old_addr, u64 old_size, u64 new_size, u64 flag
         dst = fixed_addr;
         if ((dst & 0xFFF) || (dst < old_addr + old_len && old_addr < dst + new_len)) return -22;
         drop_shared(dst, dst + new_len, true);
+        low_taken(dst, dst + new_len);
         remove_lazy_range(dst, dst + new_len);
         vm_decommit(dst, new_len);
         if (big) reserve_free(dst, dst + new_len);

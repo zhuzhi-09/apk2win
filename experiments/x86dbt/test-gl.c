@@ -96,6 +96,13 @@ int main(void) {
     m = F(glMapBufferRange)(GL_ARRAY_BUFFER, sizeof square, 16, GL_MAP_READ_BIT);
     check("buffer read", m && m[3] == 0xFF00FF00);
     F(glUnmapBuffer)(GL_ARRAY_BUFFER);
+    static const unsigned short halves[] = {0xBC00, 0xBC00, 0x3C00, 0xBC00, 0xBC00, 0x3C00, 0x3C00, 0x3C00}; // the square again
+    F(glBufferSubData)(GL_ARRAY_BUFFER, 0, sizeof halves, halves);
+    F(glVertexAttribPointer)(0, 2, 0x8D61, GL_FALSE, 0, NULL); // GL_HALF_FLOAT_OES, which Minecraft uses
+    F(glClear)(GL_COLOR_BUFFER_BIT);
+    unsigned before = pixel(5, 5);
+    F(glDrawElements)(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_SHORT, NULL);
+    check("half floats by their older name", before != 0xFF00FF00 && pixel(5, 5) == 0xFF00FF00);
 
     enum { W = 700, H = 500 }; // more than a ring holds, in both directions
     unsigned *big = malloc(W * H * 4), *back = calloc(W * H, 4);

@@ -210,7 +210,7 @@ static void write_properties() {
     };
     for (auto& m : more) props[m[0]] = m[1];
     if (gl_wanted()) { // the graphics card draws, see linux_gl.inc
-        static const char* const gl[][2] = {{"ro.hardware.egl", "x86dbt"}, {"ro.opengles.version", "196608"}, {"ro.hwui.use_vulkan", "false"}, {"debug.hwui.renderer", "skiagl"}, {"debug.renderengine.backend", "skiaglthreaded"}};
+        const char* const gl[][2] = {{"ro.hardware.egl", "x86dbt"}, {"ro.opengles.version", "196608"}, {"ro.x86dbt.vulkan", getenv("X86DBT_VULKAN") ? "cpu" : "none"} /* see vulkan-icd.c */, {"ro.hwui.use_vulkan", "false"}, {"debug.hwui.renderer", "skiagl"}, {"debug.renderengine.backend", "skiaglthreaded"}};
         for (auto& m : gl) props[m[0]] = m[1];
     }
     // Debugging over adb is off until somebody turns it on in the developer options, asks who connects, and is for

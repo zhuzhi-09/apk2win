@@ -2585,3 +2585,29 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - `signalfd`（282）、`signalfd4`（289）：信号当作文件来读。取信号和 `rt_sigtimedwait` 共用 `take_queued`（`linux_proc.inc`），`poll`/`epoll`/阻塞读由信号监听线程叫醒。`rt_sigtimedwait` 的 siginfo 因此也多了 `si_uid` 和子进程的结束状态。
 - Ubuntu 的 `script`、`scriptreplay` 能用了。测试：`test-wait.c` 的 `signal_files()`。
 - 和 Linux 的差别：同一个信号排队多次只算一次（实时信号也是，`ssi_int` 只有定时器的有值）；没有专门支持 `EPOLLET`；没有试过通过 socket 把它传给别的进程。
+
+### M6.12 应用兼容性（12-25）
+
+- **Vulkan 黑屏**：以前向应用报告有 Vulkan，其实是 CPU 算的 SwiftShader，画面也到不了窗口。新的 Flutter 应用（Impeller）优先选 Vulkan，就是全黑。现在有显卡 OpenGL 时，驱动如实返回 0 个设备（`ro.x86dbt.vulkan=none`，`vulkan-icd.c`），特性列表里也没有 Vulkan，应用自己退回 OpenGL ES。`X86DBT_VULKAN=1` 恢复旧样子。
+- **安卓的 ANGLE 名单**：13 个游戏（Minecraft 等）被系统指定用“OpenGL 转 Vulkan”，在这里等于 CPU 渲染。`android-init.c` 在没有人设过时把它们设为 `native`。
+- **`GL_HALF_FLOAT_OES`（0x8D61）**：ANGLE 的 ES3 接口不认，顶点属性没设上，之后 `glDrawElements` 读空地址。`gl-driver.c` 换成 `GL_HALF_FLOAT`。Minecraft 的画面因此完整。
+- **低 2 GB 地址用光**：Berberis 的代码全部要放在 2 GB 以下（`MAP_32BIT`），我们翻译它的 32 MB 块也在那里，大应用有约 25 块。满了以后每次申请都要扫一遍再失败（10 毫秒级），Minecraft 建世界停在“正在加载资源包”，3 分钟没过。
+  - 翻译块改放 2–4 GB（`get_slab_for`）；没有空位后 1 秒内直接回答没有（`g_low_full_until`）。
+  - `munmap` 以前只还内存不还地址。现在 2 GB 以下的记下来，满了时把没人用的还给 Windows（`low_give_back`）。
+  - 之后建世界约 1 分钟进入游戏，能走动、转视角。
+- **安装器**：`lib/x86_64` 的库不到 `lib/arm64-v8a` 一半时按 arm64 装（安卓默认选 x86_64，应用缺库就崩）。验证用的是同一段脚本，没有真的拖文件。
+- 关掉竖屏应用在宽窗口里的教学框（它教的分屏这里没有）。
+- 测试：`test-jit.c` 的 `low_memory()`，`test-gl.c` 的半精度浮点。
+
+| 应用 | 结果 |
+|---|---|
+| Activity Manager 5.3.4、LibChecker 2.4.2、Breezy Weather 6.1.1、Termux 0.118、酷安、PiliPlus 2.2.1 | 能用（只看了首页） |
+| PixelWorld nightly | 修好，约 6–10 秒进首页 |
+| Minecraft 1.19.22 | 修好，进了世界；900×560 窗口约 25 帧/秒，进程占约 3 GB 内存 |
+| InstallerX 1.7、设备信息 2.9.16、MT 管理器 2.26.8 | 能启动，停在用户协议（没有替用户同意） |
+| 米游社 2.92 | 能启动到选游戏页；图床在这条线路上不通（Windows 直接下载也超时），有一次随后自己退出 |
+| DevCheck 6.61 | 装不上：APK 是拆分包的一部分，真机也一样 |
+| 网易云 | 起不来，和以前一样 |
+
+- **没做**：Minecraft 的帧率和内存没有优化；它没有 Google 服务，登录没有试；没有真正的显卡 Vulkan（虚拟机里没有）；横屏应用在竖着的标签页窗口里不会自己变横。
+- 工具：`compat.sh <包名> <秒> [apk]`、`low.py <winpid>`（低 4 GB 里有什么）、`armst.py`/`armstr.py`（arm64 线程的寄存器、它在处理的字符串）。

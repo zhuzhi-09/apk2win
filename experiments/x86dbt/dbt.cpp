@@ -657,11 +657,18 @@ static void emit_pads(Emit& e, CodeSlab& s) {
     e.jmp(s.thunk_pad);
 }
 
+// Berberis asks for room below 2 GiB for all it makes (MAP_32BIT). The slabs for that code go above, where nobody has to
+// be: a big game had 800 MB of them, and after some minutes there was no room below for new code.
+static const u64 LOW_END = 0x80000000ull;
+static bool slab_in_reach(u64 base, u64 guest) {
+    i64 dist = (i64)base - (i64)guest;
+    return dist > -(i64)0x50000000 && dist < (guest < LOW_END && base >= LOW_END ? (i64)0x60000000 : (i64)0x50000000);
+}
+
 static CodeSlab& get_slab_for(u64 guest) {
     for (auto& s : g_slabs) {
         if (s.frozen || s.end - s.cur < SLAB_FULL) continue;
-        i64 dist = (i64)s.base - (i64)guest;
-        if (dist > -(i64)0x50000000 && dist < (i64)0x50000000) {
+        if (slab_in_reach((u64)s.base, guest)) {
             ensure_slab_committed(s, 16384);
             return s;
         }
@@ -671,10 +678,11 @@ static CodeSlab& get_slab_for(u64 guest) {
     {
         std::lock_guard<std::mutex> lk(g_hole_mu);
         for (auto it = g_slab_holes.begin(); it != g_slab_holes.end() && !mem; ++it) {
-            i64 dist = (i64)*it - (i64)guest;
-            if (dist > -(i64)0x50000000 && dist < (i64)0x50000000) { mem = (u8*)*it; g_slab_holes.erase(it); break; }
+            if (slab_in_reach(*it, guest)) { mem = (u8*)*it; g_slab_holes.erase(it); break; }
         }
     }
+    if (guest < LOW_END)
+        for (u64 cand = LOW_END; !mem && slab_in_reach(cand, guest); cand += SLAB_SIZE) mem = (u8*)VirtualAlloc((void*)cand, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     for (i64 step = 1; step <= 40 && !mem; step++) {
         for (int sign : {1, -1}) {
             i64 cand = (i64)anchor + sign * step * (i64)SLAB_SIZE;
@@ -2352,6 +2360,8 @@ static bool vm_commit(u64 addr, u64 len, u64 prot) {
 // Windows gives every mapping 64 KB of addresses. Berberis makes thousands of 4 KB, which Linux would put next to each
 // other: then they are one line of /proc/self/maps, which programs read again and again.
 static u64 vm_alloc_range(u64 len, u64 prot, bool lazy, u64 hint, bool map32);
+// No room below 2 GiB, until then or until some is given back: looking takes 10 ms, and Berberis asks for every piece of code it makes.
+static std::atomic<u64> g_low_full_until{0};
 static u64 g_small_at = 0, g_small_end = 0; // what is left of the current megabyte; under g_small_mu
 static std::mutex g_small_mu;
 static u64 small_mapping(u64 len, u64 prot) {
@@ -2380,6 +2390,46 @@ static void vm_decommit(u64 addr, u64 len) {
     }
 }
 
+// munmap gives the memory back to Windows, but not the addresses. There are plenty, except below 2 GiB: there they are
+// noted, and when it is full, those go back that nobody has taken again. g_vm_mu held for all of these.
+static std::vector<std::pair<u64, u64>> g_low_unmapped;
+static void low_unmapped(u64 start, u64 end) {
+    if (start >= LOW_END) return;
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    auto& v = g_low_unmapped;
+    v.push_back({start, end});
+    if (v.size() % 1024 == 0) {
+        std::sort(v.begin(), v.end());
+        size_t n = 0;
+        for (auto& r : v) if (n && r.first <= v[n - 1].second) v[n - 1].second = std::max(v[n - 1].second, r.second); else v[n++] = r;
+        v.resize(n);
+    }
+    g_low_full_until = 0;
+}
+static void low_taken(u64 start, u64 end) { // by MAP_FIXED, which writes its line in the table of mappings only when it is done
+    if (start >= LOW_END) return;
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    g_low_unmapped.erase(std::remove_if(g_low_unmapped.begin(), g_low_unmapped.end(), [&](auto& r) { return r.first < end && start < r.second; }), g_low_unmapped.end());
+}
+static bool low_give_back() {
+    bool any = false;
+    for (auto& r : g_low_unmapped) for (u64 a = r.first; a < r.second;) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void*)a, &mi, sizeof mi)) break;
+        u64 next = (u64)mi.BaseAddress + mi.RegionSize, base = (u64)mi.AllocationBase;
+        if (mi.State == MEM_RESERVE && mi.Type == MEM_PRIVATE) { // all of what was reserved together
+            bool empty = true;
+            for (next = base; VirtualQuery((void*)next, &mi, sizeof mi) && mi.State != MEM_FREE && (u64)mi.AllocationBase == base; next = (u64)mi.BaseAddress + mi.RegionSize) empty &= mi.State == MEM_RESERVE;
+            auto& v = g_simple_vmas;
+            auto it = std::upper_bound(v.begin(), v.end(), base, [](u64 x, const SimpleVma& m) { return x < m.end; });
+            if (empty && (it == v.end() || it->start >= next)) any |= VirtualFree((void*)base, 0, MEM_RELEASE) != 0;
+        }
+        a = std::max(next, a + 4096);
+    }
+    g_low_unmapped.clear();
+    return any;
+}
+
 static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bool map32 = false) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
     u64 sz = (len + 0xFFFF) & ~0xFFFFull;
@@ -2399,7 +2449,10 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
             }
         }
         u64 lim = map32 ? 0x7E000000ull : 0xF0000000ull;
-        for (int pass = 0; pass < 2; pass++) { // from the last place on, then from the start
+        static u64 full_size = 0;
+        if (map32 && sz >= full_size && GetTickCount64() < g_low_full_until.load()) return 0;
+        for (int pass = 0; pass < 3; pass++) { // from the last place on, then from the start, then with what was given back
+            if (pass == 2 && !low_give_back()) break;
             for (u64 cand = pass ? 0x10000000ull : g_mmap32_cursor; cand + sz <= lim;) {
                 MEMORY_BASIC_INFORMATION mi;
                 if (!VirtualQuery((void*)cand, &mi, sizeof mi)) break;
@@ -2414,7 +2467,7 @@ static u64 vm_alloc_range(u64 len, u64 prot, bool lazy = false, u64 hint = 0, bo
                 return (u64)p;
             }
         }
-        if (map32) return 0;
+        if (map32) { full_size = sz; g_low_full_until = GetTickCount64() + 1000; return 0; }
     }
     // Honor in-pool hints when available.
     if (hint && (hint & 0xFFFF) == 0 && hint >= MMAP_MIN_ADDR && hint + sz <= MMAP_MAX_ADDR) {
@@ -3233,7 +3286,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 DuplicateHandle(GetCurrentProcess(), o.h, GetCurrentProcess(), &shm, 0, FALSE, DUPLICATE_SAME_ACCESS);
         }
         u64 base = 0;
-        if (fixed) drop_shared(addr, addr + len, true);
+        if (fixed) { drop_shared(addr, addr + len, true); low_taken(addr, addr + len); }
         if (LARGE_INTEGER size; image && !(off & 0xFFF) && GetFileSizeEx(image, &size) && (u64)size.QuadPart > off) {
             // The page that the file ends in, and what is behind, is private memory as before.
             u64 full = std::min(len, ((u64)size.QuadPart - off) & ~0xFFFull), at = addr;

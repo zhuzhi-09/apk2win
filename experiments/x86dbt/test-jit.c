@@ -105,6 +105,30 @@ static void *chainer(void *p) {
     }
     return 0;
 }
+// Berberis wants all its code below 2 GiB. When that is full it goes on asking.
+static void low_memory(void) {
+    enum { SIZE = 4 << 20, MOST = 600 };
+    static uint8_t *m[MOST];
+    int n = 0, ok = 1;
+    while (n < MOST && (m[n] = mmap(0, SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0)) != MAP_FAILED) n++;
+    for (int i = 0; i < n; i++) ok &= (uintptr_t)m[i] + SIZE <= 0x80000000u;
+    printf("       %d MB below 2 GiB\n", n * 4);
+    check(ok && n > 300 && n < MOST, "room below 2 GiB");
+    double t0 = now();
+    for (int i = 0; i < 300; i++) ok &= mmap(0, SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0) == MAP_FAILED;
+    double t = now() - t0;
+    printf("       300 times no in %.1f ms\n", t);
+    check(ok && t < 500, "no more room is said quickly");
+    munmap(m[n / 2], SIZE);
+    uint8_t *c = mmap(0, SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    check(c == m[n / 2], "what is given back can be had at once");
+    if (c != MAP_FAILED) {
+        for (int i = 0; i < 20000; i++) { put(c, c, i * SLOT, i); ok &= call((Fn)(c + i * SLOT)) == i; }
+        check(ok, "code there runs while all else is taken");
+        munmap(c, SIZE);
+    }
+    for (int i = 0; i < n; i++) if (i != n / 2) munmap(m[i], SIZE);
+}
 int main(void) {
     int fd = syscall(SYS_memfd_create, "jit", 0);
     ftruncate(fd, 131072);
@@ -168,6 +192,7 @@ int main(void) {
     if (wrong) printf("       %d wrong results\n", wrong);
     check(!wrong, "pieces of code are chained and unchained while others run");
     printf("       %.0f ms\n", now() - t0);
+    low_memory();
     puts(bad ? "JIT TESTS FAILED" : "ALL JIT TESTS PASSED");
     return bad != 0;
 }

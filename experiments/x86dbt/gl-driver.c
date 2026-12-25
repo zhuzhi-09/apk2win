@@ -259,6 +259,7 @@ OWN(void, glPixelStorei, GLenum name, GLint v) {
 }
 static void attrib(GLuint i, int size, unsigned type, int norm, int stride, int integer, const void *p) {
     Context *c = C();
+    if (type == 0x8D61) type = GL_HALF_FLOAT; // GL_HALF_FLOAT_OES, of an older extension: drivers take both, ANGLE does not. Minecraft has its positions so
     int client = !c->array && !c->vao && p;
     if (i < 16 && !c->vao) c->at[i] = (Attrib){p, size, stride, c->at[i].divisor, type, (char)norm, (char)integer, (char)client, c->at[i].enabled};
     if (client) return; // sent along with what is drawn

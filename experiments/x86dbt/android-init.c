@@ -369,6 +369,11 @@ int main(int argc, char **argv) {
                 execl("/system/bin/sh", "sh", "-c", "for x in 'set ac 1' 'set status 2' 'set level 67' 'set present 1'; do cmd battery $x; done; " // there is none; `present` comes last, as Android shuts down when there is one that is empty
                       "settings put global stay_on_while_plugged_in 7; locksettings set-disabled true; input keyevent WAKEUP; "
                       "device_config delete activity_manager max_cached_processes; settings put global captive_portal_mode 0; [ \"$(settings get global x86dbt_volume)\" = 1 ] || { cmd media_session volume --stream 3 --set 15 >/dev/null; settings put global x86dbt_volume 1; }; settings put global device_provisioned 1; [ \"$(settings get global x86dbt_ime)\" = 1 ] || { ime enable x86dbt.ime/.Ime && ime set x86dbt.ime/.Ime && settings put global x86dbt_ime 1; }; [ \"$(settings get system status_bar_show_battery_percent)\" = null ] && settings put system status_bar_show_battery_percent 1; "
+                      // Android has a list of games that get OpenGL ES through Vulkan, which is the processor here: they shall have the driver, too.
+                      "[ \"$(settings get global angle_gl_driver_selection_pkgs)\" = null ] && { settings put global angle_gl_driver_selection_pkgs com.dreamgames.royalmatch,com.dts.freefiremax,com.dxx.firenow,com.gramgames.mergedragons,com.ludo.king,com.mojang.minecraftpe,com.my.defense,com.nintendo.zaka,com.os.airforce,com.playrix.fishdomdd.gplay,io.teslatech.callbreak,jp.konami.prospia,net.peakgames.toonblast; "
+                      "settings put global angle_gl_driver_selection_values native,native,native,native,native,native,native,native,native,native,native,native,native; }; "
+                      // An app for upright screens in a wide window: Android explains over it how to split the screen, which is not here.
+                      "wm set-letterbox-style --isEducationEnabled false; "
                       "settings put secure user_setup_complete 1; settings put system screen_off_timeout 2147483647; "
                       "for p in com.google.android.healthconnect.controller com.google.android.federatedcompute com.google.android.ondevicepersonalization.services "
                       "com.google.android.rkpdapp com.google.android.cellbroadcastreceiver com.android.managedprovisioning com.android.dynsystem "
@@ -399,7 +404,12 @@ int main(int argc, char **argv) {
                     say("[init] installs package %s\n", name, 0);
                     if (!fork()) {
                         setenv("n", name, 1);
-                        execl("/system/bin/sh", "sh", "-c", "cd /data/local/tmp/install; r=$(pm install -r $n.apk 2>&1); echo \"$r\" > $n.tmp; mv $n.tmp $n.txt", NULL);
+                        execl("/system/bin/sh", "sh", "-c", "cd /data/local/tmp/install; "
+                               // Android takes the libraries for x86_64 if there are any. Some apps have a few of those that came with a part of
+                               // them, and the rest for arm64 only: they would not start.
+                               "l=$(unzip -l $n.apk 'lib/*.so' 2>/dev/null); x=$(echo \"$l\" | grep -c ' lib/x86_64/'); a=$(echo \"$l\" | grep -c ' lib/arm64-v8a/'); "
+                               "o=; [ $x -gt 0 ] && [ $((x * 2)) -lt $a ] && o='--abi arm64-v8a'; "
+                               "r=$(pm install -r $o $n.apk 2>&1); echo \"$r\" > $n.tmp; mv $n.tmp $n.txt", NULL);
                         _exit(127);
                     }
                     continue;

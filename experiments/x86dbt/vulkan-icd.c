@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/system_properties.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -329,6 +330,22 @@ OWN(VkResult, vkCreateInstance, const VkInstanceCreateInfo *info, const VkAlloca
     if (!r) the_instance = *out;
     return r;
 }
+// Without a graphics card that knows Vulkan there is only the processor (SwiftShader). Programs take Vulkan before OpenGL
+// ES when there is any, and the latter is drawn by the card: so they are told that there is none. Flutter does that.
+static int no_card(void) {
+    static int known = -1;
+    char v[PROP_VALUE_MAX] = "";
+    if (known < 0) known = __system_property_get("ro.x86dbt.vulkan", v) > 0 && !strcmp(v, "none");
+    return known;
+}
+OWN(VkResult, vkEnumeratePhysicalDevices, VkInstance i, uint32_t *n, VkPhysicalDevice *out) {
+    if (no_card()) { *n = 0; return VK_SUCCESS; }
+    return fwd_vkEnumeratePhysicalDevices(i, n, out);
+}
+OWN(VkResult, vkEnumeratePhysicalDeviceGroups, VkInstance i, uint32_t *n, VkPhysicalDeviceGroupProperties *out) {
+    if (no_card()) { *n = 0; return VK_SUCCESS; }
+    return fwd_vkEnumeratePhysicalDeviceGroups(i, n, out);
+}
 OWN(VkResult, vkCreateDevice, VkPhysicalDevice p, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *a, VkDevice *out) {
     VkDeviceCreateInfo i = *info;
     const char *names[256];
@@ -348,7 +365,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL my_vkGetDeviceProcAddr(VkDevice 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL my_vkGetInstanceProcAddr(VkInstance i, const char *name) {
 #define MINE(f) {#f, (PFN_vkVoidFunction)my_##f}
     static const struct { const char *name; PFN_vkVoidFunction f; } mine[] = {
-        MINE(vkGetInstanceProcAddr), MINE(vkGetDeviceProcAddr), MINE(vkCreateInstance), MINE(vkCreateDevice), MINE(vkEnumerateInstanceExtensionProperties),
+        MINE(vkGetInstanceProcAddr), MINE(vkGetDeviceProcAddr), MINE(vkCreateInstance), MINE(vkCreateDevice), MINE(vkEnumeratePhysicalDevices), MINE(vkEnumeratePhysicalDeviceGroups),
+        {"vkEnumeratePhysicalDeviceGroupsKHR", (PFN_vkVoidFunction)my_vkEnumeratePhysicalDeviceGroups}, MINE(vkEnumerateInstanceExtensionProperties),
         MINE(vkEnumerateDeviceExtensionProperties), MINE(vkCreateImage), MINE(vkDestroyImage), MINE(vkBindImageMemory2), {"vkBindImageMemory2KHR", (PFN_vkVoidFunction)my_vkBindImageMemory2}, MINE(vkAllocateMemory), MINE(vkFreeMemory),
         MINE(vkGetAndroidHardwareBufferPropertiesANDROID), MINE(vkGetMemoryAndroidHardwareBufferANDROID), MINE(vkAcquireImageANDROID),
         MINE(vkQueueSignalReleaseImageANDROID), MINE(vkGetSwapchainGrallocUsageANDROID), MINE(vkGetSwapchainGrallocUsage2ANDROID),
