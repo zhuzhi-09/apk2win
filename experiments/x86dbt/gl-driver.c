@@ -44,6 +44,7 @@ int32_t ANativeWindow_getHeight(ANativeWindow *);
 void ANativeWindow_acquire(ANativeWindow *);
 void ANativeWindow_release(ANativeWindow *);
 int AHardwareBuffer_getId(const AHardwareBuffer *, uint64_t *);
+#define YUV(f) ((f) == 0x23 || (f) == 0x32315659 || (f) == 0x11) // YCbCr_420_888, YV12, NV21: pictures of videos
 
 // ---- What the driver remembers ----
 typedef struct { const void *ptr; int size, stride, divisor; unsigned type; char norm, integer, client, enabled; } Attrib;
@@ -437,10 +438,11 @@ GL void glPopGroupMarkerEXT(void) {}
 
 // ---- EGL ----
 #define DISPLAY ((EGLDisplay)1)
-typedef struct { int r, g, b, a, depth, stencil, visual, floats; } Config;
+typedef struct { int r, g, b, a, depth, stencil, visual, floats, samples; } Config;
 static const Config configs[] = {
     {8, 8, 8, 8, 0, 0, 1, 0}, {8, 8, 8, 8, 24, 8, 1, 0}, {8, 8, 8, 0, 0, 0, 2, 0}, {8, 8, 8, 0, 24, 8, 2, 0},
     {5, 6, 5, 0, 0, 0, 4, 0}, {5, 6, 5, 0, 24, 8, 4, 0}, {10, 10, 10, 2, 0, 0, 0x2B, 0}, {16, 16, 16, 16, 0, 0, 0x16, 1},
+    {8, 8, 8, 8, 24, 8, 1, 0, 4}, {8, 8, 8, 0, 24, 8, 2, 0, 4}, {5, 6, 5, 0, 24, 8, 4, 0, 4}, // last: only for those who ask for samples
 };
 #define CONFIGS ((int)(sizeof configs / sizeof *configs))
 typedef struct { uint64_t id, host; } Image; // of a graphics buffer, or of the helper
@@ -496,7 +498,9 @@ static EGLint config_value(int i, EGLint name, int *ok) {
     case EGL_COLOR_BUFFER_TYPE: return EGL_RGB_BUFFER;
     case EGL_COLOR_COMPONENT_TYPE_EXT: return c->floats ? EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT : EGL_COLOR_COMPONENT_TYPE_FIXED_EXT;
     case EGL_MAX_SWAP_INTERVAL: return 1;
-    case EGL_LEVEL: case EGL_NATIVE_VISUAL_TYPE: case EGL_SAMPLES: case EGL_SAMPLE_BUFFERS: case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA: case EGL_MIN_SWAP_INTERVAL:
+    case EGL_SAMPLES: return c->samples;
+    case EGL_SAMPLE_BUFFERS: return c->samples > 0;
+    case EGL_LEVEL: case EGL_NATIVE_VISUAL_TYPE: case EGL_BIND_TO_TEXTURE_RGB: case EGL_BIND_TO_TEXTURE_RGBA: case EGL_MIN_SWAP_INTERVAL:
     case EGL_LUMINANCE_SIZE: case EGL_ALPHA_MASK_SIZE: case EGL_TRANSPARENT_RED_VALUE: case EGL_TRANSPARENT_GREEN_VALUE: case EGL_TRANSPARENT_BLUE_VALUE: return 0;
     }
     *ok = 0;
@@ -591,8 +595,17 @@ static uint64_t import(const AHardwareBuffer *ahb) {
     if (!h || h->fds < 1 || !ring() || syscall(0x774D, h->data[0], &s)) return 0;
     AHardwareBuffer_Desc q;
     AHardwareBuffer_describe(ahb, &q);
-    uint64_t a[8] = {s.id, s.handle, s.size, q.width, q.height, q.stride, q.format, q.usage};
-    return gl_put(GLC_IMPORT, a, 8, NULL, 0, NULL, 0, 1) ? s.id : 0;
+    uint64_t a[13] = {s.id, s.handle, s.size, q.width, q.height, q.stride, q.format, q.usage};
+    AHardwareBuffer_Planes p;
+    if (YUV(q.format) && !AHardwareBuffer_lockPlanes((AHardwareBuffer *)ahb, q.usage & 0xFF, -1, NULL, &p)) { // where its planes are
+        char *y = p.planes[0].data;
+        if (p.planeCount == 3) {
+            a[8] = (uint64_t)((char *)p.planes[1].data - y); a[9] = (uint64_t)((char *)p.planes[2].data - y);
+            a[10] = p.planes[0].rowStride; a[11] = p.planes[1].rowStride; a[12] = p.planes[1].pixelStride;
+        }
+        AHardwareBuffer_unlock((AHardwareBuffer *)ahb, NULL);
+    }
+    return gl_put(GLC_IMPORT, a, 13, NULL, 0, NULL, 0, 1) ? s.id : 0;
 }
 static void wait_fd(int fd) { // and close it
     if (fd < 0) return;
@@ -640,7 +653,7 @@ static struct ANativeWindowBuffer *dequeue(Surface *s) { // the next buffer of t
 static EGLSurface surface(EGLConfig cfg, ANativeWindow *win, int w, int h) {
     int i = config_index(cfg);
     if (i < 0) return null(EGL_BAD_CONFIG);
-    uint64_t host = cmd(GLC_CREATE_SURFACE, 1, 3, win ? 0 : (uint64_t)w, win ? 0 : (uint64_t)h, (uint64_t)configs[i].depth, 0);
+    uint64_t host = cmd(GLC_CREATE_SURFACE, 1, 3, win ? 0 : (uint64_t)w, win ? 0 : (uint64_t)h, configs[i].samples ? 2 : configs[i].depth > 0, 0);
     if (!host) return null(EGL_BAD_ALLOC);
     Surface *s = calloc(1, sizeof *s);
     s->win = win; s->host = host; s->config = i; s->width = w; s->height = h; s->interval = 1; s->frame = 1; s->time = -1;

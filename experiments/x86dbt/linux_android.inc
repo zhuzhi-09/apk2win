@@ -147,16 +147,23 @@ static void windows_network(std::map<std::string, std::string>& props) {
     auto* list = (IP_ADAPTER_ADDRESSES*)room.data();
     if (get(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, list, &size)) return;
     auto text = [](const SOCKET_ADDRESS& a) { char b[64] = ""; inet_ntop(AF_INET, &((sockaddr_in*)a.lpSockaddr)->sin_addr, b, sizeof b); return std::string(b); };
-    IP_ADAPTER_ADDRESSES* best = nullptr;
-    for (auto* a = list; a; a = a->Next)
-        if (a->OperStatus == IfOperStatusUp && a->FirstUnicastAddress && a->FirstGatewayAddress && (!best || a->Ipv4Metric < best->Ipv4Metric)) best = a;
+    // The adapter that Windows prefers may be the tunnel of a VPN or proxy. Connections go through it all the same, for
+    // Windows decides that, and names are asked for there. But to the others in the local network this machine is known
+    // by the address of its network card, and apps that look for each other there need that one.
+    IP_ADAPTER_ADDRESSES *best = nullptr, *first = nullptr;
+    auto card = [](IP_ADAPTER_ADDRESSES* a) { return a->IfType == IF_TYPE_ETHERNET_CSMACD || a->IfType == IF_TYPE_IEEE80211; };
+    for (auto* a = list; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || !a->FirstUnicastAddress || !a->FirstGatewayAddress) continue;
+        if (!first || a->Ipv4Metric < first->Ipv4Metric) first = a;
+        if (!best || card(a) > card(best) || (card(a) == card(best) && a->Ipv4Metric < best->Ipv4Metric)) best = a;
+    }
     if (!best) return;
     g_net_ip = ((sockaddr_in*)best->FirstUnicastAddress->Address.lpSockaddr)->sin_addr.s_addr;
     g_net_prefix = best->FirstUnicastAddress->OnLinkPrefixLength;
     props["x86dbt.net.address"] = text(best->FirstUnicastAddress->Address) + "/" + std::to_string(best->FirstUnicastAddress->OnLinkPrefixLength);
     props["x86dbt.net.gateway"] = text(best->FirstGatewayAddress->Address);
     std::string dns;
-    for (auto* d = best->FirstDnsServerAddress; d; d = d->Next) dns += (dns.empty() ? "" : ",") + text(d->Address);
+    for (auto* d = first->FirstDnsServerAddress; d; d = d->Next) dns += (dns.empty() ? "" : ",") + text(d->Address);
     props["x86dbt.net.dns"] = dns;
 }
 
@@ -171,7 +178,7 @@ static void write_properties() {
         props[line.substr(0, eq)] = line.substr(eq + 1); // a later partition overrides an earlier one
       }
     }
-    if (props.empty()) return; // not Android
+    if (props.empty()) { windows_network(props); return; } // not Android
     // The files come from Google's emulator, and say so. This is neither made by Google nor an emulator of
     // that kind (there is no QEMU): it has its own name. How the files were built stays as it is.
     for (const char* part : {"system", "system_ext", "product", "vendor", "odm", "bootimage"}) {

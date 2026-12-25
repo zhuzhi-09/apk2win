@@ -20,6 +20,10 @@ t "mkdir -p, find" "./a/b/c" bash -c 'mkdir -p a/b/c; find . -name c'
 t "rm -r" "" rm -r a
 t append "1
 2" bash -c 'echo 1 > x; echo 2 >> x; cat x'
+t "named pipe" "p 1 2 3 end" bash -c 'mkfifo -m 640 np; (echo 1; sleep 0.1; echo 2 3) > np & x=$(cat np); echo $(stat -c %A np | cut -c1) $x end; rm np'
+t "named pipe, open both ways" "one two" bash -c 'mkfifo np; exec 7<>np; echo one >&7; read a <&7; (sleep 0.1; echo two > np) & read -t 3 b <&7; echo $a $b; rm np'
+t "named pipe, no reader" "refused" perl -MFcntl -MPOSIX -e 'mkfifo("np", 0600); print sysopen(F, "np", O_WRONLY | O_NONBLOCK) ? "open" : $! == ENXIO ? "refused" : "$!"; unlink "np"'
+t "multicast" "one two" perl -MSocket -e 'socket(S,AF_INET,SOCK_DGRAM,0); bind(S,sockaddr_in(45454,INADDR_ANY)); setsockopt(S,0,35,inet_aton("224.0.0.199").inet_aton("0.0.0.0")) or die $!; setsockopt(S,0,42,pack("Lx4SnA4x120",2,2,0,inet_aton("224.0.0.198"))) or die $!; for(["199","one"],["198","two"]) { send(S,$$_[1],0,sockaddr_in(45454,inet_aton("224.0.0.$$_[0]"))) or die $!; $r=""; vec($r,fileno(S),1)=1; select($r,undef,undef,5) or die "nothing"; recv(S,$b,99,0); push @g,$b } print "@g"'
 t "colon name" "a:b" bash -c 'touch a:b; ls a*; rm a:b'
 t "perl" "perl 4950" perl -e 'my $s=0; $s+=$_ for 0..99; print "perl $s"'
 t "perl fork" "child 3" perl -e 'my $p=fork; if(!$p){exit 3} waitpid($p,0); print "child ".($?>>8)'

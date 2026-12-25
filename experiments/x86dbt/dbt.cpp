@@ -2757,7 +2757,7 @@ static void lx_to_stat(const LxStat& x, LinuxStat64* st) {
     st->st_dev = 1;
     st->st_ino = (u64)x.id;
     st->st_nlink = is_dir ? 2 : std::max<u32>(x.nlink, 1);
-    st->st_mode = (is_dir ? 0040000 : 0100000) | ((x.flags & 4) ? x.mode & 07777 : 0755);
+    st->st_mode = (is_dir ? 0040000 : x.attrs & FILE_ATTRIBUTE_SYSTEM ? 0010000 : 0100000) | ((x.flags & 4) ? x.mode & 07777 : 0755);
     st->st_uid = x.flags & 1 ? x.uid : 0;
     st->st_gid = x.flags & 2 ? x.gid : 0;
     st->st_size = is_dir ? 4096 : x.size;

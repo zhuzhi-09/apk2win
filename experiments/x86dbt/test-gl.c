@@ -104,6 +104,28 @@ int main(void) {
     F(glDrawElements)(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_SHORT, NULL);
     check("half floats by their older name", before != 0xFF00FF00 && pixel(5, 5) == 0xFF00FF00);
 
+    { // a surface with samples has soft edges; Telegram and many games ask for one
+        EGLint ws[] = {EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_SAMPLE_BUFFERS, 1, EGL_SAMPLES, 2, EGL_NONE}, v = 0;
+        EGLConfig many = NULL;
+        F(eglChooseConfig)(d, ws, &many, 1, &n);
+        check("a config with samples", n == 1 && F(eglGetConfigAttrib)(d, many, EGL_SAMPLES, &v) && v == 4 && F(eglGetConfigAttrib)(d, cfg, EGL_SAMPLES, &v) && v == 0);
+        EGLContext y = F(eglCreateContext)(d, many, NULL, ca);
+        EGLSurface z = F(eglCreatePbufferSurface)(d, many, sa);
+        check("current with samples", y && z && F(eglMakeCurrent)(d, z, z, y));
+        F(glGetIntegerv)(GL_SAMPLES, &v);
+        GLuint q = program();
+        F(glUseProgram)(q);
+        F(glUniform4f)(F(glGetUniformLocation)(q, "u"), 1, 1, 1, 1);
+        F(glEnableVertexAttribArray)(0); F(glEnableVertexAttribArray)(1);
+        F(glVertexAttribPointer)(0, 2, GL_FLOAT, GL_FALSE, 0, (float[]){-1, -1, 1, -0.9f, -1, 1});
+        F(glVertexAttribPointer)(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, colours);
+        F(glDrawArrays)(GL_TRIANGLES, 0, 3);
+        int soft = 0;
+        for (int i = 0; i < 64; i++) { int r = pixel(i, 1) & 255; soft += r > 20 && r < 235; }
+        check("soft edges", v == 4 && soft && F(glGetError)() == GL_NO_ERROR);
+        F(eglMakeCurrent)(d, s, s, x);
+        F(eglDestroySurface)(d, z); F(eglDestroyContext)(d, y);
+    }
     enum { W = 700, H = 500 }; // more than a ring holds, in both directions
     unsigned *big = malloc(W * H * 4), *back = calloc(W * H, 4);
     for (int i = 0; i < W * H; i++) big[i] = (unsigned)i * 2654435761u;

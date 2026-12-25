@@ -124,8 +124,9 @@ static struct Egl {
     void (*glFramebufferRenderbuffer)(u32, u32, u32, u32);
     void (*glBlitFramebuffer)(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
     void (*glBlitFramebufferNV)(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
+    void (*glRenderbufferStorage)(u32, u32, i32, i32);
 } egl;
-static EglHandle g_dpy = nullptr, g_configs[3];  // RGBA 8888 without and with depth and stencil; for the window
+static EglHandle g_dpy = nullptr, g_configs[4];  // RGBA 8888 without and with depth and stencil; for the window; with 4 samples
 static ID3D11Device* g_d3d = nullptr;
 static ID3D11DeviceContext* g_d3d_ctx = nullptr;
 
@@ -174,6 +175,15 @@ struct GlTurn {
 struct GlBuffer {
     u64 id = 0, usage = 0, size = 0, hash = 0;
     u32 width = 0, height = 0, stride = 0, format = 0, bpp = 4;
+    // What ANGLE takes no such texture for is RGBA on the card: 565, 888, and the three planes of a video.
+    bool wide = false, yuv = false;
+    u64 u = 0, v = 0; u32 y_row = 0, c_row = 0, c_step = 0;
+    Bytes rgba;
+    bool whole() const { // is all of it inside the memory
+        if (!yuv) return (u64)stride * bpp * height <= size;
+        u64 last = (u64)(height - 1) / 2 * c_row + (u64)(width - 1) / 2 * c_step;
+        return y_row >= width && (u64)y_row * height <= size && u < size && v < size && std::max(u, v) + last < size;
+    }
     HANDLE section = nullptr;
     u8* view = nullptr;
     std::atomic<int> refs{0};
@@ -199,15 +209,16 @@ struct GlContext {
     Bytes client[16];                  // vertex arrays from the guest's memory
     int version = 0;
     u32 fbo = 0, rb = 0;               // for copy_flipped
+    u32 one_fbo = 0, one_rb = 0, one_w = 0, one_h = 0; // the same, for a picture with samples
 };
 struct GlSurface { // a picture of its own; that of a window is copied into the window's buffer when it is done
-    int depth = 0;
+    int config = 0;                    // of g_configs
     u32 width = 0, height = 0;
     EglHandle own = nullptr;
     std::map<u64, BufferRef> buffers;  // of the window
     bool resize(u32 w, u32 h) {
         i32 at[] = {0x3057, (i32)w, 0x3056, (i32)h, 0x3038};
-        EglHandle n = egl.eglCreatePbufferSurface(g_dpy, g_configs[depth], at);
+        EglHandle n = egl.eglCreatePbufferSurface(g_dpy, g_configs[config], at);
         if (!n) return false;
         gl_bury({nullptr, own, nullptr, nullptr}); // EGL keeps it while it is current
         own = n; width = w; height = h;
@@ -282,7 +293,9 @@ static DXGI_FORMAT dxgi_format(u32 f, u32* bpp) {
     *bpp = 4;
     switch (f) {
     case 1: case 2: return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case 4: *bpp = 2; return DXGI_FORMAT_B5G6R5_UNORM;
+    case 3: *bpp = 3; return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case 4: *bpp = 2; return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case 0x11: case 0x23: case 0x32315659: *bpp = 1; return DXGI_FORMAT_R8G8B8A8_UNORM;
     case 5: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case 0x16: *bpp = 8; return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case 0x2B: return DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -295,19 +308,61 @@ static u64 content_hash(const u8* p, size_t n) {
     for (size_t i = 0; i + 32 <= n; i += 32) for (int k = 0; k < 4; k++) { u64 v; memcpy(&v, p + i + k * 8, 8); h[k] = (h[k] ^ v) * 0x9E3779B97F4A7C15ull; h[k] ^= h[k] >> 29; }
     return h[0] ^ _rotl64(h[1], 13) ^ _rotl64(h[2], 29) ^ _rotl64(h[3], 43);
 }
+// Video: BT.601, from 720 lines on BT.709, both from 16 to 235, as video players take it when nothing else is said.
+static void yuv_to_rgba(const GlBuffer& b, u8* to) {
+    struct K { int rv, gu, gv, bu; };
+    const K k = b.height >= 720 ? K{115, 14, 34, 135} : K{102, 25, 52, 129}; // of 64
+    const __m128i zero = _mm_setzero_si128(), y0 = _mm_set1_epi16(16), c0 = _mm_set1_epi16(128), yk = _mm_set1_epi16(75), half = _mm_set1_epi16(32), full = _mm_set1_epi8(-1),
+                  rv = _mm_set1_epi16((short)k.rv), gu = _mm_set1_epi16((short)k.gu), gv = _mm_set1_epi16((short)k.gv), bu = _mm_set1_epi16((short)k.bu);
+    std::vector<u8> cu(b.width / 2 + 16), cv(b.width / 2 + 16);
+    for (u32 y = 0; y < b.height; y++, to += (size_t)b.width * 4) {
+        const u8 *l = b.view + (size_t)y * b.y_row, *pu = b.view + b.u + (size_t)(y / 2) * b.c_row, *pv = b.view + b.v + (size_t)(y / 2) * b.c_row;
+        if (!(y & 1)) for (u32 x = 0; x < (b.width + 1) / 2; x++) { cu[x] = pu[(size_t)x * b.c_step]; cv[x] = pv[(size_t)x * b.c_step]; }
+        for (u32 x = 0; x < b.width; x += 8) {
+            u8 last[8] = {};
+            const u8* p = l + x;
+            if (x + 8 > b.width) { memcpy(last, p, b.width - x); p = last; }
+            __m128i Y = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)p), zero), y0);
+            __m128i U = _mm_cvtsi32_si128(*(const int*)(cu.data() + x / 2)), V = _mm_cvtsi32_si128(*(const int*)(cv.data() + x / 2));
+            U = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_unpacklo_epi8(U, U), zero), c0);
+            V = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_unpacklo_epi8(V, V), zero), c0);
+            Y = _mm_add_epi16(_mm_mullo_epi16(Y, yk), half); // 255 / 219
+            __m128i r = _mm_srai_epi16(_mm_adds_epi16(Y, _mm_mullo_epi16(V, rv)), 6);
+            __m128i g = _mm_srai_epi16(_mm_subs_epi16(_mm_subs_epi16(Y, _mm_mullo_epi16(U, gu)), _mm_mullo_epi16(V, gv)), 6);
+            __m128i bl = _mm_srai_epi16(_mm_adds_epi16(Y, _mm_mullo_epi16(U, bu)), 6);
+            __m128i rg = _mm_unpacklo_epi8(_mm_packus_epi16(r, r), _mm_packus_epi16(g, g)), ba = _mm_unpacklo_epi8(_mm_packus_epi16(bl, bl), full);
+            __m128i out[2] = {_mm_unpacklo_epi16(rg, ba), _mm_unpackhi_epi16(rg, ba)};
+            memcpy(to + (size_t)x * 4, out, (size_t)std::min(8u, b.width - x) * 4);
+        }
+    }
+}
+static void widen(GlBuffer& b) { // into b.rgba
+    b.rgba.resize((size_t)b.width * b.height * 4);
+    if (b.yuv) return yuv_to_rgba(b, b.rgba.data());
+    for (u32 y = 0; y < b.height; y++) {
+        const u8* p = b.view + (size_t)y * b.stride * b.bpp;
+        u32* to = (u32*)b.rgba.data() + (size_t)y * b.width;
+        if (b.bpp == 3) for (u32 x = 0; x < b.width; x++, p += 3) to[x] = p[0] | p[1] << 8 | p[2] << 16 | 0xFF000000;
+        else for (u32 x = 0; x < b.width; x++) {
+            u32 c = ((const u16*)p)[x], r = c >> 11, g = c >> 5 & 63, l = c & 31;
+            to[x] = (r << 3 | r >> 2) | (g << 2 | g >> 4) << 8 | (l << 3 | l >> 2) << 16 | 0xFF000000;
+        }
+    }
+}
 static void to_card(GlBuffer& b) { // what the CPU wrote
     std::lock_guard<std::mutex> lk(b.mu);
     if (!b.view || !b.tex) return;
     u32 pitch = b.stride * b.bpp;
-    if ((u64)pitch * b.height > b.size) return;
-    u64 h = content_hash(b.view, (size_t)pitch * b.height);
+    if (!b.whole()) return;
+    u64 h = b.yuv ? content_hash(b.view, (size_t)std::min<u64>(b.size, (u64)b.y_row * b.height * 3 / 2)) : content_hash(b.view, (size_t)pitch * b.height);
     if (h == b.hash) return;
     b.hash = h;
+    if (b.wide) { widen(b); g_d3d_ctx->UpdateSubresource(b.tex, 0, nullptr, b.rgba.data(), b.width * 4, 0); return; }
     g_d3d_ctx->UpdateSubresource(b.tex, 0, nullptr, b.view, pitch, 0);
 }
 static bool from_card(GlBuffer& b, u8* to, u32 pitch) {
     std::lock_guard<std::mutex> lk(b.mu);
-    if (!b.tex) return false;
+    if (!b.tex || b.yuv) return false;
     if (!b.staging) {
         D3D11_TEXTURE2D_DESC d;
         b.tex->GetDesc(&d);
@@ -317,7 +372,13 @@ static bool from_card(GlBuffer& b, u8* to, u32 pitch) {
     g_d3d_ctx->CopyResource(b.staging, b.tex);
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(g_d3d_ctx->Map(b.staging, 0, D3D11_MAP_READ, 0, &m))) return false;
-    for (u32 y = 0; y < b.height; y++) memcpy(to + (size_t)y * pitch, (u8*)m.pData + (size_t)y * m.RowPitch, (size_t)b.width * b.bpp);
+    for (u32 y = 0; y < b.height; y++) {
+        const u8* p = (u8*)m.pData + (size_t)y * m.RowPitch;
+        u8* q = to + (size_t)y * pitch;
+        if (!b.wide) memcpy(q, p, (size_t)b.width * b.bpp);
+        else if (b.bpp == 3) for (u32 x = 0; x < b.width; x++, p += 4, q += 3) { q[0] = p[0]; q[1] = p[1]; q[2] = p[2]; }
+        else for (u32 x = 0; x < b.width; x++, p += 4) ((u16*)q)[x] = (u16)((p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3);
+    }
     g_d3d_ctx->Unmap(b.staging, 0);
     return true;
 }
@@ -331,7 +392,7 @@ static BufferRef find_buffer(u64 id) {
     auto it = g_buffers.find(id);
     return it == g_buffers.end() ? nullptr : it->second;
 }
-static BufferRef import_buffer(u64 id, HANDLE section, u64 size, u32 w, u32 h, u32 stride, u32 format, u64 usage) { // takes the handle
+static BufferRef import_buffer(u64 id, HANDLE section, u64 size, u32 w, u32 h, u32 stride, u32 format, u64 usage, const u64* planes = nullptr) { // takes the handle
     std::lock_guard<std::mutex> lk(g_buffers_mu);
     auto it = g_buffers.find(id);
     if (it != g_buffers.end()) { CloseHandle(section); return it->second; }
@@ -339,7 +400,17 @@ static BufferRef import_buffer(u64 id, HANDLE section, u64 size, u32 w, u32 h, u
     b->id = id; b->section = section; b->size = size; b->width = w; b->height = h; b->stride = stride ? stride : w; b->format = format; b->usage = usage;
     DXGI_FORMAT f = dxgi_format(format, &b->bpp);
     D3D11_TEXTURE2D_DESC d{w, h, 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
-    if (f == DXGI_FORMAT_UNKNOWN || FAILED(g_d3d->CreateTexture2D(&d, nullptr, &b->tex))) { fprintf(stderr, "[gl] no texture for a buffer of %u x %u, format %x\n", w, h, format); return nullptr; }
+    b->wide = format == 3 || format == 4;
+    if (b->bpp == 1 && f == DXGI_FORMAT_R8G8B8A8_UNORM) b->wide = b->yuv = true;
+    if (b->yuv && planes) {
+        b->u = planes[0]; b->v = planes[1]; b->y_row = (u32)planes[2]; b->c_row = (u32)planes[3]; b->c_step = (u32)planes[4];
+    }
+    if (f == DXGI_FORMAT_UNKNOWN) { // surfaceflinger ends, and Android with it, if there is nothing to show
+        fprintf(stderr, "[gl] a buffer of format %x stays black\n", format);
+        d.Format = f = DXGI_FORMAT_R8G8B8A8_UNORM;
+        b->yuv = true;
+    }
+    if (FAILED(g_d3d->CreateTexture2D(&d, nullptr, &b->tex))) { fprintf(stderr, "[gl] no texture for a buffer of %u x %u, format %x\n", w, h, format); return nullptr; }
     static const i32 none[] = {0x3038};
     b->image = egl.eglCreateImageKHR(g_dpy, nullptr, 0x3484 /* EGL_D3D11_TEXTURE_ANGLE */, b->tex, none);
     if (!b->image) { fprintf(stderr, "[gl] no image for a buffer, format %x: %x\n", format, egl.eglGetError()); return nullptr; }
@@ -438,7 +509,22 @@ static void copy_flipped(GlThread& t, GlSurface& s, GlBuffer& b) {
     egl.glFramebufferRenderbuffer(0x8CA9, 0x8CE0, 0x8D41, t.ctx->rb);
     if (scissor) egl.glDisable(0x0C11);
     i32 w = (i32)b.width, h = (i32)b.height;
-    (t.ctx->version < 3 ? egl.glBlitFramebufferNV : egl.glBlitFramebuffer)(0, 0, (i32)s.width, (i32)s.height, 0, h, w, 0, 0x4000, 0x2600);
+    auto blit = t.ctx->version < 3 ? egl.glBlitFramebufferNV : egl.glBlitFramebuffer;
+    if (s.config == 3) { // samples can only be merged as the picture is, without turning or scaling it
+        GlContext& c = *t.ctx;
+        if (!c.one_fbo) { egl.glGenFramebuffers(1, &c.one_fbo); egl.glGenRenderbuffers(1, &c.one_rb); }
+        egl.glBindFramebuffer(0x8CA9, c.one_fbo);
+        if (c.one_w != s.width || c.one_h != s.height) {
+            egl.glBindRenderbuffer(0x8D41, c.one_rb);
+            egl.glRenderbufferStorage(0x8D41, 0x8058, (i32)s.width, (i32)s.height);
+            egl.glFramebufferRenderbuffer(0x8CA9, 0x8CE0, 0x8D41, c.one_rb);
+            c.one_w = s.width; c.one_h = s.height;
+        }
+        blit(0, 0, (i32)s.width, (i32)s.height, 0, 0, (i32)s.width, (i32)s.height, 0x4000, 0x2600);
+        egl.glBindFramebuffer(0x8CA8, c.one_fbo);
+        egl.glBindFramebuffer(0x8CA9, c.fbo);
+    }
+    blit(0, 0, (i32)s.width, (i32)s.height, 0, h, w, 0, 0x4000, 0x2600);
     if (scissor) egl.glEnable(0x0C11);
     egl.glBindFramebuffer(0x8CA9, (u32)draw);
     egl.glBindFramebuffer(0x8CA8, (u32)read);
@@ -476,7 +562,7 @@ static void gl_command(GlThread& t, GlCall& c) {
         return;
     case GLC_CREATE_SURFACE: {
         auto* s = new GlSurface;
-        s->depth = a[2] ? 1 : 0;
+        s->config = a[2] == 2 ? 3 : a[2] ? 1 : 0;
         if (a[0] && !s->resize((u32)a[0], (u32)a[1])) { delete s; return; }
         std::lock_guard<std::mutex> lk(t.p->mu);
         t.p->surfaces.insert(s);
@@ -520,7 +606,7 @@ static void gl_command(GlThread& t, GlCall& c) {
     }
     case GLC_FLUSH: flushed(t); return;
     case GLC_IMPORT: {
-        BufferRef b = import_buffer(a[0], (HANDLE)a[1], a[2], (u32)a[3], (u32)a[4], (u32)a[5], (u32)a[6], a[7]);
+        BufferRef b = import_buffer(a[0], (HANDLE)a[1], a[2], (u32)a[3], (u32)a[4], (u32)a[5], (u32)a[6], a[7], a + 8);
         if (b) b->refs++;
         c.ret = b != nullptr;
         return;
@@ -704,7 +790,7 @@ static bool gl_start() {
         "glVertexAttribPointer", "glVertexAttribIPointer", "glMapBufferRange", "glUnmapBuffer", "glGetString", "glBindBuffer", "glFlush", "glViewport", "glDrawArrays", "glClear", "glClearColor",
         "glCreateShader", "glShaderSource", "glCompileShader", "glCreateProgram", "glAttachShader", "glLinkProgram", "glUseProgram", "glGenTextures", "glBindTexture", "glTexParameteri", "glDeleteTextures",
         "glGetIntegerv", "glIsEnabled", "glEnable", "glDisable", "glGenFramebuffers", "glGenRenderbuffers", "glBindFramebuffer", "glBindRenderbuffer", "glFramebufferRenderbuffer",
-        "glBlitFramebuffer", "glBlitFramebufferNV"};
+        "glBlitFramebuffer", "glBlitFramebufferNV", "glRenderbufferStorage"};
     static_assert(sizeof egl == (sizeof names / sizeof *names + 1) * sizeof(void*));
     void** to = (void**)&egl + 1; // in the order of the structure
     for (const char* n : names) if (!(*to++ = find(n))) { fprintf(stderr, "[gl] ANGLE has no %s\n", n); return false; }
@@ -717,8 +803,8 @@ static bool gl_start() {
     g_dpy = egl.eglGetPlatformDisplayEXT(0x3202, nullptr, d3d);
     if (!g_dpy || !egl.eglInitialize(g_dpy, nullptr, nullptr)) { fprintf(stderr, "[gl] no Direct3D 11: %x\n", egl.eglGetError()); return false; }
     i32 n = 0;
-    for (int i = 0; i < 3; i++) {
-        i32 a[] = {0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, i == 1 ? 24 : 0, 0x3026, i == 1 ? 8 : 0, 0x3033, i == 2 ? 4 : 1, 0x3040, 0x40, 0x3038};
+    for (int i = 0; i < 4; i++) {
+        i32 a[] = {0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, i % 2 ? 24 : 0, 0x3026, i % 2 ? 8 : 0, 0x3033, i == 2 ? 4 : 1, 0x3040, 0x40, 0x3031, i == 3 ? 4 : 0, 0x3032, i == 3, 0x3038};
         if (!egl.eglChooseConfig(g_dpy, a, &g_configs[i], 1, &n) || !n) { fprintf(stderr, "[gl] no config\n"); return false; }
     }
     i64 dev = 0, d3 = 0;

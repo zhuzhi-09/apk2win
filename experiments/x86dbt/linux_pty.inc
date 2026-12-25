@@ -142,6 +142,16 @@ static i64 pty_read(const HostSock& h, size_t len, Bytes* d, i64* extra) {
 }
 
 static int add_sock(SOCKET s, int family, bool dgram, int pid);
+static SOCKET self_socket() { // connected to itself
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int n = sizeof a;
+    SOCKET s = new_socket(AF_INET, SOCK_DGRAM, 0);
+    if (!bind(s, (sockaddr*)&a, sizeof a) && !getsockname(s, (sockaddr*)&a, &n) && !connect(s, (sockaddr*)&a, sizeof a)) return s;
+    closesocket(s);
+    return INVALID_SOCKET;
+}
 static i64 pty_new(int pid, i64* number) {
     auto t = std::make_shared<Pty>();
     {
@@ -156,13 +166,8 @@ static i64 pty_new(int pid, i64* number) {
     memcpy(t->termios + 17, cc, sizeof cc);
     int id[2];
     for (int e = 0; e < 2; e++) {
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        int n = sizeof a;
-        SOCKET s = new_socket(AF_INET, SOCK_DGRAM, 0);
-        if (bind(s, (sockaddr*)&a, sizeof a) || getsockname(s, (sockaddr*)&a, &n) || connect(s, (sockaddr*)&a, sizeof a)) {
-            closesocket(s);
+        SOCKET s = self_socket();
+        if (s == INVALID_SOCKET) {
             std::lock_guard<std::mutex> lk(g_net_mu);
             if (e) drop_ref_locked(id[0]);
             g_ptys.erase(t->n);

@@ -115,6 +115,7 @@ final class Windows extends TaskStackListener {
     private final Map<Integer, Window> byDisplay = new HashMap<>(), byTask = new HashMap<>();
     private boolean on;
     private int width, height, dpi; // of a new window; 0: not known yet
+    private boolean fixed;          // it is a tab, which is not turned
 
     Windows(Context context, Handler main, FileDescriptor to) throws Exception {
         this.context = context;
@@ -270,7 +271,23 @@ final class Windows extends TaskStackListener {
     @Override public void onTaskMovedToBack(ActivityManager.RunningTaskInfo info) {
         main.post(() -> { Window w = byTask.get(info.taskId); if (w != null && field(info, "displayId") == w.display) send(HIDE, w.display); });
     }
-    @Override public void onTaskRemoved(int task) { main.post(() -> { Window w = byTask.get(task); if (w != null) w.release(); }); }
+    @Override public void onTaskRemoved(int task) { main.post(() -> gone(task, 0)); }
+    /** An app may go on in another task, which starts at the same moment: many end their first one at once. */
+    private void gone(int task, int round) {
+        Window w = byTask.get(task);
+        if (w == null) return;
+        Object all = call("getTasks", 20, false, false, w.display);
+        if (all instanceof java.util.List) for (Object o : (java.util.List<?>) all) {
+            ActivityManager.RunningTaskInfo t = (ActivityManager.RunningTaskInfo) o;
+            ComponentName name = t.baseActivity != null ? t.baseActivity : t.topActivity;
+            if (t.taskId == task || byTask.containsKey(t.taskId) || field(t, "displayId") != w.display || name == null || !name.getPackageName().equals(w.pkg)) continue;
+            byTask.remove(task);
+            w.task = t.taskId;
+            byTask.put(w.task, w);
+            return;
+        }
+        if (round < 3) main.postDelayed(() -> gone(task, round + 1), 100); else w.release();
+    }
 
     @Override public void onActivityRequestedOrientationChanged(int task, int o) { // a video in full screen, for example
         main.post(() -> { Window w = byTask.get(task); if (w != null) send(TURN, w.display, wide(o) ? 1 : 0); });
@@ -297,7 +314,7 @@ final class Windows extends TaskStackListener {
         w.pkg = name.getPackageName();
         w.width = width;
         w.height = height;
-        if (wide(info)) { w.width = height; w.height = width; }
+        if (wide(info) && !fixed) { w.width = height; w.height = width; }
         w.reader = w.reader(w.width, w.height);
         // Public, presentation, its own content only, touch, content goes with it, trusted, own group, always unlocked.
         w.screen = displays.createVirtualDisplay("x86dbt:" + name.getPackageName(), w.width, w.height, dpi, w.reader.getSurface(), 1 | 2 | 8 | 1 << 6 | 1 << 8 | 1 << 10 | 1 << 11 | 1 << 12);
@@ -362,7 +379,7 @@ final class Windows extends TaskStackListener {
         case RESIZE: if (v[0] == 0) mainSize(v[1], v[2], v[3]); else if (w != null) w.resize(v[1], v[2], v[3]); break;
         case SLEEP: if (w != null) w.sleep(v[1] != 0); break;
         case SHADE: shade(true); main.removeCallbacks(closed); main.postDelayed(closed, 1500); break;
-        case CONFIG: width = v[0]; height = v[1]; dpi = v[2]; break;
+        case CONFIG: width = v[0]; height = v[1]; dpi = v[2]; fixed = v.length > 3 && v[3] != 0; break;
         case SET_MODE:
             on = v[0] != 0;
             try { Class.forName("android.os.SystemProperties").getMethod("set", String.class, String.class).invoke(null, "persist.x86dbt.windows", on ? "1" : "0"); } catch (Exception e) { Log.w(TAG, "mode", e); }

@@ -9,7 +9,7 @@
 
 enum NetOp : u32 {
     N_HELLO, N_SOCKET, N_PAIR, N_CLOSE, N_SHARE, N_BIND, N_CONNECT, N_LISTEN, N_ACCEPT, N_NAME, N_PEER,
-    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS, N_BOUND, N_PUT_RIGHTS, N_GET_RIGHTS, N_PTY, N_LOG,
+    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS, N_BOUND, N_PUT_RIGHTS, N_GET_RIGHTS, N_PTY, N_LOG, N_FIFO,
 };
 struct NetReq { u32 op; i32 id; i64 a, b, c; u32 addr_len, data_len; };
 struct NetRep { i64 ret, extra; u32 addr_len, data_len; };
@@ -51,6 +51,9 @@ struct HostSock {
     std::atomic<SOCKET> base{INVALID_SOCKET}; // for wait_sockets
     bool log = false;                         // logd's: each message begins with its sender's struct ucred
     std::shared_ptr<struct Pty> pty;          // see linux_pty.inc
+    std::shared_ptr<struct Fifo> fifo;        // see linux_fifo.inc
+    u64 fifo_seen[2] = {};
+    bool fifo_armed = false;
 };
 static std::mutex g_net_mu;                             // guards the maps, not the calls
 static std::map<int, std::shared_ptr<HostSock>> g_socks;
@@ -126,6 +129,7 @@ static int add_sock(SOCKET s, int family, bool dgram, int pid) {
 }
 
 static void pty_closed_locked(HostSock& h, int refs);
+static void fifo_closed_locked(HostSock& h);
 static void drop_ref_locked(int id) {
     auto it = g_socks.find(id);
     if (it == g_socks.end()) return;
@@ -133,6 +137,7 @@ static void drop_ref_locked(int id) {
     int left = --h->refs;
     if (h->pty) pty_closed_locked(*h, left);
     if (left > 0) return;
+    if (h->fifo) fifo_closed_locked(*h);
     for (auto& c : {it->second->in, it->second->out}) if (c) c->gone = true;
     closesocket(it->second->s);
     g_socks.erase(it);
@@ -179,8 +184,10 @@ static Bytes guest_addr(const u8* h, int len) {
 }
 
 #include "linux_pty.inc"
+#include "linux_fifo.inc"
 static int host_poll(const HostSock& h, int events) {
     if (h.pty) return pty_poll(h, events);
+    if (h.fifo) return fifo_poll(h, events);
     int r = h.rd_shut ? (POLLIN_ | POLLRDHUP_) : 0;
     WSAPOLLFD p{h.s, POLLRDNORM | POLLWRNORM, 0};
     if (WSAPoll(&p, 1, 0) > 0) {
@@ -232,7 +239,7 @@ static void wait_sockets(const std::vector<std::shared_ptr<HostSock>>& hs, const
             hs[i]->base = b;
         }
         // receive, disconnect, accept; send; abort, closed here, connection failed
-        bool pty = hs[i]->pty != nullptr;
+        bool pty = hs[i]->pty || hs[i]->fifo;
         if (pty && (p[i].events & POLLOUT_)) us = us < 0 || us > 2000 ? 2000 : us; // full: nothing tells when it is not any more
         ULONG ev = ((p[i].events & (POLLIN_ | POLLRDHUP_)) ? 0x01 | 0x08 | 0x80 : 0) | (!pty && (p[i].events & POLLOUT_) ? 0x04 : 0) | 0x10 | 0x20 | 0x100;
         q->items[q->n++] = {(HANDLE)b, ev, 0};
@@ -340,6 +347,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         bool local = fam == 1 && type == 2;
         SOCKET s = new_socket(local ? AF_INET : af, type, (int)q.c);
         if (s == INVALID_SOCKET) return fail(wsa_errno());
+        if (type == 2 && !local && g_net_ip) setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (char*)&g_net_ip, 4); // else it might be a tunnel
         sockaddr_in port{};
         if (local) {
             port.sin_family = AF_INET;
@@ -376,6 +384,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         return r;
     }
     if (q.op == N_PTY && !q.id) { r.ret = q.a < 0 ? pty_new(pid, &r.extra) : pty_open_slave(pid, (int)q.a); return r; }
+    if (q.op == N_FIFO && !q.id) { r.ret = fifo_open(pid, addr, (int)q.a); return r; }
     if (q.op == N_PAIR) { r.ret = host_pair(pid, q.a != 0, &r.extra); return r; }
     if (q.op == N_POLL) {
         *rdata = data;
@@ -406,6 +415,13 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         case N_SEND: return fail(pty_write(*h, data));
         case N_RECV: { i64 got = pty_read(*h, (size_t)std::min<i64>(q.b, NET_MAX_IO), rdata, &r.extra); return fail(got); }
         case N_PTY: return fail(pty_ioctl(*h, (u32)q.a, q.b, data, rdata));
+        default: return fail(-88);
+    }
+    if (h->fifo) switch (q.op) {
+        case N_SEND: return fail(fifo_write(*h, data));
+        case N_RECV: { i64 got = fifo_read(*h, (size_t)std::min<i64>(q.b, NET_MAX_IO), rdata); return fail(got); }
+        case N_AVAIL: { std::lock_guard<std::mutex> lk(h->fifo->mu); return fail((i64)h->fifo->data.size()); }
+        case N_FIFO: return fail(fifo_met(*h));
         default: return fail(-88);
     }
     SOCKET s = h->s;
@@ -514,6 +530,32 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
             // let two programs listen on one port.
             h->reuse = data.size() >= 4 && *(const u32*)data.data();
             return r;
+        }
+        if (q.a == 0 && ((q.b >= 32 && q.b <= 36) || q.b == 42 || q.b == 45) && h->dgram) { // multicast, by which apps find each other in the local network
+            const u32* v = (const u32*)data.data();
+            size_t n = data.size();
+            u32 group[3];
+            int op = (int)q.b;
+            if (op >= 42) { // MCAST_JOIN_GROUP, MCAST_LEAVE_GROUP: struct group_req, the interface and then a socket address
+                if (n < 16 || *(const u16*)(data.data() + 8) != 2) return fail(-22);
+                group[0] = v[3]; group[1] = 0; group[2] = v[0];
+                v = group; n = 12;
+                op = op == 42 ? 35 : 36;
+            }
+            if (op == 33 || op == 34) { // IP_MULTICAST_TTL, IP_MULTICAST_LOOP: a byte or an int
+                DWORD x = n >= 4 ? *v : n ? data[0] : 0;
+                return fail(setsockopt(s, IPPROTO_IP, op == 33 ? IP_MULTICAST_TTL : IP_MULTICAST_LOOP, (char*)&x, sizeof x) ? wsa_errno() : 0);
+            }
+            if (n < 4 || (op != 32 && n < 8)) return fail(-22);
+            // struct ip_mreqn: group, own address, number of the interface; or without the last one; or IP_MULTICAST_IF with the address alone
+            u32 mine = n >= 8 ? v[1] : v[0];
+            bool lo = n >= 12 && v[2] == 1;
+            if (!mine) mine = lo ? htonl(INADDR_LOOPBACK) : g_net_ip;
+            if (op == 32) return fail(setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (char*)&mine, 4) ? wsa_errno() : 0);
+            ip_mreq m;
+            m.imr_multiaddr.s_addr = v[0];
+            m.imr_interface.s_addr = mine;
+            return fail(setsockopt(s, IPPROTO_IP, op == 35 ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, (char*)&m, sizeof m) ? wsa_errno() : 0);
         }
         if (!map_opt(q.a, q.b, &l, &o)) return r;
         if (o == SO_LINGER && l == SOL_SOCKET && data.size() >= 8) {
@@ -1269,7 +1311,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         ep = it->second.ep;
         nb = it->second.nonblock;
         if ((nr >= 232 && nr <= 281) || nr == 441) { if (!ep) RET(-22); }
-        else if (s && s->family >= PTY_FAMILY) RET(-88);
+        else if (s && s->family >= FIFO_FAMILY) RET(-88);
         else if (!s) {
             if (!it->second.is_logd) RET(-88);
             if (nr == 54) RET(0);
@@ -1731,6 +1773,27 @@ static void write_resolv_conf() {
 }
 
 // Opens /dev/ptmx (n < 0) or /dev/pts/<n>. `noctty`: O_NOCTTY.
+static bool is_fifo(const NetSock& s) { return s.family > FIFO_FAMILY && s.family < PTY_FAMILY; }
+// The named pipe whose file h is. To open one end takes until somebody opens the other.
+static long long fifo_open_guest(HANDLE h, u32 acc, bool nonblock, FdObj* o) {
+    BY_HANDLE_FILE_INFORMATION bi;
+    if (!GetFileInformationByHandle(h, &bi)) return win_errno();
+    Bytes key((u8*)&bi.dwVolumeSerialNumber, (u8*)&bi.dwVolumeSerialNumber + 4);
+    key.insert(key.end(), (u8*)&bi.nFileIndexHigh, (u8*)&bi.nFileIndexHigh + 8);
+    int how = acc == 0 ? 1 : acc == 1 ? 2 : 3;
+    long long id = net_call({N_FIFO, 0, how}, key).ret;
+    if (id < 0) return id;
+    auto s = std::make_shared<NetSock>();
+    s->id = (int)id;
+    s->family = FIFO_FAMILY + how;
+    if (how != 3 && !(how == 1 && nonblock)) for (Ctx* c = cur_ctx(); !net_call({N_FIFO, s->id}).ret;) {
+        if (nonblock) return -6;
+        if (interrupted(c)) { if (net_call({N_FIFO, s->id}).ret) break; return -4; } // its end may be the signal
+        Sleep(1);
+    }
+    o->net = s;
+    return 0;
+}
 static long long pty_open(int n, bool noctty, FdObj* o) {
     NetRep r = net_call({N_PTY, 0, n});
     if (r.ret < 0) return r.ret;

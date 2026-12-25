@@ -2630,3 +2630,33 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 首次进世界的头 30 秒仍会掉到几帧（正在翻译）。游戏进程仍占约 2.6–2.8 GB。
 - PiliPlus 启动 3.5–4.0 秒，没有变慢。
 - 工具：`bt.exe <winpid>`（准确展开所有线程的调用栈，查锁死用；`bt.cpp`、`bt.ps1`）、`miss.py`（一条线程因什么目标进 `dispatch`）、`swaps.sh`（准确的帧率，要 `X86DBT_GLSTAT=1`）、`mccold.sh`/`mcgo.sh`/`mcfps.sh`/`mcwalk.sh`（Minecraft 的对比流程）。
+
+### M6.14 常用应用兼容性（12-25，第二批）
+
+从各家官网和 F-Droid 下载了 23 个应用，逐个安装、启动、截图。国内应用的协议没有替用户同意，所以大多只看到协议页。
+
+| 应用 | 结果 |
+|---|---|
+| 微信 8.0.81、支付宝、淘宝、B 站、百度地图、WPS、QQ 音乐（都是 arm64） | 能启动，停在登录或隐私协议页 |
+| 抖音 32.2.6（官网包名是 `com.ss.android.ugc.aweme.mobile`） | 能刷视频；刚装好的头几分钟很卡，之后 40–53 帧/秒；重启后崩溃过一次，用户碰到过一次“无法加载”，都没有查清 |
+| Telegram、Signal、Element、K-9、AntennaPod、NewPipe、Organic Maps、VLC、mpv、LocalSend、RetroArch、Firefox | 能启动到首页、引导页或权限提示 |
+| KOReader | 能启动，停在“允许管理所有文件” |
+| 京东 | 装不上：官网的包只有 32 位库，这里只有 64 位 |
+| 优酷 | 自己退出，提示“您的安装包非32位安装包”。`Build` 里的架构已经是 arm64-v8a，它查的是别的；没有去拆它，也没有改设备属性 |
+
+修好的：
+
+- **画面服务崩溃（KOReader）**：应用用 16 位色的缓冲时，ANGLE 不给它建图像，surfaceflinger 随即 `SIGABRT`，整个安卓界面跟着重启。
+  - `linux_gl.inc`：565、888 在显卡上改用 RGBA，CPU 读写时转换（`GlBuffer::wide`）。
+  - 视频的 YUV（YV12、NV21、YCbCr_420_888）以前没有做，现在在 CPU 上转成 RGBA（`yuv_to_rgba`，SSE2）。`MediaCodec` 直接输出到窗口能用了：360p 约 100 帧/秒，720p（画面简单）约 116 帧/秒。色彩按行数选 BT.601 或 BT.709，不看缓冲自己的说明；没有 HDR。
+  - 不认识的格式显示成黑色，不再让系统崩溃。
+- **多重采样的显示配置**（Telegram 的开头图标是空的）：以前一个都没有，要求它的应用就不画。现在有 4 倍采样的三种，是真的采样（`GlSurface::config` 3，合并在 `copy_flipped`）。只有明确要求的应用才会选到。
+- **命名管道 `mkfifo`**（Element 一启动就崩溃，Realm 数据库要用）：以前 `mknod` 没有实现。`linux_fifo.inc`，做法和伪终端一样；文件用 Windows 的“系统”属性标记。
+- **应用换任务时窗口被拆掉**（K-9）：第一个页面结束、马上在新任务里继续的应用，窗口会消失。`Windows.java` 的 `gone()` 等最多 0.3 秒，找同一应用的新任务接着用。
+- **应用先按手机尺寸启动、再改成标签页的尺寸**：Telegram 在平板布局里因此是空的。现在一开始就用标签页的尺寸（`app_config`）。
+- **网卡选错**：开着代理或 VPN 时，安卓看到的是虚拟网卡的地址（198.18.0.1）。现在优先选有网关的以太网或 Wi-Fi；DNS 仍用 Windows 首选的那个。连接本身一直是 Windows 决定怎么走，没有变。
+- **组播**：以前加入组播只是假装成功。现在 `IP_ADD_MEMBERSHIP`、`MCAST_JOIN_GROUP` 等是真的（只有 IPv4）。LocalSend 因此能发现局域网里的设备。Windows 上同时开着 LocalSend 时端口冲突，要关掉一个。
+
+- 测试：`test-gl.c` 的多重采样，`ubuntu-test.sh` 的命名管道和组播。YUV 和窗口的两处没有自动测试，是人工看的。
+- 知道但没做：surfaceflinger 崩溃重启后，媒体库进程报过 `SQLITE_PROTOCOL`；Firefox 单独跑时主进程约 1.2 GB，8 GB 的机器上和别的应用一起开过一次把提交内存用光，安卓按保护措施自己结束了。
+- 工具：`many2.sh <名:包名:秒>...`（装、开、截图、卸）、`shots.sh`（开后隔几秒截图）、`warm.sh`（重启后的帧率）、`ag.py`（整个进程按调用栈汇总）、`axml.py`（APK 的包名和入口）、`memw.ps1`。

@@ -108,12 +108,23 @@ static void app_identity(HWND w, const std::string& package) {
 static void end_app(AppWin& a);
 #include "linux_tabs.inc"
 #include "linux_away.inc"
-static void app_config() { // what a new window is like: that of a phone, one unit of Android is 1/96 inch
+// What a new window is like: a tab has the size of its group, else it is that of a phone. One unit of Android is 1/96
+// inch. An app that starts with another size than it gets at once draws everything twice, and some are confused by it.
+static void app_config(bool always = true) {
+    static std::vector<int> told;
+    auto say = [&](std::vector<int> v) { if (always || v != told) { told = v; link_put(LINK_IN, MSG_WIN_CONFIG, v.data(), (u32)v.size() * 4); } };
     UINT dpi = GetDpiForWindow(g_frame);
+    if (HWND home = g_tabs_on ? tab_home() : nullptr) {
+        RECT c;
+        GetClientRect(home, &c);
+        int w = c.right & ~1, h = (c.bottom - bar_height(home)) & ~1;
+        if (IsIconic(home) || w < 100 || h < 100) return;
+        return say({w, h, MulDiv(160, GetDpiForWindow(home), 96), 1});
+    }
     RECT area;
     SystemParametersInfoA(SPI_GETWORKAREA, 0, &area, 0);
     int h = std::min<int>(MulDiv(800, dpi, 96), (area.bottom - area.top) * 85 / 100 - bar_height(g_frame)), w = std::min<int>(MulDiv(412, dpi, 96), h);
-    app_send(MSG_WIN_CONFIG, {w & ~1, h & ~1, MulDiv(160, dpi, 96)});
+    say({w & ~1, h & ~1, MulDiv(160, dpi, 96), 0});
 }
 static void app_fit(AppWin& a, int w, int h) { // the window around a display of this size
     SIZE all = frame_size(a.frame, w, h);
@@ -358,6 +369,7 @@ static void main_tick() { // Android's main screen follows its window
 }
 static void app_tick() {
     main_tick();
+    if (g_app_mode >= 0) app_config(false);
     for (auto& i : g_apps) {
         AppWin& a = *i.second;
         AppScreen* s = app_screen(a.display);

@@ -1076,7 +1076,7 @@ static long long do_chmod(int fd, const char* path, bool follow, u32 mode) {
     if (link) return -95;
     BY_HANDLE_FILE_INFORMATION bi;
     bool dir = GetFileInformationByHandle(h, &bi) && (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
-    set_mode(h, (dir ? 0040000 : 0100000) | (mode & 07777));
+    set_mode(h, (dir ? 0040000 : bi.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM ? 0010000 : 0100000) | (mode & 07777));
     CloseHandle(h);
     return 0;
 }
@@ -2195,6 +2195,8 @@ static int pts_number(const std::string& gp) { // of /dev/pts/<n>, or -2
     return atoi(gp.c_str() + 9);
 }
 static long long pty_open(int n, bool noctty, FdObj* o);
+static bool is_fifo(const NetSock& s);
+static long long fifo_open_guest(HANDLE h, u32 acc, bool nonblock, FdObj* o);
 static long long pty_ioctl_guest(const std::shared_ptr<NetSock>& s, u32 op, u64 arg);
 static bool pty_stat(const std::string& gp, LinuxStat64* st) { // the same for the name as for a descriptor: ttyname() compares
     int n = gp == "/dev/ptmx" || gp == "/dev/pts/ptmx" ? -1 : pts_number(gp);
@@ -2317,6 +2319,15 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
             return open_dir(gp, cloexec);
         }
         if (attr != INVALID_FILE_ATTRIBUTES && (flags & O_DIRECTORY_)) return -20;
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_SYSTEM) && (flags & (O_CREAT_ | O_EXCL_)) != (O_CREAT_ | O_EXCL_)) { // a named pipe
+            HANDLE h = CreateFileA(hp.c_str(), FILE_READ_ATTRIBUTES, 7, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return win_errno();
+            long long e = fifo_open_guest(h, obj.acc, obj.nonblock, &obj);
+            CloseHandle(h);
+            if (e) return e;
+            std::lock_guard<std::mutex> lk(g_fd_mu);
+            return alloc_fd_locked(std::move(obj));
+        }
         DWORD access = (flags & 3) == 0 ? GENERIC_READ : (flags & 3) == 1 ? GENERIC_WRITE | FILE_READ_ATTRIBUTES | FILE_READ_EA : GENERIC_READ | GENERIC_WRITE;
         DWORD disp = OPEN_EXISTING;
         if (flags & O_CREAT_) disp = (flags & O_EXCL_) ? CREATE_NEW : OPEN_ALWAYS;
@@ -2378,6 +2389,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         if (o.is_tty) { st->st_mode = 0020620; st->st_rdev = 0x8800; st->st_ino = 3; return 0; }
         if (o.is_devnull) { st->st_mode = 0020666; st->st_rdev = 0x103; st->st_ino = 4; return 0; }
         if (o.net && pty_stat(o.guest_path, st)) return 0;
+        if (o.net && is_fifo(*o.net)) return file_stat(-100, o.guest_path.c_str(), 0, st);
         if (o.net) { st->st_mode = 0140777; st->st_ino = 5; return 0; }
         if (o.is_pipe) { st->st_mode = 0010600; st->st_ino = (u64)o.h; return 0; }
         if (o.is_vfile) { st->st_mode = 0100444; return 0; }
@@ -3423,6 +3435,19 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (nr == 316 && (a4 & 1) && path_exists(t)) RET(-17); // RENAME_NOREPLACE
         if (nr == 316 && (a4 & ~1ull)) RET(-22);
         RET(rename_path(f, t));
+    }
+    case 133: case 259: { // mknod, mknodat
+        std::string gp;
+        if (long long e = nr == 133 ? at_path(-100, (const char*)a0, false, &gp) : at_path((int)a0, (const char*)a1, false, &gp)) RET(e);
+        u32 mode = (u32)(nr == 133 ? a1 : a2), type = mode & 0170000;
+        if (g_symlinks.has(gp) || path_exists(gp)) RET(-17);
+        if (type == 0020000 || type == 0060000) RET(-1); // devices
+        if (type && type != 0100000 && type != 0010000 && type != 0140000) RET(-22);
+        HANDLE h = CreateFileA(guest_to_host(gp).c_str(), GENERIC_READ | GENERIC_WRITE, 7, nullptr, CREATE_NEW, type == 0010000 ? FILE_ATTRIBUTE_SYSTEM : FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) RET(win_errno());
+        set_mode_new(h, (type ? type : 0100000) | (mode & 07777 & ~g_umask));
+        CloseHandle(h);
+        RET(0);
     }
     case 83: case 258: { // mkdir, mkdirat
         std::string gp;

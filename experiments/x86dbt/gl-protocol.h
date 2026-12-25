@@ -37,14 +37,14 @@ enum {
     GLC_CREATE_CONTEXT = 1000, // share, version -> context
     GLC_DESTROY_CONTEXT,
     GLC_MAKE_CURRENT,          // context, draw, read -> ok
-    GLC_CREATE_SURFACE,        // width, height (0: of a window), depth and stencil -> surface
+    GLC_CREATE_SURFACE,        // width, height (0: of a window), 1: with depth and stencil, 2: and 4 samples -> surface
     GLC_DESTROY_SURFACE,
     GLC_SURFACE_SIZE,          // surface, width, height: of the window -> ok
     GLC_SURFACE_BUFFER,        // surface, buffer: one of the window's
     GLC_SURFACE_FORGET,        // surface, buffer
     GLC_SWAP,                  // surface, buffer: the picture goes into it
     GLC_FLUSH,                 // everything so far is on its way, and in memory if the CPU reads it
-    GLC_IMPORT,                // id, handle, size, width, height, stride, format, usage -> ok
+    GLC_IMPORT,                // id, handle, size, width, height, stride, format, usage; of a video: where U and V are, bytes of a row, of a row of those, from one to the next -> ok
     GLC_RELEASE,               // id
     GLC_IMAGE_TARGET,          // target, buffer id, image, is a renderbuffer
     GLC_CREATE_IMAGE,          // target, name, level -> image
