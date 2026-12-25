@@ -141,6 +141,7 @@ struct alignas(64) Ctx {
     HANDLE wake_ev;             // ends its waits when a signal comes, see poke_thread
     HANDLE io_ev;               // for its pipe reads and writes, see pipe_io
     HANDLE poll_ev;             // ends a wait for sockets, see poll_round
+    int poll_number;            // its name, for other processes
     HANDLE poll_ev_there;       // the same in the process that owns the sockets
     std::atomic<bool> cancellable;   // in a pipe read or write that may be cancelled
     std::atomic<void*> futex_addr;   // what it waits on, if it does

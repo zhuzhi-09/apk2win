@@ -101,8 +101,9 @@ static void drm_flip_event(DrmFile& f, u64 user) {
     e.sec = (u32)(ms / 1000); e.usec = (u32)(ms % 1000 * 1000);
     std::array<u8, 32> a;
     memcpy(a.data(), &e, 32);
-    std::lock_guard<std::mutex> lk(f.mu);
-    f.events.push_back(a);
+    { std::lock_guard<std::mutex> lk(f.mu);
+      f.events.push_back(a); }
+    pipe_changed(DRM_NEWS);
 }
 
 static u32 drm_add_gem(DrmFile& f, HANDLE section, u64 size, u64 id) {

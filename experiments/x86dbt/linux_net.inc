@@ -984,7 +984,9 @@ struct PollItem { int fd; int events; int revents; };
 static HANDLE root_process();
 static i64 poll_event(Ctx* c) { // the thread's event, as the process with the sockets knows it
     if (!c->poll_ev) {
-        c->poll_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        c->poll_number = POLL_EVENTS - (int)InterlockedIncrement(&g_sh->poll_events);
+        c->poll_ev = sig_event(c->poll_number, true);
+        ResetEvent(c->poll_ev);
         if (in_first_process()) c->poll_ev_there = c->poll_ev;
         else DuplicateHandle(GetCurrentProcess(), c->poll_ev, root_process(), &c->poll_ev_there, 0, FALSE, DUPLICATE_SAME_ACCESS);
     }
@@ -1002,6 +1004,8 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
     std::vector<std::shared_ptr<TimerFd>> timers;
     std::vector<std::shared_ptr<Inotify>> notes;
     Bytes req;
+    std::vector<u64> pipes;
+    std::vector<int> places; // see pipe_wait
     bool blind = false; // something here gives no notice: look again soon
     if (us < 0 || us > 1000000) us = 1000000;
     {
@@ -1018,15 +1022,19 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
             else if (o.ev) evs.push_back(o.ev);
             else if (o.timer) timers.push_back(o.timer);
             else if (o.notify) notes.push_back(o.notify);
-            else if (!o.fence && !(o.net && o.net->silent)) blind = true;
+            else if (o.is_pipe && o.id) pipes.push_back(o.id);
+            else if (o.input || o.drm) pipes.push_back(o.input ? INPUT_NEWS : DRM_NEWS);
+            else if (o.is_tty || o.is_pipe || o.binder || o.pidfd || o.is_fuse || o.link) blind = true; // anything else is ready now or never
         }
     }
     if (!notes.empty()) notify_awake();
     bool wait = us != 0;
-    i64 there = net.empty() ? 0 : poll_event(c);
+    i64 there = net.empty() && pipes.empty() ? 0 : poll_event(c);
+    if (net.empty() && !pipes.empty()) hs.push_back(c->poll_ev);
     HANDLE mine = net.empty() ? c->wake_ev : c->poll_ev;
     // Listed first and looked at then, so that nothing is missed.
     if (wait) {
+        for (u64 id : pipes) if (int k = pipe_wait(id, c->poll_number); k >= 0) places.push_back(k); else blind = true;
         if (edge_seq) { std::lock_guard<std::mutex> lk(g_fd_mu); g_edge_waiters.add(mine); if (g_edge_seq != *edge_seq) us = 0; }
         for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.add(mine); }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.add(mine); if (t->at) us = std::min(us, std::max<i64>(t->at - now_us(), 0)); }
@@ -1038,12 +1046,13 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
         n += items[i].revents != 0;
     }
     if (blind || (!net.empty() && hs.size() > 1)) us = std::min<i64>(us, 5000);
+    if (!pipes.empty()) us = std::min<i64>(us, 100000); // a writer that was killed says nothing
     if (net.empty()) {
         if (!n && us) {
             size_t count = hs.size();
             hs.push_back(nullptr); // wait_us needs it
             DWORD k = wait_us(hs.data(), (DWORD)count, us);
-            if (k && k < count) SetEvent(hs[k]); // for the next look, which takes it
+            if (k && k < count && hs[k] != c->poll_ev) SetEvent(hs[k]); // for the next look, which takes it
         }
     } else {
         Bytes out;
@@ -1054,6 +1063,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
         }
     }
     if (wait) {
+        for (int k : places) pipe_wait_over(k);
         if (edge_seq) { std::lock_guard<std::mutex> lk(g_fd_mu); g_edge_waiters.remove(mine); }
         for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.remove(mine); }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.remove(mine); }

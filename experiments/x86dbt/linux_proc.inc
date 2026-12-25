@@ -69,7 +69,9 @@ struct LinkRing { volatile LONG mu, head, tail; u8 data[1 << 20]; }; // see linu
 struct AppBuffer { u64 id, size; HANDLE section; u32 width, height, stride; }; // handle of the first process
 struct AppScreen { volatile LONG display, mu, seq; int current; u32 next; AppBuffer buffers[6]; }; // see linux_windows.inc
 struct MemfdSeals { volatile LONG64 id; volatile LONG seals, no_access; };
+struct PipeWait { volatile LONG64 id; volatile LONG ev, pid; }; // someone polls this pipe, see pipe_changed
 struct Shared {
+    PipeWait pipe_waits[256]; volatile LONG pipe_waiters, poll_events;
     MemfdSeals memfds[4096];   // by the id, of those that have any; see memfd_may
     SoundRing sound;
     AppScreen apps[32];
@@ -259,6 +261,51 @@ static void close_host_sockets();
 static void drop_file_locks();
 
 // Ends this process with a wait(2) status.
+// Windows tells nobody when there is something in a pipe, so whoever polls one is put down in g_sh->pipe_waits, with the
+// number of its event (see poll_event), and who has written, read or closed looks there. Pipes from outside have no id.
+static HANDLE sig_event(int pid, bool create);
+static const u64 INPUT_NEWS = 1, DRM_NEWS = 2; // ids like those of pipes, for our own devices
+static const int POLL_EVENTS = -100000; // names of these events, for sig_event
+static struct { std::mutex mu; std::map<LONG, HANDLE> known; } g_poll_events; // of other threads and processes
+static int pipe_wait(u64 id, int ev) { // the place, or -1: no room
+    for (int i = 0; i < (int)std::size(g_sh->pipe_waits); i++) {
+        PipeWait& w = g_sh->pipe_waits[i];
+        if (w.pid || InterlockedCompareExchange(&w.pid, (LONG)g_pid, 0)) continue;
+        w.ev = ev;
+        InterlockedIncrement(&g_sh->pipe_waiters);
+        InterlockedExchange64(&w.id, (i64)id);
+        return i;
+    }
+    return -1;
+}
+static void pipe_wait_over(int i) {
+    PipeWait& w = g_sh->pipe_waits[i];
+    if (InterlockedExchange64(&w.id, 0)) InterlockedDecrement(&g_sh->pipe_waiters);
+    InterlockedExchange(&w.pid, 0);
+}
+static void free_pipe_waits(int pid) { for (int i = 0; g_sh->pipe_waiters > 0 && i < (int)std::size(g_sh->pipe_waits); i++) if (g_sh->pipe_waits[i].pid == pid) pipe_wait_over(i); }
+static void pipe_changed(u64 id) {
+    if (!id || g_sh->pipe_waiters <= 0) return;
+    for (PipeWait& w : g_sh->pipe_waits) {
+        if (w.id != (i64)id) continue;
+        LONG ev = w.ev;
+        std::lock_guard<std::mutex> lk(g_poll_events.mu);
+        if (g_poll_events.known.size() > 200) { for (auto& k : g_poll_events.known) if (k.second) CloseHandle(k.second); g_poll_events.known.clear(); }
+        HANDLE& h = g_poll_events.known[ev];
+        if (!h) h = sig_event(ev, false);
+        if (h) SetEvent(h);
+    }
+}
+static void pipes_at_exit() { // who waits for the end of one hears of it now
+    std::vector<u64> ids;
+    std::unique_lock<std::mutex> lk(g_fd_mu, std::try_to_lock);
+    if (!lk) return;
+    // Closed in any case, also when nobody waits yet: who begins to after this looks, and has to see the end then.
+    for (auto& f : g_fds) if (f.second.is_pipe && f.second.id) { CloseHandle(f.second.h); f.second.h = INVALID_HANDLE_VALUE; ids.push_back(f.second.id); }
+    lk.unlock();
+    for (u64 id : ids) pipe_changed(id);
+}
+
 [[noreturn]] static void exit_proc(int status) {
     if (g_me && getenv("X86DBT_EXIT")) fprintf(stderr, "[dbt] %llu blocks in %.0f ms, pages written to %llu in %.0f ms, blocks taken back %llu\n[dbt] process %d (%s), thread %s: %s %d\n", (unsigned long long)st_blocks, qpc_ms(st_xlate_ticks), (unsigned long long)st_jit_inval, qpc_ms(st_inval_ticks), (unsigned long long)st_taken_back, g_me->pid, g_sh->names[g_me - g_sh->procs].comm, cur_ctx() ? cur_ctx()->comm : "?", status & 0x7F ? "ended by signal" : "exits with", status & 0x7F ? status & 0x7F : status >> 8);
     writeback_at_exit();
@@ -273,6 +320,8 @@ static void drop_file_locks();
     if (g_me) {
         unregister_threads(g_me->pid);
         free_futex_waits(g_me->pid);
+        free_pipe_waits(g_me->pid);
+        pipes_at_exit();
         for (auto& p : g_sh->procs) // the slot may be getting a new owner this moment
             if (p.state && InterlockedCompareExchange((volatile LONG*)&p.ppid, 1, g_me->pid) == g_me->pid && p.state == 2) p.state = 0;
         i64 u, s;
@@ -1401,6 +1450,7 @@ static long long read_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
         BOOL ok = v.pipe ? pipe_io(c, v.h, false, (void*)buf, want, &n) : ReadFile(v.h, (void*)buf, want, &n, nullptr);
         DWORD e = GetLastError();
         if (ok && !want) continue;
+        if (ok && v.pipe) pipe_changed(v.id); // there is room again
         if (ok) return n;
         if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) return 0;
         if (e != ERROR_OPERATION_ABORTED || interrupted(c)) return win_errno(e);
@@ -1419,7 +1469,7 @@ static bool pipe_info(HANDLE h, PipeLocalInfo* info) {
 // A blocked write that a signal cancels may have been read in part, and Windows does not say
 // how much. So only write what fits, and wait for room with a single byte.
 // `outside`: a reader there may wait with a large buffer, which looks like a full pipe.
-static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, bool outside, u64 buf, u64 len) {
+static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, bool outside, u64 id, u64 buf, u64 len) {
     u64 done = 0;
     while (done < len) {
         u64 want = std::min<u64>(len - done, 65536);
@@ -1442,6 +1492,7 @@ static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, bool outside, u64 b
             return e;
         }
         done += n;
+        pipe_changed(id);
         if (done < len && interrupted(c)) break;
     }
     return (long long)done;
@@ -1449,7 +1500,7 @@ static long long write_pipe(Ctx* c, HANDLE h, bool nonblock, bool outside, u64 b
 
 static long long write_handle(Ctx* c, const FdView& v, u64 buf, u64 len) {
     HANDLE h = v.hw != INVALID_HANDLE_VALUE ? v.hw : v.h;
-    if (v.pipe && len) return write_pipe(c, h, v.nonblock, v.outside, buf, len);
+    if (v.pipe && len) return write_pipe(c, h, v.nonblock, v.outside, v.id, buf, len);
     OVERLAPPED end{};
     end.Offset = end.OffsetHigh = 0xFFFFFFFF;
     DWORD n = 0;
@@ -1655,6 +1706,7 @@ static void close_obj(FdObj& o) {
         if (o.h != INVALID_HANDLE_VALUE) CloseHandle(o.h);
         if (o.hw != INVALID_HANDLE_VALUE) CloseHandle(o.hw);
     }
+    if (o.is_pipe) pipe_changed(o.id);
 }
 
 static FdObj dup_obj(const FdObj& o) {
@@ -2505,6 +2557,8 @@ static void forget_waiters() {
     g_timers.clear();
     new (&g_symlinks.mu) decltype(g_symlinks.mu);
     kept_after_fork();
+    new (&g_poll_events.mu) std::mutex;
+    g_poll_events.known.clear(); // these handles are the parent's
 }
 
 static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls) {
@@ -2763,7 +2817,7 @@ static long long do_wait4(Ctx* c, int want, u32* status, u64 options, u64 rusage
                 if (keep) { if (status) *status = (u32)st; return it->first; }
                 g_child_utime += u;
                 g_child_stime += s;
-                if (p) { if (st == 9) { unregister_threads(p->pid); free_futex_waits(p->pid); } InterlockedExchange(&p->state, 0); }
+                if (p) { if (st == 9) { unregister_threads(p->pid); free_futex_waits(p->pid); free_pipe_waits(p->pid); } InterlockedExchange(&p->state, 0); }
                 int pid = it->first;
                 CloseHandle(it->second);
                 g_children.erase(it);
@@ -3213,6 +3267,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         w.h = CreateFileA(name.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &sa, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (w.h == INVALID_HANDLE_VALUE) { CloseHandle(r.h); RET(-24); }
         r.is_pipe = w.is_pipe = true;
+        r.id = w.id = new_shared_key();
         r.guest_path = w.guest_path = "pipe:[1]";
         w.acc = 1;
         u64 fl = nr == 293 ? a1 : 0;

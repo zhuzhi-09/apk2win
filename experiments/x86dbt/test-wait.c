@@ -230,11 +230,50 @@ static void seals(void) {
     printf("[%s] seals of a memfd\n", ok ? "PASS" : "FAIL");
     close(f), close(g);
 }
+// A pipe beside a socket, as Android's daemons wait: what comes is seen at once, also from another process, and so is its end.
+static void pipes(void) {
+    int s[2], p[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, s);
+    pipe(p);
+    double worst[3] = {0}, total = 0;
+    int ok = 1;
+    pid_t k = fork();
+    if (!k) {
+        close(p[0]);
+        for (int i = 0; i < 20; i++) { usleep(15000); double t = now(); write(p[1], &t, sizeof t); }
+        usleep(15000);
+        double t = now();
+        write(s[1], &t, sizeof t); // and then it ends, and the pipe with it
+        _exit(0);
+    }
+    close(p[1]);
+    for (int with = 1; with >= 0; with--) {
+        struct pollfd f[2] = {{p[0], POLLIN, 0}, {s[0], POLLIN, 0}};
+        double t;
+        for (int i = 0; i < 10; i++) {
+            ok &= poll(f, 1 + with, 1000) == 1 && f[0].revents == POLLIN && read(p[0], &t, sizeof t) == sizeof t;
+            t = now() - t;
+            total += t;
+            if (t > worst[with]) worst[with] = t;
+        }
+    }
+    double ended = 0;
+    read(s[0], &ended, sizeof ended);
+    struct pollfd f = {p[0], POLLIN, 0};
+    ok &= poll(&f, 1, 3000) == 1 && f.revents & POLLHUP;
+    worst[2] = now() - ended;
+    waitpid(k, 0, 0);
+    ok &= total / 20 < 2 && worst[2] < 60;
+    bad += !ok;
+    printf("[%s] a pipe is seen after %.3f ms (at most %.3f alone, %.3f beside a socket), its end after %.3f ms\n", ok ? "PASS" : "FAIL", total / 20, worst[0], worst[1], worst[2]);
+    close(p[0]), close(s[0]), close(s[1]);
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "signals")) return !signals_are_new();
     exec_signals();
     traps();
     seals();
+    pipes();
     pi_mutex();
     timers();
     edges();

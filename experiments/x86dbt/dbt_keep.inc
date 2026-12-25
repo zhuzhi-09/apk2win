@@ -170,8 +170,11 @@ static KeptPlace kept_place(u64 pc) {
 }
 
 static void kept_read(KeptLib& l) { // what the file has now; g_kept.mu held
-    HANDLE f = CreateFileW(std::filesystem::u8path(l.path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE f = CreateFileW(std::filesystem::u8path(l.path).c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    SetFileTime(f, nullptr, &now, nullptr); // Windows itself may not note it; see kept_clean
     LARGE_INTEGER n{};
     GetFileSizeEx(f, &n);
     HANDLE m = n.QuadPart > (i64)sizeof(KeptFile) ? CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
@@ -215,8 +218,13 @@ static std::string kept_name(const std::string& guest) { // of the file for this
     snprintf(id, sizeof id, "-%lx%08lx-%lx-%lx%08lx.kept", a.nFileIndexHigh, a.nFileIndexLow, a.nFileSizeLow, a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime);
     return name + id;
 }
-static void kept_clean() { // files of libraries that are gone or have changed, or of another version of all this
+// Files of libraries that are gone or have changed, or of another version of all this, and what was not used for the
+// longest time when it is more than 2 GB together (X86DBT_KEEP_MB).
+static void kept_clean() {
     const std::filesystem::path dir = std::filesystem::u8path(g_rootfs + ".kept");
+    struct Old { u64 used, size; std::filesystem::path p; };
+    std::vector<Old> rest;
+    u64 all = 0;
     WIN32_FIND_DATAW d;
     HANDLE s = FindFirstFileW((dir / L"*.kept").c_str(), &d);
     if (s == INVALID_HANDLE_VALUE) return;
@@ -230,9 +238,19 @@ static void kept_clean() { // files of libraries that are gone or have changed, 
         CloseHandle(f);
         k.library[sizeof k.library - 1] = 0;
         if (!whole || memcmp(k.magic, KEPT_MAGIC, 7)) continue; // just being made, or not ours
-        if (memcmp(k.magic, KEPT_MAGIC, 8) || k.translator != g_kept.translator || std::filesystem::u8path(kept_name(k.library)) != std::filesystem::path(d.cFileName)) DeleteFileW(p.c_str()); // fails while it is in use
+        if (memcmp(k.magic, KEPT_MAGIC, 8) || k.translator != g_kept.translator || std::filesystem::u8path(kept_name(k.library)) != std::filesystem::path(d.cFileName)) { DeleteFileW(p.c_str()); continue; } // fails while it is in use
+        rest.push_back({(u64)d.ftLastAccessTime.dwHighDateTime << 32 | d.ftLastAccessTime.dwLowDateTime, (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow, p});
+        all += rest.back().size;
     } while (FindNextFileW(s, &d));
     FindClose(s);
+    const char* e = getenv("X86DBT_KEEP_MB");
+    const u64 most = (e ? strtoull(e, nullptr, 10) : 2048) << 20;
+    if (all <= most) return;
+    std::sort(rest.begin(), rest.end(), [](const Old& a, const Old& b) { return a.used < b.used; });
+    for (const Old& o : rest) { // down to three quarters, not to be here again at once
+        if (all <= most / 4 * 3) break;
+        if (DeleteFileW(o.p.c_str())) all -= o.size;
+    }
 }
 static KeptLib* kept_lib(u64 pc, const KeptPlace& p) {
     std::lock_guard<std::mutex> lk(g_kept.mu);

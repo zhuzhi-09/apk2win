@@ -18,6 +18,7 @@ static void put_input(int dev, u16 type, u16 code, i32 value) {
     r.ev[r.head % INPUT_RING] = {n.QuadPart / f.QuadPart * 1000000 + n.QuadPart % f.QuadPart * 1000000 / f.QuadPart, type, code, value};
     r.head = r.head + 1;
     InterlockedExchange(&r.mu, 0);
+    if (!type) pipe_changed(INPUT_NEWS); // EV_SYN: that was all of it
 }
 
 static std::shared_ptr<InputFile> input_open(const std::string& gp) {
