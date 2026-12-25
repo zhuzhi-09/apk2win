@@ -601,7 +601,7 @@ static void poke_thread(Ctx* c) {
         u64 pc = ctx.Rip;
         if (const BlockHead* b = block_at(pc)) {
             for (int i = 0; i < b->insns; i++) {
-                const InsnMap& im = b->map()[i];
+                const InsnMap im = b->insn(i);
                 if (im.host_off != pc - b->host()) continue;
                 c->next_rip = b->guest + im.guest_off;
                 c->site = 0;

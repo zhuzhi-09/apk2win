@@ -28,6 +28,7 @@
 #include <Zydis/Zydis.h>
 
 #include <intrin.h>
+#include <nmmintrin.h>
 
 #include <algorithm>
 #include <functional>
@@ -106,11 +107,14 @@ static const u32 TABLE_SIZE = 1u << TABLE_BITS;
 
 enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5, K_ASYNC = 6, K_STORE = 7, K_HOOK = 8 };
 
-// Where indirect jumps look up translated code, by the low 16 bits of the guest's address: one table
-// for all threads. An entry is the address of a block, and the block's guest address stands in the
+// Where indirect jumps look up translated code, by 16 bits of a CRC of the guest's address: one table for all
+// threads. The CRC is one instruction that leaves the flags alone. The low bits of the address itself are not
+// enough: what Berberis makes begins every 64 bytes, and all of it had to share a thousand entries.
+// An entry is the address of a block, and the block's guest address stands in the
 // 8 bytes before it. So an entry changes at once, and what was read always fits together.
 static u64* g_table = nullptr;
 static u64 g_no_block[2] = {~0ull, 0xCCCCCCCCCCCCCCCCull}; // what the unused ones point to
+static u64& table_entry(u64 guest) { return g_table[(u16)_mm_crc32_u64(0, guest)]; }
 static void clear_table() {
     if (!g_table) g_table = (u64*)VirtualAlloc(nullptr, TABLE_SIZE * 8, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (g_table) for (u32 i = 0; i < TABLE_SIZE; i++) g_table[i] = (u64)&g_no_block[1];
@@ -349,7 +353,8 @@ struct BlockHead {
     u16 guest_len, insns;
     u64 guest;     // see g_table
     u64 host() const { return (u64)(this + 1); }
-    const InsnMap* map() const { return (const InsnMap*)(host() + host_len); }
+    // A block that begins inside another one has the rest of the other's map, so it counts from its first line.
+    InsnMap insn(int i) const { auto* m = (const InsnMap*)(host() + host_len); return {(u16)(m[i].host_off - m->host_off), (u16)(m[i].guest_off - m->guest_off)}; }
 };
 static BlockHead* head_of(u64 host) { return (BlockHead*)host - 1; }
 struct BlockSet { // guest address -> block: a hash table of the blocks' addresses, with 16 more bits of the hash on top; 1: one was removed here
@@ -669,7 +674,7 @@ static CodeSlab& get_slab_for(u64 guest) {
     for (auto& s : g_slabs) {
         if (s.frozen || s.end - s.cur < SLAB_FULL) continue;
         if (slab_in_reach((u64)s.base, guest)) {
-            ensure_slab_committed(s, 16384);
+            ensure_slab_committed(s, 65536);
             return s;
         }
     }
@@ -692,7 +697,7 @@ static CodeSlab& get_slab_for(u64 guest) {
         }
     }
     // No room near: any slab will do, only that instructions with RIP-relative operands get longer.
-    for (auto& s : g_slabs) if (!mem && !s.frozen && s.end - s.cur >= SLAB_FULL) { ensure_slab_committed(s, 16384); return s; }
+    for (auto& s : g_slabs) if (!mem && !s.frozen && s.end - s.cur >= SLAB_FULL) { ensure_slab_committed(s, 65536); return s; }
     if (!mem) mem = (u8*)VirtualAlloc(nullptr, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     if (!mem) die("VirtualAlloc reserve code slab near %llx failed (%lu)", (unsigned long long)guest, GetLastError());
     if (!VirtualAlloc(mem, SLAB_COMMIT_CHUNK, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
@@ -822,7 +827,7 @@ static u8* emit_direct_stub(Emit& e, const CodeSlab& slab, u64 next, u8* site) {
 // rax = guest target, guest rax is in gs:[TEB_TLS_S1].
 static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool flags_dead = false, PicSite* pic = nullptr) {
     u64 thunk_pad = slab.thunk_pad;
-    static_assert(TABLE_BITS == 16, "movzx ecx, ax is the 16-bit hash");
+    static_assert(TABLE_BITS == 16, "movzx ecx, cx, see table_entry");
     if (pic_slots > 0) {
         if (pic_slots > 4) pic_slots = 4;
         pic = new_pic();
@@ -868,7 +873,9 @@ static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool f
         e.gs_store(TEB_TLS_S2, 1);                             // save rcx
     }
     e.gs_store(TEB_TLS_S3, 2);                                 // save rdx
-    e.b(0x0F); e.b(0xB7); e.b(0xC8);                           // movzx ecx, ax (no flags)
+    e.b(0xB9); e.d32(0);                                       // mov ecx, 0
+    e.b(0xF2); e.b(0x48); e.b(0x0F); e.b(0x38); e.b(0xF1); e.b(0xC8); // crc32 rcx, rax (no flags)
+    e.b(0x0F); e.b(0xB7); e.b(0xC9);                           // movzx ecx, cx
     e.gs_load(2, TEB_TLS_TABLE);                               // rdx = g_table
     e.b(0x48); e.b(0x8B); e.b(0x14); e.b(0xCA);                // mov rdx, [rdx + rcx*8] (host)
     e.b(0x48); e.b(0x8B); e.b(0x4A); e.b(0xF8);                // mov rcx, [rdx - 8] (guest)
@@ -1362,7 +1369,7 @@ static u64 translate_locked(u64 guest) {
     CodeSlab& slab = get_slab_for(guest);
     // A piece of Berberis' code from the file is translated as a whole: what it jumps to in itself needs no stubs.
     const u64 region = kept_end(guest); // where it ends, or 0
-    if (region) ensure_slab_committed(slab, 16384 + (size_t)(region - guest) * 8);
+    if (region) ensure_slab_committed(slab, 65536 + (size_t)(region - guest) * 8);
     struct Inside { u8* field; u64 target; };
     static std::vector<Inside> inside;
     inside.clear();
@@ -1647,6 +1654,8 @@ static u64 translate_locked(u64 guest) {
     head->host_len = (u32)((u64)slab.cur - host);
     head->guest_len = (u16)(ip - guest);
     head->insns = (u16)insn_count;
+    ensure_slab_committed(slab, insn_count * sizeof(InsnMap));
+    const u64 map = (u64)slab.cur;
     memcpy(slab.cur, insns, insn_count * sizeof(InsnMap));
     slab.cur += insn_count * sizeof(InsnMap);
     slab.blocks.push_back((u32)(host - (u64)slab.base));
@@ -1654,11 +1663,9 @@ static u64 translate_locked(u64 guest) {
         BlockHead* h = head_of(at);
         u64 g = h->guest;
         const InsnMap* m = std::lower_bound(insns, insns + insn_count, g - guest, [](const InsnMap& m, u64 to) { return m.guest_off < to; });
-        h->host_len = (u32)((u64)slab.cur - at);
+        h->host_len = (u32)(map + (u64)(m - insns) * sizeof(InsnMap) - at); // see BlockHead::insn
         h->guest_len = (u16)(ip > g ? ip - g : 0);
         h->insns = (u16)(insns + insn_count - m);
-        for (InsnMap* to = (InsnMap*)slab.cur; m < insns + insn_count; m++) *to++ = {(u16)(m->host_off - (at - host)), (u16)(m->guest_off - (g - guest))};
-        slab.cur += h->insns * sizeof(InsnMap);
         slab.blocks.push_back((u32)(at - (u64)slab.base));
         g_blocks.erase(g);
         g_blocks.insert(at);
@@ -1747,7 +1754,7 @@ static void forget_block(u64 g, u16 len) { // and all ways to it; g_xlate_lock h
     }
     if (!g_blocks.find(g)) return;
     g_blocks.erase(g);
-    u64& en = g_table[g & 0xFFFF];
+    u64& en = table_entry(g);
     if (((u64*)en)[-1] == g) en = (u64)&g_no_block[1];
     g_page_in_edges.each(g & ~0xFFFull, [&](const InEdge& edge) {
         i32 now;
@@ -1798,7 +1805,7 @@ static void invalidate_code_page(u64 page, bool writable = false) {
                 if (!h) return; // gone with the other page that it is on
                 if (writable) g_parked[g] = {h, hash_code(g, head_of(h)->guest_len)};
                 g_blocks.erase(g);
-                u64& en = g_table[g & 0xFFFF];
+                u64& en = table_entry(g);
                 if (((u64*)en)[-1] == g) en = (u64)&g_no_block[1];
                 // It may begin on the page before, which is where the ways into it are listed:
                 // Berberis changes jumps at the end of its code, and the old ones went on being used.
@@ -1835,7 +1842,7 @@ static bool retarget(u64 g, u16 len, u32 rel) { // g_xlate_lock held exclusively
     u64 h = g_blocks.find(g), end = g + len;
     if (!h || len < 5 || *(u8*)(end - 5) != 0xE9) return false;
     const BlockHead* b = head_of(h);
-    if (b->guest_len != len || b->map()[b->insns - 1].guest_off != len - 5) return false;
+    if (b->guest_len != len || !b->insns || b->insn(b->insns - 1).guest_off != len - 5) return false;
     auto* d = (DirectData*)(h + b->host_len - 12); // of the only stub, which is the last thing there
     i32 was;
     memcpy(&was, (void*)(end - 4), 4);
@@ -3989,9 +3996,22 @@ static u64 dispatch_inner(Ctx* c) {
         if (!c->site) {
             u64 h = lookup_or_translate(g);
             AcquireSRWLockShared(&g_xlate_lock);
-            if (g_blocks.find(g) == h) g_table[g & 0xFFFF] = h;
+            if (g_blocks.find(g) == h) table_entry(g) = h;
             ReleaseSRWLockShared(&g_xlate_lock);
             return h;
+        }
+        { // Mostly it is known and the site has all it can have: then other threads need not wait.
+            AcquireSRWLockShared(&g_xlate_lock);
+            u64 h = 0;
+            if (c->code_epoch == g_code_epoch && (h = g_blocks.find(g))) {
+                auto* ps = reinterpret_cast<PicSite*>(c->site);
+                bool full = ps->count == ps->max_slots;
+                for (int k = 0; k < ps->count; k++) full &= ps->get(k) && ps->get(k) != g;
+                if (!full) full = ps->narrow && ps->others >= 8 && !kept_end(g) && !g_code_lines.count(g & ~0xFFFull);
+                if (full) table_entry(g) = h; else h = 0;
+            }
+            ReleaseSRWLockShared(&g_xlate_lock);
+            if (h) { t_wanted = g; return h; }
         }
         return lookup_and_link(g, [&](u64 h) {
             if (c->code_epoch != g_code_epoch) return;
@@ -4017,7 +4037,7 @@ static u64 dispatch_inner(Ctx* c) {
                     st_links++;
                 } else ps->no_slot(); // one is empty, but it was for another target
             }
-            g_table[g & 0xFFFF] = h;
+            table_entry(g) = h;
         });
     }
     case K_SYSCALL: {
@@ -4106,7 +4126,7 @@ static bool find_guest_rip(u64 host_pc, u64* out_guest_rip) {
     AcquireSRWLockShared(&g_xlate_lock);
     if (const BlockHead* b = block_at(host_pc)) {
         u64 off = host_pc - b->host(), g_off = 0;
-        for (int i = 0; i < b->insns && b->map()[i].host_off <= off; i++) g_off = b->map()[i].guest_off;
+        for (int i = 0; i < b->insns && b->insn(i).host_off <= off; i++) g_off = b->insn(i).guest_off;
         *out_guest_rip = b->guest + g_off;
         ReleaseSRWLockShared(&g_xlate_lock);
         return true;

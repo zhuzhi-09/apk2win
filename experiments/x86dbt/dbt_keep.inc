@@ -515,7 +515,7 @@ static u64 kept_install(const KeptHead* h, const KeptWanted& w) {
     a->cur += h->code_len;
     a->regions.push_back({at, h->code_len, h});
     u64 host = translate_locked(at);
-    g_table[at & 0xFFFF] = host;
+    table_entry(at) = host;
     if (u64 cell; kept_cell(w.pc, &cell)) if (auto it = g_waiting.find(cell); it != g_waiting.end()) {
         for (PicSite* p : it->second) kept_link(p, at, host);
         g_waiting.erase(it);
