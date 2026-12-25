@@ -2504,3 +2504,12 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 **下一步**：保存译文（M6.5）；用户想要的多标签窗口（标签可以拖出成独立窗口，像浏览器）。
 
 脚本：`ui.ps1`（点窗口、截图）、`stress.ps1`、`power.sh`（重启和关机）、`perf.sh`、`gpu.ps1`、`top.ps1`、`thr.ps1`。
+
+### 待办：KernelSU 管理器当 root 和模块的管理界面（用户 12-25 提出，说后面再做；只分析过，没有验证）
+
+- **思路**：管理器和 `ksud` 不改，由我们的系统调用层回答 KernelSU 的内核接口。原版的内核部分用不了，带 `.ko` 的模块也不行。
+- **第一步**：管理器显示已安装、能授权 `su`、能跑脚本和改属性的模块。要做：选定一个管理器版本（新旧接口不同）并核对接口和许可证；按应用授权（已有 `g_cred`、`g_caps`）；`android-init` 在开机各阶段通知 `ksud`。
+- **第二步**：替换系统文件的模块。现在 `mount`（165）除 tmpfs、fuse 和 `/data/media` 外只返回成功，`unshare`、`setns` 也是，所以要做真正的文件叠加。新版 KernelSU 的挂载由单独的元模块做，官方的是 meta-overlayfs（有 x86_64 版）。
+- **最后**：Zygisk、LSPosed，要先有 `ptrace`。
+- **约定**：默认关闭，由用户手动开启；只在安卓里有效，不给 Windows 权限；不做隐藏 root。
+- 资料：https://kernelsu.org/guide/metamodule.html
