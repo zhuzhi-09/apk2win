@@ -8,7 +8,7 @@
 
 *Runs a real Android 16 userland on Windows in user mode, without a virtual machine, WSL or administrator rights. An x86-to-x86 translator plus our own implementation of the Linux system calls; graphics go through ANGLE to Direct3D 11. The documentation is in Chinese.*
 
-只想在 Windows 上跑 x86_64 的 Linux 发行版（例如 Ubuntu）？同一个内核单独放在 **[wKernel64](https://github.com/zhuzhi-09/wKernel64)**。
+只想在 Windows 上跑 x86_64 的 Linux 发行版（例如 Ubuntu）？同一个内核单独放在 **[wKernel64](https://github.com/zhuzhi-09/wKernel64)**。arm64 的版本在 [wKernel-AArch64](https://github.com/zhuzhi-09/wKernel-AArch64)，慢很多。
 
 ## 现在能做什么
 
@@ -118,7 +118,7 @@ Windows 进程 dbt.exe（每个安卓进程对应一个）
 | 位置 | 内容 |
 |---|---|
 | [`experiments/x86dbt/`](experiments/x86dbt) | **现在的主线**：x86_64 的安卓 16 |
-| [`native/`](native)、`wkernel.ps1` | wkernel：用 dynarmic 运行 arm64 的 Linux 和安卓，速度慢得多，不再是重点 |
+| [`native/`](native)、`wkernel.ps1` | wkernel：用 dynarmic 运行 arm64 的 Linux 和安卓，速度慢得多，不再是重点。能跑 Linux 的部分单独放在 [wKernel-AArch64](https://github.com/zhuzhi-09/wKernel-AArch64) |
 | [`src/`](src)、`apk2win.ps1` | 最早的路线：把 DEX 转成 JVM 字节码，在 Robolectric 上运行，说明在 [`docs/robolectric.md`](docs/robolectric.md) |
 
 ## 测试
