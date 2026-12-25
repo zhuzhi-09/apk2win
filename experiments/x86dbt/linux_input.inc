@@ -100,7 +100,9 @@ static long long input_ioctl(InputFile& f, u32 cmd, u64 arg) {
     case 0x08: return -2;
     case 0x09: return touch ? bits({1}) : bits({}); // INPUT_PROP_DIRECT
     case 0x18: case 0x19: case 0x1A: case 0x1B: return bits({});
-    case 0x0A: if (len > 4) memset(p + 4, 0, len - 4); return 0; // EVIOCGMTSLOTS: nobody touches it
+    case 0x0A: // EVIOCGMTSLOTS: nobody touches it, which is an ID of -1. Android asks again whenever the screen's size changes.
+        if (len > 4) memset(p + 4, *(u32*)p == ID ? 0xFF : 0, len - 4);
+        return 0;
     case 0xA0: f.monotonic = *(i32*)p != 0; return 0;
     case 0x90: case 0x91: return 0;
     }
@@ -139,10 +141,12 @@ static int key_code(LPARAM l) { // Linux has the scan codes of the PC keyboard, 
 // The wheel is a finger that moves up or down where the mouse is.
 static int g_wheel_left = 0, g_wheel_x = 0, g_wheel_y = 0;
 static bool g_wheeling = false;
+static RECT touch_frame();
 static void wheel_step(HWND w) {
     if (!g_wheeling) { g_wheeling = true; touch(g_wheel_x, g_wheel_y, 1); return; }
-    int step = std::clamp(g_wheel_left, -36, 36);
-    if (!step || g_wheel_y + step < 1 || g_wheel_y + step > (int)g_sh->screen.height - 2) {
+    int step = std::clamp(g_wheel_left, -26, 26);
+    RECT f = touch_frame();
+    if (!step || g_wheel_y + step < f.top + 1 || g_wheel_y + step > f.bottom - 2) {
         touch(g_wheel_x, g_wheel_y, 0);
         g_wheeling = false;
         g_wheel_left = 0;
@@ -152,36 +156,77 @@ static void wheel_step(HWND w) {
     g_wheel_left -= step;
     touch(g_wheel_x, g_wheel_y += step, 2);
 }
-static RECT screen_rect();
+// The right button is a finger that stays: that is where apps have their menus. The finger goes when the button does,
+// but not before it was long enough.
+struct LongPress { HWND w = nullptr; ULONGLONG until = 0; bool released = false; std::function<void()> up; };
+static LongPress g_long;
+static const UINT_PTR LONG_TIMER = 2;
+static void long_press(HWND w, std::function<void()> down, std::function<void()> up) {
+    if (g_long.w) return;
+    g_long = {w, GetTickCount64() + 620, false, std::move(up)};
+    down();
+    SetCapture(w);
+    SetTimer(w, LONG_TIMER, 30, nullptr);
+}
+static bool long_press_message(HWND w, UINT m, WPARAM a) { // true: done
+    if (g_long.w != w) return false;
+    if (m == WM_RBUTTONUP || m == WM_CAPTURECHANGED) { g_long.released = true; if (m == WM_RBUTTONUP) ReleaseCapture(); return true; }
+    if (m == WM_LBUTTONDOWN || m == WM_MOUSEMOVE || m == WM_LBUTTONUP) return true; // one finger at a time
+    if (m != WM_TIMER || a != LONG_TIMER) return false;
+    if (!g_long.released || GetTickCount64() < g_long.until) return true;
+    KillTimer(w, LONG_TIMER);
+    g_long.w = nullptr;
+    g_long.up();
+    return true;
+}
+// A pull at the status bar opens the notifications, but Android has to be told that this one may: see Windows.java. The
+// finger comes down when it knows.
+static const UINT_PTR BAR_TIMER = 3;
+static bool g_bar_waits = false;
+static POINT g_bar_pull;
+static void shade_wanted(); // see linux_windows.inc
 static bool input_message(HWND w, UINT m, WPARAM a, LPARAM l) {
     if (!g_sh->screen.width) return false;
     auto at = [&](POINT p, int* x, int* y) {
-        RECT r = screen_rect();
-        *x = (p.x - r.left) * (int)g_sh->screen.width / std::max<LONG>(r.right - r.left, 1);
-        *y = (p.y - r.top) * (int)g_sh->screen.height / std::max<LONG>(r.bottom - r.top, 1);
-        return PtInRect(&r, p) != 0;
+        RECT f = touch_frame(), c;
+        GetClientRect(w, &c);
+        *x = f.left + (int)((double)p.x * (f.right - f.left) / std::max<LONG>(c.right, 1));
+        *y = f.top + (int)((double)p.y * (f.bottom - f.top) / std::max<LONG>(c.bottom, 1));
+        return PtInRect(&c, p) != 0;
     };
     int x, y;
     POINT p{(short)LOWORD(l), (short)HIWORD(l)};
+    if (long_press_message(w, m, a)) return true;
     switch (m) {
     case WM_LBUTTONDOWN:
-        if (!g_wheeling && at(p, &x, &y)) { SetCapture(w); touch(x, y, 1); }
+        if (g_wheeling || !at(p, &x, &y)) return true;
+        SetCapture(w);
+        if (p.y < MulDiv(26, GetDpiForWindow(w), 96)) { g_bar_waits = true; g_bar_pull = {x, y}; shade_wanted(); SetTimer(w, BAR_TIMER, 60, nullptr); }
+        else touch(x, y, 1);
         return true;
     case WM_MOUSEMOVE:
         if (g_touching && !g_wheeling) { at(p, &x, &y); touch(x, y, 2); }
         return true;
     case WM_LBUTTONUP: case WM_CAPTURECHANGED:
+        if (g_bar_waits) { g_bar_waits = false; KillTimer(w, BAR_TIMER); touch(g_bar_pull.x, g_bar_pull.y, 1); }
         if (g_touching && !g_wheeling) { at(p, &x, &y); touch(x, y, 0); if (m == WM_LBUTTONUP) ReleaseCapture(); }
         return true;
-    case WM_RBUTTONDOWN: case WM_RBUTTONUP: key(158, m == WM_RBUTTONDOWN); return true; // back
+    case WM_RBUTTONDOWN:
+        if (!g_wheeling && !g_touching && at(p, &x, &y)) long_press(w, [x, y] { touch(x, y, 1); }, [x, y] { touch(x, y, 0); });
+        return true;
+    case WM_RBUTTONUP: return true;
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP: if (HIWORD(a) == XBUTTON1) key(158, m == WM_XBUTTONDOWN); return true; // the button for "back" at the side
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: key(172, m == WM_MBUTTONDOWN); return true; // home
     case WM_MOUSEWHEEL:
         ScreenToClient(w, &p);
         if (g_touching && !g_wheeling) return true;
         if (!g_wheeling) { if (!at(p, &g_wheel_x, &g_wheel_y)) return true; SetTimer(w, 1, 10, nullptr); }
-        g_wheel_left += (short)HIWORD(a) * 160 / WHEEL_DELTA;
+        g_wheel_left += (short)HIWORD(a) * 116 / WHEEL_DELTA;
         return true;
-    case WM_TIMER: wheel_step(w); return true;
+    case WM_TIMER:
+        if (a == BAR_TIMER) { KillTimer(w, BAR_TIMER); if (g_bar_waits) { g_bar_waits = false; touch(g_bar_pull.x, g_bar_pull.y, 1); } return true; }
+        wheel_step(w);
+        return true;
     case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
         if (m == WM_SYSKEYDOWN && a == VK_F4) return false;
         // Android's keys with Alt: left = back, Home = home, R = recents.

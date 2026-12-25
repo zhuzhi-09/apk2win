@@ -762,7 +762,12 @@ static const u8* screen_from_card(int i) { // for pictures; as wide as the frame
     return from_card(*b, g_shot.data(), f.pitch) ? g_shot.data() : nullptr;
 }
 static EglHandle g_show_ctx = nullptr, g_show_surf = nullptr; // of the thread of the windows; the surface is the one it drew to last
-static bool gl_draw(HWND w, RECT r, const BufferRef& b, EglHandle* own) { // shows a texture in a window, whose surface is *own
+static COLORREF bar_color_of(HWND w); // see linux_frame.inc
+// Shows a texture in a window, whose surface is *own. `top` gets a row of pixels near the upper edge, `all` everything.
+// `part`: nothing outside of it.
+static bool gl_draw(HWND w, RECT r, const BufferRef& b, EglHandle* own, std::vector<u32>* top = nullptr, std::vector<u32>* all = nullptr, const RECT* part = nullptr) {
+    static auto scissor = (void (*)(i32, i32, i32, i32))egl.eglGetProcAddress("glScissor");
+
     static u32 tex = 0;
     EglHandle &ctx = g_show_ctx, &surf = *own;
     GlTurn turn;
@@ -792,19 +797,32 @@ static bool gl_draw(HWND w, RECT r, const BufferRef& b, EglHandle* own) { // sho
     for (u32 p : {0x2800u, 0x2801u}) egl.glTexParameteri(0x0DE1, p, 0x2601);
     for (u32 p : {0x2802u, 0x2803u}) egl.glTexParameteri(0x0DE1, p, 0x812F);
     egl.glViewport(0, 0, c.right, c.bottom);
-    egl.glClearColor(0, 0, 0, 1);
+    COLORREF back = bar_color_of(GetParent(w));
+    egl.glClearColor(GetRValue(back) / 255.f, GetGValue(back) / 255.f, GetBValue(back) / 255.f, 1);
     egl.glClear(0x4000);
+    if (part) { egl.glEnable(0x0C11); scissor(part->left, c.bottom - part->bottom, part->right - part->left, part->bottom - part->top); }
     egl.glViewport(r.left, c.bottom - r.bottom, r.right - r.left, r.bottom - r.top);
-    egl.glDrawArrays(5, 0, 4);
+    if (!part || part->right > part->left) egl.glDrawArrays(5, 0, 4);
+    if (part) egl.glDisable(0x0C11);
     egl.glDeleteTextures(1, &tex);
+    if (top) { top->resize(c.right); egl.glReadPixels(0, std::max(0L, c.bottom - std::max(0L, r.top) - 3), c.right, 1, 0x1908, 0x1401, top->data()); }
+    if (all) { all->resize((size_t)c.right * c.bottom); egl.glReadPixels(0, 0, c.right, c.bottom, 0x1908, 0x1401, all->data()); }
     egl.eglSwapBuffers(g_dpy, surf);
     return true;
 }
+static bool bar_wants_color(HWND w); // see linux_frame.inc
+static void bar_color(HWND w, const std::vector<u32>& row);
+static RECT screen_part(const RECT& r); // see linux_drm.inc
 static bool gl_show(HWND w, RECT r) { // the main screen
     static EglHandle surf = nullptr;
     int i = g_sh->screen.fb - 1;
     BufferRef b = i >= 0 ? screen_buffer(i) : nullptr;
-    return b && gl_draw(w, r, b, &surf);
+    std::vector<u32> top;
+    HWND frame = GetParent(w);
+    RECT part = g_curtain_until ? RECT{} : screen_part(r);
+    bool done = b && gl_draw(w, r, b, &surf, bar_wants_color(frame) && !g_curtain_until ? &top : nullptr, nullptr, &part);
+    bar_color(frame, top);
+    return done;
 }
 static void gl_forget(EglHandle surf) { // its window goes
     GlTurn turn;

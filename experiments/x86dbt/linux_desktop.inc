@@ -10,15 +10,16 @@ static void show_title(const std::wstring& text, int seconds) {
     g_title_until = seconds ? GetTickCount64() + seconds * 1000 : 0;
 }
 
-// Closing the window shuts Android down, so that the apps can save what they have. android-init.c ends the session
-// when that is done. Who closes it again, or an Android that does not answer, gets the hard way.
+// The red button shuts Android down, so that the apps can save what they have. android-init.c ends the session
+// when that is done. Who asks for it again, or an Android that does not answer, gets the hard way.
 static ULONGLONG g_closing = 0;
-static void end_session() { TerminateProcess(OpenProcess(PROCESS_TERMINATE, FALSE, g_root_winpid), 0); }
-static void close_window() {
+static void tray_remove();
+static void end_session() { tray_remove(); TerminateProcess(OpenProcess(PROCESS_TERMINATE, FALSE, g_root_winpid), 0); }
+static void shut_down(bool again) { // `again`: and start
     if (g_closing || !g_sh->booted) { end_session(); return; }
     g_closing = GetTickCount64();
-    show_title(L"\u6b63\u5728\u5173\u673a\uff0c\u518d\u70b9\u4e00\u6b21\u5173\u95ed\u5f3a\u5236\u7ed3\u675f", 0); // shutting down; close again to end it at once
-    ctl_push("shutdown window");
+    show_title(again ? L"\u6b63\u5728\u91cd\u542f\u2026" : L"\u6b63\u5728\u5173\u673a\u2026", 0); // restarting, shutting down
+    ctl_push(again ? "reboot window" : "shutdown window");
 }
 
 // Files dropped on the window: packages get installed. android-init.c does it, and leaves its answer
@@ -151,88 +152,28 @@ static void link_tick() { // what Android says
     static std::vector<u8> room(sizeof(LinkRing::data));
     u32 type;
     for (long long n; (n = link_get(LINK_OUT, &type, room.data(), room.size())) >= 0;)
-        if (type >= MSG_WIN_OPEN && type <= MSG_WIN_HIDE) app_message(type, room.data(), (size_t)n);
+        if (type >= MSG_WIN_OPEN && type <= MSG_WIN_SIZED) app_message(type, room.data(), (size_t)n);
         else if (type == MSG_CLIP || type == MSG_CLIP_SECRET) clip_from_android(std::string((char*)room.data(), (size_t)n), type == MSG_CLIP_SECRET);
     for (long long n; (n = link_get(IME_OUT, &type, room.data(), room.size())) >= 0;) ime_from_android(type, (const i32*)room.data(), (size_t)n / 4);
     app_tick();
     if (g_frame && in_front() && (own_window(GetForegroundWindow()) || getenv("X86DBT_FRONT"))) clip_to_android();
 }
 
-// ---- The window: a bar with Android's three keys below the picture ----
-struct NavKey { wchar_t icon; int code; const wchar_t* tip; };
-static const NavKey nav_keys[] = {{0xE72B, 158, L"Back"}, {0xE80F, 172, L"Home"}, {0xE7C4, 580, L"Recents"}}; // icons of "Segoe MDL2 Assets"; Linux' key codes
-static int g_nav_over = -1, g_nav_down = -1;
-static int nav_count(HWND w) { return w == g_frame ? 3 : 1; } // the window of an app has only "back"
-static int nav_height(HWND w) { return MulDiv(40, (int)GetDpiForWindow(w), 96); }
-static RECT nav_rect(HWND w, int i) {
-    RECT c;
-    GetClientRect(w, &c);
-    int h = nav_height(w), n = nav_count(w), each = std::min<int>(c.right / n, h * 5 / 2), left = (c.right - n * each) / 2;
-    return {left + i * each, c.bottom - h, left + (i + 1) * each, c.bottom};
-}
-static int nav_at(HWND w, LPARAM l) {
-    POINT p{(short)LOWORD(l), (short)HIWORD(l)};
-    for (int i = 0; i < nav_count(w); i++) { RECT r = nav_rect(w, i); if (PtInRect(&r, p)) return i; }
-    return -1;
-}
-static void nav_paint(HWND w, HDC dc) {
-    RECT c;
-    GetClientRect(w, &c);
-    c.top = c.bottom - nav_height(w);
-    static HBRUSH back = CreateSolidBrush(RGB(28, 28, 32)), over = CreateSolidBrush(RGB(52, 52, 58)), down = CreateSolidBrush(RGB(76, 76, 84));
-    FillRect(dc, &c, back);
-    HFONT font = CreateFontW(-(c.bottom - c.top) * 2 / 5, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe MDL2 Assets");
-    HGDIOBJ old = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(225, 225, 230));
-    static HWND last = nullptr; // where the mouse is, or was
-    POINT at;
-    if (GetCursorPos(&at)) if (HWND over_it = WindowFromPoint(at); over_it) last = over_it;
-    for (int i = 0; i < nav_count(w); i++) {
-        RECT r = nav_rect(w, i);
-        if (last == w && (i == g_nav_down || i == g_nav_over)) FillRect(dc, &r, i == g_nav_down ? down : over);
-        DrawTextW(dc, &nav_keys[i].icon, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    SelectObject(dc, old);
-    DeleteObject(font);
-}
-static void nav_state(HWND w, int over, int down) {
-    if (over == g_nav_over && down == g_nav_down) return;
-    g_nav_over = over; g_nav_down = down;
-    RECT c;
-    GetClientRect(w, &c);
-    c.top = c.bottom - nav_height(w);
-    InvalidateRect(w, &c, FALSE);
-}
-static bool nav_message(HWND w, UINT m, WPARAM a, LPARAM b, LRESULT* result) { // of a window with the bar; true: done
-    *result = m == WM_ERASEBKGND;
-    switch (m) {
-    case WM_ERASEBKGND: return true;
-    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(w, &ps); nav_paint(w, dc); EndPaint(w, &ps); return true; }
-    case WM_PRINTCLIENT: nav_paint(w, (HDC)a); return true;
-    case WM_MOUSEMOVE: {
-        TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0};
-        TrackMouseEvent(&t);
-        nav_state(w, nav_at(w, b), g_nav_down);
-        return true;
-    }
-    case WM_MOUSELEAVE: nav_state(w, -1, g_nav_down); return true;
-    case WM_LBUTTONDOWN:
-        if (int i = nav_at(w, b); i >= 0) { SetCapture(w); nav_state(w, i, i); key(nav_keys[i].code, true); } // held down it means more to Android, too
-        return true;
-    case WM_LBUTTONUP: case WM_CAPTURECHANGED:
-        if (g_nav_down >= 0) { key(nav_keys[g_nav_down].code, false); nav_state(w, g_nav_over, -1); if (m == WM_LBUTTONUP) ReleaseCapture(); }
-        return true;
-    }
-    return false;
-}
+#include "linux_frame.inc"
 #include "linux_windows.inc"
 static LRESULT CALLBACK frame_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     switch (m) {
     case WM_SIZE:
-        if (g_window) MoveWindow(g_window, 0, 0, LOWORD(b), std::max(1, HIWORD(b) - nav_height(w)), TRUE);
+        if (a == SIZE_MINIMIZED) return 0;
+        if (g_window) MoveWindow(g_window, 0, bar_height(w), LOWORD(b), std::max(1, HIWORD(b) - bar_height(w)), TRUE);
         InvalidateRect(w, nullptr, FALSE);
+        g_main.changed = GetTickCount64();
+        g_main_quick = !g_main_sizing; // at once: it was made larger with a click
+        if (g_main_quick) main_tick();
         return 0;
+    case WM_ENTERSIZEMOVE: g_main_sizing = true; return 0;
+    case WM_EXITSIZEMOVE: g_main_sizing = false; g_main_quick = true; return 0;
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)b)->ptMinTrackSize = {dp(w, 340), dp(w, 420)}; return 0;
     case WM_DPICHANGED: {
         RECT* r = (RECT*)b;
         SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -241,12 +182,15 @@ static LRESULT CALLBACK frame_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     }
     case WM_ACTIVATE: if (LOWORD(a) != WA_INACTIVE && !g_apps.empty()) app_send(MSG_WIN_FOCUS, {0}); break;
     case WM_SETFOCUS: if (g_window) SetFocus(g_window); return 0;
-    case WM_SYSCOMMAND: if ((a & 0xFFF0) == APP_MODE_ITEM) { app_send(MSG_WIN_SET_MODE, {g_app_mode == 1 ? 0 : 1}); return 0; } break;
+    case WM_SYSCOMMAND: if ((a & 0xFFF0) == APP_MODE_ITEM) { app_send(MSG_WIN_SET_MODE, {g_app_mode == 1 ? 0 : 1}); return 0; } break; // for tests
+    case TRAY_MESSAGE: if (LOWORD(b) == WM_LBUTTONUP || LOWORD(b) == WM_RBUTTONUP || LOWORD(b) == NIN_BALLOONUSERCLICK) cards_open(); return 0;
     case WM_DROPFILES: files_dropped((HANDLE)a); return 0;
-    case WM_CLOSE: close_window(); return 0;
+    case WM_CLOSE: put_away(w); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
-    if (LRESULT r; nav_message(w, m, a, b, &r)) return r;
+    static const UINT explorer = RegisterWindowMessageA("TaskbarCreated");
+    if (m == explorer) { tray_show(); return 0; }
+    if (LRESULT r; bar_message(w, m, a, b, &r)) return r;
     return DefWindowProcW(w, m, a, b);
 }
 static void make_windows() {
@@ -258,16 +202,21 @@ static void make_windows() {
     RECT area;
     SystemParametersInfoA(SPI_GETWORKAREA, 0, &area, 0);
     g_frame = CreateWindowExW(WS_EX_ACCEPTFILES, L"x86dbt", L"Android", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 400, 700, nullptr, nullptr, self, nullptr);
-    int bar = nav_height(g_frame);
-    LONG h = std::min<LONG>(g_sh->screen.height, (area.bottom - area.top) * 9 / 10 - bar), wd = h * g_sh->screen.width / g_sh->screen.height;
-    RECT r{0, 0, wd, h + bar};
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    g_window = CreateWindowW(L"x86dbt-view", nullptr, WS_CHILD | WS_VISIBLE, 0, 0, wd, h, g_frame, nullptr, self, nullptr);
-    SetWindowPos(g_frame, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+    int bar = bar_height(g_frame);
+    if (std::ifstream f(main_size_file()); !(f >> g_main.w >> g_main.h) || g_main.w < 200 || g_main.h < 200) g_main.w = dp(g_frame, 420), g_main.h = dp(g_frame, 800);
+    SIZE edge = frame_size(g_frame, 0, 0);
+    g_main.w = std::min<int>(g_main.w, std::min<int>(area.right - area.left - edge.cx, g_sh->screen.width)) & ~1;
+    g_main.h = std::min<int>(g_main.h, std::min<int>((area.bottom - area.top) * 95 / 100 - edge.cy, g_sh->screen.height)) & ~1;
+    LONG h = g_main.h, wd = g_main.w;
+    SIZE all = frame_size(g_frame, wd, h);
+    HICON icon = android_icon(64);
+    g_bars[g_frame].icon = icon;
+    SendMessageW(g_frame, WM_SETICON, ICON_BIG, (LPARAM)icon);
+    SendMessageW(g_frame, WM_SETICON, ICON_SMALL, (LPARAM)icon);
+    g_window = CreateWindowW(L"x86dbt-view", nullptr, WS_CHILD | WS_VISIBLE, 0, bar, wd, h, g_frame, nullptr, self, nullptr);
+    SetWindowPos(g_frame, nullptr, 0, 0, all.cx, all.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    tray_show();
     ShowWindow(g_frame, SW_SHOW);
-    HMENU menu = GetSystemMenu(g_frame, FALSE);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, APP_MODE_ITEM, L"\u6bcf\u4e2a\u5e94\u7528\u4e00\u4e2a\u7a97\u53e3"); // each app in a window of its own
     SetFocus(g_window);
     g_ime_window = g_window;
     imm().ImmAssociateContextEx(g_window, nullptr, 0); // until there is a text field

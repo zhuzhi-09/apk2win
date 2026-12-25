@@ -26,9 +26,11 @@ static void ime_send(u32 type, const std::wstring& text) {
 }
 static RECT ime_cursor() { // in the window
     RECT r;
-    SIZE size{(LONG)g_sh->screen.width, (LONG)g_sh->screen.height};
-    POINT tapped = g_tapped;
-    if (!app_map(g_ime_window, &r, &size, &tapped)) r = screen_rect();
+    SIZE size{g_main.w, g_main.h};
+    RECT f = touch_frame();
+    POINT tapped{(g_tapped.x - f.left) * g_main.w / std::max<LONG>(f.right - f.left, 1), (g_tapped.y - f.top) * g_main.h / std::max<LONG>(f.bottom - f.top, 1)};
+    if (g_tapped.x < 0) tapped = g_tapped;
+    if (!app_map(g_ime_window, &r, &size, &tapped)) GetClientRect(g_ime_window, &r);
     LONG sw = std::max<LONG>(size.cx, 1), sh = std::max<LONG>(size.cy, 1);
     RECT at = g_ime_cursor;
     if (at.left < 0 && tapped.x >= 0) at = {std::max<LONG>(tapped.x - 40, 0), tapped.y - 24, 0, tapped.y + 24}; // the app does not say: probably where the user tapped

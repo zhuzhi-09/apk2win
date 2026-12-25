@@ -349,7 +349,13 @@ static long long drm_ioctl(DrmFile& f, u32 cmd, u64 arg) {
 
 // ---- The helper with the window ----
 static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b);
-static HWND g_window = nullptr; // with the picture; its parent, g_frame, has the title and the keys
+// Android's main screen is as large as its window, in the middle of a larger picture. The size is kept for the next time.
+struct MainSize { int w = 0, h = 0; ULONGLONG changed = 0; }; // what Android has; when the window became another size
+static MainSize g_main;
+static ULONGLONG g_curtain_until = 0; // see curtain
+static std::string main_size_file() { return guest_to_host("/data/local/tmp/x86dbt-size"); }
+static HWND g_window = nullptr; // with the picture; its parent, g_frame, has the bar
+static void tray_remove();
 struct ScreenView { u64 id = 0; void* p = nullptr; };
 static ScreenView g_views[MAX_FBS];
 static void* map_buffer(HANDLE section, u64 size) { // it has no memory before the CPU uses it
@@ -421,7 +427,7 @@ static int display_main(char** argv) { // section, event name's process id, root
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     for (;;) {
         DWORD w = MsgWaitForMultipleObjects(2, hs, FALSE, 100, QS_ALLINPUT);
-        if (w == WAIT_OBJECT_0 + 1) return 0;
+        if (w == WAIT_OBJECT_0 + 1) { tray_remove(); return 0; }
         if (seen != g_sh->screen.seq) {
             seen = g_sh->screen.seq;
             if (!g_window) {
@@ -439,13 +445,26 @@ static int display_main(char** argv) { // section, event name's process id, root
         }
     }
 }
-static RECT screen_rect() { // of the picture in the window, which keeps its proportions
+// Where Android's main screen is in the picture: in the middle, one to one (see project in Windows.java). Touches go by
+// what is really shown, not by the size that Android itself would have scaled it to.
+static RECT touch_frame() {
+    LONG pw = g_sh->screen.width, ph = g_sh->screen.height, w = std::clamp<LONG>(g_main.w, 1, pw), h = std::clamp<LONG>(g_main.h, 1, ph);
+    return {(pw - w) / 2, (ph - h) / 2, (pw - w) / 2 + w, (ph - h) / 2 + h};
+}
+static RECT screen_rect() { // where the whole picture would be, so that Android's part of it fills the window
     RECT c;
     GetClientRect(g_window, &c);
-    LONG sw = g_sh->screen.width, sh = g_sh->screen.height, w = c.right, h = w * sh / sw;
-    if (h > c.bottom) { h = c.bottom; w = h * sw / sh; }
-    LONG x = (c.right - w) / 2, y = (c.bottom - h) / 2;
-    return {x, y, x + w, y + h};
+    LONG pw = g_sh->screen.width, ph = g_sh->screen.height, w = std::clamp<LONG>(g_main.w, 1, pw), h = std::clamp<LONG>(g_main.h, 1, ph);
+    double sx = (double)c.right / w, sy = (double)c.bottom / h;
+    if (sx > sy * 1.01 || sy > sx * 1.01) sx = sy = std::min(sx, sy); // it has not followed the window yet: never out of proportion
+    double x = (pw - w) / 2 * sx - (c.right - w * sx) / 2, y = (ph - h) / 2 * sy;
+    return {-lround(x), -lround(y), lround(pw * sx - x), lround(ph * sy - y)};
+}
+static RECT screen_part(const RECT& r) { // of that, what Android draws on
+    LONG pw = g_sh->screen.width, ph = g_sh->screen.height, w = std::clamp<LONG>(g_main.w, 1, pw), h = std::clamp<LONG>(g_main.h, 1, ph);
+    double s = (double)(r.right - r.left) / pw, t = (double)(r.bottom - r.top) / ph;
+    LONG x = r.left + lround((pw - w) / 2 * s), y = r.top + lround((ph - h) / 2 * t);
+    return {x, y, x + lround(w * s), y + lround(h * t)};
 }
 static LRESULT CALLBACK screen_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) SetFocus(w);

@@ -384,8 +384,8 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if (!strcmp(m, "powerctl")) power_off(name);
-                if (!strcmp(m, "shutdown")) { // the window was closed
-                    if (!fork()) { execl("/system/bin/svc", "svc", "power", "shutdown", NULL); _exit(127); }
+                if (!strcmp(m, "shutdown") || !strcmp(m, "reboot")) { // the button of the window
+                    if (!fork()) { execl("/system/bin/svc", "svc", "power", m, NULL); _exit(127); }
                     continue;
                 }
                 if (!strcmp(m, "install")) { // from the window, see linux_desktop.inc; `name` is a number

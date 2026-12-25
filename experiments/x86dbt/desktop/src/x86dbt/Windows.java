@@ -46,8 +46,8 @@ import java.util.Set;
 final class Windows extends TaskStackListener {
     static final String TAG = Desktop.TAG;
     // Messages, as in linux_link.inc.
-    static final int OPEN = 30, ICON = 31, CLOSED = 32, FRONT = 33, TURN = 34, MODE = 35, HIDE = 36;
-    static final int TOUCH = 40, FOCUS = 41, CLOSE = 42, RESIZE = 43, CONFIG = 44, WHEEL = 45, SET_MODE = 46;
+    static final int OPEN = 30, ICON = 31, CLOSED = 32, FRONT = 33, TURN = 34, MODE = 35, HIDE = 36, SIZED = 37;
+    static final int TOUCH = 40, FOCUS = 41, CLOSE = 42, RESIZE = 43, CONFIG = 44, WHEEL = 45, SET_MODE = 46, SLEEP = 47, SHADE = 48;
     /** What stays on the main screen. */
     static final Set<String> STAY = new HashSet<>(Arrays.asList("android", "com.android.systemui", "com.google.android.permissioncontroller", "com.android.permissioncontroller",
             "com.google.android.apps.nexuslauncher", "com.android.launcher3", "com.google.android.packageinstaller", "com.android.packageinstaller"));
@@ -58,6 +58,7 @@ final class Windows extends TaskStackListener {
     final class Window {
         int display, task, width, height;
         String pkg;
+        boolean asleep;
         VirtualDisplay screen;
         ImageReader reader;
         final ArrayDeque<Image> held = new ArrayDeque<>(); // what the window may still be drawing
@@ -83,8 +84,15 @@ final class Windows extends TaskStackListener {
             ImageReader old = reader;
             reader = reader(w, h);
             screen.resize(w, h, dpi);
-            screen.setSurface(reader.getSurface());
+            if (!asleep) screen.setSurface(reader.getSurface());
             pictures.post(() -> { for (Image i : held) i.close(); held.clear(); old.close(); });
+        }
+        /** Put away: without a surface the display is off, and the app stops as with the key "home". */
+        void sleep(boolean yes) {
+            if (yes == asleep) return;
+            asleep = yes;
+            screen.setSurface(yes ? null : reader.getSurface());
+            if (!yes) call("focusTopTask", display);
         }
         void release() {
             byDisplay.remove(display);
@@ -127,12 +135,90 @@ final class Windows extends TaskStackListener {
         on = !"0".equals(Desktop.property("persist.x86dbt.windows"));
         call("registerTaskStackListener", this);
         send(MODE, on ? 1 : 0);
+        shade(false);
     }
 
+    /**
+     * The launcher takes every pull downwards for the one that opens the notifications: with a mouse, and more so with a
+     * wheel, that happens all the time. So they stay shut, except when somebody pulls at the bar on top.
+     */
+    private final android.os.Binder me = new android.os.Binder();
+    private void shade(boolean may) {
+        try {
+            Object binder = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "statusbar");
+            Object bar = Class.forName("com.android.internal.statusbar.IStatusBarService$Stub").getMethod("asInterface", android.os.IBinder.class).invoke(null, binder);
+            Method disable = bar.getClass().getMethod("disable", int.class, android.os.IBinder.class, String.class);
+            disable.setAccessible(true);
+            disable.invoke(bar, may ? 0 : 0x10000, me, "com.android.shell"); // DISABLE_EXPAND
+        } catch (Exception e) { Log.w(TAG, "notifications", e.getCause() != null ? e.getCause() : e); }
+    }
+    /** Shuts them again when nobody looks at them any more. */
+    private final Runnable closed = new Runnable() {
+        @Override public void run() {
+            pictures.post(() -> {
+                boolean open = false;
+                try {
+                    Process p = new ProcessBuilder("/system/bin/dumpsys", "window", "displays").start();
+                    java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
+                    for (String l; (l = r.readLine()) != null;) open |= l.contains("mCurrentFocus=") && l.contains("NotificationShade");
+                } catch (java.io.IOException e) { Log.w(TAG, "focus", e); }
+                boolean o = open;
+                main.post(() -> { if (o) main.postDelayed(this, 700); else shade(false); });
+            });
+        }
+    };
+
+    /** The main screen has the size of its window, in the middle of a picture that is as large as the monitor. */
+    private void mainSize(int w, int h, int dpi) {
+        try {
+            Object wm = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowManagerService").invoke(null);
+            call(wm, "setForcedDisplayDensityForUser", 0, dpi, 0);
+            call(wm, "setForcedDisplaySize", 0, w, h);
+        } catch (Exception e) { Log.w(TAG, "size", e); }
+        mainWidth = w; mainHeight = h;
+        project();
+        main.postDelayed(() -> { if (w == mainWidth && h == mainHeight) { project(); send(SIZED, w, h); } }, 100);
+        if (watching) return;
+        watching = true;
+        displays.registerDisplayListener(new DisplayManager.DisplayListener() { // Android sets its own whenever something about the display changes
+            @Override public void onDisplayAdded(int d) { again(); }
+            @Override public void onDisplayRemoved(int d) { again(); }
+            @Override public void onDisplayChanged(int d) { if (d == 0) again(); }
+            private void again() { project(); for (int ms : new int[] {60, 250, 800}) main.postDelayed(Windows.this::project, ms); }
+        }, main);
+        main.postDelayed(new Runnable() { @Override public void run() { project(); main.postDelayed(this, 2000); } }, 2000); // should there be another way
+    }
+    private boolean watching;
+    private int mainWidth, mainHeight;
+    private android.os.IBinder screenToken;
+    /** Android would scale it up to fill the picture; one to one is sharper, and less to draw. */
+    private void project() {
+        int w = mainWidth, h = mainHeight;
+        try {
+            if (screenToken == null) { // there is no other way to it since Android 14
+                Class<?> loaders = Class.forName("com.android.internal.os.ClassLoaderFactory");
+                Method make = loaders.getDeclaredMethod("createClassLoader", String.class, String.class, String.class, ClassLoader.class, int.class, boolean.class, String.class);
+                ClassLoader l = (ClassLoader) make.invoke(null, "/system/framework/services.jar", null, null, ClassLoader.getSystemClassLoader(), 0, true, null);
+                Class<?> control = l.loadClass("com.android.server.display.DisplayControl");
+                Method load = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+                load.setAccessible(true);
+                load.invoke(Runtime.getRuntime(), control, "android_servers");
+                long[] ids = (long[]) control.getMethod("getPhysicalDisplayIds").invoke(null);
+                screenToken = (android.os.IBinder) control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0]);
+            }
+            android.view.Display.Mode mode = displays.getDisplay(0).getMode();
+            int left = (mode.getPhysicalWidth() - w) / 2, top = (mode.getPhysicalHeight() - h) / 2;
+            android.view.SurfaceControl.Transaction t = new android.view.SurfaceControl.Transaction();
+            t.getClass().getMethod("setDisplayProjection", android.os.IBinder.class, int.class, android.graphics.Rect.class, android.graphics.Rect.class)
+                .invoke(t, screenToken, 0, new android.graphics.Rect(0, 0, w, h), new android.graphics.Rect(left, top, left + w, top + h));
+            t.apply();
+        } catch (Exception | LinkageError e) { Log.w(TAG, "projection", e.getCause() != null ? e.getCause() : e); }
+    }
     /** A method of IActivityTaskManager by its name; they have only one each. */
-    private Object call(String name, Object... args) {
-        for (Method m : tasks.getClass().getMethods()) if (m.getName().equals(name) && m.getParameterCount() == args.length) {
-            try { m.setAccessible(true); return m.invoke(tasks, args); } catch (Exception e) { Log.w(TAG, name, e.getCause() != null ? e.getCause() : e); return null; }
+    private Object call(String name, Object... args) { return call(tasks, name, args); }
+    private static Object call(Object on, String name, Object... args) {
+        for (Method m : on.getClass().getMethods()) if (m.getName().equals(name) && m.getParameterCount() == args.length) {
+            try { m.setAccessible(true); return m.invoke(on, args); } catch (Exception e) { Log.w(TAG, name, e.getCause() != null ? e.getCause() : e); return null; }
         }
         Log.w(TAG, "there is no " + name);
         return null;
@@ -260,7 +346,7 @@ final class Windows extends TaskStackListener {
 
     /** False: not for this class. */
     boolean message(int type, ByteBuffer m) {
-        if (type < TOUCH || type > SET_MODE) return false;
+        if (type < TOUCH || type > SHADE) return false;
         int[] v = new int[m.remaining() / 4];
         m.asIntBuffer().get(v);
         if (type == TOUCH) touch(InputDevice.SOURCE_TOUCHSCREEN, v[0], v[1], v[2], v[3], 0);
@@ -273,7 +359,9 @@ final class Windows extends TaskStackListener {
         switch (type) {
         case FOCUS: call("focusTopTask", v[0]); break;
         case CLOSE: if (w != null) { call("removeTask", w.task); if (byDisplay.containsKey(w.display)) w.release(); } break;
-        case RESIZE: if (w != null) w.resize(v[1], v[2], v[3]); break;
+        case RESIZE: if (v[0] == 0) mainSize(v[1], v[2], v[3]); else if (w != null) w.resize(v[1], v[2], v[3]); break;
+        case SLEEP: if (w != null) w.sleep(v[1] != 0); break;
+        case SHADE: shade(true); main.removeCallbacks(closed); main.postDelayed(closed, 1500); break;
         case CONFIG: width = v[0]; height = v[1]; dpi = v[2]; break;
         case SET_MODE:
             on = v[0] != 0;

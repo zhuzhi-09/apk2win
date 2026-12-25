@@ -12,12 +12,19 @@ struct AppWin {
     std::string package;
     std::wstring label;
     HICON icon = nullptr;
+    SIZE painted{};            // the view's size then
     ULONGLONG resized = 0;     // the display follows when this is a moment ago
     bool sizing = false, closing = false;
     RECT upright = {};         // where the window was before the app wanted to lie
     POINT tapped = {-1, -1};
+    ULONGLONG away = 0;        // since when it is put away, see linux_away.inc; its last picture, as BGRA, and that for its card
+    std::vector<u32> shot;
+    int shot_w = 0, shot_h = 0, card_w = 0, card_h = 0;
+    HBITMAP card = nullptr;
 };
 static std::map<int, std::unique_ptr<AppWin>> g_apps; // by display
+static bool g_main_sizing = false, g_main_quick = false;
+static SIZE g_main_told = {}; // the size that it was asked to have
 static int g_app_mode = -1;                          // -1: Android has not said yet
 static void app_send(u32 type, std::initializer_list<i32> v) { link_put(LINK_IN, type, v.begin(), (u32)v.size() * 4); }
 static AppWin* app_of(HWND w) {
@@ -48,7 +55,7 @@ static BufferRef app_picture(AppScreen& s) {
     InterlockedExchange(&s.mu, 0);
     return r ? r : h ? import_buffer(b.id, h, b.size, b.width, b.height, b.stride, 1, 0x33) : nullptr; // not drawn by the card
 }
-static void app_paint(AppWin& a) {
+static void app_paint(AppWin& a, bool keep = false) { // `keep`: also as a.shot
     AppScreen* s = app_screen(a.display);
     if (!s || g_sh->gl_state != 1) return;
     a.seen = s->seq;
@@ -56,8 +63,24 @@ static void app_paint(AppWin& a) {
     if (!b) return;
     RECT c;
     GetClientRect(a.view, &c);
-    if (gl_draw(a.view, c, b, &a.surface)) a.shown = b;
-    if (!IsWindowVisible(a.frame) && !a.closing) { ShowWindow(a.frame, SW_SHOW); SetForegroundWindow(a.frame); }
+    RECT at = c;
+    double sx = (double)c.right / std::max<u32>(b->width, 1), sy = (double)c.bottom / std::max<u32>(b->height, 1);
+    if (sx > sy * 1.1 || sy > sx * 1.1) { // the app has not followed the window yet: never out of proportion
+        LONG w = lround(b->width * std::min(sx, sy)), h = lround(b->height * std::min(sx, sy));
+        at = {(c.right - w) / 2, 0, (c.right - w) / 2 + w, h};
+    }
+    if (a.painted.cx != c.right || a.painted.cy != c.bottom) { // the surface takes the window's new size only after a picture
+        a.painted = {c.right, c.bottom};
+        if (a.surface) gl_draw(a.view, at, b, &a.surface);
+    }
+    std::vector<u32> top;
+    if (gl_draw(a.view, at, b, &a.surface, bar_wants_color(a.frame) ? &top : nullptr, keep ? &a.shot : nullptr)) a.shown = b;
+    bar_color(a.frame, top);
+    if (keep && !a.shot.empty()) {
+        a.shot_w = c.right; a.shot_h = c.bottom;
+        for (u32& x : a.shot) x = (x & 0xFF00FF00) | (x >> 16 & 255) | (x & 255) << 16;
+    }
+    if (!IsWindowVisible(a.frame) && !a.closing && !a.away) { ShowWindow(a.frame, SW_SHOW); SetForegroundWindow(a.frame); }
 }
 
 // Windows shows each app on its own in the taskbar.
@@ -79,17 +102,17 @@ static void app_identity(HWND w, const std::string& package) {
     s->Release();
 }
 
+#include "linux_away.inc"
 static void app_config() { // what a new window is like: that of a phone, one unit of Android is 1/96 inch
     UINT dpi = GetDpiForWindow(g_frame);
     RECT area;
     SystemParametersInfoA(SPI_GETWORKAREA, 0, &area, 0);
-    int h = std::min<int>(MulDiv(800, dpi, 96), (area.bottom - area.top) * 85 / 100 - nav_height(g_frame)), w = std::min<int>(MulDiv(412, dpi, 96), h);
+    int h = std::min<int>(MulDiv(800, dpi, 96), (area.bottom - area.top) * 85 / 100 - bar_height(g_frame)), w = std::min<int>(MulDiv(412, dpi, 96), h);
     app_send(MSG_WIN_CONFIG, {w & ~1, h & ~1, MulDiv(160, dpi, 96)});
 }
 static void app_fit(AppWin& a, int w, int h) { // the window around a display of this size
-    RECT r{0, 0, w, h + nav_height(a.frame)};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, GetDpiForWindow(a.frame));
-    SetWindowPos(a.frame, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SIZE all = frame_size(a.frame, w, h);
+    SetWindowPos(a.frame, nullptr, 0, 0, all.cx, all.cy, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static LRESULT CALLBACK app_frame_proc(HWND w, UINT m, WPARAM p, LPARAM l) {
@@ -98,7 +121,7 @@ static LRESULT CALLBACK app_frame_proc(HWND w, UINT m, WPARAM p, LPARAM l) {
     switch (m) {
     case WM_SIZE:
         if (p == SIZE_MINIMIZED) return 0;
-        MoveWindow(a->view, 0, 0, LOWORD(l), std::max(1, HIWORD(l) - nav_height(w)), TRUE);
+        MoveWindow(a->view, 0, bar_height(w), LOWORD(l), std::max(1, HIWORD(l) - bar_height(w)), TRUE);
         InvalidateRect(w, nullptr, FALSE);
         a->resized = GetTickCount64();
         return 0;
@@ -114,13 +137,9 @@ static LRESULT CALLBACK app_frame_proc(HWND w, UINT m, WPARAM p, LPARAM l) {
     }
     case WM_ACTIVATE: if (LOWORD(p) != WA_INACTIVE) app_send(MSG_WIN_FOCUS, {a->display}); break;
     case WM_SETFOCUS: SetFocus(a->view); return 0;
-    case WM_CLOSE: // as when it is swiped away on a phone
-        a->closing = true;
-        ShowWindow(w, SW_HIDE);
-        app_send(MSG_WIN_CLOSE, {a->display});
-        return 0;
+    case WM_CLOSE: put_away(w); return 0; // Alt+F4, or from the taskbar
     }
-    if (LRESULT r; nav_message(w, m, p, l, &r)) return r;
+    if (LRESULT r; bar_message(w, m, p, l, &r)) return r;
     return DefWindowProcW(w, m, p, l);
 }
 static LRESULT CALLBACK app_view_proc(HWND w, UINT m, WPARAM p, LPARAM l) {
@@ -136,6 +155,7 @@ static LRESULT CALLBACK app_view_proc(HWND w, UINT m, WPARAM p, LPARAM l) {
         if (!action) a->tapped = {x, y};
         app_send(MSG_WIN_TOUCH, {a->display, action, x, y});
     };
+    if (long_press_message(w, m, p)) return 0;
     switch (m) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(w, &ps); app_paint(*a); EndPaint(w, &ps); return 0; }
     case WM_ERASEBKGND: return 1;
@@ -152,10 +172,23 @@ static LRESULT CALLBACK app_view_proc(HWND w, UINT m, WPARAM p, LPARAM l) {
         if (PtInRect(&c, at)) app_send(MSG_WIN_WHEEL, {a->display, MulDiv(at.x, a->w, std::max<LONG>(c.right, 1)), MulDiv(at.y, a->h, std::max<LONG>(c.bottom, 1)), (short)HIWORD(p)});
         return 0;
     }
-    case WM_RBUTTONDOWN: SetFocus(w); break; // and the key "back", below
+    case WM_RBUTTONDOWN: {
+        SetFocus(w);
+        if (touching) return 0;
+        int display = a->display;
+        long_press(w, [&] { touch_app(0); }, [w, display, at] { // the app may be gone by then
+            AppWin* a = app_of(w);
+            if (!a || a->display != display) return;
+            RECT c;
+            GetClientRect(w, &c);
+            app_send(MSG_WIN_TOUCH, {display, 1, MulDiv(at.x, a->w, std::max<LONG>(c.right, 1)), MulDiv(at.y, a->h, std::max<LONG>(c.bottom, 1))});
+        });
+        return 0;
+    }
+    case WM_RBUTTONUP: return 0;
     }
     // The keyboard is one for all displays: Android gives the keys to the one with the focus.
-    if ((m >= WM_KEYFIRST && m <= WM_KEYLAST) || m == WM_RBUTTONDOWN || m == WM_RBUTTONUP || m == WM_MBUTTONDOWN || m == WM_MBUTTONUP) if (input_message(w, m, p, l)) return 0;
+    if ((m >= WM_KEYFIRST && m <= WM_KEYLAST) || m == WM_XBUTTONDOWN || m == WM_XBUTTONUP || m == WM_MBUTTONDOWN || m == WM_MBUTTONUP) if (input_message(w, m, p, l)) return 0;
     return DefWindowProcW(w, m, p, l);
 }
 
@@ -198,8 +231,11 @@ static void app_gone(int display) {
     if (AppScreen* s = app_screen(display)) app_screen_free(*s);
     if (a->surface) gl_forget(a->surface);
     if (g_ime_window == a->view) ime_window(g_window);
+    g_bars.erase(a->frame);
     DestroyWindow(a->frame);
     if (a->icon) DestroyIcon(a->icon);
+    if (a->card) DeleteObject(a->card);
+    cards_changed();
 }
 static void app_icon(AppWin& a, const u32* argb, int n) {
     BITMAPINFO bi{{sizeof(BITMAPINFOHEADER), n, -n, 1, 32, BI_RGB}};
@@ -213,6 +249,8 @@ static void app_icon(AppWin& a, const u32* argb, int n) {
     if (!icon) return;
     if (a.icon) DestroyIcon(a.icon);
     a.icon = icon;
+    g_bars[a.frame].icon = icon;
+    bar_redraw(a.frame);
     SendMessageW(a.frame, WM_SETICON, ICON_BIG, (LPARAM)icon);
     SendMessageW(a.frame, WM_SETICON, ICON_SMALL, (LPARAM)icon);
 }
@@ -238,7 +276,26 @@ static void app_turn(AppWin& a, bool lying) {
     SetWindowPos(a.frame, nullptr, x, y, w + more_w, h + more_h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static const UINT APP_MODE_ITEM = 0x1010; // in the menu of the main window's title bar
+static const UINT APP_MODE_ITEM = 0x1010;
+static void shade_wanted() { app_send(MSG_WIN_SHADE, {}); }
+static void bar_menu(HWND w) {
+    bool top = GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOPMOST;
+    std::vector<PopItem> v{{L"\u59cb\u7ec8\u7f6e\u9876", top ? L'\xE73E' : L'\0', false, [w, top] { SetWindowPos(w, top ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); }}}; // always on top
+    if (w == g_frame) v.push_back({L"\u6bcf\u4e2a\u5e94\u7528\u4e00\u4e2a\u7a97\u53e3", g_app_mode == 1 ? L'\xE73E' : L'\0', false, [] { app_send(MSG_WIN_SET_MODE, {g_app_mode == 1 ? 0 : 1}); }}); // each app in a window of its own
+    else v.push_back({L"\u7ed3\u675f\u5e94\u7528", L'\xE711', true, [w] { if (AppWin* a = app_of(w)) end_app(*a); }}); // end the app
+    pop_open(w, bar_below(w, BAR_MENU), v);
+}
+static void power_menu(HWND w) { // null: from the cards
+    std::vector<PopItem> v;
+    if (g_closing) v.push_back({L"\u5f3a\u5236\u7ed3\u675f", L'\xE7E8', true, [] { end_session(); }}); // end it at once
+    else {
+        v.push_back({L"\u5173\u673a", L'\xE7E8', true, [] { show_main(); shut_down(false); }});
+        v.push_back({L"\u91cd\u65b0\u542f\u52a8", L'\xE777', false, [] { show_main(); shut_down(true); }});
+    }
+    POINT p;
+    if (w) p = bar_below(w, BAR_POWER); else { GetCursorPos(&p); p.x += dp(g_frame, 20); p.y -= dp(g_frame, 80); }
+    pop_open(w ? w : g_frame, p, v);
+}
 static void app_message(u32 type, const u8* data, size_t n) { // from Android
     const i32* v = (const i32*)data;
     AppWin* a = n >= 4 && g_apps.count(v[0]) ? g_apps[v[0]].get() : nullptr;
@@ -248,20 +305,51 @@ static void app_message(u32 type, const u8* data, size_t n) { // from Android
         break;
     case MSG_WIN_ICON: if (a && n >= 8 + (size_t)v[1] * v[1] * 4) app_icon(*a, (const u32*)(data + 8), v[1]); break;
     case MSG_WIN_CLOSED: if (n >= 4) app_gone(v[0]); break;
-    case MSG_WIN_FRONT: if (a && IsWindowVisible(a->frame)) { if (IsIconic(a->frame)) ShowWindow(a->frame, SW_RESTORE); SetForegroundWindow(a->frame); } break;
+    case MSG_WIN_FRONT: if (a && a->away) bring_back(*a); else if (a && IsWindowVisible(a->frame)) { if (IsIconic(a->frame)) ShowWindow(a->frame, SW_RESTORE); SetForegroundWindow(a->frame); } break;
     case MSG_WIN_TURN: if (a && n >= 8) app_turn(*a, v[1] != 0); break;
-    case MSG_WIN_HIDE: if (a) ShowWindow(a->frame, SW_MINIMIZE); break; // "back" in its first screen
+    case MSG_WIN_SIZED:
+        if (n >= 8 && v[0] > 0 && v[1] > 0) {
+            g_main.w = v[0]; g_main.h = v[1];
+            std::ofstream(main_size_file()) << v[0] << ' ' << v[1] << '\n';
+            InvalidateRect(g_window, nullptr, FALSE);
+            if (g_curtain_until) g_curtain_until = GetTickCount64() + 420;
+        }
+        break;
+    case MSG_WIN_HIDE: if (a) put_away(a->frame); break; // "back" in its first screen
     case MSG_WIN_MODE:
         g_app_mode = n >= 4 && v[0];
-        CheckMenuItem(GetSystemMenu(g_frame, FALSE), APP_MODE_ITEM, g_app_mode ? MF_CHECKED : MF_UNCHECKED);
+        g_main.changed = 1; // tell it, whatever it has
+        g_main_told = {};
         app_config();
         break;
     }
 }
+// While Android arranges its main screen anew one would see all of it; a plain color is nicer, see gl_show.
+static void curtain(bool on) {
+    g_curtain_until = on ? GetTickCount64() + 1500 /* should Android not answer */ : 0;
+    InvalidateRect(g_window, nullptr, FALSE);
+    UpdateWindow(g_window);
+}
+static void main_tick() { // Android's main screen follows its window
+    if (g_curtain_until && GetTickCount64() > g_curtain_until) curtain(false);
+    if (!g_main.changed || g_main_sizing || g_app_mode < 0 || GetTickCount64() - g_main.changed < (g_main_quick ? 0 : 120) || IsIconic(g_frame) || !IsWindowVisible(g_frame)) return;
+    g_main.changed = 0;
+    g_main_quick = false;
+    RECT c;
+    GetClientRect(g_window, &c);
+    double less = std::max({1.0, (double)c.right / g_sh->screen.width, (double)c.bottom / g_sh->screen.height}); // on a larger monitor: the same proportions, scaled up
+    int w = std::clamp<int>((int)(c.right / less) & ~1, 200, g_sh->screen.width), h = std::clamp<int>((int)(c.bottom / less) & ~1, 200, g_sh->screen.height);
+    if (w == g_main_told.cx && h == g_main_told.cy) return;
+    if (g_main_told.cx) curtain(true); // not at the start
+    g_main_told = {w, h};
+    app_send(MSG_WIN_RESIZE, {0, w, h, (int)(GetDpiForWindow(g_frame) * 160 / 96 / less)});
+}
 static void app_tick() {
+    main_tick();
     for (auto& i : g_apps) {
         AppWin& a = *i.second;
         AppScreen* s = app_screen(a.display);
+        if (a.away) continue;
         if (s && s->seq != a.seen && !IsIconic(a.frame)) app_paint(a);
         if (!a.resized || a.sizing || GetTickCount64() - a.resized < 80) continue;
         a.resized = 0;

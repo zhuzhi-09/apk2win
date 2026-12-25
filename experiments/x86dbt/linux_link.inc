@@ -12,12 +12,14 @@ enum { MSG_COMPOSE = 20, MSG_COMMIT = 21 };     // to it: the text that is being
 enum { // from Android:
     MSG_WIN_OPEN = 30, // width, height, length of the package's name; package, label
     MSG_WIN_ICON = 31, // size; ARGB
-    MSG_WIN_CLOSED = 32, MSG_WIN_FRONT = 33, MSG_WIN_TURN = 34 /* 1: the app wants to lie, 0: not any more */, MSG_WIN_MODE = 35 /* only: on */, MSG_WIN_HIDE = 36,
+    MSG_WIN_CLOSED = 32, MSG_WIN_FRONT = 33, MSG_WIN_TURN = 34 /* 1: the app wants to lie, 0: not any more */, MSG_WIN_MODE = 35 /* only: on */, MSG_WIN_HIDE = 36, MSG_WIN_SIZED = 37 /* only: width, height: of the main screen now */,
     // to Android:
     MSG_WIN_TOUCH = 40, // MotionEvent's action, x, y
-    MSG_WIN_FOCUS = 41, MSG_WIN_CLOSE = 42, MSG_WIN_RESIZE = 43 /* width, height, dpi */, MSG_WIN_CONFIG = 44 /* only: these for new ones */,
+    MSG_WIN_FOCUS = 41, MSG_WIN_CLOSE = 42, MSG_WIN_RESIZE = 43 /* width, height, dpi; display 0: the main screen */, MSG_WIN_CONFIG = 44 /* only: these for new ones */,
     MSG_WIN_WHEEL = 45, // x, y, delta
     MSG_WIN_SET_MODE = 46, // only: on
+    MSG_WIN_SLEEP = 47, // 1: put away, 0: back
+    MSG_WIN_SHADE = 48, // nothing: somebody pulls at the status bar
 };
 struct LinkFile { int in; };
 static const char LINK_DEVICE[] = "/dev/x86dbt";

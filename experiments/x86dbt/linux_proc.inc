@@ -731,8 +731,13 @@ static void init_session() {
         start_binder_server();
         start_pager();
         load_vulkan();
-        g_sh->screen.width = 720;
-        g_sh->screen.height = 1280;
+        // As large as the monitor; Android uses as much of it as its window has, see MainSize.
+        DEVMODEW mode{};
+        mode.dmSize = sizeof mode;
+        bool known = EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmPelsWidth >= 800 && mode.dmPelsHeight >= 600;
+        if (const char* e = getenv("X86DBT_SCREEN")) if (unsigned w, h; sscanf(e, "%ux%u", &w, &h) == 2) { mode.dmPelsWidth = w; mode.dmPelsHeight = h; known = true; } // for tests
+        g_sh->screen.width = known ? std::min<u32>(mode.dmPelsWidth, 2560) & ~1 : 1920;
+        g_sh->screen.height = known ? std::min<u32>(mode.dmPelsHeight, 1600) & ~1 : 1080;
         start_display(sec);
     }
     if (HANDLE t = CreateThread(nullptr, 64 << 10, load_sampler, nullptr, 0, nullptr)) CloseHandle(t);
