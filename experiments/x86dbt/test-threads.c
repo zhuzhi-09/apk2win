@@ -338,8 +338,38 @@ static int sockets_close(void) {
     return fails;
 }
 
+// Threads use one part of a mapping while other parts of it go, page by page.
+static volatile long *split_at; static atomic_int split_bad;
+static void *split_user(void *a) { // each has a number in every page, that nobody else changes
+    long k = (long)a, n = 0;
+    for (; !stop; n++) for (int p = 0; p < 16; p++) { volatile long *x = split_at + 512 * p + k; if (*x != n) { split_bad++; return 0; } *x = n + 1; }
+    return 0;
+}
+static void split_file(void) {
+    int fd = open("/usr/bin/bash", O_RDONLY);
+    if (fd < 0) _exit(6);
+    for (int round = 0; round < 12; round++) {
+        char *m = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED) _exit(7);
+        split_at = (long *)(m + (60 << 10)); stop = 0;
+        for (int p = 0; p < 16; p++) for (int k = 0; k < 3; k++) split_at[512 * p + k] = 0;
+        pthread_t t[3];
+        for (long k = 0; k < 3; k++) pthread_create(&t[k], NULL, split_user, (void *)k);
+        ms(5);
+        munmap(m + (512 << 10), 512 << 10);
+        ms(2);
+        munmap(m, 8192);
+        ms(5);
+        stop = 1;
+        for (int k = 0; k < 3; k++) pthread_join(t[k], NULL);
+        munmap(m, 1 << 20);
+    }
+    _exit(split_bad ? 8 : 0);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "quiet")) return 0;
+    if (argc > 1 && !strcmp(argv[1], "split")) { child_case("a mapping is split while threads use it", split_file, 4, 8000); return fails; }
     if (argc > 1 && !strcmp(argv[1], "sockets")) return sockets_close();
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "stops")) { child_case("stopping and continuing", stops, 6, 15000); return fails; }
@@ -414,6 +444,7 @@ int main(int argc, char **argv) {
     child_case("changed code that crosses a page", code_across_pages, 1, 3000);
     child_case("private mappings of a memfd", private_memfd, 1, 3000);
     child_case("private mappings of a system file", private_file, 2, 5000);
+    child_case("a mapping is split while threads use it", split_file, 4, 8000);
     child_case("memory given back while in use", renew_while_used, 1, 15000);
     child_case("a stopped program holds no lock", stopped_without_locks, 1, 15000);
     child_case("sigsuspend in several threads", suspend_one, 3, 5000);

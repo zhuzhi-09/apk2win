@@ -114,7 +114,7 @@ static i64 g_child_utime = 0, g_child_stime = 0;
 static std::atomic<i64> g_alarm_at{0};   // GetTickCount64 of the next SIGALRM, 0 = none
 static std::atomic<i64> g_alarm_every{0};
 static u32 g_umask = 022;
-static char g_comm[16] = "dbt"; // of the program, see publish_name
+static void wake_watcher() { if (g_sig_ev) SetEvent(g_sig_ev); }
 struct LinkLog {               // shared by all sessions on one rootfs
     volatile LONG64 size;      // valid bytes of the symlink file
     u64 base;                  // its size when `tail` was empty
@@ -569,6 +569,7 @@ static DWORD WINAPI signal_watcher(LPVOID) {
         if (g_sh->maps_pid == (LONG)g_pid) answer_maps();
         i64 wait = next_timer();
         if (i64 at = g_alarm_at.load()) { i64 us = std::max<i64>(0, at - (i64)GetTickCount64()) * 1000; wait = wait < 0 ? us : std::min(wait, us); }
+        if (i64 us = tend_code(); us >= 0) wait = wait < 0 ? us : std::min(wait, us);
         HANDLE hs[2] = {g_sig_ev, nullptr};
         wait_us(hs, 1, wait);
         fire_timers();
@@ -614,6 +615,7 @@ static DWORD WINAPI signal_watcher(LPVOID) {
 }
 
 static void start_process_threads() { // called on the main thread
+    g_code_grows = g_code_is_for_children = false; // of the parent
     g_me->winpid = GetCurrentProcessId();
     g_me->main_winid = GetCurrentThreadId();
     g_sig_ev = sig_event((int)g_pid, true); // starts set: look once
@@ -1057,7 +1059,7 @@ static long long do_chown(int fd, const char* path, bool follow, u32 uid, u32 gi
     if (uid == ~0u) uid = st.st_uid;
     if (gid == ~0u) gid = st.st_gid;
     if (uid == st.st_uid && gid == st.st_gid) return 0;
-    if (g_cred.uid[1] && (uid != st.st_uid || (st.st_uid != g_cred.uid[1]))) return -1;
+    if (!has_cap(CAP_CHOWN_) && (uid != st.st_uid || (st.st_uid != g_cred.uid[1]))) return -1;
     HANDLE h;
     bool link;
     if (open_meta(fd, path, follow, FILE_READ_ATTRIBUTES | FILE_WRITE_EA, &h, &link) || link) return 0; // a device, a socket, a symlink: no owner is kept
@@ -2478,10 +2480,11 @@ static void forget_waiters() {
 static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls) {
     static auto clone_fn = (RtlCloneUserProcessFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCloneUserProcess");
     if (!clone_fn) return -38;
-    if (static bool shared = false; g_paged && !shared && g_exe_guest_path.find("app_process") != std::string::npos) {
+    if (static bool shared = false; g_paged && !shared && g_is_zygote) {
         shared = true;
         static const char* e = getenv("X86DBT_SHARE");
         if (!e || *e != '0') share_memory();
+        g_code_is_for_children = true;
     }
     int pid = (int)InterlockedIncrement(&g_sh->next_id);
     ProcSlot* slot = new_proc(pid, g_me->pid, g_me->pgid, g_me->sid);
@@ -2668,13 +2671,13 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     }
     AcquireSRWLockExclusive(&g_xlate_lock);
     release_guest_memory();
-    g_caps[0] = g_caps[1] = g_cred.uid[1] ? 0 : ALL_CAPS;
-    g_caps[2] = 0;
+    g_caps[0] = g_caps[1] = g_cred.uid[1] ? g_ambient : ALL_CAPS;
+    g_caps[2] = g_ambient;
     g_keep_caps = false;
-    g_slabs.clear(); g_pads.clear(); g_slab_holes.clear(); g_blocks.clear(); g_page_blocks.clear(); g_page_in_edges.clear(); g_page_pics.clear(); g_parked.clear();
-    g_translated_pages.clear(); g_checked_ro_pages.clear(); g_rw_to_rx_pages.clear();
-    g_pic_sites.clear();
-    g_pic_count = 0;
+    g_slabs.clear(); g_pads.clear(); g_slab_holes.clear(); g_parked.clear(); g_rw_to_rx_pages.clear();
+    g_retired = {};
+    forget_all_code();
+    g_code_grows = false;
     ReleaseSRWLockExclusive(&g_xlate_lock);
     for (auto& v : g_memfd_views) CloseHandle(v.section);
     g_memfd_views.clear(); g_simple_vmas.clear(); remove_lazy_range(0, ~0ull);
@@ -3710,7 +3713,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(n);
     }
     case 116: // setgroups
-        if (g_cred.uid[1]) RET(-1);
+        if (!has_cap(CAP_SETGID_)) RET(-1);
         if (a0 > 65536) RET(-22);
         g_cred.groups.assign((u32*)a1, (u32*)a1 + a0);
         RET(0);
@@ -3751,9 +3754,9 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
     case 165:
         if (!g_cred.uid[1] && a1 && a2 && !strcmp((const char*)a2, "tmpfs")) g_tmpfs.insert(std::string((const char*)a1) + "/");
         if (!g_cred.uid[1] && a1 && ((a2 && !strcmp((const char*)a2, "fuse")) || ((a3 & 0x1000) && a0 && !strcmp((const char*)a0, "/data/media")))) fuse_mount(c, (const char*)a1, true);
-        RET(g_cred.uid[1] ? -1 : 0);
-    case 166: if (!g_cred.uid[1] && a0) fuse_mount(c, (const char*)a0, false); RET(g_cred.uid[1] ? -1 : 0);
-    case 272: case 308: RET(g_cred.uid[1] ? -1 : 0); // mount, umount2, unshare, setns
+        RET(has_cap(CAP_SYS_ADMIN_) ? 0 : -1);
+    case 166: if (!g_cred.uid[1] && a0) fuse_mount(c, (const char*)a0, false); RET(has_cap(CAP_SYS_ADMIN_) ? 0 : -1);
+    case 272: case 308: RET(has_cap(CAP_SYS_ADMIN_) ? 0 : -1); // mount, umount2, unshare, setns
     case 125: for (int i = 0; a1 && i < 3; i++) { ((u32*)a1)[i] = (u32)g_caps[i]; ((u32*)a1)[i + 3] = (u32)(g_caps[i] >> 32); } RET(0); // capget
     case 135: RET(0); // personality
     case 98: case 100: { // getrusage, times
@@ -3816,6 +3819,14 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         }
         if (a0 == 8) { g_keep_caps = a1 != 0; RET(0); }
         if (a0 == 7) RET(g_keep_caps);
+        if (a0 == 47) { // PR_CAP_AMBIENT: is it set, raise, lower, clear all
+            if (a1 == 4) { g_ambient = 0; RET(0); }
+            if (a1 < 1 || a1 > 4 || a2 > 40) RET(-22);
+            if (a1 == 1) RET(g_ambient >> a2 & 1);
+            if (a1 == 2 && !(g_caps[1] & g_caps[2] & 1ull << a2)) RET(-1);
+            g_ambient = a1 == 2 ? g_ambient | 1ull << a2 : g_ambient & ~(1ull << a2);
+            RET(0);
+        }
         if (a0 == 23 || a0 == 24) RET(a1 > 40 ? -22 : a0 == 23); // PR_CAPBSET_READ, PR_CAPBSET_DROP: until there are no more
         return false;
     }

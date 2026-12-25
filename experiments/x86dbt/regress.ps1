@@ -203,8 +203,11 @@ if (Test-Path $ubuntu) {
     Copy-Item (Join-Path $here 'test-pthread.py') (Join-Path $ubuntu 'tmp\test-pthread.py') -Force
     $rT = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '-c', 'timeout 90 /tmp/test-threads; ! which python3 >/dev/null || timeout 30 python3 /tmp/test-pthread.py; true')
     $rS = Run-Capture $dbt @('--rootfs', $ubuntu, '/tmp/test-threads', 'sockets') # as the first process, which owns the sockets
+    $env:X86DBT_FORGET = '2' # once more with the translated code thrown away all the time, under the running threads
+    try { $rW = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '-c', 'timeout 90 /tmp/test-threads; true') } finally { Remove-Item env:X86DBT_FORGET }
+    if (($rW.Lines -join "`n") -notmatch 'ALL THREAD TESTS PASSED' -or ($rW.Lines -join "`n") -match '\[FAIL\]') { throw "thread tests failed while code is forgotten`n$($rW.Lines -join "`n")" }
     Remove-Item (Join-Path $ubuntu 'tmp\test-threads'), (Join-Path $ubuntu 'tmp\test-pthread.py')
-    $rT.Lines += $rS.Lines
+    $rT.Lines = @($rT.Lines) + @($rS.Lines) + @($rW.Lines | Where-Object { $_ -match '^\[PASS\]' })
     $tl = $rT.Lines -join "`n"
     if ($rS.Code -ne 0 -or $tl -notmatch 'ALL THREAD TESTS PASSED' -or $tl -match '\[FAIL\]') { throw "thread tests failed`n$tl" }
     Write-Host "  PASS: $(@($rT.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) thread checks"

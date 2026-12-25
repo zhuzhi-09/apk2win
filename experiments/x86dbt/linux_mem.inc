@@ -207,8 +207,9 @@ static std::vector<FileView> g_file_views;
 static const u64 COW_CHUNK = 64 << 10;
 
 static bool shared_file(const std::string& gp) {
-    for (const char* dir : {"/system/", "/apex/", "/usr/", "/system_ext/", "/product/", "/vendor/", "/data/misc/apexdata/com.android.art/"}) if (gp.rfind(dir, 0) == 0) return true;
-    return false;
+    for (const char* dir : {"/system/", "/apex/", "/usr/", "/system_ext/", "/product/", "/vendor/", "/data/misc/apexdata/com.android.art/", "/data/dalvik-cache/"}) if (gp.rfind(dir, 0) == 0) return true;
+    // An installed app stays as it is until it goes, and a mapped file may be renamed and deleted. "vmdl..." is where it is put together.
+    return gp.rfind("/data/app/", 0) == 0 && gp.find("/vmdl") == std::string::npos;
 }
 
 typedef void*(WINAPI* VirtualAlloc2Fn)(HANDLE, void*, SIZE_T, ULONG, ULONG, void*, ULONG);
@@ -341,6 +342,78 @@ static void protect_file_views(u64 addr, u64 end, u64 prot) { // mprotect
     }
 }
 
+// Windows can only end a view as a whole, so to get rid of a part, all of it goes and the rest comes back. The other
+// threads may be using the rest: for that time they stand still, or what they write would be lost, and what they read
+// not there. One of them may hold the heap's lock or any other: as long as this lives nothing may be allocated.
+struct OthersStopped {
+    std::scoped_lock<std::mutex, std::mutex> lk{g_threads_mu, g_vm_mu}; // no new threads; the list for the pager is whole
+    std::vector<HANDLE> threads;
+    OthersStopped() {
+        Ctx* me = (Ctx*)TlsGetValue(g_tls_ctx_slot);
+        for (Ctx* c : g_threads) if (c != me && c->thread) threads.push_back(c->thread);
+        for (HANDLE& h : threads) {
+            CONTEXT x;
+            x.ContextFlags = CONTEXT_CONTROL;
+            if (SuspendThread(h) == (DWORD)-1) h = nullptr;
+            else GetThreadContext(h, &x); // it has stopped when this returns
+        }
+    }
+    ~OthersStopped() { for (HANDLE h : threads) if (h) ResumeThread(h); }
+};
+// A copy of up to `most` bytes of memory with its protections.
+struct SavedPages {
+    struct Part { u64 at, len; DWORD prot; const u8* data; }; // no data: the same as in the section
+    Part* parts;
+    u8 *data, *end, *committed;
+    size_t n = 0;
+    explicit SavedPages(u64 most) {
+        parts = (Part*)VirtualAlloc(nullptr, (most / 4096 + 1) * sizeof(Part), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        data = end = committed = (u8*)VirtualAlloc(nullptr, most + 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+        if (!parts || !data) die("out of memory splitting a mapping");
+    }
+    ~SavedPages() { VirtualFree(parts, 0, MEM_RELEASE); VirtualFree(data, 0, MEM_RELEASE); }
+    SavedPages(const SavedPages&) = delete;
+    void save(u64 a, u64 b, const u8* was) { // `was`: what the section has at `a`
+        for_regions(a, b, [&](u64 p, u64 q, const MEMORY_BASIC_INFORMATION& mi) {
+            DWORD old;
+            if (mi.State != MEM_COMMIT) return;
+            if (mi.Protect & PAGE_NOACCESS) VirtualProtect((void*)p, q - p, PAGE_READONLY, &old);
+            bool first = true;
+            for (u64 at = p; at < q; at += 4096) {
+                bool same = was && !memcmp((void*)at, was + (at - a), 4096);
+                if (first || same != !parts[n - 1].data) parts[n++] = {at, 0, mi.Protect, same ? nullptr : end};
+                first = false;
+                parts[n - 1].len += 4096;
+                if (same) continue;
+                if (end == committed && !VirtualAlloc(end, 0x10000, MEM_COMMIT, PAGE_READWRITE)) die("out of memory splitting a mapping");
+                if (end == committed) committed += 0x10000;
+                memcpy(end, (void*)at, 4096);
+                end += 4096;
+            }
+        });
+    }
+    void restore_private() { // into a reservation
+        for (size_t i = 0; i < n; i++) {
+            const Part& p = parts[i];
+            if (!VirtualAlloc((void*)p.at, p.len, MEM_COMMIT, PAGE_READWRITE)) die("out of memory splitting a mapping");
+            memcpy((void*)p.at, p.data, p.len);
+            DWORD old, prot = p.prot == PAGE_WRITECOPY ? PAGE_READWRITE : p.prot;
+            if (prot != PAGE_READWRITE) VirtualProtect((void*)p.at, p.len, prot, &old);
+        }
+    }
+    void restore_changed() { // over a new view of the section
+        for (size_t i = 0; i < n; i++) {
+            const Part& p = parts[i];
+            DWORD old;
+            if (p.data) {
+                if (!VirtualProtect((void*)p.at, p.len, PAGE_WRITECOPY, &old)) die("out of memory splitting shared memory");
+                memcpy((void*)p.at, p.data, p.len);
+            }
+            if (p.prot != PAGE_READWRITE && p.prot != PAGE_WRITECOPY) VirtualProtect((void*)p.at, p.len, p.prot, &old);
+        }
+    }
+};
+
 // Ends the views in [addr, end), which is reserved memory afterwards. What is left of a view on
 // either side stays, as private memory if it was changed.
 static void drop_file_views(u64 addr, u64 end) {
@@ -350,65 +423,39 @@ static void drop_file_views(u64 addr, u64 end) {
         FileView v = g_file_views[i];
         if (v.end <= addr || v.base >= end) { i++; continue; }
         g_file_views.erase(g_file_views.begin() + i);
-        u64 s = std::max(v.base, addr), e = std::min(v.end, end);
-        struct Part { u64 at; DWORD prot; std::vector<u8> data; };
-        std::vector<Part> parts;
-        if (v.changed) {
-            auto save = [&](u64 a, u64 b) {
-                for_regions(a, b, [&](u64 p, u64 q, const MEMORY_BASIC_INFORMATION& mi) {
-                    DWORD old;
-                    if (mi.Protect & PAGE_NOACCESS) VirtualProtect((void*)p, q - p, PAGE_READONLY, &old);
-                    parts.push_back({p, mi.Protect, std::vector<u8>((u8*)p, (u8*)q)});
-                });
-            };
-            save(v.base, s);
-            save(e, v.end);
-        }
-        unmap_view2(GetCurrentProcess(), (void*)v.base, MEM_PRESERVE_PLACEHOLDER);
-        if (v.anon) { // what is left stays shared, except for the pages that this process changed
-            const u8* was = parts.empty() ? nullptr : (const u8*)MapViewOfFile(v.section.get(), FILE_MAP_READ, 0, 0, 0);
-            if (v.base < s) VirtualFree((void*)v.base, s - v.base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-            if (e < v.end) VirtualFree((void*)s, e - s, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+        u64 s = std::max(v.base, addr), e = std::min(v.end, end), rest = (s - v.base) + (v.end - e);
+        if (!rest) {
+            unmap_view2(GetCurrentProcess(), (void*)v.base, MEM_PRESERVE_PLACEHOLDER);
             fill_placeholder(s, e);
-            for (auto [a, b] : {std::pair<u64, u64>{v.base, s}, {e, v.end}}) {
-                if (a >= b) continue;
-                if (!map_placeholder(v, a, b)) die("cannot keep a part of shared memory at %llx (%lu)", (unsigned long long)a, GetLastError());
-                FileView k = v;
-                k.base = a; k.end = b; k.off = v.off + (a - v.base);
-                kept.push_back(std::move(k));
-            }
-            for (auto& p : parts) for (size_t i = 0; i < p.data.size(); i += 4096) {
-                DWORD old;
-                u64 at = p.at + i;
-                if (!was || memcmp(p.data.data() + i, was + v.off + (at - v.base), 4096)) {
-                    if (!VirtualProtect((void*)at, 4096, PAGE_WRITECOPY, &old)) die("out of memory splitting shared memory");
-                    memcpy((void*)at, p.data.data() + i, 4096);
-                    if (p.prot != PAGE_READWRITE && p.prot != PAGE_WRITECOPY) VirtualProtect((void*)at, 4096, p.prot, &old);
-                } else if (p.prot != PAGE_READWRITE && p.prot != PAGE_WRITECOPY) VirtualProtect((void*)at, 4096, p.prot, &old);
-            }
-            if (was) UnmapViewOfFile(was);
             continue;
         }
-        if (v.changed) {
-            fill_placeholder(v.base, v.end);
-            for (auto& p : parts) {
-                VirtualAlloc((void*)p.at, p.data.size(), MEM_COMMIT, PAGE_READWRITE);
-                memcpy((void*)p.at, p.data.data(), p.data.size());
-                DWORD old, prot = p.prot == PAGE_WRITECOPY ? PAGE_READWRITE : p.prot;
-                VirtualProtect((void*)p.at, p.data.size(), prot, &old);
+        kept.reserve(kept.size() + 2);
+        SavedPages saved(v.changed ? rest : 0);
+        const u8* was = v.anon && v.changed ? (const u8*)MapViewOfFile(v.section.get(), FILE_MAP_READ, 0, 0, 0) : nullptr;
+        {
+            OthersStopped stopped;
+            if (v.changed) {
+                saved.save(v.base, s, was ? was + v.off : nullptr);
+                saved.save(e, v.end, was ? was + v.off + (e - v.base) : nullptr);
             }
-            continue;
+            unmap_view2(GetCurrentProcess(), (void*)v.base, MEM_PRESERVE_PLACEHOLDER);
+            if (v.changed && !v.anon) {
+                fill_placeholder(v.base, v.end);
+                saved.restore_private();
+            } else { // what is left stays shared, except for the pages that this process changed
+                if (v.base < s) VirtualFree((void*)v.base, s - v.base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                if (e < v.end) VirtualFree((void*)s, e - s, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                fill_placeholder(s, e);
+                for (auto [a, b] : {std::pair<u64, u64>{v.base, s}, {e, v.end}}) {
+                    if (a >= b) continue;
+                    if (!map_placeholder(v, a, b)) die("cannot keep a part of a mapping at %llx (%lu)", (unsigned long long)a, GetLastError());
+                    kept.push_back(v);
+                    kept.back().base = a; kept.back().end = b; kept.back().off = v.off + (a - v.base);
+                }
+                saved.restore_changed();
+            }
         }
-        if (v.base < s) VirtualFree((void*)v.base, s - v.base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        if (e < v.end) VirtualFree((void*)s, e - s, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        fill_placeholder(s, e);
-        for (auto [a, b] : {std::pair<u64, u64>{v.base, s}, {e, v.end}}) {
-            if (a >= b) continue;
-            if (!map_placeholder(v, a, b)) die("cannot keep a part of a file mapping at %llx (%lu)", (unsigned long long)a, GetLastError());
-            FileView k = v;
-            k.base = a; k.end = b; k.off = v.off + (a - v.base);
-            kept.push_back(std::move(k));
-        }
+        if (was) UnmapViewOfFile(was);
     }
     for (auto& k : kept) g_file_views.push_back(std::move(k));
 }
@@ -429,10 +476,16 @@ static void share_memory() {
     struct Block { u64 start, end; std::vector<Piece> pieces; };
     std::vector<Block> blocks;
     u64 total = 0;
-    static const u64 ranges[][2] = {{0x10000, 0x100000000ull}, {0x0000555000000000ull, STACK_TOP - g_stack_size}};
+    AcquireSRWLockExclusive(&g_xlate_lock); // the translator's own memory: nothing that is there now will change
+    g_blocks.freeze(); g_page_in_edges.freeze(); g_page_blocks.freeze(); g_page_pics.freeze(); g_translated_pages.freeze(); g_checked_ro_pages.freeze();
+    for (auto& s : g_slabs) s.frozen = true;
+    g_pic_count = 0;
+    g_pool.freeze();
+    ReleaseSRWLockExclusive(&g_xlate_lock);
+    const u64 ranges[][2] = {{0x10000, 0x100000000ull}, {0x0000555000000000ull, STACK_TOP - g_stack_size}, {(u64)g_pool.base, (u64)g_pool.base + 1}};
     std::vector<SimpleVma> vmas;
     { std::lock_guard<std::mutex> lk(g_vm_mu); vmas = g_simple_vmas; }
-    auto slab_at = [](u64 a) { for (auto& s : g_slabs) if (a >= (u64)s.base && a < (u64)s.end) return true; return false; };
+    auto slab_at = [](u64 a) { if (a >= (u64)g_pool.base && a < (u64)g_pool.base + Pool::SIZE) return true; for (auto& s : g_slabs) if (a >= (u64)s.base && a < (u64)s.end) return true; return false; };
     for (auto& r : ranges) for (u64 a = r[0]; a < r[1];) {
         MEMORY_BASIC_INFORMATION mi;
         if (!VirtualQuery((void*)a, &mi, sizeof mi)) break;
@@ -489,10 +542,10 @@ static void share_memory() {
     UnmapViewOfFile(to);
     // Whoever writes gets a copy; except where code was translated from, see protect_code_page.
     for (auto& b : blocks) for (auto& p : b.pieces) if (p.shared && (p.prot & 2)) add_lazy_region(p.start, p.end, p.prot);
-    for (auto* set : {&g_translated_pages, &g_checked_ro_pages}) for (u64 pg : *set) {
+    for (auto* set : {&g_translated_pages, &g_checked_ro_pages}) set->each([](u64 pg) {
         MEMORY_BASIC_INFORMATION mi;
         if (VirtualQuery((void*)pg, &mi, sizeof mi) && mi.Type == MEM_MAPPED) remove_lazy_range(pg, pg + 4096);
-    }
+    });
     ReleaseSRWLockExclusive(&g_xlate_lock);
     if (g_trace || getenv("X86DBT_SHARE")) fprintf(stderr, "[dbt] process %llu shares %llu MB with its children, %zu pieces\n", (unsigned long long)g_pid, (unsigned long long)total >> 20, g_file_views.size());
 }
@@ -531,24 +584,14 @@ static void copy_mapped(u64 to, u64 from, u64 len) {
 // gets a private copy of the whole.
 static void make_private(const SharedView& v) {
     if (g_trace) fprintf(stderr, "[dbt] shared memory at %llx split up: no longer shared here\n", (unsigned long long)v.base);
-    struct Part { u64 at; DWORD prot; std::vector<u8> data; };
-    std::vector<Part> parts;
     u64 top = v.base;
-    for (MEMORY_BASIC_INFORMATION mi; VirtualQuery((void*)top, &mi, sizeof mi) && (u64)mi.AllocationBase == v.base;) {
-        if (mi.State == MEM_COMMIT) {
-            parts.push_back({top, mi.Protect, std::vector<u8>(mi.RegionSize)});
-            copy_mapped((u64)parts.back().data.data(), top, mi.RegionSize);
-        }
-        top += mi.RegionSize;
-    }
+    for (MEMORY_BASIC_INFORMATION mi; VirtualQuery((void*)top, &mi, sizeof mi) && (u64)mi.AllocationBase == v.base;) top += mi.RegionSize;
+    SavedPages saved(top - v.base);
+    OthersStopped stopped;
+    saved.save(v.base, top, nullptr);
     UnmapViewOfFile((void*)v.base);
     VirtualAlloc((void*)v.base, top - v.base, MEM_RESERVE, PAGE_NOACCESS);
-    for (auto& p : parts) {
-        if (!VirtualAlloc((void*)p.at, p.data.size(), MEM_COMMIT, PAGE_READWRITE)) die("out of memory splitting shared memory");
-        memcpy((void*)p.at, p.data.data(), p.data.size());
-        DWORD old;
-        VirtualProtect((void*)p.at, p.data.size(), p.prot, &old);
-    }
+    saved.restore_private();
 }
 
 // Ends shared mappings in [addr, end): munmap, or a new mapping on top (`reuse`).
@@ -784,10 +827,8 @@ static void zero_anonymous(u64 addr, u64 end) {
     for (const Range& r : ours) { // common with other processes, see share_memory
         DWORD old;
         if (r.e - r.s >= 0x10000 && r.prot) {
-            std::lock_guard<std::mutex> lk(g_renew_mu);
-            remove_lazy_range(r.s, r.e);
+            add_lazy_region(r.s, r.e, r.prot); // first, so that another thread that touches it gets a new page
             drop_file_views(r.s, r.e);
-            add_lazy_region(r.s, r.e, r.prot);
         } else {
             if (!VirtualProtect((void*)r.s, r.e - r.s, PAGE_WRITECOPY, &old)) die("out of memory in madvise");
             memset((void*)r.s, 0, r.e - r.s);
@@ -804,17 +845,20 @@ struct Creds {
     std::vector<u32> groups;
 };
 static Creds g_cred;
-// Nothing here checks capabilities, but Android's system server insists on having some of them.
+// What only root may do, others may with the capability for it. Android's init gives some to a few services.
 static const u64 ALL_CAPS = (1ull << 41) - 1;
 static u64 g_caps[3] = {ALL_CAPS, ALL_CAPS, 0}; // effective, permitted, inheritable
+static u64 g_ambient = 0;                       // of these, what a program keeps that is started without being root
 static bool g_keep_caps = false;                // PR_SET_KEEPCAPS
+enum { CAP_CHOWN_ = 0, CAP_SETGID_ = 6, CAP_SETUID_ = 7, CAP_SYS_ADMIN_ = 21 };
+static bool has_cap(int n) { return g_caps[0] >> n & 1; }
 
 // setuid 105, setgid 106, setreuid 113, setregid 114, setresuid 117, setresgid 119
 static long long set_ids(u64 nr, u32 a, u32 b, u32 s) {
     const u32 KEEP = ~0u;
     u32* id = (nr == 106 || nr == 114 || nr == 119) ? g_cred.gid : g_cred.uid;
     u32 n[3] = {id[0], id[1], id[2]};
-    bool root = g_cred.uid[1] == 0;
+    bool was_root = g_cred.uid[1] == 0, root = was_root || has_cap(id == g_cred.gid ? CAP_SETGID_ : CAP_SETUID_);
     // Without root only a change to an id the process already has is allowed.
     auto may = [&](u32 v) { return root || v == id[0] || v == id[1] || v == id[2]; };
     if (nr == 105 || nr == 106) {
@@ -831,9 +875,9 @@ static long long set_ids(u64 nr, u32 a, u32 b, u32 s) {
         for (int i = 0; i < 3; i++) if (want[i] != KEEP) { if (!may(want[i])) return -1; n[i] = want[i]; }
     }
     memcpy(id, n, sizeof n);
-    if (root && g_cred.uid[1]) {
+    if (was_root && g_cred.uid[1]) {
         g_caps[0] = 0;
-        if (!g_keep_caps && g_cred.uid[0] && g_cred.uid[2]) g_caps[1] = 0;
-    } else if (!root && !g_cred.uid[1]) g_caps[0] = g_caps[1]; // root again
+        if (!g_keep_caps && g_cred.uid[0] && g_cred.uid[2]) g_caps[1] = g_ambient = 0;
+    } else if (!was_root && !g_cred.uid[1]) g_caps[0] = g_caps[1]; // root again
     return 0;
 }

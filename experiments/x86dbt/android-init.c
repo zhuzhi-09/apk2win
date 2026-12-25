@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/capability.h>
+#include <sys/prctl.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
@@ -26,6 +28,7 @@
 typedef struct Service {
     struct Service *next;
     char *args[MAX_ARGS]; char *name;
+    unsigned long long caps;
     int argc, uid, gid, oneshot, disabled, sockets, envs, fails, faces, files;
     char *file[4][2]; // opened for it: path, mode
     char *face[8]; // "aidl/<name>": started when somebody waits for this interface
@@ -84,6 +87,12 @@ static void read_rc(const char *path) {
         if (!s) continue;
         if (!strcmp(w[0], "user") && n > 1) s->uid = id_of(w[1]);
         else if (!strcmp(w[0], "group") && n > 1) s->gid = id_of(w[1]);
+        else if (!strcmp(w[0], "capabilities")) {
+            static const char *const names[] = {"CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE", "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW",
+                "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT", "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE", "AUDIT_WRITE", "AUDIT_CONTROL",
+                "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ", "PERFMON", "BPF", "CHECKPOINT_RESTORE"};
+            for (int i = 1; i < n; i++) for (unsigned c = 0; c < sizeof names / sizeof *names; c++) if (!strcmp(w[i], names[c])) s->caps |= 1ull << c;
+        }
         else if (!strcmp(w[0], "oneshot")) s->oneshot = 1;
         else if (!strcmp(w[0], "disabled")) s->disabled = 1;
         else if (!strcmp(w[0], "file") && n > 2 && s->files < 4) { s->file[s->files][0] = strdup(w[1]); s->file[s->files++][1] = strdup(w[2]); }
@@ -181,8 +190,16 @@ static void start(Service *s) {
             if (more) for (char *o = strtok_r(strdup(more), " ", &save); o && n < MAX_ARGS; o = strtok_r(NULL, " ", &save)) args[n++] = o;
         }
     }
+    if (s->uid && s->caps) prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0);
     if (s->gid) setgid(s->gid);
     if (s->uid) setuid(s->uid);
+    if (s->uid && s->caps) { // it keeps these although it is not root
+        struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+        struct __user_cap_data_struct d[2];
+        for (int i = 0; i < 2; i++) d[i].effective = d[i].permitted = d[i].inheritable = (unsigned)(s->caps >> 32 * i);
+        syscall(SYS_capset, &h, d);
+        for (int c = 0; c < 41; c++) if (s->caps >> c & 1) prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0);
+    }
     execv(args[0], args);
     _exit(127);
 }

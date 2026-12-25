@@ -33,6 +33,7 @@
 #include <functional>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -148,6 +149,8 @@ struct alignas(64) Ctx {
     std::atomic<u64> tpending;  // signals sent to this thread
     u64 saved_mask;             // sigmask from before rt_sigsuspend, for the handler's frame
     bool has_saved_mask;
+    std::atomic<int> in_code;   // it may be in translated code, see dbt_forget.inc
+    u32 code_epoch;
     std::atomic<bool> parked;   // the process is stopped, and so is this thread
     HANDLE net_pipe;            // to the process that owns the sockets
     struct BinderConn* binder[3]; // to the driver, see linux_binder.inc
@@ -206,6 +209,101 @@ static void print_stats();
 
 // ---- Global translator & thread registry ----
 static SRWLOCK g_xlate_lock = SRWLOCK_INIT;
+// What the translator remembers of its code has memory of its own. The zygote shares it with the apps that it forks,
+// as it does the code (share_memory): so what is there then is not written to any more, and what an app adds goes to
+// new pages. In the heap of the C library new entries would lie between old ones, and every app had soon a copy of
+// all of it. All of this is under g_xlate_lock, held exclusively for changes.
+struct Pool {
+    static const u64 SIZE = 1ull << 30, CHUNK = 64 << 10, BIG = 32 << 10;
+    u8 *base = nullptr, *cur = nullptr, *committed = nullptr;
+    u8 *own = nullptr;                  // from here on it is this process' own
+    u8 *fresh = nullptr, *end = nullptr; // the part that is in use: all of the own, or a half of it, see turn()
+    void* free_list[BIG / 16 + 1] = {};
+    static size_t round(size_t n) { // to a class, about an eighth apart
+        n = (std::max<size_t>(n, 16) + 15) & ~(size_t)15;
+        if (n > 128) { size_t step = (size_t)1 << (std::bit_width(n - 1) - 4); n = (n + step - 1) & ~(step - 1); }
+        return n;
+    }
+    void* get(size_t n) {
+        n = round(n);
+        if (n > BIG) n = (n + 4095) & ~(size_t)4095;
+        else if (void* p = free_list[n / 16]) { free_list[n / 16] = *(void**)p; return p; }
+        if (!base) {
+            base = cur = committed = own = fresh = (u8*)VirtualAlloc(nullptr, SIZE, MEM_RESERVE, PAGE_READWRITE);
+            if (!base) die("no address space for the translator (%lu)", GetLastError());
+            end = base + SIZE;
+        }
+        if (n > BIG) cur = (u8*)(((u64)cur + 4095) & ~4095ull);
+        if (cur + n > committed) {
+            u64 more = ((u64)(cur + n - committed) + CHUNK - 1) & ~(CHUNK - 1);
+            if (committed + more > end || !VirtualAlloc(committed, more, MEM_COMMIT, PAGE_READWRITE)) die("no memory for the translator (%lu)", GetLastError());
+            committed += more;
+        }
+        void* p = cur;
+        cur += n;
+        return p;
+    }
+    void put(void* p, size_t n) {
+        if (p < fresh || p >= end) return; // of all, of a program before this one, or forgotten
+        n = round(n);
+        if (n > BIG) { VirtualFree(p, (n + 4095) & ~(size_t)4095, MEM_DECOMMIT); return; }
+        *(void**)p = free_list[n / 16];
+        free_list[n / 16] = p;
+    }
+    void freeze() {
+        cur = own = fresh = committed;
+        memset(free_list, 0, sizeof free_list);
+    }
+    // When everything of its own is forgotten, a process goes on in the other half of its part. What is in this one is
+    // given back later (then the first half may grow into the second again), so this can go on for ever.
+    u8* middle() const { return (u8*)(((u64)own + (u64)(base + SIZE - own) / 2) & ~(CHUNK - 1)); }
+    bool can_turn() const { return fresh >= middle() || committed <= middle(); }
+    void turn() {
+        if (fresh >= middle()) { fresh = own; end = middle(); } else { fresh = middle(); end = base + SIZE; }
+        VirtualFree(fresh, (size_t)(end - fresh), MEM_DECOMMIT); // a fork may have been in the middle of drop_retired()
+        cur = committed = fresh;
+        memset(free_list, 0, sizeof free_list);
+    }
+    void turned() { end = base + SIZE; }
+    void release() { // everything; the containers are empty
+        MEMORY_BASIC_INFORMATION mi;
+        for (u8* a = base; a && a < base + SIZE && VirtualQuery(a, &mi, sizeof mi); a = (u8*)mi.BaseAddress + mi.RegionSize) {
+            if (mi.State == MEM_FREE || mi.BaseAddress != mi.AllocationBase) continue;
+            if (mi.Type == MEM_MAPPED) UnmapViewOfFile(mi.BaseAddress); else VirtualFree(mi.BaseAddress, 0, MEM_RELEASE);
+        }
+        *this = {};
+    }
+};
+static Pool g_pool;
+template <class T> struct PoolAlloc {
+    typedef T value_type;
+    PoolAlloc() = default;
+    template <class U> PoolAlloc(const PoolAlloc<U>&) {}
+    T* allocate(size_t n) { return (T*)g_pool.get(n * sizeof(T)); }
+    void deallocate(T* p, size_t n) { g_pool.put(p, n * sizeof(T)); }
+    template <class U> bool operator==(const PoolAlloc<U>&) const { return true; }
+};
+template <class T> using PoolVec = std::vector<T, PoolAlloc<T>>;
+// Of each, `old` is what was there when the zygote forked first.
+struct PageSet {
+    typedef std::unordered_set<u64, std::hash<u64>, std::equal_to<u64>, PoolAlloc<u64>> Set;
+    Set now, old;
+    bool count(u64 p) const { return now.count(p) || old.count(p); }
+    void insert(u64 p) { if (!old.count(p)) now.insert(p); }
+    void erase(u64 p) { if (!now.erase(p)) old.erase(p); }
+    size_t size() const { return now.size() + old.size(); }
+    template <class F> void each(F f) const { for (const Set* s : {&old, &now}) for (u64 p : *s) f(p); }
+    void freeze() { if (old.empty()) old.swap(now); }
+};
+template <class T> struct PageLists { // of a guest page
+    typedef std::unordered_map<u64, PoolVec<T>, std::hash<u64>, std::equal_to<u64>, PoolAlloc<std::pair<const u64, PoolVec<T>>>> Map;
+    Map now, old;
+    bool count(u64 p) const { return now.count(p) || old.count(p); }
+    void add(u64 p, const T& x) { now[p].push_back(x); }
+    template <class F> void each(u64 p, F f) const { for (const Map* m : {&old, &now}) if (auto it = m->find(p); it != m->end()) for (const T& x : it->second) f(x); }
+    void erase(u64 p) { now.erase(p); old.erase(p); }
+    void freeze() { if (old.empty()) old.swap(now); }
+};
 struct CodeSlab {
     u8* base;
     u8* cur;
@@ -213,7 +311,8 @@ struct CodeSlab {
     u8* end;
     u64 thunk_pad; // 14-byte `jmp qword ptr [rip+0]; dq THUNK`
     u64 direct_pad, miss_pad;   // see emit_pads
-    std::vector<u32> blocks;    // where they begin, from base; in order
+    PoolVec<u32> blocks;        // where they begin, from base; in order
+    bool frozen = false;        // shared with other processes: new blocks go elsewhere
 };
 static const u64 SLAB_SIZE = 32ull << 20;    // 32 MiB reserved per nearby slab
 static const i64 SLAB_FULL = 256 << 10;       // no more blocks when only so much is left: it is for far jumps
@@ -232,7 +331,7 @@ struct InEdge {
     u8* site() const { return (u8*)(v & 0xFFFFFFFFFFFFull); }
     u64 stub() const { return (v & 0xFFFFFFFFFFFFull) + (v >> 48); }
 };
-static std::unordered_map<u64, std::vector<InEdge>> g_page_in_edges; // target_page -> incoming direct-link sites
+static PageLists<InEdge> g_page_in_edges; // target_page -> incoming direct-link sites
 // Every process has all of this for some hundred thousand blocks, so it is kept small. This stands
 // right before a block's code, and behind the code one InsnMap for each of the guest's instructions.
 struct InsnMap { u16 host_off; u16 guest_off; };
@@ -245,16 +344,18 @@ struct BlockHead {
 };
 static BlockHead* head_of(u64 host) { return (BlockHead*)host - 1; }
 struct BlockSet { // guest address -> block: a hash table of the blocks' addresses; 1: one was removed here
-    std::vector<u64> slots;
+    PoolVec<u64> slots, old; // `old`: see PageSet
     size_t used = 0;
     static size_t hash(u64 g) { return (size_t)((g * 0x9E3779B97F4A7C15ull) >> 20); }
-    u64* find_slot(u64 g) {
+    static u64* find_in(PoolVec<u64>& slots, u64 g) {
         if (slots.empty()) return nullptr;
         for (size_t i = hash(g) & (slots.size() - 1);; i = (i + 1) & (slots.size() - 1)) {
             if (!slots[i]) return nullptr;
             if (slots[i] != 1 && head_of(slots[i])->guest == g) return &slots[i];
         }
     }
+    u64* find_slot(u64 g) { u64* s = find_in(slots, g); return s ? s : find_in(old, g); }
+    void freeze() { if (old.empty()) { old.swap(slots); used = 0; } }
     u64 find(u64 g) { u64* s = find_slot(g); return s ? *s : 0; }
     void erase(u64 g) { if (u64* s = find_slot(g)) *s = 1; }
     void put(u64 h) {
@@ -267,19 +368,18 @@ struct BlockSet { // guest address -> block: a hash table of the blocks' address
         if ((used + 1) * 10 > slots.size() * 7) {
             size_t live = 0;
             for (u64 x : slots) live += x > 1;
-            std::vector<u64> old(std::max<size_t>(1024, live * 3 > slots.size() ? slots.size() * 2 : slots.size()));
-            old.swap(slots);
+            PoolVec<u64> was(std::max<size_t>(1024, live * 3 > slots.size() ? slots.size() * 2 : slots.size()));
+            was.swap(slots);
             used = 0;
-            for (u64 x : old) if (x > 1) put(x);
+            for (u64 x : was) if (x > 1) put(x);
         }
         put(h);
     }
-    void clear() { std::vector<u64>().swap(slots); used = 0; }
 };
 static BlockSet g_blocks;
-static std::unordered_map<u64, std::vector<i16>> g_page_blocks; // guest page -> starts of the blocks with code in it, from there
-static std::unordered_set<u64> g_translated_pages;         // guest pages currently write-protected
-static std::unordered_set<u64> g_checked_ro_pages;         // guest pages already verified non-writable
+static PageLists<i16> g_page_blocks; // guest page -> starts of the blocks with code in it, from there
+static PageSet g_translated_pages;         // guest pages currently write-protected
+static PageSet g_checked_ro_pages;         // guest pages already verified non-writable
 struct MemfdView { HANDLE section; u64 base, len, off, prot, id; }; // a handle of its own: the descriptor may be closed; id: of the memfd
 static std::mutex g_memfd_mu;
 static std::vector<MemfdView> g_memfd_views;
@@ -289,22 +389,29 @@ struct PicSite { // up to four targets that an indirect jump compares with first
     u8 imm[4], rel[4]; // from base: the target's guest address, the jump to it
     u8 count = 0, max_slots = 0;
 };
-static std::vector<std::unique_ptr<PicSite[]>> g_pic_sites; // 256 each
+static PicSite* g_pic_sites = nullptr; // room for 256
 static size_t g_pic_count = 0;
 static PicSite* new_pic() {
-    if (g_pic_count % 256 == 0) g_pic_sites.push_back(std::make_unique<PicSite[]>(256));
-    PicSite* p = &g_pic_sites[g_pic_count / 256][g_pic_count % 256];
-    g_pic_count++;
-    return p;
+    if (g_pic_count % 256 == 0) g_pic_sites = (PicSite*)g_pool.get(256 * sizeof(PicSite));
+    return new (&g_pic_sites[g_pic_count++ % 256]) PicSite;
 }
 // Which PicSites have a target on a guest page. An entry stays when the page is written to: a thread may be
 // between the comparison and the jump, so a slot is only ever filled again for the target that it had.
 struct PicUse { PicSite* site; u16 off; u8 slot; };
-static std::unordered_map<u64, std::vector<PicUse>> g_page_pics;
+static PageLists<PicUse> g_page_pics;
 // Blocks from pages that have been written to since, by guest address. JITs put new code next to old: most
 // of it is as it was, and then a block is taken back instead of translated again. See take_back.
 struct Parked { u64 host, hash; };
 static std::unordered_map<u64, Parked> g_parked;
+static void forget_all_code() { // even empty containers have something in the pool
+    auto with_all = [](auto f) { f(g_blocks); f(g_page_blocks); f(g_page_in_edges); f(g_page_pics); f(g_translated_pages); f(g_checked_ro_pages); };
+    with_all([](auto& x) { std::destroy_at(&x); });
+    g_pool.release();
+    with_all([](auto& x) { std::construct_at(&x); });
+    g_pic_sites = nullptr;
+    g_pic_count = 0;
+}
+static void wake_watcher();
 static u64 hash_code(u64 at, size_t n) {
     u64 h = n * 0x9E3779B97F4A7C15ull, x;
     for (; n >= 8; n -= 8, at += 8) { memcpy(&x, (void*)at, 8); h = _rotl64((h ^ x) * 0xBF58476D1CE4E5B9ull, 29); }
@@ -416,13 +523,19 @@ struct Emit {
     // movabs r64, imm64
     void mov_imm64(int r, u64 imm) { b((u8)(0x48 | (r >> 3))); b((u8)(0xB8 | (r & 7))); d64(imm); }
 
+    // Of code that is changed while another processor runs it, the changed bytes have to be in one line of the cache:
+    // else that one may see the half of it, and jump to a place that is of neither target. The next instruction has
+    // such a field of n bytes, `at` bytes from its start.
+    void keep_whole(size_t at, size_t n) { while (((u64)(p + at) & 63) + n > 64) b(0x90); }
     // jmp rel32 to target; returns the rel32 field
     u8* jmp(u64 target) { b(0xE9); u8* f = p; d32((u32)(target - (u64)(p + 4))); return f; }
     u8* jcc(u8 cc, u64 target) { b(0x0F); b((u8)(0x80 | cc)); u8* f = p; d32((u32)(target - (u64)(p + 4))); return f; }
 };
 
+struct Retired { std::vector<CodeSlab> slabs; u8 *pool = nullptr, *pool_end = nullptr; }; // see dbt_forget.inc
+static Retired g_retired; // under g_xlate_lock
 static CodeSlab* find_slab_containing(u8* addr) {
-    for (auto& s : g_slabs) {
+    for (auto* set : {&g_slabs, &g_retired.slabs}) for (auto& s : *set) {
         if (addr >= s.base && addr < s.end) return &s;
     }
     return nullptr;
@@ -470,7 +583,7 @@ static void emit_pads(Emit& e, CodeSlab& s) {
 
 static CodeSlab& get_slab_for(u64 guest) {
     for (auto& s : g_slabs) {
-        if (s.end - s.cur < SLAB_FULL) continue;
+        if (s.frozen || s.end - s.cur < SLAB_FULL) continue;
         i64 dist = (i64)s.base - (i64)guest;
         if (dist > -(i64)0x50000000 && dist < (i64)0x50000000) {
             ensure_slab_committed(s, 16384);
@@ -495,7 +608,7 @@ static CodeSlab& get_slab_for(u64 guest) {
         }
     }
     // No room near: any slab will do, only that instructions with RIP-relative operands get longer.
-    for (auto& s : g_slabs) if (!mem && s.end - s.cur >= SLAB_FULL) { ensure_slab_committed(s, 16384); return s; }
+    for (auto& s : g_slabs) if (!mem && !s.frozen && s.end - s.cur >= SLAB_FULL) { ensure_slab_committed(s, 16384); return s; }
     if (!mem) mem = (u8*)VirtualAlloc(nullptr, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     if (!mem) die("VirtualAlloc reserve code slab near %llx failed (%lu)", (unsigned long long)guest, GetLastError());
     if (!VirtualAlloc(mem, SLAB_COMMIT_CHUNK, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
@@ -605,11 +718,13 @@ static u8* emit_stub(Emit& e, u64 thunk_pad, u64 next, u64 kind, u8* site) {
 }
 
 struct DirectData { u64 next; i32 site; }; // site: from here, 0 = not to be linked
+static const u64 DIRECT_STUB_DATA = 9 + 7 + 5; // where it is in the stub
 static u8* emit_direct_stub(Emit& e, const CodeSlab& slab, u64 next, u8* site) {
     u8* s = e.p;
     e.gs_store(TEB_TLS_TMP, 11);
     e.b(0x4C); e.b(0x8D); e.b(0x1D); e.d32(5);  // lea r11, [rip + 5]: the data behind the jump
     e.jmp(slab.direct_pad);
+    if (e.p - s != (ptrdiff_t)DIRECT_STUB_DATA) die("the stub has changed");
     i64 back = site - e.p;
     e.d64(next);
     e.d32(s - site < 0x10000 ? (u32)(i32)back : 0);
@@ -634,6 +749,7 @@ static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool f
                 // movabs r11? No, avoid clobbering any reg except rax (already saved in S1) + rcx (saved below):
                 // Wait: for 64-bit guest targets, save rcx once outside loop, then `movabs rcx, guest_k; cmp rax, rcx; jne skip` (macro-fused!)
                 if (k == 0) e.gs_store(TEB_TLS_S2, 1);         // save rcx once
+                e.keep_whole(2, 8);
                 e.b(0x48); e.b(0xB9);                          // movabs rcx, guest_k
                 pic->imm[k] = (u8)(e.p - pic->base);
                 e.d64(0);
@@ -641,12 +757,14 @@ static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool f
                 e.b(0x75); u8* skip = e.p; e.b(0);             // jne short .next_slot (MACRO-FUSED!)
                 e.gs_load(1, TEB_TLS_S2);                      // restore rcx
                 e.gs_load(0, TEB_TLS_S1);                      // restore rax
+                e.keep_whole(1, 4);
                 pic->rel[k] = (u8)(e.jmp(thunk_pad) - pic->base); // direct jmp host_k
                 *skip = (u8)(e.p - (skip + 1));
             }
         } else {
             e.gs_store(TEB_TLS_S2, 1);                         // save rcx once
             for (int k = 0; k < pic_slots; k++) {
+                e.keep_whole(2, 8);
                 e.b(0x48); e.b(0xB9);
                 pic->imm[k] = (u8)(e.p - pic->base);
                 e.d64(0);
@@ -656,6 +774,7 @@ static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool f
                 e.b(0xEB); u8* skip = e.p; e.b(0);             // jmp short .next_slot
                 e.gs_load(1, TEB_TLS_S2);
                 e.gs_load(0, TEB_TLS_S1);
+                e.keep_whole(1, 4);
                 pic->rel[k] = (u8)(e.jmp(thunk_pad) - pic->base);
                 *skip = (u8)(e.p - (skip + 1));
             }
@@ -1003,6 +1122,7 @@ static u64 translate_locked(u64 guest) {
         case ZYDIS_MNEMONIC_JMP: {
             if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
+                e.keep_whole(1, 4);
                 pend.push_back({e.jmp(0), t});
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
@@ -1060,6 +1180,7 @@ static u64 translate_locked(u64 guest) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
                 emit_push_ret();
                 emit_shadow_push();
+                e.keep_whole(1, 4);
                 pend.push_back({e.jmp(0), t});
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
@@ -1076,6 +1197,7 @@ static u64 translate_locked(u64 guest) {
                 i32 rdisp = (i32)((u64)ret_stub - (u64)(ret_stub_disp + 4));
                 memcpy(ret_stub_disp, &rdisp, 4);
             }
+            e.keep_whole(1, 4);
             pend.push_back({e.jmp(0), next});
             ended = true;
             break;
@@ -1100,6 +1222,7 @@ static u64 translate_locked(u64 guest) {
         case ZYDIS_MNEMONIC_LOOP: case ZYDIS_MNEMONIC_LOOPE: case ZYDIS_MNEMONIC_LOOPNE: {
             u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
             u8 op = raw[in.raw.prefix_count];
+            for (size_t at = in.raw.prefix_count + 5; ((u64)(e.p + at) & 63) + 4 > 64 || ((u64)(e.p + at + 5) & 63) + 4 > 64;) e.b(0x90); // see keep_whole
             if (in.raw.prefix_count) e.bytes(raw, in.raw.prefix_count);
             e.b(op); e.b(2);
             e.b(0xEB); e.b(5);
@@ -1115,7 +1238,9 @@ static u64 translate_locked(u64 guest) {
         default:
             if (in.meta.category == ZYDIS_CATEGORY_COND_BR) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
+                e.keep_whole(2, 4);
                 pend.push_back({e.jcc((u8)(in.opcode & 0x0F), 0), t});
+                e.keep_whole(1, 4);
                 pend.push_back({e.jmp(0), next});
                 ended = true;
                 break;
@@ -1145,7 +1270,7 @@ static u64 translate_locked(u64 guest) {
         }
         ip = next;
     }
-    if (!ended) pend.push_back({e.jmp(0), ip});
+    if (!ended) { e.keep_whole(1, 4); pend.push_back({e.jmp(0), ip}); }
 
     // Advance slab.cur before patching so far-jump pads (if any) never overlap stubs.
     slab.cur = e.p;
@@ -1155,7 +1280,7 @@ static u64 translate_locked(u64 guest) {
         slab.cur = se.p;
         patch_rel32(p.field, (u64)s);
         if (s - p.field >= 0x10000) continue;
-        g_page_in_edges[p.target & ~0xFFFull].push_back({(u64)p.field | (u64)(s - p.field) << 48});
+        g_page_in_edges.add(p.target & ~0xFFFull, {(u64)p.field | (u64)(s - p.field) << 48});
         if (u64 to = g_blocks.find(p.target)) st_links += patch_rel32(p.field, to);
     }
     slab.cur = (u8*)(((u64)slab.cur + 3) & ~3ull);
@@ -1167,7 +1292,7 @@ static u64 translate_locked(u64 guest) {
     slab.blocks.push_back((u32)(host - (u64)slab.base));
     g_blocks.erase(guest);
     g_blocks.insert(host);
-    for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks[pg].push_back((i16)(i64)(guest - pg));
+    for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks.add(pg, (i16)(i64)(guest - pg));
 
     st_blocks++;
     st_guest_bytes += ip - guest;
@@ -1190,16 +1315,22 @@ static u64 take_back(u64 guest) { // g_xlate_lock held exclusively
     if (hash_code(guest, (size_t)(end - guest)) != p.hash) return 0;
     g_blocks.insert(p.host);
     for (u64 pg = guest & ~0xFFFull; pg < end; pg += 4096) {
-        auto& v = g_page_blocks[pg];
         i16 from = (i16)(i64)(guest - pg);
-        if (std::find(v.begin(), v.end(), from) == v.end()) v.push_back(from);
+        bool there = false;
+        g_page_blocks.each(pg, [&](i16 x) { there |= x == from; });
+        if (!there) g_page_blocks.add(pg, from);
     }
     st_taken_back++;
     return p.host;
 }
 
 static void forget_region(u64 mib);
+static u64 lookup_or_translate(u64 guest);
+static char g_comm[16] = "dbt"; // of the program, see publish_name
+static bool g_is_zygote = false; // Android's parent of all apps, see share_memory
+#include "dbt_forget.inc"
 static u64 lookup_or_translate(u64 guest) {
+    t_wanted = guest;
     AcquireSRWLockShared(&g_xlate_lock);
     u64 h = g_blocks.find(guest);
     ReleaseSRWLockShared(&g_xlate_lock);
@@ -1210,7 +1341,10 @@ static u64 lookup_or_translate(u64 guest) {
     if (!h) h = translate_locked(guest);
     std::vector<u64> news;
     if (!g_flag_news.empty()) news.swap(g_flag_news);
+    bool first = !g_code_grows && own_code_size() > FORGET_FROM;
+    if (first) g_code_grows = true;
     ReleaseSRWLockExclusive(&g_xlate_lock);
+    if (first) wake_watcher();
     for (u64 r : news) forget_region(r);
     return h;
 }
@@ -1239,26 +1373,23 @@ static void invalidate_code_page(u64 page, bool writable = false) {
     bool any = false;
     std::vector<u64> before; // where blocks begin that reach into these pages
     auto unlink = [&](u64 tp, bool all) { // the direct jumps to this page, and the indirect ones
-        if (auto eit = g_page_in_edges.find(tp); eit != g_page_in_edges.end())
-            for (const auto& edge : eit->second) { // they stay registered: they may be linked again
-                i32 now;
-                memcpy(&now, edge.site(), 4);
-                if ((u64)edge.site() + 4 + (i64)now != edge.stub()) patch_rel32(edge.site(), edge.stub());
-            }
-        if (auto pit = g_page_pics.find(tp); pit != g_page_pics.end())
-            for (const PicUse& u : pit->second) {
-                u64 g = tp + u.off, there;
-                memcpy(&there, u.site->base + u.site->imm[u.slot], 8);
-                if (there == g && (all || std::find(before.begin(), before.end(), g) != before.end())) { u64 zero = 0; memcpy(u.site->base + u.site->imm[u.slot], &zero, 8); }
-            }
+        g_page_in_edges.each(tp, [&](const InEdge& edge) { // they stay registered: they may be linked again
+            i32 now;
+            memcpy(&now, edge.site(), 4);
+            if ((u64)edge.site() + 4 + (i64)now != edge.stub()) patch_rel32(edge.site(), edge.stub());
+        });
+        g_page_pics.each(tp, [&](const PicUse& u) {
+            u64 g = tp + u.off, there;
+            memcpy(&there, u.site->base + u.site->imm[u.slot], 8);
+            if (there == g && (all || std::find(before.begin(), before.end(), g) != before.end())) { u64 zero = 0; memcpy(u.site->base + u.site->imm[u.slot], &zero, 8); }
+        });
     };
     for (u64 tp : target_pages) {
-        auto pit = g_page_blocks.find(tp);
-        if (pit != g_page_blocks.end()) {
+        if (g_page_blocks.count(tp)) {
             any = true;
-            for (i16 from : pit->second) {
+            g_page_blocks.each(tp, [&](i16 from) {
                 u64 g = tp + (i64)from, h = g_blocks.find(g);
-                if (!h) continue; // gone with the other page that it is on
+                if (!h) return; // gone with the other page that it is on
                 if (writable) g_parked[g] = {h, hash_code(g, head_of(h)->guest_len)};
                 g_blocks.erase(g);
                 u64& en = g_table[g & 0xFFFF];
@@ -1266,8 +1397,8 @@ static void invalidate_code_page(u64 page, bool writable = false) {
                 // It may begin on the page before, which is where the ways into it are listed:
                 // Berberis changes jumps at the end of its code, and the old ones went on being used.
                 if (from < 0) before.push_back(g);
-            }
-            g_page_blocks.erase(pit);
+            });
+            g_page_blocks.erase(tp);
         }
         unlink(tp, true);
     }
@@ -1302,8 +1433,8 @@ static void forget_region(u64 mib) { // its blocks were made for flags that nobo
 
 static void drop_code_range(u64 addr, u64 end) {
     std::vector<u64> hit;
-    auto each = [&](std::unordered_set<u64>& set, auto f) {
-        if ((end - addr) / 4096 > set.size()) { for (u64 pg : set) if (pg >= addr && pg < end) f(pg); }
+    auto each = [&](PageSet& set, auto f) {
+        if ((end - addr) / 4096 > set.size()) set.each([&](u64 pg) { if (pg >= addr && pg < end) f(pg); });
         else for (u64 pg = addr; pg < end; pg += 4096) if (set.count(pg)) f(pg);
     };
     addr &= ~0xFFFull;
@@ -2161,7 +2292,7 @@ static DWORD WINAPI guest_thread_entry(LPVOID param) {
     u64 rip = ts->start_rip;
     delete ts;
     bind_thread_ctx(c);
-    c->jmp_target = lookup_or_translate(rip);
+    c->jmp_target = into_code(c, lookup_or_translate(rip));
     ((void (*)())ENTER)();
     return 0;
 }
@@ -3214,17 +3345,24 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
     }
 }
 
+static u64 dispatch_inner(Ctx* c);
 extern "C" u64 dispatch(Ctx* c) {
     st_exits[c->kind]++;
-    switch (c->kind) {
-    case K_DIRECT: {
+    if (c->kind == K_DIRECT) {
         auto* d = (DirectData*)TlsGetValue(g_tls_s3_slot);
         c->next_rip = d->next;
         c->site = d->site ? (u64)d + (i64)d->site : 0;
+    }
+    c->in_code.store(0); // from here on nothing of the block is looked at
+    return into_code(c, dispatch_inner(c));
+}
+static u64 dispatch_inner(Ctx* c) {
+    switch (c->kind) {
+    case K_DIRECT: {
         u64 h = lookup_or_translate(c->next_rip);
         if (c->site) {
             AcquireSRWLockExclusive(&g_xlate_lock);
-            if (g_blocks.find(c->next_rip) == h) { // the page may have been written to since
+            if (c->code_epoch == g_code_epoch && g_blocks.find(c->next_rip) == h) { // the page may have been written to since
                 patch_rel32((u8*)c->site, h);
                 st_links++;
             }
@@ -3242,7 +3380,7 @@ extern "C" u64 dispatch(Ctx* c) {
             return h;
         }
         AcquireSRWLockExclusive(&g_xlate_lock);
-        if (g_blocks.find(g) == h) {
+        if (c->code_epoch == g_code_epoch && g_blocks.find(g) == h) {
             auto* ps = reinterpret_cast<PicSite*>(c->site);
             bool dup = false;
             for (int k = 0; k < ps->count; k++) {
@@ -3251,13 +3389,12 @@ extern "C" u64 dispatch(Ctx* c) {
                 if (existing == g) { dup = true; break; }
             }
             if (!dup && ps->max_slots) {
-                auto& uses = g_page_pics[g & ~0xFFFull];
                 int slot = -1;
-                for (const PicUse& u : uses) if (u.site == ps && u.off == (g & 0xFFF)) slot = u.slot; // it had this target
+                g_page_pics.each(g & ~0xFFFull, [&](const PicUse& u) { if (u.site == ps && u.off == (g & 0xFFF)) slot = u.slot; }); // it had this target
                 bool had = slot >= 0;
                 if (!had && ps->count < ps->max_slots) slot = ps->count;
                 if (slot >= 0 && patch_rel32(ps->base + ps->rel[slot], h)) {
-                    if (!had) { ps->count++; uses.push_back({ps, (u16)(g & 0xFFF), (u8)slot}); }
+                    if (!had) { ps->count++; g_page_pics.add(g & ~0xFFFull, {ps, (u16)(g & 0xFFF), (u8)slot}); }
                     memcpy(ps->base + ps->imm[slot], &g, 8);
                     st_links++;
                 }
@@ -3493,6 +3630,7 @@ static void start_program(Ctx* c, const std::string& guest_path, const std::stri
     g_exe_guest_path = guest_path;
     size_t slash = guest_path.rfind('/');
     snprintf(g_comm, sizeof g_comm, "%s", guest_path.c_str() + (slash == std::string::npos ? 0 : slash + 1));
+    g_is_zygote = guest_path.find("app_process") != std::string::npos && std::find(args.begin(), args.end(), "--zygote") != args.end();
     if (const char* only = getenv("X86DBT_TRACE")) g_trace = !strcmp(only, g_comm); // the system calls of one program
     publish_name(args);
 
@@ -3658,7 +3796,7 @@ int main(int argc, char** argv) {
     g_main_ctx = main_ctx;
     start_process_threads();
     start_program(main_ctx, g_rootfs.empty() ? args[0] : resolve_guest_path(args[0], true), args[0], args, env);
-    main_ctx->jmp_target = lookup_or_translate(main_ctx->next_rip);
+    main_ctx->jmp_target = into_code(main_ctx, lookup_or_translate(main_ctx->next_rip));
     ((void (*)())ENTER)();
     die("returned from guest");
 }
