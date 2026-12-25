@@ -2125,6 +2125,7 @@ struct FdObj {
     std::shared_ptr<EventFd> ev;
     std::shared_ptr<BinderFile> binder;
     std::shared_ptr<TimerFd> timer;
+    std::shared_ptr<std::atomic<u64>> signals; // of a signalfd: which, see take_queued
     std::shared_ptr<struct Inotify> notify; // see linux_notify.inc
     std::shared_ptr<DrmFile> drm;
     std::shared_ptr<struct InputFile> input;

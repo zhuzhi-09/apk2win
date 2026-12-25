@@ -1006,6 +1006,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
     Bytes req;
     std::vector<u64> pipes;
     std::vector<int> places; // see pipe_wait
+    bool signals = false;
     bool blind = false; // something here gives no notice: look again soon
     if (us < 0 || us > 1000000) us = 1000000;
     {
@@ -1021,6 +1022,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
             } else if (o.binder && hs.size() < MAXIMUM_WAIT_OBJECTS - 1) hs.push_back(binder_event(*o.binder));
             else if (o.ev) evs.push_back(o.ev);
             else if (o.timer) timers.push_back(o.timer);
+            else if (o.signals) signals = true;
             else if (o.notify) notes.push_back(o.notify);
             else if (o.is_pipe && o.id) pipes.push_back(o.id);
             else if (o.input || o.drm) pipes.push_back(o.input ? INPUT_NEWS : DRM_NEWS);
@@ -1039,6 +1041,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
         for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.add(mine); }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.add(mine); if (t->at) us = std::min(us, std::max<i64>(t->at - now_us(), 0)); }
         for (auto& w : notes) { std::lock_guard<std::mutex> lk(g_notify_mu); w->waiters.add(mine); }
+        if (signals) { std::lock_guard<std::mutex> lk(g_signal_fds.mu); g_signal_fds.waiters.add(mine); }
     }
     for (size_t i = 0, k = 0; i < items.size(); i++) {
         if (k < net.size() && net[k] == i) { k++; continue; }
@@ -1068,6 +1071,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
         for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.remove(mine); }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.remove(mine); }
         for (auto& w : notes) { std::lock_guard<std::mutex> lk(g_notify_mu); w->waiters.remove(mine); }
+        if (signals) { std::lock_guard<std::mutex> lk(g_signal_fds.mu); g_signal_fds.waiters.remove(mine); }
     }
     return n;
 }
@@ -1605,6 +1609,26 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
             if (!left) RET(0);
             if (!look && !edges) look = true; // as before: go on waiting
         }
+    }
+    case 282: case 289: { // signalfd(fd or -1, set, 8), signalfd4(.., flags)
+        if (a2 != 8) RET(-22);
+        u64 set = *(const u64*)a1 & ~UNBLOCKABLE, fl = nr == 289 ? a3 : 0;
+        if (fl & ~02004000ull) RET(-22);
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        if ((int)a0 != -1) {
+            auto it = g_fds.find((int)a0);
+            if (it == g_fds.end()) RET(-9);
+            if (!it->second.signals) RET(-22);
+            *it->second.signals = set;
+            wake_watcher(); // someone may wait with the set that it had
+            RET((int)a0);
+        }
+        FdObj o;
+        o.signals = std::make_shared<std::atomic<u64>>(set);
+        o.nonblock = (fl & 04000) != 0;
+        o.cloexec = (fl & 02000000) != 0;
+        o.guest_path = "anon_inode:[signalfd]";
+        RET(alloc_fd_locked(std::move(o)));
     }
     case 283: { // timerfd_create
         FdObj o;

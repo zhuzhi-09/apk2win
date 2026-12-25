@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 // How fast waits end: descriptors that become ready, and times. Android's 60 pictures a second need it.
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -11,8 +12,10 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -268,12 +271,58 @@ static void pipes(void) {
     printf("[%s] a pipe is seen after %.3f ms (at most %.3f alone, %.3f beside a socket), its end after %.3f ms\n", ok ? "PASS" : "FAIL", total / 20, worst[0], worst[1], worst[2]);
     close(p[0]), close(s[0]), close(s[1]);
 }
+// Signals as something to read.
+static int next_signal(int f, struct signalfd_siginfo *s) { memset(s, 0, sizeof *s); return read(f, s, sizeof *s) == sizeof *s ? (int)s->ssi_signo : -1; }
+static void signal_files(void) {
+    sigset_t set, was;
+    struct signalfd_siginfo s, two[2];
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1), sigaddset(&set, SIGCHLD), sigaddset(&set, SIGALRM);
+    sigprocmask(SIG_BLOCK, &set, &was);
+    signal(SIGALRM, SIG_DFL);
+    int f = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC), e = epoll_create1(0), ok = f >= 0;
+    struct epoll_event x = {EPOLLIN, {.fd = f}};
+    epoll_ctl(e, EPOLL_CTL_ADD, f, &x);
+    struct pollfd p = {f, POLLIN, 0};
+#define CHECK(what) do { int good = (what); if (!good) printf("  line %d is wrong (signal %d, code %d, pid %d, status %d)\n", __LINE__, s.ssi_signo, s.ssi_code, s.ssi_pid, s.ssi_status); ok &= good; } while (0)
+    CHECK(next_signal(f, &s) == -1 && errno == EAGAIN && poll(&p, 1, 0) == 0);
+    CHECK(read(f, &s, 100) == -1 && errno == EINVAL);
+    raise(SIGUSR1);
+    CHECK(poll(&p, 1, 0) == 1 && next_signal(f, &s) == SIGUSR1 && s.ssi_code == SI_TKILL && s.ssi_pid == getpid());
+    pid_t k = fork(); // one that tells, waits a little and ends
+    if (!k) { usleep(20000); kill(getppid(), SIGUSR1); usleep(20000); _exit(7); }
+    CHECK(poll(&p, 1, 2000) == 1 && next_signal(f, &s) == SIGUSR1 && s.ssi_code == SI_USER && s.ssi_pid == (uint32_t)k);
+    double t = now();
+    CHECK(epoll_wait(e, &x, 1, 2000) == 1 && next_signal(f, &s) == SIGCHLD && s.ssi_code == CLD_EXITED && s.ssi_pid == (uint32_t)k && s.ssi_status == 7);
+    t = now() - t;
+    waitpid(k, 0, 0);
+    fcntl(f, F_SETFL, 0); // a read that waits
+    struct itimerval it = {{0, 0}, {0, 30000}};
+    setitimer(ITIMER_REAL, &it, 0);
+    CHECK(next_signal(f, &s) == SIGALRM);
+    kill(getpid(), SIGUSR1), kill(getpid(), SIGALRM);
+    CHECK(read(f, two, sizeof two) == sizeof two && two[0].ssi_signo == SIGUSR1 && two[1].ssi_signo == SIGALRM);
+    sigdelset(&set, SIGUSR1); // another set for the same descriptor
+    CHECK(signalfd(f, &set, 0) == f && signalfd(e, &set, 0) == -1 && errno == EINVAL);
+    kill(getpid(), SIGUSR1);
+    CHECK(poll(&p, 1, 20) == 0);
+    sigset_t left;
+    sigpending(&left);
+    CHECK(sigismember(&left, SIGUSR1));
+    signal(SIGUSR1, SIG_IGN); // drops it
+    sigprocmask(SIG_SETMASK, &was, 0);
+    CHECK(t < 200);
+    bad += !ok;
+    printf("[%s] signalfd, the end of a child after %.1f ms\n", ok ? "PASS" : "FAIL", t);
+    close(f), close(e);
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "signals")) return !signals_are_new();
     exec_signals();
     traps();
     seals();
     pipes();
+    signal_files();
     pi_mutex();
     timers();
     edges();

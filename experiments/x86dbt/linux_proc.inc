@@ -374,6 +374,40 @@ static bool claim_signal(Ctx* c, int sig, int* sender = nullptr) {
     return (process_signals(c) & bit) && ((u64)InterlockedAnd64(&g_me->pending, ~(LONG64)bit) & bit);
 }
 
+// For programs that ask for signals instead of having a handler (sigtimedwait, signalfd): takes one of `set` that waits for
+// this thread or the process. 0: none; else its number, and `si` is its siginfo.
+static u64 queued(Ctx* c) { return c->tpending.load() | (u64)g_me->pending; }
+static int take_queued(Ctx* c, u64 set, i32 (&si)[32]) {
+    while (u64 hit = queued(c) & set) {
+        int sig = (int)_tzcnt_u64(hit) + 1;
+        u64 bit = 1ull << (sig - 1);
+        bool own = (c->tpending.fetch_and(~bit) & bit) != 0;
+        int from = sig;
+        bool timer = own && c->timer_sig.compare_exchange_strong(from, 0);
+        int sender = g_me->sender;
+        if (!own && !((u64)InterlockedAnd64(&g_me->pending, ~(LONG64)bit) & bit)) continue; // another thread was faster
+        memset(si, 0, sizeof si);
+        si[0] = sig;
+        if (timer) { si[2] = -2; ((u64*)si)[3] = c->timer_value; } // SI_TIMER
+        else if (own) { si[2] = -6; si[4] = (i32)g_pid; si[5] = (i32)g_me->uid[0]; } // SI_TKILL
+        else sender_info(si, sig, sender);
+        return sig;
+    }
+    return 0;
+}
+static struct { std::mutex mu; Waiters waiters; } g_signal_fds; // who polls or reads a signalfd; the watcher wakes them
+static long long signalfd_read(Ctx* c, u64 set, u64 buf, u64 len) { // struct signalfd_siginfo has another order
+    if (len < 128) return -22;
+    u64 done = 0;
+    for (i32 si[32]; done + 128 <= len && take_queued(c, set, si); done += 128) {
+        i32 out[32] = {si[0], si[1], si[2]};
+        if (si[2] == -2) { out[11] = si[6]; memcpy(&out[12], &si[6], 8); }
+        else { out[3] = si[4]; out[4] = si[5]; if (si[0] == 17) out[10] = si[6]; }
+        memcpy((void*)(buf + done), out, 128);
+    }
+    return done ? (long long)done : -11;
+}
+
 static bool must_leave(Ctx* c) { // for another thread's execve
     Ctx* e = g_exec_ctx.load();
     return e && e != c;
@@ -629,6 +663,7 @@ static DWORD WINAPI signal_watcher(LPVOID) {
             g_alarm_at.store(every ? at + every : 0);
             InterlockedOr64(&g_me->pending, 1ll << 13); // SIGALRM
         }
+        { std::lock_guard<std::mutex> lk(g_signal_fds.mu); g_signal_fds.waiters.wake(); }
         for (int round = 0;; round++) {
             if (g_me->pending & (1ll << 8)) exit_proc(9);
             bool busy = false;
@@ -1239,6 +1274,7 @@ struct FdView {
     std::shared_ptr<struct LinkFile> link;
     bool fuse;
     std::shared_ptr<struct Inotify> notify;
+    std::shared_ptr<std::atomic<u64>> signals;
 };
 
 static std::shared_ptr<DrmFile> drm_open(bool card);
@@ -1288,7 +1324,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd, o.link, o.is_fuse, o.notify};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd, o.link, o.is_fuse, o.notify, o.signals};
     return true;
 }
 
@@ -1531,6 +1567,7 @@ static int poll_fd(int fd, int events) {
     if (v.net && net_is_silent(*v.net)) return r | (net_has_reply(*v.net) ? events & 1 : 0);
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
     if (v.notify) return notify_ready(*v.notify) ? events & 1 : 0;
+    if (v.signals) return queued(cur_ctx()) & *v.signals ? events & 1 : 0;
     if (v.timer) {
         std::lock_guard<std::mutex> lk(v.timer->mu);
         return v.timer->at && now_us() >= v.timer->at ? events & 1 : 0;
@@ -2557,6 +2594,8 @@ static void forget_waiters() {
     g_timers.clear();
     new (&g_symlinks.mu) decltype(g_symlinks.mu);
     kept_after_fork();
+    new (&g_signal_fds.mu) std::mutex;
+    g_signal_fds.waiters.list.clear();
     new (&g_poll_events.mu) std::mutex;
     g_poll_events.known.clear(); // these handles are the parent's
 }
@@ -3029,6 +3068,16 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             if (!rd) RET(-9);
             for (;;) {
                 long long n = notify_take(*v.notify, iov[0].base, iov[0].len);
+                if (n != -11 || v.nonblock) RET(n);
+                if (interrupted(c)) RET(-4);
+                std::vector<PollItem> one{{(int)a0, 1, 0}};
+                poll_round(one, -1);
+            }
+        }
+        if (v.signals) {
+            if (!rd) RET(-22);
+            for (;;) {
+                long long n = signalfd_read(c, *v.signals, iov[0].base, iov[0].len);
                 if (n != -11 || v.nonblock) RET(n);
                 if (interrupted(c)) RET(-4);
                 std::vector<PollItem> one{{(int)a0, 1, 0}};
@@ -3723,14 +3772,9 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         u64 set = *(u64*)a0 & ~UNBLOCKABLE;
         i64 end = a2 ? (i64)GetTickCount64() + ts_ms(a2) : -1;
         for (;;) {
-            if (u64 hit = (c->tpending.load() | (u64)g_me->pending) & set) {
-                int sig = (int)_tzcnt_u64(hit) + 1;
-                u64 bit = 1ull << (sig - 1);
-                bool own = (c->tpending.fetch_and(~bit) & bit) != 0;
-                int from = sig;
-                bool timer = own && c->timer_sig.compare_exchange_strong(from, 0);
-                if (!own && !((u64)InterlockedAnd64(&g_me->pending, ~(LONG64)bit) & bit)) continue;
-                if (a1) { memset((void*)a1, 0, 128); *(i32*)a1 = sig; ((i32*)a1)[2] = own ? -6 : 0; ((i32*)a1)[4] = own ? (i32)g_pid : g_me->sender; if (timer) { ((i32*)a1)[2] = -2; ((i32*)a1)[4] = 0; ((u64*)a1)[3] = c->timer_value; } }
+            i32 si[32];
+            if (int sig = take_queued(c, set, si)) {
+                if (a1) memcpy((void*)a1, si, sizeof si);
                 RET(sig);
             }
             if (interrupted(c)) RET(-4);

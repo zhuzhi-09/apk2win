@@ -2579,3 +2579,9 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
   - 测试：`test-wait.c` 的 `pipes()`。
 - **译文缓存上限 2 GB**（`X86DBT_KEEP_MB`），超过时从最久没用的开始删到四分之三。用 60 MB 试过。
 - **开机卡住没有重现**：连续 14 次都是 15–16 秒。那一次停在解锁用户时（`RecoverySystemService` 的 `onUnlockingUser` 之后），日志没有留下原因。再碰到时：`boots2.sh <次数>` 会停在现场；`vmas.py <winpid> <文件>` 从 Windows 读客户机的内存布局和线程，`gstk.py` 看栈。
+
+### M6.11 signalfd（12-25）
+
+- `signalfd`（282）、`signalfd4`（289）：信号当作文件来读。取信号和 `rt_sigtimedwait` 共用 `take_queued`（`linux_proc.inc`），`poll`/`epoll`/阻塞读由信号监听线程叫醒。`rt_sigtimedwait` 的 siginfo 因此也多了 `si_uid` 和子进程的结束状态。
+- Ubuntu 的 `script`、`scriptreplay` 能用了。测试：`test-wait.c` 的 `signal_files()`。
+- 和 Linux 的差别：同一个信号排队多次只算一次（实时信号也是，`ssi_int` 只有定时器的有值）；没有专门支持 `EPOLLET`；没有试过通过 socket 把它传给别的进程。
