@@ -51,6 +51,60 @@ static void *worker(void *p) { // each thread has every fourth function of the p
     }
     return 0;
 }
+// Every byte that is written next to code in use arrives, whatever writes it.
+static void *writer(void *p) {
+    int me = (int)(intptr_t)p;
+    unsigned seed = 99 + me;
+    uint8_t want[4096], *w = trw + 4096 * 2 * me, *x = trx + 4096 * 2 * me; // two pages: half of the slots have code
+    memcpy(want, w, 4096);
+    for (int i = 0; i < 20000; i++) {
+        int k = rand_r(&seed) % 8, at = 2048 + rand_r(&seed) % 1600, n = 1 + rand_r(&seed) % 300;
+        if (rand_r(&seed) % 4 == 0) { int s = rand_r(&seed) % 60; put(w, x, s * SLOT, i); memcpy(want + s * SLOT, w + s * SLOT, 6); if (call((Fn)(x + s * SLOT)) != i) __atomic_fetch_add(&wrong, 1, __ATOMIC_RELAXED); }
+        uint8_t from[320];
+        for (int b = 0; b < n + 8; b += 4) { int r = rand_r(&seed); memcpy(from + b, &r, 4); }
+        uint64_t v; memcpy(&v, from, 8);
+        register uint64_t r9v asm("r9") = v; register uint64_t bpv asm("r13") = v;
+        if (k == 0) { asm volatile("movb %%sil, (%0)" : : "r"(w + at), "S"(v) : "memory"); n = 1; }
+        else if (k == 1) { asm volatile("movw %w1, (%0)" : : "r"(w + at), "r"(r9v) : "memory"); n = 2; }
+        else if (k == 2) { asm volatile("movl %k1, (%0,%2,4)" : : "r"(w + at - 40), "r"(bpv), "r"(10L) : "memory"); n = 4; }
+        else if (k == 3) { asm volatile("movq %1, (%0)" : : "r"(w + at), "c"(v) : "memory"); n = 8; }
+        else if (k == 4) { asm volatile("movups (%1), %%xmm13; movups %%xmm13, (%0)" : : "r"(w + at), "r"(from) : "memory", "xmm13"); n = 16; }
+        else if (k == 5) { asm volatile("vmovdqu (%1), %%ymm9; vmovdqu %%ymm9, (%0); vzeroupper" : : "r"(w + at), "r"(from) : "memory", "xmm9"); n = 32; }
+        else if (k == 6) { asm volatile("movb $0x81, (%0); movl $0x87654321, 1(%0); movq $-5, 5(%0)" : : "r"(w + at) : "memory"); n = 13; from[0] = 0x81; int c = 0x87654321; memcpy(from + 1, &c, 4); long m = -5; memcpy(from + 5, &m, 8); }
+        else memcpy(w + at, from, n);
+        memcpy(want + at, from, n);
+        if (memcmp(x + at - 64, want + at - 64, n + 128)) __atomic_fetch_add(&wrong, 1, __ATOMIC_RELAXED);
+        if (i % 64 == 0 && memcmp(x, want, 4096)) __atomic_fetch_add(&wrong, 1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+// As a translator chains its pieces: each ends in a jump that first goes to the next instruction, later to another
+// piece, and back again. Each thread has every fourth piece of the pages that all share.
+enum { PIECE = 64, PIECES = PAGES * 4096 / PIECE };
+static void piece(int k, int way) { // add eax, 1; nops; jmp rel32; ret
+    uint8_t c[24]; memset(c, 0x90, sizeof c);
+    c[0] = 0x83; c[1] = 0xC0; c[2] = 1;
+    c[way] = 0xE9; memset(c + way + 1, 0, 4); c[way + 5] = 0xC3;
+    memcpy(trw + k * PIECE, c, sizeof c);
+}
+static void *chainer(void *p) {
+    int me = (int)(intptr_t)p, to[PIECES], way[PIECES];
+    unsigned seed = 5 + me;
+    for (int k = me; k < PIECES; k += 4) { to[k] = -1; piece(k, way[k] = 3 + rand_r(&seed) % 12); }
+    for (int i = 0; i < 60000; i++) {
+        int k = rand_r(&seed) % (PIECES / 4) * 4 + me, n = 0;
+        if (rand_r(&seed) % 3 == 0) { // only forward, so that it ends
+            int q = k + 4 * (1 + rand_r(&seed) % 40);
+            to[k] = q < PIECES && rand_r(&seed) % 4 ? q : -1;
+            *(volatile int *)(trw + k * PIECE + way[k] + 1) = to[k] < 0 ? 0 : (to[k] - k) * PIECE - way[k] - 5;
+        }
+        for (int q = k; q >= 0; q = to[q]) n++;
+        int got = 0; void *f = trx + k * PIECE;
+        asm volatile("call *%1" : "+a"(got) : "r"(f) : "memory", "cc");
+        if (got != n) __atomic_fetch_add(&wrong, 1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
 int main(void) {
     int fd = syscall(SYS_memfd_create, "jit", 0);
     ftruncate(fd, 131072);
@@ -101,6 +155,18 @@ int main(void) {
     for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
     if (wrong) printf("       %d wrong results\n", wrong);
     check(!wrong, "four threads write and run code on the same pages");
+    printf("       %.0f ms\n", now() - t0);
+    wrong = 0;
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, writer, (void *)(intptr_t)i);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+    if (wrong) printf("       %d wrong results\n", wrong);
+    check(!wrong, "all that is written next to code arrives");
+    wrong = 0;
+    t0 = now();
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, chainer, (void *)(intptr_t)i);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+    if (wrong) printf("       %d wrong results\n", wrong);
+    check(!wrong, "pieces of code are chained and unchained while others run");
     printf("       %.0f ms\n", now() - t0);
     puts(bad ? "JIT TESTS FAILED" : "ALL JIT TESTS PASSED");
     return bad != 0;

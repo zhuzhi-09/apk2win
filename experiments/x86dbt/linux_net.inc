@@ -793,6 +793,12 @@ static NetRep net_call(NetReq q, const Bytes& addr = {}, const Bytes& data = {},
             NetReq hello{N_HELLO, (i32)g_pid};
             if (!c->net_pipe || !rpc(pack(hello, {}, {}))) return lost;
         }
+        if (q.op == N_LOG && c->net_owed < 32) { // nobody waits for a line of the log to be written; the answer is read before the next one that matters
+            if (!write_all(c->net_pipe, pack(q, addr, data))) return lost;
+            c->net_owed++;
+            return r;
+        }
+        for (; c->net_owed; c->net_owed--) if (NetRep x; !read_all(c->net_pipe, &x, sizeof x)) return lost;
         if (!rpc(pack(q, addr, data))) return lost;
     }
     if (g_trace) fprintf(stderr, "[net] op %d of %d (%lld) = %lld\n", q.op, q.id, (long long)q.a, (long long)r.ret);

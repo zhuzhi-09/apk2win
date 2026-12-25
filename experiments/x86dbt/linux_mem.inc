@@ -603,6 +603,7 @@ static void drop_shared(u64 addr, u64 end, bool reuse) {
             MemfdView& v = g_memfd_views[i];
             if (reuse || v.base < addr || v.base + v.len > end) { i++; continue; }
             UnmapViewOfFile((void*)v.base);
+            if (v.alias) UnmapViewOfFile(v.alias);
             CloseHandle(v.section);
             g_memfd_views.erase(g_memfd_views.begin() + i);
         }
@@ -786,7 +787,7 @@ static bool wait_for_renewal(u64 addr) {
     return VirtualQuery((void*)addr, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE);
 }
 
-static void zero_anonymous(u64 addr, u64 end) {
+static void zero_anonymous(u64 addr, u64 end) { // whole pages
     struct Range { u64 s, e, prot; };
     std::vector<Range> rs;
     auto add = [&](u64 s, u64 e, u64 prot) {

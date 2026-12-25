@@ -159,6 +159,7 @@ if (Test-Path $rootfs) {
         $rBerb = Run-Capture $dbt @('--stats', '--rootfs', $rootfs, '/system/bin/berberis_program_runner_arm64', '/data/local/tmp/bench-aarch64-musl')
         if ($rBerb.Code -ne 0) { throw "Berberis bench-aarch64-musl failed (rc=$($rBerb.Code))" }
         $bb = Parse-Bench $rBerb.Lines
+        if (($rBerb.Lines -join ' ') -match 'indirect miss (\d+)' -and [long]$Matches[1] -gt 2000000) { throw "bench-aarch64-musl: $($Matches[1]) indirect jumps had to look for their target" }
         if ($bb.Sink -ne $nat.Sink) { throw "Berberis checksum mismatch: $($bb.Sink) != $($nat.Sink)" }
         $bStats = ($rBerb.Lines | Where-Object { $_ -match 'jit_inval' }) | Select-Object -First 1
         Write-Host ("  PASS [bench-aarch64-musl]: best={0:F1} ms sink={1} | {2}" -f $bb.Total, $bb.Sink, $bStats)
@@ -173,6 +174,7 @@ if (Test-Path $rootfs) {
         $rDyn = Run-Capture $dbt @('--stats', '--rootfs', $rootfs, '/system/bin/berberis_program_runner_arm64', '/data/local/tmp/bench-aarch64-dyn')
         if ($rDyn.Code -ne 0) { throw "Berberis bench-aarch64-dyn failed (rc=$($rDyn.Code))" }
         $bd = Parse-Bench $rDyn.Lines
+        if (($rDyn.Lines -join ' ') -match 'indirect miss (\d+)' -and [long]$Matches[1] -gt 2000000) { throw "bench-aarch64-dyn: $($Matches[1]) indirect jumps had to look for their target" }
         if ($bd.Sink -ne $nat.Sink) { throw "Berberis dyn checksum mismatch: $($bd.Sink) != $($nat.Sink)" }
         Write-Host ("  PASS [bench-aarch64-dyn]: best={0:F1} ms sink={1}" -f $bd.Total, $bd.Sink)
     } else {

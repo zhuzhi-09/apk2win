@@ -199,7 +199,7 @@ static void write_properties() {
     static const char* const more[][2] = {
         {"ro.hardware", "x86dbt"}, {"ro.vendor.api_level", "202504"}, {"ro.board.platform", "x86dbt"}, {"ro.bootmode", "normal"}, {"ro.zygote", "zygote64"},
         {"ro.vndk.version", ""}, {"ro.sf.lcd_density", "240"}, {"ro.opengles.version", "196610"}, {"ro.kernel.version", "6.6"},
-        {"ro.hw_timeout_multiplier", "3"}, /* apps for arm64 are translated twice; Android asks them for an answer every 5 seconds */ {"ro.config.low_ram", "false"}, {"qemu.hw.mainkeys", "1"} /* back, home and the rest are on the window, see linux_desktop.inc */, {"dalvik.vm.heapsize", "256m"},
+        {"berberis.chain", "0"}, /* it changes jumps in code that runs; about every eighth start of PiliPlus crashed with that, and emit_narrow_lookup is as fast */ {"ro.hw_timeout_multiplier", "3"}, /* apps for arm64 are translated twice; Android asks them for an answer every 5 seconds */ {"ro.config.low_ram", "false"}, {"qemu.hw.mainkeys", "1"} /* back, home and the rest are on the window, see linux_desktop.inc */, {"dalvik.vm.heapsize", "256m"},
         // ART's tables grow with the largest heap, and Windows sets memory aside for all of them in every app.
         {"dalvik.vm.heapgrowthlimit", "128m"}, {"dalvik.vm.heapstartsize", "8m"}, {"dalvik.vm.jitmaxsize", "8m"}, {"dalvik.vm.dex2oat64.enabled", "true"},
         {"ro.config.isolated_compilation_enabled", "false"},

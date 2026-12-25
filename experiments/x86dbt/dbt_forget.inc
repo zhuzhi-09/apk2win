@@ -41,12 +41,10 @@ static void forget_code() {
     std::vector<std::pair<u64, PicUse>> keep;
     auto cut = [&](const auto& map, bool now) {
         for (auto& page : map) for (const PicUse& u : page.second) {
-            u64 g = page.first + u.off, there, zero = 0;
-            u8* at = u.site->base + u.site->imm[u.slot];
+            u64 g = page.first + u.off;
             bool site_goes = old((u64)u.site->base);
             if (now && !site_goes) keep.push_back({page.first, u});
-            memcpy(&there, at, 8);
-            if (there == g && (site_goes || goes(g))) memcpy(at, &zero, 8);
+            if (u.site->get(u.slot) == g && (site_goes || goes(g))) u.site->set(u.slot, 0);
         }
     };
     cut(g_page_pics.now, true);

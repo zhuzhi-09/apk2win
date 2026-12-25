@@ -134,6 +134,26 @@ static ID3D11DeviceContext* g_d3d_ctx = nullptr;
 static std::mutex g_turn_mu;
 static std::atomic<int> g_turn_waiters{0};
 static const void* g_turn_last = nullptr;
+// ANGLE does not take it well when an image or a surface goes while another thread draws, as when an app ends. So what
+// is not needed any more waits for the next one who has the turn.
+struct GlDead { EglHandle image, surface; ID3D11Texture2D *tex, *staging; };
+static std::mutex g_dead_mu;
+static std::vector<GlDead> g_dead;
+static void gl_bury(const GlDead& d) {
+    if (!d.image && !d.surface && !d.tex && !d.staging) return;
+    std::lock_guard<std::mutex> lk(g_dead_mu);
+    g_dead.push_back(d);
+}
+static void gl_clean_up() { // with the turn
+    std::vector<GlDead> dead;
+    { std::lock_guard<std::mutex> lk(g_dead_mu); if (g_dead.empty()) return; dead.swap(g_dead); }
+    for (auto& d : dead) {
+        if (d.image) egl.eglDestroyImageKHR(g_dpy, d.image);
+        if (d.surface) egl.eglDestroySurface(g_dpy, d.surface);
+        if (d.staging) d.staging->Release();
+        if (d.tex) d.tex->Release();
+    }
+}
 struct GlTurn {
     bool held = false;
     bool take(const void* who) { // true: another one was here in between
@@ -142,6 +162,7 @@ struct GlTurn {
         g_turn_mu.lock();
         g_turn_waiters--;
         held = true;
+        gl_clean_up();
         bool other = g_turn_last != who;
         g_turn_last = who;
         return other;
@@ -162,9 +183,7 @@ struct GlBuffer {
     bool cpu_reads() const { return usage & 0xF; }
     bool cpu_writes() const { return usage & 0xF0; }
     ~GlBuffer() {
-        if (image) egl.eglDestroyImageKHR(g_dpy, image);
-        if (staging) staging->Release();
-        if (tex) tex->Release();
+        gl_bury({image, nullptr, tex, staging});
         if (view) UnmapViewOfFile(view);
         if (section) CloseHandle(section);
     }
@@ -190,11 +209,11 @@ struct GlSurface { // a picture of its own; that of a window is copied into the 
         i32 at[] = {0x3057, (i32)w, 0x3056, (i32)h, 0x3038};
         EglHandle n = egl.eglCreatePbufferSurface(g_dpy, g_configs[depth], at);
         if (!n) return false;
-        if (own) egl.eglDestroySurface(g_dpy, own); // EGL keeps it while it is current
+        gl_bury({nullptr, own, nullptr, nullptr}); // EGL keeps it while it is current
         own = n; width = w; height = h;
         return true;
     }
-    ~GlSurface() { if (own) egl.eglDestroySurface(g_dpy, own); for (auto& b : buffers) b.second->refs--; }
+    ~GlSurface() { gl_bury({nullptr, own, nullptr, nullptr}); for (auto& b : buffers) b.second->refs--; }
 };
 struct GlProcess { // what goes with a guest's process
     HANDLE h = nullptr;
@@ -792,4 +811,5 @@ static void gl_forget(EglHandle surf) { // its window goes
     turn.take(&g_show_ctx);
     if (g_show_surf == surf) { egl.eglMakeCurrent(g_dpy, nullptr, nullptr, nullptr); g_show_surf = nullptr; }
     egl.eglDestroySurface(g_dpy, surf);
+    g_turn_last = nullptr; // nobody's context has been made current: the next one has to, or it draws with the state of who was here before
 }

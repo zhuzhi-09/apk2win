@@ -34,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -103,7 +104,7 @@ static const u64 CACHE_SIZE    = 128ull << 20;
 static const u32 TABLE_BITS = 16;
 static const u32 TABLE_SIZE = 1u << TABLE_BITS;
 
-enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5, K_ASYNC = 6 };
+enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5, K_ASYNC = 6, K_STORE = 7 };
 
 // Where indirect jumps look up translated code, by the low 16 bits of the guest's address: one table
 // for all threads. An entry is the address of a block, and the block's guest address stands in the
@@ -149,10 +150,12 @@ struct alignas(64) Ctx {
     std::atomic<u64> tpending;  // signals sent to this thread
     u64 saved_mask;             // sigmask from before rt_sigsuspend, for the handler's frame
     bool has_saved_mask;
+    struct DirectData* direct;  // the stub that it left by (K_DIRECT)
     std::atomic<int> in_code;   // it may be in translated code, see dbt_forget.inc
     u32 code_epoch;
     std::atomic<bool> parked;   // the process is stopped, and so is this thread
     HANDLE net_pipe;            // to the process that owns the sockets
+    u32 net_owed;               // answers of it that nobody has read yet
     struct BinderConn* binder[3]; // to the driver, see linux_binder.inc
     std::atomic<bool> binder_return; // a descriptor of the driver was closed: do not go on waiting for it
     u32 buffer_width;           // of the graphics buffer it was just asked to allocate
@@ -343,26 +346,29 @@ struct BlockHead {
     const InsnMap* map() const { return (const InsnMap*)(host() + host_len); }
 };
 static BlockHead* head_of(u64 host) { return (BlockHead*)host - 1; }
-struct BlockSet { // guest address -> block: a hash table of the blocks' addresses; 1: one was removed here
+struct BlockSet { // guest address -> block: a hash table of the blocks' addresses, with 16 more bits of the hash on top; 1: one was removed here
     PoolVec<u64> slots, old; // `old`: see PageSet
     size_t used = 0;
+    static const u64 HOST = 0xFFFFFFFFFFFFull;
     static size_t hash(u64 g) { return (size_t)((g * 0x9E3779B97F4A7C15ull) >> 20); }
+    static u64 tag_of(u64 g) { return (g * 0x9E3779B97F4A7C15ull) >> 48; }
     static u64* find_in(PoolVec<u64>& slots, u64 g) {
         if (slots.empty()) return nullptr;
+        u64 tag = tag_of(g);
         for (size_t i = hash(g) & (slots.size() - 1);; i = (i + 1) & (slots.size() - 1)) {
             if (!slots[i]) return nullptr;
-            if (slots[i] != 1 && head_of(slots[i])->guest == g) return &slots[i];
+            if (slots[i] >> 48 == tag && slots[i] != 1 && head_of(slots[i] & HOST)->guest == g) return &slots[i];
         }
     }
     u64* find_slot(u64 g) { u64* s = find_in(slots, g); return s ? s : find_in(old, g); }
     void freeze() { if (old.empty()) { old.swap(slots); used = 0; } }
-    u64 find(u64 g) { u64* s = find_slot(g); return s ? *s : 0; }
+    u64 find(u64 g) { u64* s = find_slot(g); return s ? *s & HOST : 0; }
     void erase(u64 g) { if (u64* s = find_slot(g)) *s = 1; }
     void put(u64 h) {
         u64* p = &slots[hash(head_of(h)->guest) & (slots.size() - 1)];
         while (*p > 1) if (++p == slots.data() + slots.size()) p = slots.data();
         used += !*p;
-        *p = h;
+        *p = h | tag_of(head_of(h)->guest) << 48;
     }
     void insert(u64 h) { // there is none with this address
         if ((used + 1) * 10 > slots.size() * 7) {
@@ -371,16 +377,54 @@ struct BlockSet { // guest address -> block: a hash table of the blocks' address
             PoolVec<u64> was(std::max<size_t>(1024, live * 3 > slots.size() ? slots.size() * 2 : slots.size()));
             was.swap(slots);
             used = 0;
-            for (u64 x : was) if (x > 1) put(x);
+            for (u64 x : was) if (x > 1) put(x & HOST);
         }
         put(h);
     }
 };
 static BlockSet g_blocks;
-static PageLists<i16> g_page_blocks; // guest page -> starts of the blocks with code in it, from there
+struct BlockAt { i16 from; u16 len; };
+static PageLists<BlockAt> g_page_blocks; // guest page -> the blocks with code in it: where they start, from there
 static PageSet g_translated_pages;         // guest pages currently write-protected
 static PageSet g_checked_ro_pages;         // guest pages already verified non-writable
-struct MemfdView { HANDLE section; u64 base, len, off, prot, id; }; // a handle of its own: the descriptor may be closed; id: of the memfd
+
+// A write to a page of g_translated_pages is an exception, which costs 5 us, and 140 us in a process that has the
+// pager for its debugger. Compilers like Berberis do that all the time, with a few instructions. So an instruction that
+// did it some times is translated to one that looks here first, and comes to dispatch() instead (K_STORE).
+static u8 g_code_filter[65536];                    // by the page's number: how many of g_translated_pages, 255 for ever
+struct CodeWriter {
+    u32 count;                                     // exceptions so far
+    enum : u8 { OTHER, GPR, VEC, IMM } what;       // what it stores, if it does nothing else
+    u8 reg, size, len;                             // len: of the instruction
+    u64 imm;
+};
+static std::unordered_map<u64, CodeWriter> g_code_writers; // by the instruction's guest address; under g_xlate_lock
+static const u32 CODE_WRITER = 16;                 // from here on it looks first
+// If the page is a view of a memfd that runs in another view, the instruction can do even more itself: the page is
+// looked at by lines of 64 bytes, and where no code was translated from it writes, to a third view that is not
+// protected. Then it looks again, because someone may have translated from there meanwhile: a translator sets the bit
+// first and reads the code then. So Berberis can put new code behind the old without dispatch().
+struct CodePage { u64 minus_number; i64 to_alias; volatile LONG64 lines; }; // the last line always counts as code: a write there may reach the next page
+static CodePage* g_code_pages = nullptr;           // by the page's number like the filter; what the filter knows is committed
+static const LONG64 NO_CODE = (LONG64)(1ull << 63);
+static std::unordered_map<u64, std::vector<CodePage*>> g_code_lines; // of a page where code runs
+static CodePage& code_page(u64 page) { return g_code_pages[page >> 12 & 0xFFFF]; }
+static void add_code_page(u64 page) {
+    if (g_translated_pages.count(page)) return;
+    g_translated_pages.insert(page);
+    if (!g_code_pages) g_code_pages = (CodePage*)VirtualAlloc(nullptr, 65536 * sizeof(CodePage), MEM_RESERVE, PAGE_NOACCESS);
+    if (!VirtualAlloc(&code_page(page), sizeof(CodePage), MEM_COMMIT, PAGE_READWRITE)) die("no memory for the list of code pages (%lu)", GetLastError());
+    u8& n = g_code_filter[page >> 12 & 0xFFFF];
+    if (n < 255) n++;
+}
+static void remove_code_page(u64 page) {
+    if (!g_translated_pages.count(page)) return;
+    g_translated_pages.erase(page);
+    if (code_page(page).minus_number == 0 - (page >> 12)) InterlockedExchange64(&code_page(page).lines, -1);
+    u8& n = g_code_filter[page >> 12 & 0xFFFF];
+    if (n < 255) n--;
+}
+struct MemfdView { HANDLE section; u64 base, len, off, prot, id; u8* alias = nullptr; /* the same once more, for store_to_code */ }; // a handle of its own: the descriptor may be closed; id: of the memfd
 static std::mutex g_memfd_mu;
 static std::vector<MemfdView> g_memfd_views;
 static std::unordered_map<u64, std::vector<u64>> g_rw_to_rx_pages;
@@ -388,6 +432,23 @@ struct PicSite { // up to four targets that an indirect jump compares with first
     u8* base = nullptr;
     u8 imm[4], rel[4]; // from base: the target's guest address, the jump to it
     u8 count = 0, max_slots = 0;
+    bool narrow = false; // the addresses in the code have 32 bits, see emit_narrow_lookup
+    u8 gate = 0, others = 0; // of a narrow one: the jump behind the slots; how often it went to what gets no slot: after some times the table has to do
+    i32 to_miss = 0;     // what that jump has while there is room: then every new target comes to dispatch(). Else it goes on to the table
+    u64 get(int slot) const { u64 v = 0; memcpy(&v, base + imm[slot], narrow ? 4 : 8); return v; }
+    void set(int slot, u64 g) {
+        if (!narrow) { memcpy(base + imm[slot], &g, 8); return; }
+        u32 v = (u32)g;
+        memcpy(base + imm[slot], &v, 4);
+        turn_gate();
+    }
+    void no_slot() { if (narrow && others < 8 && ++others == 8) turn_gate(); }
+    void turn_gate() {
+        bool full = count == max_slots;
+        for (int k = 0; k < count; k++) full &= get(k) != 0;
+        i32 rel = full || others >= 8 ? 0 : to_miss;
+        memcpy(base + gate, &rel, 4);
+    }
 };
 static PicSite* g_pic_sites = nullptr; // room for 256
 static size_t g_pic_count = 0;
@@ -410,6 +471,10 @@ static void forget_all_code() { // even empty containers have something in the p
     with_all([](auto& x) { std::construct_at(&x); });
     g_pic_sites = nullptr;
     g_pic_count = 0;
+    memset(g_code_filter, 0, sizeof g_code_filter);
+    g_code_writers.clear();
+    g_code_lines.clear();
+    if (g_code_pages) VirtualFree(g_code_pages, 65536 * sizeof(CodePage), MEM_DECOMMIT);
 }
 static void wake_watcher();
 static u64 hash_code(u64 at, size_t n) {
@@ -527,6 +592,9 @@ struct Emit {
     // else that one may see the half of it, and jump to a place that is of neither target. The next instruction has
     // such a field of n bytes, `at` bytes from its start.
     void keep_whole(size_t at, size_t n) { while (((u64)(p + at) & 63) + n > 64) b(0x90); }
+    // Without flags, for registers below 8: rorx to, from, n; shrx / shlx to, [from + disp] or from, count
+    void rorx(int to, int from, int n) { b(0xC4); b(0xE3); b(0xFB); b(0xF0); b((u8)(0xC0 | to << 3 | from)); b((u8)n); }
+    void shift(bool right, int to, int from, int disp, int count) { b(0xC4); b(0xE2); b((u8)(0x80 | (~count & 15) << 3 | (right ? 3 : 1))); b(0xF7); if (disp < 0) b((u8)(0xC0 | to << 3 | from)); else { b((u8)(0x40 | to << 3 | from)); b((u8)disp); } }
     // jmp rel32 to target; returns the rel32 field
     u8* jmp(u64 target) { b(0xE9); u8* f = p; d32((u32)(target - (u64)(p + 4))); return f; }
     u8* jcc(u8 cc, u64 target) { b(0x0F); b((u8)(0x80 | cc)); u8* f = p; d32((u32)(target - (u64)(p + 4))); return f; }
@@ -717,9 +785,10 @@ static u8* emit_stub(Emit& e, u64 thunk_pad, u64 next, u64 kind, u8* site) {
     return s;
 }
 
-struct DirectData { u64 next; i32 site; }; // site: from here, 0 = not to be linked
+struct DirectData { u64 next; i32 site; }; // site: from here, 0 = not to be linked; `next` may change, see retarget
 static const u64 DIRECT_STUB_DATA = 9 + 7 + 5; // where it is in the stub
 static u8* emit_direct_stub(Emit& e, const CodeSlab& slab, u64 next, u8* site) {
+    while ((u64)(e.p + DIRECT_STUB_DATA) & 7) e.b(0xCC);
     u8* s = e.p;
     e.gs_store(TEB_TLS_TMP, 11);
     e.b(0x4C); e.b(0x8D); e.b(0x1D); e.d32(5);  // lea r11, [rip + 5]: the data behind the jump
@@ -735,10 +804,9 @@ static u8* emit_direct_stub(Emit& e, const CodeSlab& slab, u64 next, u8* site) {
 // If `pic_slots > 0` and `flags_dead` is true (indirect CALL), uses macro-fused `cmp + jne`
 // direct-jump PIC slots (no rcx save, no microcoded jrcxz).
 // rax = guest target, guest rax is in gs:[TEB_TLS_S1].
-static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool flags_dead = false) {
+static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool flags_dead = false, PicSite* pic = nullptr) {
     u64 thunk_pad = slab.thunk_pad;
     static_assert(TABLE_BITS == 16, "movzx ecx, ax is the 16-bit hash");
-    PicSite* pic = nullptr;
     if (pic_slots > 0) {
         if (pic_slots > 4) pic_slots = 4;
         pic = new_pic();
@@ -803,6 +871,44 @@ static void emit_lookup(Emit& e, const CodeSlab& slab, int pic_slots = 0, bool f
     e.gs_load(1, TEB_TLS_S2);                                  // restore rcx
     e.gs_load(0, TEB_TLS_S1);                                  // restore guest rax
     e.gs_jmp(TEB_TLS_JMP);                                     // jmp qword ptr gs:[TLS_JMP]
+}
+// Berberis ends its pieces of code with `mov ecx, [where the code for this address is]; jmp rcx`. The target has 32 bits,
+// and what computes a jump does not keep flags for later, so it takes little to compare. 0: something else;
+// otherwise how many targets to expect.
+static int narrow_jump(u64 before, u64 ip) {
+    const u8 *p = (const u8*)before, *j = (const u8*)ip;
+    if (j[0] != 0xFF || j[1] != 0xE1 || p[0] != 0x8B) return 0;
+    return ip - before == 2 && p[1] == 0x09 ? 2 : ip - before == 3 && p[1] == 0x0C ? 4 : 0; // [rcx]: one, but it is translated again when it is used a lot; or from a table
+}
+static void emit_narrow_lookup(Emit& e, const CodeSlab& slab, int slots) {
+    PicSite* pic = new_pic();
+    pic->max_slots = (u8)slots;
+    pic->narrow = true;
+    pic->base = e.p;
+    for (int k = 0; k < slots; k++) {
+        e.keep_whole(2, 4);
+        e.b(0x81); e.b(0xF9);                                  // cmp ecx, guest_k
+        pic->imm[k] = (u8)(e.p - pic->base);
+        e.d32(0);
+        e.b(0x75); u8* skip = e.p; e.b(0);                     // jne
+        e.keep_whole(1, 4);
+        pic->rel[k] = (u8)(e.jmp(slab.thunk_pad) - pic->base);
+        *skip = (u8)(e.p - (skip + 1));
+    }
+    e.keep_whole(1, 4);
+    u8* gate = e.jmp(0);
+    pic->gate = (u8)(gate - pic->base);
+    e.gs_store(TEB_TLS_S1, 0);
+    e.gs_store(TEB_TLS_S2, 1);
+    e.b(0x48); e.b(0x89); e.b(0xC8);                           // mov rax, rcx
+    emit_lookup(e, slab, 0, true, pic);
+    pic->to_miss = (i32)(e.p - (gate + 4));
+    memcpy(gate, &pic->to_miss, 4);
+    e.gs_store(TEB_TLS_S1, 0);
+    e.b(0x48); e.b(0x89); e.b(0xC8);
+    e.gs_store(TEB_TLS_TMP, 11);
+    e.mov_imm64(11, (u64)pic);
+    e.jmp(slab.miss_pad);
 }
 
 static int reg_index(ZydisRegister r) {
@@ -1007,6 +1113,16 @@ static void emit_rip_rel_far(Emit& e, const ZydisDecodedInstruction& in, const Z
     e.gs_load(t, TEB_TLS_TMP);
 }
 
+static u8* alias_of(MemfdView& v) { // where v.base is in the third view
+    u64 skip = v.off & 0xFFFF;
+    if (!v.alias) v.alias = (u8*)MapViewOfFile(v.section, FILE_MAP_WRITE, (DWORD)((v.off - skip) >> 32), (DWORD)(v.off - skip), v.len + skip);
+    return v.alias ? v.alias + skip : nullptr;
+}
+static void note_code_line(const std::vector<CodePage*>& pages, u64 at) { // code is going to be read there
+    LONG64 bit = (LONG64)(1ull << (at >> 6 & 63));
+    for (CodePage* p : pages) if (!(p->lines & bit)) InterlockedOr64(&p->lines, bit);
+}
+
 // Write-protect a guest code page so self-modifying/JIT writes trigger VEH invalidation.
 static bool g_paged = false; // see linux_pager.inc
 static void remove_lazy_range(u64 start, u64 end);
@@ -1020,13 +1136,22 @@ static void protect_code_page(u64 guest_addr) {
         for (const auto& rx : g_memfd_views) {
             if (page >= rx.base && page < rx.base + rx.len) {
                 u64 file_off = rx.off + (page - rx.base);
-                for (const auto& rw : g_memfd_views) {
+                for (auto& rw : g_memfd_views) {
                     if (rw.id == rx.id && (rw.prot & 2) &&
                         file_off >= rw.off && file_off < rw.off + rw.len) {
                         u64 rw_page = rw.base + (file_off - rw.off);
                         DWORD old;
                         VirtualProtect((void*)rw_page, 4096, PAGE_READONLY, &old);
-                        g_translated_pages.insert(rw_page);
+                        bool fresh = !g_translated_pages.count(rw_page);
+                        add_code_page(rw_page);
+                        CodePage& cp = code_page(rw_page);
+                        if (u8* a = alias_of(rw); a && (!cp.minus_number || cp.minus_number == 0 - (rw_page >> 12))) {
+                            cp.to_alias = (i64)(a - (u8*)rw.base);
+                            if (fresh) InterlockedExchange64(&cp.lines, NO_CODE);
+                            cp.minus_number = 0 - (rw_page >> 12);
+                            auto& known = g_code_lines[page];
+                            if (std::find(known.begin(), known.end(), &cp) == known.end()) known.push_back(&cp);
+                        }
                         g_rw_to_rx_pages[rw_page].push_back(page);
                     }
                 }
@@ -1042,11 +1167,124 @@ static void protect_code_page(u64 guest_addr) {
             mi.Protect == PAGE_WRITECOPY || mi.Protect == PAGE_EXECUTE_WRITECOPY) {
             DWORD old;
             VirtualProtect((void*)page, 4096, PAGE_READONLY, &old);
-            g_translated_pages.insert(page);
+            add_code_page(page);
         } else {
             g_checked_ro_pages.insert(page);
         }
     }
+}
+
+// Before an instruction that often writes to code, see g_code_filter. Changes no flags and no memory of the guest.
+struct LateStore { u8* jump; u8* store; u64 ip; u8 fast[15]; u8 fast_len, a, b; }; // what comes behind the block: see emit_late_store
+static std::vector<LateStore> g_late_stores; // of the block that is being translated
+static void emit_store_check(Emit& e, const CodeSlab& slab, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops, u64 ip, CodeWriter& w) {
+    static const bool can = [] { int r[4]; __cpuidex(r, 7, 0); return (r[1] >> 8 & 1) != 0; }(); // BMI2: rorx
+    const ZydisDecodedOperand* m = nullptr;
+    for (int i = 0; i < in.operand_count_visible; i++) if (ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY && (ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) m = &ops[i];
+    if (!can || !m || m->mem.type != ZYDIS_MEMOP_TYPE_MEM || in.address_width != 64 || m->mem.base == ZYDIS_REGISTER_RIP || (in.attributes & (ZYDIS_ATTRIB_HAS_SEGMENT_FS | ZYDIS_ATTRIB_HAS_SEGMENT_GS))) return;
+    ZydisEncoderRequest req{};
+    req.machine_mode = ZYDIS_MACHINE_MODE_LONG_64;
+    req.mnemonic = ZYDIS_MNEMONIC_LEA;
+    req.operand_count = 2;
+    req.operands[0].type = ZYDIS_OPERAND_TYPE_REGISTER;
+    req.operands[0].reg.value = ZYDIS_REGISTER_RCX;
+    req.operands[1].type = ZYDIS_OPERAND_TYPE_MEMORY;
+    req.operands[1].mem.base = m->mem.base;
+    req.operands[1].mem.index = m->mem.index;
+    req.operands[1].mem.scale = m->mem.index == ZYDIS_REGISTER_NONE ? 0 : m->mem.scale;
+    req.operands[1].mem.displacement = m->mem.disp.value;
+    req.operands[1].mem.size = 8;
+    u8 lea[16];
+    ZyanUSize len = sizeof lea;
+    if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, lea, &len))) return;
+    w.what = CodeWriter::OTHER;
+    w.size = (u8)(m->size / 8);
+    w.len = in.length;
+    const ZydisDecodedOperand& from = ops[1];
+    if (m == ops && in.operand_count_visible == 2 && in.encoding != ZYDIS_INSTRUCTION_ENCODING_EVEX) switch (in.mnemonic) {
+    case ZYDIS_MNEMONIC_MOV:
+        if (from.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { w.what = CodeWriter::IMM; w.imm = from.imm.value.u; }
+        else if (from.type == ZYDIS_OPERAND_TYPE_REGISTER && reg_index(from.reg.value) >= 0 && !(from.reg.value >= ZYDIS_REGISTER_AH && from.reg.value <= ZYDIS_REGISTER_BH)) { w.what = CodeWriter::GPR; w.reg = (u8)reg_index(from.reg.value); }
+        break;
+    case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVDQU: case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVQ: case ZYDIS_MNEMONIC_MOVD:
+    case ZYDIS_MNEMONIC_VMOVUPS: case ZYDIS_MNEMONIC_VMOVAPS: case ZYDIS_MNEMONIC_VMOVDQU: case ZYDIS_MNEMONIC_VMOVDQA: case ZYDIS_MNEMONIC_VMOVQ: case ZYDIS_MNEMONIC_VMOVD:
+        for (int first : {ZYDIS_REGISTER_XMM0, ZYDIS_REGISTER_YMM0})
+            if (from.type == ZYDIS_OPERAND_TYPE_REGISTER && from.reg.value >= first && from.reg.value < first + 16) { w.what = CodeWriter::VEC; w.reg = (u8)(from.reg.value - first); }
+        break;
+    default: break;
+    }
+    // Two registers besides rcx, not the one that is stored.
+    LateStore l{nullptr, nullptr, ip};
+    int from_reg = w.what == CodeWriter::GPR ? w.reg : -1;
+    l.a = from_reg == 0 ? 2 : 0;
+    l.b = from_reg == 0 || from_reg == 2 ? 6 : 2;
+    ZydisEncoderRequest st{};
+    if (w.what != CodeWriter::OTHER && from_reg != 1 && ZYAN_SUCCESS(ZydisEncoderDecodedInstructionToEncoderRequest(&in, ops, in.operand_count_visible, &st))) {
+        st.operands[0].mem.base = ZYDIS_REGISTER_RCX;
+        st.operands[0].mem.index = ZYDIS_REGISTER_NONE;
+        st.operands[0].mem.scale = 0;
+        st.operands[0].mem.displacement = 0;
+        ZyanUSize n = sizeof l.fast;
+        if (ZYAN_SUCCESS(ZydisEncoderEncodeInstruction(&st, l.fast, &n))) l.fast_len = (u8)n;
+    }
+    u8 A = l.a;
+    e.gs_store(TEB_TLS_S1, A);
+    e.gs_store(TEB_TLS_S2, 1);
+    e.bytes(lea, len);
+    e.gs_store(TEB_TLS_S3, 1);                                  // for dispatch
+    e.rorx(A, 1, 12);                                           // the page's number
+    e.b(0x0F); e.b(0xB7); e.b((u8)(0xC0 | A << 3 | A));         // movzx A, A.16
+    e.mov_imm64(1, (u64)g_code_filter);
+    e.b(0x0F); e.b(0xB6); e.b(0x0C); e.b((u8)(A << 3 | 1));     // movzx ecx, byte [rcx + A]
+    e.b(0xE3); e.b(5);                                          // jrcxz over the jump
+    l.jump = e.jmp(0);
+    e.gs_load(A, TEB_TLS_S1);
+    e.gs_load(1, TEB_TLS_S2);
+    l.store = e.p;
+    g_late_stores.push_back(l);
+}
+// Behind the block: the page has code. See g_code_pages.
+static void emit_late_store(Emit& e, const CodeSlab& slab, const LateStore& l, u8* done) {
+    u8 A = l.a, B = l.b;
+    std::vector<u8*> slow;
+    auto unless_zero = [&] { e.b(0xE3); e.b(5); slow.push_back(e.jmp(0)); }; // jrcxz over a jump
+    auto line_is_free = [&] { // rcx: the address in any view, or something with the same low bits
+        e.rorx(A, 1, 6);
+        e.shift(1, 1, B, 16, A);                                // rcx = [B + lines] >> line
+        e.b((u8)(0xB8 + A)); e.d32(62);
+        e.shift(0, 1, 1, -1, A);                                // rcx <<= 62: this line and the next
+        unless_zero();
+    };
+    e.gs_store(TEB_TLS_JMP, B);
+    if (l.fast_len) {
+        e.b(0x48); e.b(0x8D); e.b((u8)(A << 3 | 4)); e.b((u8)(0x40 | A << 3 | A)); // lea A, [A + A * 2]
+        e.mov_imm64(B, (u64)g_code_pages);
+        e.b(0x48); e.b(0x8D); e.b((u8)(B << 3 | 4)); e.b((u8)(0xC0 | A << 3 | B)); // lea B, [B + A * 8]
+        static_assert(sizeof(CodePage) == 24 && offsetof(CodePage, to_alias) == 8 && offsetof(CodePage, lines) == 16);
+        e.gs_load(1, TEB_TLS_S3);
+        e.b((u8)(0xB8 + A)); e.d32(12);
+        e.shift(1, A, 1, -1, A);                                // A = the page's number
+        e.b(0x48); e.b(0x8B); e.b((u8)(1 << 3 | B));            // mov rcx, [B]
+        e.b(0x48); e.b(0x8D); e.b(0x0C); e.b((u8)(A << 3 | 1)); // lea rcx, [rcx + A]
+        unless_zero();                                          // another page
+        e.gs_load(1, TEB_TLS_S3);
+        line_is_free();
+        e.gs_load(1, TEB_TLS_S3);
+        e.b(0x48); e.b(0x8B); e.b((u8)(0x40 | A << 3 | B)); e.b(8); // mov A, [B + to_alias]
+        e.b(0x48); e.b(0x8D); e.b(0x0C); e.b((u8)(A << 3 | 1));
+        e.bytes(l.fast, l.fast_len);
+        e.b(0x0F); e.b(0xAE); e.b(0xF0);                        // mfence
+        line_is_free();                                         // still
+        e.gs_load(A, TEB_TLS_S1);
+        e.gs_load(1, TEB_TLS_S2);
+        e.gs_load(B, TEB_TLS_JMP);
+        e.jmp((u64)done);
+    }
+    for (u8* f : slow) { i32 r = (i32)(e.p - (f + 4)); memcpy(f, &r, 4); }
+    e.gs_load(A, TEB_TLS_S1);
+    e.gs_load(1, TEB_TLS_S2);
+    e.gs_load(B, TEB_TLS_JMP);
+    emit_stub(e, slab.thunk_pad, l.ip, K_STORE, l.store);
 }
 
 struct Pending { u8* field; u64 target; };
@@ -1084,7 +1322,10 @@ static bool wants_flags(u64 ip) { // the code after a call
 }
 
 // Caller must hold g_xlate_lock exclusively.
+#include "dbt_len.inc"
 static u64 translate_locked(u64 guest) {
+    static const bool check = getenv("X86DBT_CHECK") != nullptr;
+    u64 noticed = ~0ull; // the page where a change would be noticed
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     CodeSlab& slab = get_slab_for(guest);
@@ -1097,22 +1338,52 @@ static u64 translate_locked(u64 guest) {
     BlockHead* head = head_of(host);
     head->guest = guest;
 
-    std::vector<Pending> pend;
+    static std::vector<Pending> pend;
+    pend.clear();
     u64 ip = guest;
     bool ended = false;
+    const std::vector<CodePage*>* lines = nullptr; // see g_code_pages
+    u64 noted = ~0ull;
+    auto notice = [&](u64 page) {
+        protect_code_page(noticed = page);
+        auto l = g_code_lines.find(page);
+        lines = l == g_code_lines.end() ? nullptr : &l->second;
+        noted = ~0ull;
+    };
     for (int n = 0; n < 200 && !ended; n++) {
-        protect_code_page(ip);
+        if ((ip & ~0xFFFull) != noticed) notice(ip & ~0xFFFull);
+        if (lines && ip >> 6 != noted) { note_code_line(*lines, ip); noted = ip >> 6; }
         u64 h_off = (u64)e.p - host;
         u64 g_off = ip - guest;
         if (h_off < 0x10000 && g_off < 0x10000) insns[insn_count++] = {(u16)h_off, (u16)g_off};
 
+        int plain = plain_length((const u8*)ip);
+        if (check && plain) {
+            ZydisDecodedInstruction in;
+            ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            bool jumps = ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (const void*)ip, 15, &in, ops)) || in.meta.category == ZYDIS_CATEGORY_COND_BR || in.meta.category == ZYDIS_CATEGORY_UNCOND_BR || in.meta.category == ZYDIS_CATEGORY_CALL || in.meta.category == ZYDIS_CATEGORY_RET;
+            if (jumps || in.length != plain || (in.attributes & (ZYDIS_ATTRIB_HAS_SEGMENT_FS | ZYDIS_ATTRIB_HAS_SEGMENT_GS | ZYDIS_ATTRIB_IS_RELATIVE))) die("plain_length is wrong at %llx: %d, %02x %02x %02x %02x %02x", (unsigned long long)ip, plain, ((u8*)ip)[0], ((u8*)ip)[1], ((u8*)ip)[2], ((u8*)ip)[3], ((u8*)ip)[4]);
+        }
+        if (plain && lines && ((ip + plain - 1) ^ ip) < 4096 && (ip + plain - 1) >> 6 != noted) { note_code_line(*lines, ip + plain - 1); if (plain_length((const u8*)ip) != plain) plain = 0; }
+        if (plain && ((ip + plain - 1) ^ ip) < 4096 && !(!g_code_writers.empty() && g_code_writers.count(ip))) {
+            e.bytes((const u8*)ip, plain);
+            ip += plain;
+            continue;
+        }
+
+        if (!plain && lines) note_code_line(*lines, std::min(ip + 14, ip | 0xFFF)); // it may be so long
         ZydisDecodedInstruction in;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
         if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (const void*)ip, 15, &in, ops)))
             die("undecodable instruction at %llx", (unsigned long long)ip);
         u64 next = ip + in.length;
-        if ((next - 1) >> 12 != ip >> 12) protect_code_page(next - 1);
+        if ((next - 1) >> 12 != ip >> 12) {
+            notice((next - 1) & ~0xFFFull);
+            if (lines) note_code_line(*lines, next - 1);
+            if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (const void*)ip, 15, &in, ops)) || ip + in.length != next) die("code that changes at %llx", (unsigned long long)ip);
+        }
         const u8* raw = (const u8*)ip;
+        if (!g_code_writers.empty()) if (auto w = g_code_writers.find(ip); w != g_code_writers.end() && w->second.count >= CODE_WRITER) emit_store_check(e, slab, in, ops, ip, w->second);
 
         switch (in.mnemonic) {
         case ZYDIS_MNEMONIC_SYSCALL:
@@ -1124,6 +1395,8 @@ static u64 translate_locked(u64 guest) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
                 e.keep_whole(1, 4);
                 pend.push_back({e.jmp(0), t});
+            } else if (int kind = insn_count > 1 ? narrow_jump(guest + insns[insn_count - 2].guest_off, ip) : 0) {
+                emit_narrow_lookup(e, slab, kind);
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
@@ -1271,6 +1544,12 @@ static u64 translate_locked(u64 guest) {
         ip = next;
     }
     if (!ended) { e.keep_whole(1, 4); pend.push_back({e.jmp(0), ip}); }
+    for (const LateStore& l : g_late_stores) {
+        i32 r = (i32)(e.p - (l.jump + 4));
+        memcpy(l.jump, &r, 4);
+        emit_late_store(e, slab, l, l.store + g_code_writers.find(l.ip)->second.len);
+    }
+    g_late_stores.clear();
 
     // Advance slab.cur before patching so far-jump pads (if any) never overlap stubs.
     slab.cur = e.p;
@@ -1292,7 +1571,7 @@ static u64 translate_locked(u64 guest) {
     slab.blocks.push_back((u32)(host - (u64)slab.base));
     g_blocks.erase(guest);
     g_blocks.insert(host);
-    for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks.add(pg, (i16)(i64)(guest - pg));
+    for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks.add(pg, {(i16)(i64)(guest - pg), (u16)(ip - guest)});
 
     st_blocks++;
     st_guest_bytes += ip - guest;
@@ -1312,13 +1591,14 @@ static u64 take_back(u64 guest) { // g_xlate_lock held exclusively
         protect_code_page(pg); // first: from now on a change is noticed
         if (!g_translated_pages.count(pg) && !g_checked_ro_pages.count(pg)) return 0;
     }
+    for (u64 at = guest & ~63ull; at < end; at += 64) if (auto l = g_code_lines.find(at & ~0xFFFull); l != g_code_lines.end()) note_code_line(l->second, at);
     if (hash_code(guest, (size_t)(end - guest)) != p.hash) return 0;
     g_blocks.insert(p.host);
     for (u64 pg = guest & ~0xFFFull; pg < end; pg += 4096) {
         i16 from = (i16)(i64)(guest - pg);
         bool there = false;
-        g_page_blocks.each(pg, [&](i16 x) { there |= x == from; });
-        if (!there) g_page_blocks.add(pg, from);
+        g_page_blocks.each(pg, [&](BlockAt x) { there |= x.from == from && x.len == (u16)(end - guest); });
+        if (!there) g_page_blocks.add(pg, {from, (u16)(end - guest)});
     }
     st_taken_back++;
     return p.host;
@@ -1326,19 +1606,26 @@ static u64 take_back(u64 guest) { // g_xlate_lock held exclusively
 
 static void forget_region(u64 mib);
 static u64 lookup_or_translate(u64 guest);
+template <class F> static u64 lookup_and_link(u64 guest, F link);
 static char g_comm[16] = "dbt"; // of the program, see publish_name
 static bool g_is_zygote = false; // Android's parent of all apps, see share_memory
 #include "dbt_forget.inc"
-static u64 lookup_or_translate(u64 guest) {
+static u64 lookup_or_translate(u64 guest) { return lookup_and_link(guest, nullptr); }
+// `link`: what to do with it while nothing can change, if anything.
+template <class F> static u64 lookup_and_link(u64 guest, F link) {
+    constexpr bool links = !std::is_same_v<F, std::nullptr_t>;
     t_wanted = guest;
-    AcquireSRWLockShared(&g_xlate_lock);
-    u64 h = g_blocks.find(guest);
-    ReleaseSRWLockShared(&g_xlate_lock);
-    if (h) return h;
+    if constexpr (!links) {
+        AcquireSRWLockShared(&g_xlate_lock);
+        u64 h = g_blocks.find(guest);
+        ReleaseSRWLockShared(&g_xlate_lock);
+        if (h) return h;
+    }
     AcquireSRWLockExclusive(&g_xlate_lock);
-    h = g_blocks.find(guest);
+    u64 h = g_blocks.find(guest);
     if (!h) h = take_back(guest);
     if (!h) h = translate_locked(guest);
+    if constexpr (links) link(h);
     std::vector<u64> news;
     if (!g_flag_news.empty()) news.swap(g_flag_news);
     bool first = !g_code_grows && own_code_size() > FORGET_FROM;
@@ -1354,6 +1641,28 @@ static u64 lookup_or_translate(u64 guest) {
 // is NEVER re-translated!
 static bool protect_pages(u64 addr, u64 len, u64 prot);
 
+static void forget_block(u64 g, u16 len) { // and all ways to it; g_xlate_lock held exclusively; its page is not of g_page_blocks.old
+    for (u64 page = g & ~0xFFFull; page < g + len; page += 4096) {
+        auto list = g_page_blocks.now.find(page);
+        if (list == g_page_blocks.now.end()) continue;
+        auto& v = list->second;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](BlockAt b) { return page + (i64)b.from == g; }), v.end());
+        if (v.empty()) g_page_blocks.now.erase(list);
+    }
+    if (!g_blocks.find(g)) return;
+    g_blocks.erase(g);
+    u64& en = g_table[g & 0xFFFF];
+    if (((u64*)en)[-1] == g) en = (u64)&g_no_block[1];
+    g_page_in_edges.each(g & ~0xFFFull, [&](const InEdge& edge) {
+        i32 now;
+        memcpy(&now, edge.site(), 4);
+        if ((u64)edge.site() + 4 + (i64)now != edge.stub() && ((DirectData*)(edge.stub() + DIRECT_STUB_DATA))->next == g) patch_rel32(edge.site(), edge.stub());
+    });
+    g_page_pics.each(g & ~0xFFFull, [&](const PicUse& u) {
+        if (u.off == (g & 0xFFF) && u.site->get(u.slot) == g) u.site->set(u.slot, 0);
+    });
+}
+
 // `writable`: the guest is writing to it, so also ends the protection. That has to happen before
 // another thread can translate from the page again, or its next change would go unnoticed.
 static void invalidate_code_page(u64 page, bool writable = false) {
@@ -1367,6 +1676,7 @@ static void invalidate_code_page(u64 page, bool writable = false) {
         for (u64 rxp : rwit->second) {
             target_pages.push_back(rxp);
             g_checked_ro_pages.erase(rxp);
+            g_code_lines.erase(rxp);
         }
         g_rw_to_rx_pages.erase(rwit);
     }
@@ -1379,15 +1689,15 @@ static void invalidate_code_page(u64 page, bool writable = false) {
             if ((u64)edge.site() + 4 + (i64)now != edge.stub()) patch_rel32(edge.site(), edge.stub());
         });
         g_page_pics.each(tp, [&](const PicUse& u) {
-            u64 g = tp + u.off, there;
-            memcpy(&there, u.site->base + u.site->imm[u.slot], 8);
-            if (there == g && (all || std::find(before.begin(), before.end(), g) != before.end())) { u64 zero = 0; memcpy(u.site->base + u.site->imm[u.slot], &zero, 8); }
+            u64 g = tp + u.off;
+            if (u.site->get(u.slot) == g && (all || std::find(before.begin(), before.end(), g) != before.end())) u.site->set(u.slot, 0);
         });
     };
     for (u64 tp : target_pages) {
         if (g_page_blocks.count(tp)) {
             any = true;
-            g_page_blocks.each(tp, [&](i16 from) {
+            g_page_blocks.each(tp, [&](BlockAt x) {
+                i16 from = x.from;
                 u64 g = tp + (i64)from, h = g_blocks.find(g);
                 if (!h) return; // gone with the other page that it is on
                 if (writable) g_parked[g] = {h, hash_code(g, head_of(h)->guest_len)};
@@ -1412,11 +1722,110 @@ static void invalidate_code_page(u64 page, bool writable = false) {
         TlsSetValue(g_tls_srsp_slot, nullptr);
         st_jit_inval++;
     }
-    g_translated_pages.erase(page);
+    remove_code_page(page);
     if (writable) protect_pages(page, 4096, 3);
     ReleaseSRWLockExclusive(&g_xlate_lock);
     QueryPerformanceCounter(&it1);
     st_inval_ticks += it1.QuadPart - it0.QuadPart;
+}
+
+// The guest writes to code with an instruction that is known. If it does so in one view of a memfd and runs it in
+// another, only the blocks that change are forgotten: the page stays protected, and the write goes to a third view.
+// Compilers put new code next to code in use, so mostly there are none. False: not done, the page has to be opened.
+static u32 stored_value(Ctx* c, const CodeWriter& w) { return w.what == CodeWriter::GPR ? (u32)c->gpr[w.reg] : w.what == CodeWriter::IMM ? (u32)w.imm : *(u32*)((u8*)c->xsave_ptr + 160 + 16 * w.reg); }
+// Berberis chains its pieces of code by changing where the jump at the end of one goes. The block need not be translated
+// again for that: only its last jump goes somewhere else. `rel`: what the guest's jump is going to have.
+static bool retarget(u64 g, u16 len, u32 rel) { // g_xlate_lock held exclusively
+    u64 h = g_blocks.find(g), end = g + len;
+    if (!h || len < 5 || *(u8*)(end - 5) != 0xE9) return false;
+    const BlockHead* b = head_of(h);
+    if (b->guest_len != len || b->map()[b->insns - 1].guest_off != len - 5) return false;
+    auto* d = (DirectData*)(h + b->host_len - 12); // of the only stub, which is the last thing there
+    i32 was;
+    memcpy(&was, (void*)(end - 4), 4);
+    if (d->next != end + (i64)was || !d->site) return false;
+    u8 *site = (u8*)d + d->site, *stub = (u8*)d - DIRECT_STUB_DATA;
+    u64 to = end + (i64)(i32)rel;
+    patch_rel32(site, (u64)stub);
+    *(volatile u64*)&d->next = to;
+    g_page_in_edges.add(to & ~0xFFFull, {(u64)site | (u64)(stub - site) << 48});
+    if (u64 there = g_blocks.find(to)) st_links += patch_rel32(site, there);
+    return true;
+}
+static bool store_to_code(Ctx* c, u64 at, const CodeWriter& w) { // g_xlate_lock held exclusively
+    if (w.what == CodeWriter::OTHER) return false;
+    u64 last = (at + w.size - 1) & ~0xFFFull;
+    std::pair<u64, u32> parts[8]; // where the blocks may be
+    u64 runs_at = 0, written_at = 0;
+    int n = 0;
+    for (u64 page = at & ~0xFFFull; page <= last; page += 4096) {
+        auto rx = g_rw_to_rx_pages.find(page);
+        if (rx == g_rw_to_rx_pages.end()) { if (g_translated_pages.count(page)) return false; continue; }
+        u64 from = std::max(at, page), to = std::min(at + w.size, page + 4096);
+        for (u64 p : rx->second) {
+            if (n == 8 || g_page_blocks.old.count(p)) return false;
+            if (!g_page_blocks.now.count(p)) continue;
+            if (!n) { runs_at = p + (from - page); written_at = from; }
+            parts[n++] = {p + (from - page), (u32)(to - from)};
+        }
+    }
+    if (!n) return false; // no code there any more
+    u8* to = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_memfd_mu);
+        auto same = [&](const MemfdView& v) { // the list may still have a view that something else is mapped over now
+            for (auto& u : g_memfd_views) if (u.id == v.id && runs_at >= u.base && runs_at < u.base + u.len && runs_at - u.base + u.off == written_at - v.base + v.off) return true;
+            return false;
+        };
+        for (auto& v : g_memfd_views) {
+            if (at < v.base || at + w.size > v.base + v.len || !(v.prot & 2) || !same(v)) continue;
+            if (u8* a = alias_of(v)) to = a + (at - v.base);
+        }
+    }
+    if (!to) return false;
+    bool any = false;
+    for (int i = 0; i < n; i++) {
+        u64 x = parts[i].first, end = x + parts[i].second, page = x & ~0xFFFull;
+        for (bool more = true; more;) { // the list changes when a block goes
+            more = false;
+            auto list = g_page_blocks.now.find(page);
+            if (list == g_page_blocks.now.end()) break;
+            for (BlockAt b : list->second) {
+                u64 g = page + (i64)b.from;
+                if (g >= end || g + b.len <= x) continue;
+                if (w.size == 4 && parts[i].second == 4 && g + b.len == end && retarget(g, b.len, stored_value(c, w))) continue;
+                forget_block(g, b.len);
+                any = more = true;
+                break;
+            }
+        }
+    }
+    if (any) {
+        TlsSetValue(g_tls_srsp_slot, nullptr);
+        st_jit_inval++;
+    }
+    // If there is no code in these lines any more, the instruction can do the next one itself.
+    if (CodePage& cp = code_page(at); n == 1 && cp.minus_number == 0 - (at >> 12)) for (u64 line = at & ~63ull; line < at + w.size; line += 64) {
+        bool used = false;
+        if (auto list = g_page_blocks.now.find(runs_at & ~0xFFFull); list != g_page_blocks.now.end())
+            for (BlockAt b : list->second) { i64 s = b.from, l = (i64)(line & 0xFFF); used |= s < l + 64 && s + b.len > l; }
+        if (!used && (line >> 6 & 63) != 63) InterlockedAnd64(&cp.lines, ~(LONG64)(1ull << (line >> 6 & 63)));
+    }
+    const u8* from = w.what == CodeWriter::GPR ? (const u8*)&c->gpr[w.reg] : (const u8*)&w.imm;
+    u8 vec[32];
+    if (w.what == CodeWriter::VEC) { // as xsave has put them
+        memcpy(vec, (const u8*)c->xsave_ptr + 160 + 16 * w.reg, 16);
+        memcpy(vec + 16, (const u8*)c->xsave_ptr + 576 + 16 * w.reg, 16);
+        from = vec;
+    }
+    switch (w.size) { // at once: another thread may run it
+    case 1: *(volatile u8*)to = *from; break;
+    case 2: *(volatile u16*)to = *(const u16*)from; break;
+    case 4: *(volatile u32*)to = *(const u32*)from; break;
+    case 8: *(volatile u64*)to = *(const u64*)from; break;
+    default: memcpy(to, from, w.size);
+    }
+    return true;
 }
 
 // The memory in [addr, end) is about to change: forgets what was translated from it.
@@ -1715,13 +2124,17 @@ static void erase_vma(u64 start, u64 end) {
 static void record_vma(u64 start, u64 end, u64 prot, const std::string& label, u8 kind = VMA_FILE, u64 off = 0, u64 ino = 0) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
     size_t i = erase_vma_locked(start, end);
-    g_simple_vmas.insert(g_simple_vmas.begin() + i, SimpleVma{start, end, prot, label, kind, off, ino});
+    auto& v = g_simple_vmas;
+    if (kind == VMA_ANON && i > 0 && v[i - 1].end == start && v[i - 1].kind == VMA_ANON && v[i - 1].prot == prot && v[i - 1].label == label) { v[i - 1].end = end; return; } // one, as Linux has it
+    v.insert(v.begin() + i, SimpleVma{start, end, prot, label, kind, off, ino});
 }
 
 static bool find_vma(u64 addr, SimpleVma* out) {
     std::lock_guard<std::mutex> lk(g_vm_mu);
-    for (const auto& v : g_simple_vmas) if (addr >= v.start && addr < v.end) { *out = v; return true; }
-    return false;
+    auto it = std::upper_bound(g_simple_vmas.begin(), g_simple_vmas.end(), addr, [](u64 a, const SimpleVma& v) { return a < v.end; });
+    if (it == g_simple_vmas.end() || addr < it->start) return false;
+    *out = *it;
+    return true;
 }
 
 // mprotect: the entries stay what they are, and equal neighbours become one again.
@@ -1844,6 +2257,24 @@ static bool vm_commit(u64 addr, u64 len, u64 prot) {
         addr += n;
     }
     return true;
+}
+
+// Windows gives every mapping 64 KB of addresses. Berberis makes thousands of 4 KB, which Linux would put next to each
+// other: then they are one line of /proc/self/maps, which programs read again and again.
+static u64 vm_alloc_range(u64 len, u64 prot, bool lazy, u64 hint, bool map32);
+static u64 g_small_at = 0, g_small_end = 0; // what is left of the current megabyte; under g_small_mu
+static std::mutex g_small_mu;
+static u64 small_mapping(u64 len, u64 prot) {
+    std::lock_guard<std::mutex> lk(g_small_mu);
+    u64 &at = g_small_at, &end = g_small_end;
+    if (at + len > end) {
+        at = vm_alloc_range(1 << 20, 0, false, 0, false);
+        end = at ? at + (1 << 20) : 0;
+        if (!at) return 0;
+    }
+    if (!VirtualAlloc((void*)at, len, MEM_COMMIT, win_prot(prot))) { at = end = 0; return 0; }
+    at += len;
+    return at - len;
 }
 
 static void vm_decommit(u64 addr, u64 len) {
@@ -2385,23 +2816,32 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
         return true;
     }
     if (gp == "/proc/self/maps" || gp == "/proc/100/maps") {
-        std::ostringstream oss;
-        char line[256];
+        auto hex = [&](u64 v, int width) {
+            char s[16];
+            int n = 0;
+            do s[n++] = "0123456789abcdef"[v & 15]; while (v >>= 4);
+            while (n < width) s[n++] = '0';
+            while (n) out.push_back(s[--n]);
+        };
+        auto line = [&](u64 start, u64 end, u64 prot, char how, u64 off, u64 ino, const char* label, size_t len) {
+            hex(start, 0); out.push_back('-'); hex(end, 0); out.push_back(' ');
+            for (char ch : {prot & 1 ? 'r' : '-', prot & 2 ? 'w' : '-', prot & 4 ? 'x' : '-', how, ' '}) out.push_back(ch);
+            hex(off, 8);
+            out += ino ? " 00:01 " : " 00:00 ";
+            char s[24];
+            size_t n = (size_t)(std::to_chars(s, s + sizeof s, ino).ptr - s);
+            out.append(s, n);
+            out.append(n < 27 ? 27 - n : 1, ' ');
+            out.append(label, len);
+            out.push_back('\n');
+        };
+        out.clear();
         {
             std::lock_guard<std::mutex> lk(g_vm_mu);
-            for (const auto& v : g_simple_vmas) {
-                char r = (v.prot & 1) ? 'r' : '-';
-                char w = (v.prot & 2) ? 'w' : '-';
-                char x = (v.prot & 4) ? 'x' : '-';
-                snprintf(line, sizeof line, "%llx-%llx %c%c%c%c %08llx %s %-26llu %s\n",
-                         (unsigned long long)v.start, (unsigned long long)v.end, r, w, x, v.kind == VMA_SHARED ? 's' : 'p', (unsigned long long)v.off, v.ino ? "00:01" : "00:00", (unsigned long long)v.ino, v.label.substr(0, 180).c_str());
-                oss << line;
-            }
+            out.reserve(g_simple_vmas.size() * 100 + 200);
+            for (const auto& v : g_simple_vmas) line(v.start, v.end, v.prot, v.kind == VMA_SHARED ? 's' : 'p', v.off, v.ino, v.label.data(), std::min<size_t>(v.label.size(), 180));
         }
-        snprintf(line, sizeof line, "%llx-%llx rw-p 00000000 00:00 0                          [stack]\n",
-                 (unsigned long long)(STACK_TOP - g_stack_size), (unsigned long long)STACK_TOP);
-        oss << line;
-        out = oss.str();
+        line(STACK_TOP - g_stack_size, STACK_TOP, 3, 'p', 0, 0, "[stack]", 7);
         return true;
     }
     if (gp == "/proc/cpuinfo") {
@@ -2759,7 +3199,8 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 if (anon && (prot & 2) && VirtualQuery((void*)base, &mi, sizeof mi) && mi.Type == MEM_MAPPED) memset((void*)base, 0, len);
             }
         } else {
-            base = vm_alloc_range(len, anon ? prot : (prot | 2), lazy || sparse, addr, map32);
+            if (anon && !shared && !addr && !map32 && !lazy && (prot & 2) && len < 0x10000) base = small_mapping(len, prot);
+            if (!base) base = vm_alloc_range(len, anon ? prot : (prot | 2), lazy || sparse, addr, map32);
             if (!base) return L_ENOMEM;
             if (lazy) add_lazy_region(base, base + len, prot);
         }
@@ -2981,6 +3422,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         return 0;
     }
     case 28: // madvise
+        if (a0 & 0xFFF) return L_EINVAL;
         if (a2 == 4) zero_anonymous(a0, a0 + ((a1 + 0xFFF) & ~0xFFFull)); // MADV_DONTNEED
         return 0;
     case 32: case 33: case 292: { // dup, dup2, dup3
@@ -3316,7 +3758,11 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         std::lock_guard<std::mutex> lk(g_fd_mu);
         return alloc_fd_locked(std::move(obj));
     }
-    case 324: return (a0 == 0) ? 0x7F : 0; // membarrier (QUERY -> supported bitmask, cmds -> 0)
+    case 324: // membarrier: programs leave out barriers of their own and rely on this one
+        if (!a0) return 0x7F; // the commands there are
+        if (a1 || (a0 & (a0 - 1)) || a0 > 64) return L_EINVAL;
+        if (a0 & (1 | 2 | 8 | 32)) FlushProcessWriteBuffers(); // the others only register
+        return 0;
     case 332: { // statx
         LinuxStat64 st;
         std::string p((const char*)a1 ? (const char*)a1 : "");
@@ -3350,8 +3796,9 @@ extern "C" u64 dispatch(Ctx* c) {
     st_exits[c->kind]++;
     if (c->kind == K_DIRECT) {
         auto* d = (DirectData*)TlsGetValue(g_tls_s3_slot);
-        c->next_rip = d->next;
+        c->next_rip = *(volatile u64*)&d->next;
         c->site = d->site ? (u64)d + (i64)d->site : 0;
+        c->direct = d;
     }
     c->in_code.store(0); // from here on nothing of the block is looked at
     return into_code(c, dispatch_inner(c));
@@ -3359,50 +3806,49 @@ extern "C" u64 dispatch(Ctx* c) {
 static u64 dispatch_inner(Ctx* c) {
     switch (c->kind) {
     case K_DIRECT: {
-        u64 h = lookup_or_translate(c->next_rip);
-        if (c->site) {
-            AcquireSRWLockExclusive(&g_xlate_lock);
-            if (c->code_epoch == g_code_epoch && g_blocks.find(c->next_rip) == h) { // the page may have been written to since
-                patch_rel32((u8*)c->site, h);
-                st_links++;
-            }
-            ReleaseSRWLockExclusive(&g_xlate_lock);
-        }
-        return h;
+        if (!c->site) return lookup_or_translate(c->next_rip);
+        return lookup_and_link(c->next_rip, [&](u64 h) {
+            if (c->code_epoch != g_code_epoch || c->direct->next != c->next_rip) return;
+            patch_rel32((u8*)c->site, h);
+            st_links++;
+        });
     }
     case K_INDIRECT: {
         c->site = (u64)TlsGetValue(g_tls_s3_slot);
-        u64 g = c->next_rip, h = lookup_or_translate(g);
+        u64 g = c->next_rip;
         if (!c->site) {
+            u64 h = lookup_or_translate(g);
             AcquireSRWLockShared(&g_xlate_lock);
             if (g_blocks.find(g) == h) g_table[g & 0xFFFF] = h;
             ReleaseSRWLockShared(&g_xlate_lock);
             return h;
         }
-        AcquireSRWLockExclusive(&g_xlate_lock);
-        if (c->code_epoch == g_code_epoch && g_blocks.find(g) == h) {
+        return lookup_and_link(g, [&](u64 h) {
+            if (c->code_epoch != g_code_epoch) return;
             auto* ps = reinterpret_cast<PicSite*>(c->site);
-            bool dup = false;
+            bool dup = false, emptied = false;
             for (int k = 0; k < ps->count; k++) {
-                u64 existing = 0;
-                memcpy(&existing, ps->base + ps->imm[k], 8);
+                u64 existing = ps->get(k);
                 if (existing == g) { dup = true; break; }
+                emptied |= !existing;
+            }
+            if (ps->narrow && !g_code_lines.count(g & ~0xFFFull)) { // what translates it, not a translation: that is mostly for once
+                dup = true;
+                ps->no_slot();
             }
             if (!dup && ps->max_slots) {
                 int slot = -1;
-                g_page_pics.each(g & ~0xFFFull, [&](const PicUse& u) { if (u.site == ps && u.off == (g & 0xFFF)) slot = u.slot; }); // it had this target
+                if (emptied) g_page_pics.each(g & ~0xFFFull, [&](const PicUse& u) { if (u.site == ps && u.off == (g & 0xFFF)) slot = u.slot; }); // it had this target
                 bool had = slot >= 0;
                 if (!had && ps->count < ps->max_slots) slot = ps->count;
                 if (slot >= 0 && patch_rel32(ps->base + ps->rel[slot], h)) {
                     if (!had) { ps->count++; g_page_pics.add(g & ~0xFFFull, {ps, (u16)(g & 0xFFF), (u8)slot}); }
-                    memcpy(ps->base + ps->imm[slot], &g, 8);
+                    ps->set(slot, g);
                     st_links++;
-                }
+                } else ps->no_slot(); // one is empty, but it was for another target
             }
             g_table[g & 0xFFFF] = h;
-        }
-        ReleaseSRWLockExclusive(&g_xlate_lock);
-        return h;
+        });
     }
     case K_SYSCALL: {
         st_syscalls++;
@@ -3439,6 +3885,21 @@ static u64 dispatch_inner(Ctx* c) {
     case K_SIGDELIVER:
         if (static const bool show_it = getenv("X86DBT_SEGV") != nullptr; show_it && (c->pending_sig == 4 || c->pending_sig == 8 || (c->pending_sig == 11 && c->fault_addr >= 0x10000))) show_crash(c);
         return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, 0);
+    case K_STORE: { // see g_code_filter; goes on with the instruction itself, which may be an exception all the same
+        u64 at = (u64)TlsGetValue(g_tls_s3_slot), page = at & ~0xFFFull;
+        t_wanted = c->next_rip;
+        AcquireSRWLockExclusive(&g_xlate_lock);
+        bool code = g_translated_pages.count(page), done = false;
+        u8 len = 0;
+        if (code) if (auto w = g_code_writers.find(c->next_rip); w != g_code_writers.end() && (done = store_to_code(c, at, w->second))) len = w->second.len;
+        ReleaseSRWLockExclusive(&g_xlate_lock);
+        if (done) {
+            t_wanted += len;
+            return c->site + len; // it was copied as it is
+        }
+        if (code) invalidate_code_page(page, true);
+        return c->site;
+    }
     case K_ASYNC: {
         u64 h = take_signal(c);
         return h ? h : lookup_or_translate(c->next_rip);
@@ -3462,6 +3923,17 @@ static bool find_guest_rip(u64 host_pc, u64* out_guest_rip) {
     return false;
 }
 
+// The instruction at host_pc wrote to code. If it does that often, it is translated again, see g_code_filter.
+static void note_code_writer(u64 host_pc) {
+    static const bool off = getenv("X86DBT_STORES") && *getenv("X86DBT_STORES") == '0';
+    u64 guest;
+    if (off || !find_guest_rip(host_pc, &guest)) return;
+    AcquireSRWLockExclusive(&g_xlate_lock);
+    bool now = ++g_code_writers[guest].count == CODE_WRITER;
+    ReleaseSRWLockExclusive(&g_xlate_lock);
+    if (now) drop_code_range(guest, (guest & ~0xFFFull) + 4096);
+}
+
 static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code < 0x80000000u || code == 0xE06D7363) return EXCEPTION_CONTINUE_SEARCH; // debug output, thread names, C++ in a host library
@@ -3482,6 +3954,7 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
         if (writable) return EXCEPTION_CONTINUE_EXECUTION;
         if (is_code_page) {
             invalidate_code_page(page, true);
+            note_code_writer(host_pc);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (file_view_fault(addr)) return EXCEPTION_CONTINUE_EXECUTION;

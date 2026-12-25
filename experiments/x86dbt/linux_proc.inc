@@ -2472,7 +2472,7 @@ static void forget_waiters() {
     for (DWORD i = 0; g_heap_lock_at && i < *(DWORD*)(peb + 0xE8); i++) if (*(u32*)(heaps[i] + 0x10) == 0xFFEEFFEE) fresh((CRITICAL_SECTION*)(heaps[i] + g_heap_lock_at));
     for (Ctx* t : g_threads) if (void* at = t->futex_addr.load()) WakeByAddressAll(at);
     InitializeSRWLock(&g_xlate_lock);
-    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu, &g_links_sync, &g_fda_mu, &g_drm_mu, &g_vk_names_mu, &g_timer_mu}) new (m) std::mutex;
+    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu, &g_small_mu, &g_links_sync, &g_fda_mu, &g_drm_mu, &g_vk_names_mu, &g_timer_mu}) new (m) std::mutex;
     g_timers.clear();
     new (&g_symlinks.mu) decltype(g_symlinks.mu);
 }
@@ -2499,7 +2499,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     // Taken all at once: the translator and faults in guest memory take some of them in other orders.
     XlateLock xlate;
     std::unique_lock<std::mutex> sync(g_links_sync); // may wait for another process, so before the rest
-    std::lock(xlate, g_net_mu, g_child_mu, g_fd_mu, g_vm_mu, g_memfd_mu, g_threads_mu, g_sig_mu, g_map_mu, g_view_mu, g_hole_mu, g_renew_mu, g_symlinks.mu);
+    std::lock(xlate, g_net_mu, g_child_mu, g_fd_mu, g_vm_mu, g_memfd_mu, g_threads_mu, g_sig_mu, g_map_mu, g_view_mu, g_hole_mu, g_renew_mu, g_small_mu, g_symlinks.mu);
     writeback_locked(0, ~0ull); // or both processes would write the same changes
     for (auto& kv : g_fds) {
         if (kv.second.h != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
@@ -2515,7 +2515,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         ResumeThread(pi.thread);
     }
     xlate.unlock();
-    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu}) m->unlock();
+    for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu, &g_small_mu}) m->unlock();
     g_symlinks.mu.unlock();
     sync.unlock();
 
@@ -2544,6 +2544,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         c->tid = g_pid;
         c->tpending.store(0);
         c->net_pipe = nullptr;
+        c->net_owed = 0;
         c->io_ev = nullptr;
         c->poll_ev = c->poll_ev_there = nullptr;
         memset(c->binder, 0, sizeof c->binder); // the parent's
@@ -2679,8 +2680,9 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     forget_all_code();
     g_code_grows = false;
     ReleaseSRWLockExclusive(&g_xlate_lock);
-    for (auto& v : g_memfd_views) CloseHandle(v.section);
+    for (auto& v : g_memfd_views) { if (v.alias) UnmapViewOfFile(v.alias); CloseHandle(v.section); }
     g_memfd_views.clear(); g_simple_vmas.clear(); remove_lazy_range(0, ~0ull);
+    g_small_at = g_small_end = 0;
     g_mmap_cursor = MMAP_MIN_ADDR;
     g_mmap32_cursor = 0x10000000ull;
     g_brk_base = g_brk_cur = 0;
