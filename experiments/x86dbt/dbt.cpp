@@ -2124,6 +2124,7 @@ struct FdObj {
     std::shared_ptr<EventFd> ev;
     std::shared_ptr<BinderFile> binder;
     std::shared_ptr<TimerFd> timer;
+    std::shared_ptr<struct Inotify> notify; // see linux_notify.inc
     std::shared_ptr<DrmFile> drm;
     std::shared_ptr<struct InputFile> input;
     u8 bpf = 0, bpf_lock = 0;              // see linux_bpf.inc

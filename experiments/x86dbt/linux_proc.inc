@@ -1189,6 +1189,7 @@ struct FdView {
     std::shared_ptr<struct SoundFile> snd;
     std::shared_ptr<struct LinkFile> link;
     bool fuse;
+    std::shared_ptr<struct Inotify> notify;
 };
 
 static std::shared_ptr<DrmFile> drm_open(bool card);
@@ -1214,6 +1215,9 @@ static long long input_ioctl(InputFile& f, u32 cmd, u64 arg);
 static long long drm_read(DrmFile& f, u64 buf, u64 len);
 static void start_display(HANDLE section);
 static bool net_is_silent(const NetSock& s);
+static bool notify_ready(struct Inotify& n);
+static u32 notify_bytes(struct Inotify& n);
+static long long notify_take(struct Inotify& n, u64 buf, u64 len);
 static bool net_has_reply(NetSock& s);
 static bool binder_has_work(Ctx* c, BinderFile& f);
 static HANDLE binder_event(BinderFile& f);
@@ -1235,7 +1239,7 @@ static bool fd_view(int fd, FdView* v) {
         return true;
     }
     *v = {o.h, o.hw, o.is_tty, o.is_pipe, o.append, o.nonblock, o.is_devnull, o.is_zero, o.is_random, o.is_dir,
-          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd, o.link, o.is_fuse};
+          o.is_vfile || o.is_memfd || o.is_logd, o.outside, o.net, o.ev, o.binder, o.timer, o.drm, o.input, o.fence, o.id, o.pidfd, o.snd, o.link, o.is_fuse, o.notify};
     return true;
 }
 
@@ -1475,6 +1479,7 @@ static int poll_fd(int fd, int events) {
     if (v.link) return r | (link_ready(*v.link) ? events & 1 : 0);
     if (v.net && net_is_silent(*v.net)) return r | (net_has_reply(*v.net) ? events & 1 : 0);
     if (v.binder) return r | (binder_has_work(cur_ctx(), *v.binder) ? events & 1 : 0);
+    if (v.notify) return notify_ready(*v.notify) ? events & 1 : 0;
     if (v.timer) {
         std::lock_guard<std::mutex> lk(v.timer->mu);
         return v.timer->at && now_us() >= v.timer->at ? events & 1 : 0;
@@ -2524,7 +2529,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     // Taken all at once: the translator and faults in guest memory take some of them in other orders.
     XlateLock xlate;
     std::unique_lock<std::mutex> sync(g_links_sync); // may wait for another process, so before the rest
-    std::lock(xlate, g_net_mu, g_child_mu, g_fd_mu, g_vm_mu, g_memfd_mu, g_threads_mu, g_sig_mu, g_map_mu, g_view_mu, g_hole_mu, g_renew_mu, g_small_mu, g_symlinks.mu);
+    std::lock(xlate, g_net_mu, g_child_mu, g_fd_mu, g_vm_mu, g_memfd_mu, g_threads_mu, g_sig_mu, g_map_mu, g_view_mu, g_hole_mu, g_renew_mu, g_small_mu, g_symlinks.mu, g_notify_mu);
     writeback_locked(0, ~0ull); // or both processes would write the same changes
     for (auto& kv : g_fds) {
         if (kv.second.h != INVALID_HANDLE_VALUE) SetHandleInformation(kv.second.h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
@@ -2542,6 +2547,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     xlate.unlock();
     for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu, &g_small_mu}) m->unlock();
     g_symlinks.mu.unlock();
+    g_notify_mu.unlock();
     sync.unlock();
 
     if (st == STATUS_PROCESS_CLONED) {
@@ -2549,6 +2555,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         t_timer = nullptr;
         g_fine_clock = 0;
         g_edge_waiters.list.clear();
+        notify_after_fork();
         for (auto& kv : g_fds) { if (kv.second.ev) { new (&kv.second.ev->mu) std::mutex; kv.second.ev->waiters.list.clear(); } if (kv.second.timer) { new (&kv.second.timer->mu) std::mutex; kv.second.timer->waiters.list.clear(); } }
         // The console handle in the process parameters is not inherited, and its number may mean
         // a pipe here before long: Windows talks to it whenever a thread starts, which then hung.
@@ -2964,6 +2971,16 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             }
         }
         if (v.drm) { long long n = rd ? drm_read(*v.drm, iov[0].base, iov[0].len) : -22; RET(n); }
+        if (v.notify) {
+            if (!rd) RET(-9);
+            for (;;) {
+                long long n = notify_take(*v.notify, iov[0].base, iov[0].len);
+                if (n != -11 || v.nonblock) RET(n);
+                if (interrupted(c)) RET(-4);
+                std::vector<PollItem> one{{(int)a0, 1, 0}};
+                poll_round(one, -1);
+            }
+        }
         if (v.timer) {
             if (!rd || iov[0].len < 8) RET(-22);
             for (;;) {
@@ -3126,6 +3143,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         if (a1 == 0x40086200 || a1 == 0x40046201 || a1 == 0x40086201) RET(0); // DMA_BUF_IOCTL_SYNC, DMA_BUF_SET_NAME
         if (v.null && a1 == 0xC0184800) RET(dma_heap_ioctl((int)a0, a2));
         if (v.binder) RET(binder_ioctl(c, *v.binder, v.nonblock, (u32)a1, a2));
+        if (a1 == 0x541B && v.notify) { *(u32*)a2 = notify_bytes(*v.notify); RET(0); }
         if (a1 == 0x541B && v.pipe) { DWORD n = 0; PeekNamedPipe(v.h, nullptr, 0, nullptr, &n, nullptr); *(u32*)a2 = n; RET(0); }
         if (a1 == 0x5421) { // FIONBIO
             std::lock_guard<std::mutex> lk(g_fd_mu);

@@ -199,6 +199,12 @@ if (Test-Path $ubuntu) {
     Remove-Item (Join-Path $ubuntu 'tmp\net_mmap')
     if (($rN.Lines -join "`n") -notmatch 'ALL GUEST TESTS PASSED') { throw "network/mapping tests failed`n$($rN.Lines -join "`n")" }
     Write-Host "  PASS: $(@($rN.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) network and mapping checks"
+    # inotify, from bash as well.
+    Copy-Item (Join-Path $here 'test-inotify.py') (Join-Path $ubuntu 'tmp\test-inotify.py') -Force
+    $rI = Run-Capture $dbt @('--rootfs', $ubuntu, '/bin/bash', '-c', 'if which python3 >/dev/null; then timeout 60 python3 /tmp/test-inotify.py; else echo no python3; fi; true')
+    Remove-Item (Join-Path $ubuntu 'tmp\test-inotify.py')
+    if (($rI.Lines -join "`n") -notmatch 'ALL INOTIFY TESTS PASSED|^no python3') { throw "inotify tests failed`n$($rI.Lines -join "`n")" }
+    Write-Host "  PASS: $(@($rI.Lines | Where-Object { $_ -match '^\[PASS\]' }).Count) inotify checks"
     # Signals to threads, /proc/<pid>/task, fork and execve from threads.
     & "$($A2W.Llvm)\bin\clang.exe" --target=x86_64-linux-android30 "--sysroot=$($A2W.Llvm)\sysroot" -O1 -static -o (Join-Path $ubuntu 'tmp\test-threads') (Join-Path $here 'test-threads.c')
     if ($LASTEXITCODE -ne 0) { throw "compile test-threads failed ($LASTEXITCODE)" }

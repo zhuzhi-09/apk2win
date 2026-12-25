@@ -816,7 +816,7 @@ struct NetSock { // one guest process's reference to a host socket
     bool props = false;           // connected to Android's property service, which is set_property()
     Bytes request;
     i32 result = -1;
-    bool silent = false;          // netlink (and inotify): agrees to everything, has nothing to tell
+    bool silent = false;          // netlink (and Android's inotify): agrees to everything, has nothing to tell
     std::mutex reply_mu;
     std::deque<Bytes> replies;    // netlink: the answers to what was sent
     bool route = false;           // NETLINK_ROUTE
@@ -979,6 +979,7 @@ static void edge_touch(u64 nr, u64 a0, u64 a2, long long ret) { // after each sy
 }
 
 struct PollItem { int fd; int events; int revents; };
+#include "linux_notify.inc"
 
 static HANDLE root_process();
 static i64 poll_event(Ctx* c) { // the thread's event, as the process with the sockets knows it
@@ -999,6 +1000,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
     std::vector<HANDLE> hs{c->wake_ev};
     std::vector<std::shared_ptr<EventFd>> evs;
     std::vector<std::shared_ptr<TimerFd>> timers;
+    std::vector<std::shared_ptr<Inotify>> notes;
     Bytes req;
     bool blind = false; // something here gives no notice: look again soon
     if (us < 0 || us > 1000000) us = 1000000;
@@ -1015,9 +1017,11 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
             } else if (o.binder && hs.size() < MAXIMUM_WAIT_OBJECTS - 1) hs.push_back(binder_event(*o.binder));
             else if (o.ev) evs.push_back(o.ev);
             else if (o.timer) timers.push_back(o.timer);
+            else if (o.notify) notes.push_back(o.notify);
             else if (!o.fence && !(o.net && o.net->silent)) blind = true;
         }
     }
+    if (!notes.empty()) notify_awake();
     bool wait = us != 0;
     i64 there = net.empty() ? 0 : poll_event(c);
     HANDLE mine = net.empty() ? c->wake_ev : c->poll_ev;
@@ -1026,6 +1030,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
         if (edge_seq) { std::lock_guard<std::mutex> lk(g_fd_mu); g_edge_waiters.add(mine); if (g_edge_seq != *edge_seq) us = 0; }
         for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.add(mine); }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.add(mine); if (t->at) us = std::min(us, std::max<i64>(t->at - now_us(), 0)); }
+        for (auto& w : notes) { std::lock_guard<std::mutex> lk(g_notify_mu); w->waiters.add(mine); }
     }
     for (size_t i = 0, k = 0; i < items.size(); i++) {
         if (k < net.size() && net[k] == i) { k++; continue; }
@@ -1052,6 +1057,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
         if (edge_seq) { std::lock_guard<std::mutex> lk(g_fd_mu); g_edge_waiters.remove(mine); }
         for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.remove(mine); }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.remove(mine); }
+        for (auto& w : notes) { std::lock_guard<std::mutex> lk(g_notify_mu); w->waiters.remove(mine); }
     }
     return n;
 }
@@ -1625,21 +1631,21 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         RET(0);
     }
     case 253: case 294: { // inotify_init, inotify_init1: Android gets one that never has news
-        if (!is_android()) return false;
+        if (!is_android()) return notify_sys(nr, a0, a1, a2, ret);
         int fd = add_net_fd(0, 16, true, nr == 294 ? a0 : 0);
         std::lock_guard<std::mutex> lk(g_fd_mu);
         g_fds[fd].net->silent = true;
         RET(fd);
     }
     case 254: { // inotify_add_watch
-        if (!is_android()) return false;
+        if (!is_android()) return notify_sys(nr, a0, a1, a2, ret);
         std::string gp;
         if (long long e = at_path(-100, (const char*)a1, true, &gp)) RET(e);
         if (!path_exists(gp)) RET(-2);
         static std::atomic<int> next{0};
         RET(++next);
     }
-    case 255: if (!is_android()) return false; RET(0); // inotify_rm_watch
+    case 255: if (!is_android()) return notify_sys(nr, a0, a1, a2, ret); RET(0); // inotify_rm_watch
     case 284: case 290: { // eventfd, eventfd2
         FdObj o;
         o.ev = std::make_shared<EventFd>();

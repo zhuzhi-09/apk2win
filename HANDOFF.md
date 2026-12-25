@@ -2556,3 +2556,14 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 测过：切换、换顺序、拖出、合并、两种模式来回切、收起和找回、最大化时切换、最小化恢复、随机压力 55 秒 52 轮（`stress.ps1` 加了标签操作）。
 - **没测**：用真实鼠标拖出后接着移动窗口（测试是发消息模拟的）；多显示器、缩放不是 100%。
 - PiliPlus 连续启动 12 次都成功，11 次 3.7–4.0 秒，1 次 7.2 秒，没查。
+
+### M6.9 Ubuntu 的 inotify（12-25）
+
+- **起因**：opencode 停在 `Starting background server...`。它的监视线程调 `inotify_init1` 得到 `ENOSYS` 就退出，主线程一直等它说“准备好了”。现在不用设 `OPENCODE_DISABLE_FILEWATCHER` 也能进界面（约 6 秒）；只测到界面，没有登录和对话。
+- **做法**（`linux_notify.inc`）：每个进程一个线程，用 `ReadDirectoryChangesExW` 监视整个根目录，再按路径分给各个监视。不逐个目录打开：Windows 不让改名下面有东西被打开着的目录。别的进程和 Windows 程序的改动也能看到。
+- 跨目录移动 Windows 报成删除加新建，用文件编号认出来，还原成 `MOVED_FROM`/`MOVED_TO`。
+- 加监视前先把已有的变化取完（`notify_sync`），所以不会收到加之前的事。
+- **和 Linux 不同**：没有 `IN_OPEN`、`IN_ACCESS`、`IN_CLOSE_NOWRITE`；`IN_CLOSE_WRITE` 是文件 100 毫秒没有新改动后推测出来的，不是真的看到关闭；`IN_ATTRIB` 只在被监视的文件删除时有；符号链接的增删看不到；fork 后父子进程各收一份。
+- **安卓没有改**，仍是从不报告变化的那种。
+- 测试：`test-inotify.py`（26 项，已加进 `regress.ps1`）。
+- 仍缺：`signalfd`（289，`script` 命令因此跑不了）、`preadv2`（327，opencode 会自己换别的办法）。
