@@ -1,6 +1,10 @@
 // Local sockets: message boundaries of SOCK_SEQPACKET, and descriptors sent with SCM_RIGHTS.
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -9,12 +13,39 @@
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 static int bad;
 static void check(const char *what, long got, long want) { int ok = got == want; bad += !ok; printf("%s %s", ok ? "ok  " : "FAIL", what); if (!ok) printf(": %ld, not %ld", got, want); puts(""); fflush(stdout); }
+// Questions to the kernel about the network interfaces always get an answer; programs wait for it.
+static long ask(int s, int type, int flags, const char *name, char *b, int room) {
+    struct { struct nlmsghdr h; struct ifinfomsg m; struct rtattr a; char name[12]; } q = {0};
+    q.h.nlmsg_len = NLMSG_LENGTH(sizeof q.m); q.h.nlmsg_type = type; q.h.nlmsg_flags = NLM_F_REQUEST | flags; q.h.nlmsg_seq = 7;
+    if (name) { q.a.rta_type = IFLA_IFNAME; q.a.rta_len = RTA_LENGTH(strlen(name) + 1); strcpy(q.name, name); q.h.nlmsg_len += RTA_ALIGN(q.a.rta_len); }
+    if (send(s, &q, q.h.nlmsg_len, 0) < 0) return -errno;
+    long n = recv(s, b, room, 0);
+    if (n < 0) return -errno;
+    struct nlmsghdr *h = (void *)b;
+    return h->nlmsg_type == NLMSG_ERROR ? ((struct nlmsgerr *)NLMSG_DATA(h))->error : h->nlmsg_type;
+}
+static void netlink(void) {
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    struct timeval t = {0, 300000};
+    char b[4096];
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t); // so that this ends if there is no answer
+    check("one interface by its name", ask(s, RTM_GETLINK, 0, "lo", b, sizeof b), RTM_NEWLINK);
+    check("which is that one", ((struct ifinfomsg *)NLMSG_DATA((struct nlmsghdr *)b))->ifi_index, 1);
+    check("one that is not there", ask(s, RTM_GETLINK, 0, "none", b, sizeof b), -ENODEV);
+    check("all addresses, asked for with one bit of NLM_F_DUMP", ask(s, RTM_GETADDR, NLM_F_ROOT, NULL, b, sizeof b), RTM_NEWADDR);
+    int end = 0;
+    for (long n; !end && (n = recv(s, b, sizeof b, 0)) > 0;) end = ((struct nlmsghdr *)b)->nlmsg_type == NLMSG_DONE;
+    check("and their end", end, 1);
+    check("a time limit", recv(s, b, sizeof b, 0) < 0 ? errno : 0, EAGAIN);
+    close(s);
+}
 static long put(int s, const char *t, int n, const int *fd, int fds) {
     char c[64] = {0};
     struct iovec v = {(void *)t, n};
@@ -167,6 +198,7 @@ int main(void) {
     int st = 0;
     waitpid(child, &st, 0);
     check("its status", WEXITSTATUS(st), 3);
+    netlink();
     puts(bad ? "UNIX SOCKET TESTS FAILED" : "ALL UNIX SOCKET TESTS PASSED");
     return bad;
 }
