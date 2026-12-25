@@ -92,7 +92,9 @@ with open(tsv, 'w', encoding='utf-8', newline='\n') as f:
 print(f'Extracted Alpine minirootfs to {rootfs} ({len(symlinks)} symlinks, {len(hardlinks)} hardlinks)')
 '@
 
-$py | & 'C:\Users\zhuzhi\AppData\Local\Programs\Python\Python312\python.exe' - $tarPath $rootfs
+$python = Get-Command python, python3 -CommandType Application -ErrorAction SilentlyContinue | Where-Object Source -NotLike '*\WindowsApps\*' | Select-Object -First 1 # that one only opens the Store
+if (!$python) { throw 'Python 3 is needed to unpack the archive; it is not in PATH.' }
+$py | & $python.Source - $tarPath $rootfs
 if ($LASTEXITCODE -ne 0) { throw "Python extraction failed with $LASTEXITCODE" }
 
 Remove-Item -LiteralPath $tarPath -Force
