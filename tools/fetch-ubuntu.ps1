@@ -22,7 +22,9 @@ New-Item -ItemType Directory -Force -Path $rootfs | Out-Null
 $tarPath = Join-Path $rootfs '_tmp.tar.gz'
 if (-not (Test-Path $tarPath)) {
     Write-Host "Downloading $url ..."
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tarPath
+    $ProgressPreference = 'SilentlyContinue' # Windows PowerShell is many times slower with its progress bar
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$tarPath.part"
+    Move-Item -LiteralPath "$tarPath.part" -Destination $tarPath -Force # only a whole one has the name
 }
 
 $actualSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $tarPath).Hash.ToLowerInvariant()
