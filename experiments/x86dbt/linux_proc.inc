@@ -68,7 +68,9 @@ static const int MAX_PTYS = 256;
 struct LinkRing { volatile LONG mu, head, tail; u8 data[1 << 20]; }; // see linux_link.inc
 struct AppBuffer { u64 id, size; HANDLE section; u32 width, height, stride; }; // handle of the first process
 struct AppScreen { volatile LONG display, mu, seq; int current; u32 next; AppBuffer buffers[6]; }; // see linux_windows.inc
+struct MemfdSeals { volatile LONG64 id; volatile LONG seals, no_access; };
 struct Shared {
+    MemfdSeals memfds[4096];   // by the id, of those that have any; see memfd_may
     SoundRing sound;
     AppScreen apps[32];
     LinkRing link[4];
@@ -2352,7 +2354,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
     std::string v;
     ProcSlot* owner = proc_of(gp, &rest);
     bool big = owner && (rest == "/smaps" || rest == "/smaps_rollup" || rest == "/mem" || rest == "/pagemap"); // not made just to say that it is there
-    if (big || ((gp.rfind("/proc/", 0) == 0 || gp.rfind("/sys/", 0) == 0) && (proc_file(gp, v) || make_virtual_file(gp, v)))) {
+    if (big || gp == "/proc/self/maps" || gp == "/proc/100/maps" || ((gp.rfind("/proc/", 0) == 0 || gp.rfind("/sys/", 0) == 0) && (proc_file(gp, v) || make_virtual_file(gp, v)))) {
         memset(st, 0, sizeof *st);
         if (owner) { st->st_uid = owner->uid[1]; st->st_gid = owner->gid[1]; }
         st->st_mode = 0100000 | (rest == "/mem" ? 0600 : rest == "/pagemap" || rest == "/auxv" || rest == "/environ" || rest == "/stack" || rest == "/syscall" || rest == "/mountstats" || rest == "/personality" ? 0400 : rest == "/oom_score_adj" || rest == "/oom_adj" || rest == "/comm" || rest == "/sched" ? 0644 : 0444); st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
@@ -2375,6 +2377,23 @@ static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 
 
 // ---- Futexes in shared memory ----
 static u64 new_shared_key() { return (u64)InterlockedIncrement64(&g_sh->next_key) << 40; } // ids of files have the top bit
+
+// What may no longer be done with a memfd: the seals (F_ADD_SEALS), and with ashmem's own call the kinds of access.
+// Chromium gives a process memory that it may only read, and gives up when the kernel does not say so.
+static MemfdSeals& memfd_entry(u64 id) { return g_sh->memfds[(id >> 40) % std::size(g_sh->memfds)]; }
+static void seal_memfd(u64 id, u32 seals, u32 no_access) {
+    MemfdSeals& m = memfd_entry(id);
+    if (InterlockedExchange64(&m.id, (i64)id) != (i64)id) { m.seals = 0; m.no_access = 0; } // the place of one long gone
+    InterlockedOr(&m.seals, (LONG)seals);
+    InterlockedOr(&m.no_access, (LONG)no_access);
+}
+static void seal_memfd(u64 id, u32 seals) { seal_memfd(id, seals, 0); }
+static u32 memfd_seals(u64 id) { MemfdSeals& m = memfd_entry(id); return m.id == (i64)id ? (u32)m.seals : 0; }
+static u32 memfd_may(u64 id) { // as PROT_*
+    MemfdSeals& m = memfd_entry(id);
+    if (m.id != (i64)id) return 7;
+    return 7 & ~(u32)m.no_access & ~((m.seals & 0x18) ? 2u : 0); // F_SEAL_WRITE, F_SEAL_FUTURE_WRITE
+}
 
 static HANDLE g_futex_ev[MAX_FUTEX_WAITS]; // this process's handles of the slots' events
 
@@ -2480,6 +2499,7 @@ static void forget_waiters() {
     for (std::mutex* m : {&g_net_mu, &g_child_mu, &g_fd_mu, &g_vm_mu, &g_memfd_mu, &g_threads_mu, &g_sig_mu, &g_map_mu, &g_view_mu, &g_hole_mu, &g_renew_mu, &g_small_mu, &g_links_sync, &g_fda_mu, &g_drm_mu, &g_vk_names_mu, &g_timer_mu}) new (m) std::mutex;
     g_timers.clear();
     new (&g_symlinks.mu) decltype(g_symlinks.mu);
+    kept_after_fork();
 }
 
 static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls) {
@@ -2662,7 +2682,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
             else ++it;
         }
     }
-    for (auto& sa : g_sigactions) if (sa.handler > 1) sa = GuestSigAction{};
+    for (auto& sa : g_sigactions) sa = GuestSigAction{sa.handler == 1 ? 1ull : 0}; // what is ignored stays so; the rest of it goes, too: Berberis looks at what the restorer of an old handler points to
     c->altstack_sp = c->altstack_size = 0;
     c->altstack_flags = 0;
     c->clear_child_tid = 0;
@@ -3094,9 +3114,10 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             case 2: strncpy((char*)a2, o.guest_path.c_str(), 255); RET(0);
             case 3: o.memfd_size = a2; RET(0);
             case 4: RET(o.memfd_size);
-            case 6: RET(7);
+            case 5: if (~memfd_may(o.id) & (u32)a2 & 7) RET(-22); seal_memfd(o.id, 0, ~(u32)a2 & 7); RET(0); // only ever less
+            case 6: RET(memfd_may(o.id));
             }
-            RET(0); // protection, pinning
+            RET(0); // pinning
         }
         if (v.fence) RET(fence_ioctl(v.id, (u32)a1, a2));
         if (v.drm) RET(drm_ioctl(*v.drm, (u32)a1, a2));
@@ -3216,6 +3237,12 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         case 3: RET((o.is_tty ? 2 : o.acc) | (o.append ? 02000 : 0) | (o.nonblock ? 04000 : 0));
         case 4: o.append = (a2 & 02000) != 0; o.nonblock = (a2 & 04000) != 0; RET(0);
         case 1032: RET(65536);
+        case 1033: // F_ADD_SEALS
+            if (!o.is_memfd) RET(-22);
+            if (memfd_seals(o.id) & 1) RET(-1); // F_SEAL_SEAL
+            seal_memfd(o.id, (u32)a2);
+            RET(0);
+        case 1034: RET(o.is_memfd ? memfd_seals(o.id) : -22);
         }
         RET(0);
     }

@@ -277,10 +277,10 @@ static bool claim_placeholder(u64 addr, u64 end) {
 // about to be there does not keep a file from being mapped next to it.
 // Whatever is in the range is lost.
 static const u64 WATCH_MIN = 16 << 20; // Windows keeps track of the pages written to, see drop_unwritten
-static void carve(u64 addr, u64 end) {
+static void carve(u64 addr, u64 end, bool watch = true) {
     if (!virtual_alloc2 || !map_view3) return;
     std::lock_guard<std::mutex> lk(g_view_mu);
-    if (claim_placeholder(addr, end)) fill_placeholder(addr, end, end - addr >= WATCH_MIN ? MEM_WRITE_WATCH : 0);
+    if (claim_placeholder(addr, end)) fill_placeholder(addr, end, watch && end - addr >= WATCH_MIN ? MEM_WRITE_WATCH : 0);
 }
 
 // The range loses all access. ART sets the unused rest of a heap aside like this: pages that were
@@ -551,11 +551,12 @@ static void share_memory() {
 }
 
 // A view at an address, or of an offset, that is no multiple of 64 KB. What was there is lost.
-static void* map_section_at(HANDLE section, u64 addr, u64 len, u64 off, u64 prot, bool shared) {
+// `later`: only to be read for now, the pager makes the parts that are written to private; the caller adds the lazy region.
+static void* map_section_at(HANDLE section, u64 addr, u64 len, u64 off, u64 prot, bool shared, bool later = false) {
     if (!virtual_alloc2 || !map_view3) return nullptr;
     std::lock_guard<std::mutex> lk(g_view_mu);
     if (!claim_placeholder(addr, addr + len)) return nullptr;
-    ULONG p = !shared && (prot & 2) ? (prot & 4 ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY) : win_prot(prot ? prot : 1);
+    ULONG p = later ? win_prot(prot & ~2ull) : !shared && (prot & 2) ? (prot & 4 ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY) : win_prot(prot ? prot : 1);
     void* v = map_view3(section, GetCurrentProcess(), (void*)addr, off, len, MEM_REPLACE_PLACEHOLDER, p, nullptr, 0);
     if (!v) fill_placeholder(addr, addr + len);
     return v;

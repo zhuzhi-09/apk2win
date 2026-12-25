@@ -235,6 +235,13 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof roots / sizeof *roots; i++) mkdir(roots[i], 0755);
     directories("/system/etc/init/hw/init.rc");
     directories("/system/etc/init/hw/init.usb.rc");
+    // As cgroups.json says. A new group gets the owner of the one above, and where the system server makes it (for the
+    // isolated processes of web pages) it may not give it to root: it took that for fatal, and all of Android started again.
+    static const char *const groups[] = {"/sys/fs/cgroup", "/sys/fs/cgroup/apps", "/sys/fs/cgroup/system"};
+    for (unsigned i = 0; i < sizeof groups / sizeof *groups; i++) { chown(groups[i], 1000, 1000); chmod(groups[i], 0775); }
+    DIR *old = opendir("/sys/fs/cgroup/apps"); // from the last time
+    for (struct dirent *e; old && (e = readdir(old));) if (!strncmp(e->d_name, "uid_", 4)) { char p[300]; snprintf(p, sizeof p, "/sys/fs/cgroup/apps/%s", e->d_name); chown(p, 1000, 1000); }
+    if (old) closedir(old);
     // What SELinux knows about these services; everything is allowed, but the managers complain at every call.
     static const char *const perms[] = {"add", "find", "list"};
     for (int c = 0; c < 2; c++) {

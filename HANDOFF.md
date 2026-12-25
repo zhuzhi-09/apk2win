@@ -2513,3 +2513,36 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - **最后**：Zygisk、LSPosed，要先有 `ptrace`。
 - **约定**：默认关闭，由用户手动开启；只在安卓里有效，不给 Windows 权限；不做隐藏 root。
 - 资料：https://kernelsu.org/guide/metamodule.html
+
+### M6.7 保存 arm64 译文，PiliPlus 首次启动 8 秒到 3.7 秒（12-25，已实测）
+
+`TotalTime`，同一台机器同一时段：`X86DBT_KEEP=0` 为 7.5–8.4 秒，开着为 3.7–4.2 秒。第一次运行（还没有缓存）约 9.6 秒，因为要边跑边记。
+
+**做法**（`dbt_keep.inc`，开头有说明）
+- 在 Berberis 的四个函数入口截住（`K_HOOK`）：`TryLiteTranslateAndInstallRegion` 查缓存，`InstallTranslated` 记录，`HeavyOptimizeAndInstallRegion` 同样处理第二档，`FindRecoveryCode` 回答出错恢复点。
+- 代码里的地址换成可重算的形式：离本段 arm64 地址的距离、计数器、翻译表的单元、表基址、Berberis 自己的地址、入口变量。认不出来就不存（14 万段里 1–9 段）。
+- 用之前核对记录的校验和、参数、arm64 代码的哈希。缓存按库文件（编号、大小、时间）和 Berberis 的内容区分，换了就作废，过期文件自动删。
+- 文件在 `android-rootfs-x86_64.kept/`，PiliPlus 加系统库约 95 MB。删掉只是下次重新记。
+- `X86DBT_KEEP=check`：命中也照常翻译并逐字节比较。跨两次开机比过约 43 万段，没有不同。
+- 有第二档的就直接用；第二档会失败的也记下来（1.8 万段，以前每次白做）。
+
+**同时省下的**
+- 整段一次翻译（`translate_locked` 里的 `region`），`call` 的返回点登记成入口；跳向“未翻译”的直接连过去，目标装好时把等着的跳转接上（`kept_jump`）。应用里的块从 52 万降到 24 万，间接跳转进 `dispatch()` 从 55 万降到 16 万。
+- 抢锁先等一会儿再睡（`lock_translations`）。
+- `/proc/self/maps`：去掉长度为 0 的条目，相邻的同类匿名内存合并；只问状态时不生成内容。
+- Berberis 的 64 MB 表以前每张整个复制，现在写到哪 1 MB 才占哪 1 MB（`later`）。PiliPlus 私有内存 1498 → 589 MB。
+
+**一起修的内核错误**（用户用米游社时碰到：同意协议后卡死，后来整个安卓反复重启，最后内存耗尽）
+- `execve` 没有清掉信号的 flags、restorer、mask。Berberis 会去读旧的 restorer 指向的代码，读到无效地址，又正拿着锁，于是卡死。
+- `/sys/fs/cgroup` 应归 system（`cgroups.json`）。否则系统服务给网页的隔离进程建组失败，它当成致命错误，安卓就重启。
+- memfd 的封印（`F_ADD_SEALS`）和 ashmem 的访问限制以前不记，Chromium 发现共享内存不是只读就中止。
+- 程序里的 `int3`、`ud2` 以前直接结束进程，现在是信号。
+- 测试加在 `test-wait.c`。
+
+**没解决、没测**：
+- 开机卡住过一次（约二十次里一次，发生在 `READY` 之前），原因没查。
+- 米游社的图片偶尔读取超时；同时段安卓和 Windows 各下载 24 次都没有失败，应是线路。
+- 没有给缓存总大小设上限。
+- 别的应用的首次启动时间没有系统地比。
+
+工具：`bd.py`、`bda.py`、`xref.py`（看 Berberis 的代码）、`who.py`（谁调用的）、`gstk.py`、`sigs.py`（客户机线程的寄存器和栈、信号表）、`go.sh <exe> <次数> [环境变量]`；`X86DBT_KEEP_TELL=1` 打印缓存统计，`X86DBT_SLOW=<毫秒>` 打印慢的系统调用。

@@ -79,6 +79,7 @@ static void forget_code() {
     for (auto& k : keep) g_page_pics.add(k.first, k.second);
     g_pic_sites = nullptr;
     g_pic_count = 0;
+    g_waiting.clear();
     g_code_epoch.fetch_add(1);
     ReleaseSRWLockExclusive(&g_xlate_lock);
 }

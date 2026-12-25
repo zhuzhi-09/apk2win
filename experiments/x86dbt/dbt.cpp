@@ -104,7 +104,7 @@ static const u64 CACHE_SIZE    = 128ull << 20;
 static const u32 TABLE_BITS = 16;
 static const u32 TABLE_SIZE = 1u << TABLE_BITS;
 
-enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5, K_ASYNC = 6, K_STORE = 7 };
+enum Kind : u64 { K_DIRECT = 1, K_INDIRECT = 2, K_SYSCALL = 3, K_FAULT = 4, K_SIGDELIVER = 5, K_ASYNC = 6, K_STORE = 7, K_HOOK = 8 };
 
 // Where indirect jumps look up translated code, by the low 16 bits of the guest's address: one table
 // for all threads. An entry is the address of a block, and the block's guest address stands in the
@@ -162,6 +162,7 @@ struct alignas(64) Ctx {
     u64 vk_last;                // the Vulkan function it called last
     std::atomic<int> timer_sig; // the signal in `tpending` that is from a timer, and the timer's value
     u64 timer_value;
+    int fault_code;             // si_code for the next frame of a fault, 0: as it usually is
     int trap_sig;               // the one it raises for an instruction, see tgkill
 };
 
@@ -185,7 +186,7 @@ static DWORD g_tls_s3_slot, g_tls_ctx_slot, g_tls_table_slot, g_tls_fs_slot, g_t
 // ---- Statistics ----
 static std::atomic<u64> st_blocks{0}, st_guest_bytes{0}, st_host_bytes{0}, st_syscalls{0}, st_links{0}, st_jit_inval{0};
 static std::atomic<u64> st_taken_back{0};
-static std::atomic<u64> st_exits[8];
+static std::atomic<u64> st_exits[9];
 static std::atomic<LONGLONG> st_xlate_ticks{0}, st_inval_ticks{0};
 static bool g_trace = false;
 static bool g_stats = false;
@@ -212,6 +213,10 @@ static void print_stats();
 
 // ---- Global translator & thread registry ----
 static SRWLOCK g_xlate_lock = SRWLOCK_INIT;
+static void lock_translations() { // exclusively. It is mostly held for a microsecond or two, and going to sleep takes longer
+    for (int i = 0; i < 400; i++) { if (TryAcquireSRWLockExclusive(&g_xlate_lock)) return; for (int k = 0; k < 8; k++) _mm_pause(); }
+    AcquireSRWLockExclusive(&g_xlate_lock);
+}
 // What the translator remembers of its code has memory of its own. The zygote shares it with the apps that it forks,
 // as it does the code (share_memory): so what is there then is not written to any more, and what an app adds goes to
 // new pages. In the heap of the C library new entries would lie between old ones, and every app had soon a copy of
@@ -452,6 +457,7 @@ struct PicSite { // up to four targets that an indirect jump compares with first
 };
 static PicSite* g_pic_sites = nullptr; // room for 256
 static size_t g_pic_count = 0;
+static std::unordered_map<u64, std::vector<PicSite*>> g_waiting; // jumps to arm64 code that Berberis has not translated yet, by its cell; see kept_jump
 static PicSite* new_pic() {
     if (g_pic_count % 256 == 0) g_pic_sites = (PicSite*)g_pool.get(256 * sizeof(PicSite));
     return new (&g_pic_sites[g_pic_count++ % 256]) PicSite;
@@ -471,6 +477,7 @@ static void forget_all_code() { // even empty containers have something in the p
     with_all([](auto& x) { std::construct_at(&x); });
     g_pic_sites = nullptr;
     g_pic_count = 0;
+    g_waiting.clear();
     memset(g_code_filter, 0, sizeof g_code_filter);
     g_code_writers.clear();
     g_code_lines.clear();
@@ -880,7 +887,8 @@ static int narrow_jump(u64 before, u64 ip) {
     if (j[0] != 0xFF || j[1] != 0xE1 || p[0] != 0x8B) return 0;
     return ip - before == 2 && p[1] == 0x09 ? 2 : ip - before == 3 && p[1] == 0x0C ? 4 : 0; // [rcx]: one, but it is translated again when it is used a lot; or from a table
 }
-static void emit_narrow_lookup(Emit& e, const CodeSlab& slab, int slots) {
+static u32 g_not_translated = 0; // where Berberis' code goes when there is none for an address yet; see dbt_keep.inc
+static PicSite* emit_narrow_lookup(Emit& e, const CodeSlab& slab, int slots, u8** untranslated) {
     PicSite* pic = new_pic();
     pic->max_slots = (u8)slots;
     pic->narrow = true;
@@ -904,11 +912,18 @@ static void emit_narrow_lookup(Emit& e, const CodeSlab& slab, int slots) {
     emit_lookup(e, slab, 0, true, pic);
     pic->to_miss = (i32)(e.p - (gate + 4));
     memcpy(gate, &pic->to_miss, 4);
+    *untranslated = nullptr;
+    if (g_not_translated) { // often, and each such jump mostly once: it gets no slot, but need not go to dispatch() either
+        e.b(0x81); e.b(0xF9); e.d32(g_not_translated);         // cmp ecx, ..
+        e.keep_whole(2, 4);
+        *untranslated = e.jcc(4, 0);                           // je
+    }
     e.gs_store(TEB_TLS_S1, 0);
     e.b(0x48); e.b(0x89); e.b(0xC8);
     e.gs_store(TEB_TLS_TMP, 11);
     e.mov_imm64(11, (u64)pic);
     e.jmp(slab.miss_pad);
+    return pic;
 }
 
 static int reg_index(ZydisRegister r) {
@@ -1321,6 +1336,13 @@ static bool wants_flags(u64 ip) { // the code after a call
     return false;
 }
 
+struct KeptRegion;
+static bool kept_hook(u64 at); // see dbt_keep.inc
+static u64 kept_end(u64 at);
+static void kept_after_fork();
+static void kept_jump(PicSite* pic, u64 cell);
+static bool kept_heavy(u64 at);
+static void kept_note_map(const std::string& name, u64 at, u64 len, u64 off, u64 prot);
 // Caller must hold g_xlate_lock exclusively.
 #include "dbt_len.inc"
 static u64 translate_locked(u64 guest) {
@@ -1329,9 +1351,22 @@ static u64 translate_locked(u64 guest) {
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     CodeSlab& slab = get_slab_for(guest);
+    // A piece of Berberis' code from the file is translated as a whole: what it jumps to in itself needs no stubs.
+    const u64 region = kept_end(guest); // where it ends, or 0
+    if (region) ensure_slab_committed(slab, 16384 + (size_t)(region - guest) * 8);
+    struct Inside { u8* field; u64 target; };
+    static std::vector<Inside> inside;
+    inside.clear();
+    struct ToCell { PicSite* pic; u64 cell; };
+    static std::vector<ToCell> jumps;
+    jumps.clear();
+    static std::vector<u64> entries; // more blocks in it: where calls come back to
+    entries.clear();
     // 16-byte align block starts for consistent I-cache / Op-cache / BTB alignment. The guest's address stands before.
     slab.cur = (u8*)(((u64)slab.cur + sizeof(BlockHead) + 15) & ~15ull);
-    static InsnMap insns[200];
+    static InsnMap insns[16384];
+    const int most = region ? 16000 : 200;
+    const bool all = region && kept_heavy(guest);
     u32 insn_count = 0;
     Emit e{slab.cur};
     u64 host = (u64)e.p;
@@ -1350,12 +1385,32 @@ static u64 translate_locked(u64 guest) {
         lines = l == g_code_lines.end() ? nullptr : &l->second;
         noted = ~0ull;
     };
-    for (int n = 0; n < 200 && !ended; n++) {
+    auto here = [&](u64 t) { return region && t > guest && t < region; };
+    for (int n = 0; n < most; n++) {
+        if (ended) { // in a region: go on where something jumps to
+            u64 to = ~0ull;
+            for (auto& i : inside) if (i.target >= ip) to = std::min(to, i.target);
+            if (all && to != ~0ull) to = ip; // has loops: what is next is reached from behind
+            if (all && insn_count && *(u16*)(guest + insns[insn_count - 1].guest_off) == 0x25FF) to = ip + 8; // jmp [rip + 0]: its data
+            if (all && insn_count > 1 && ip - (guest + insns[insn_count - 2].guest_off) == 8 && *(u64*)(ip - 8) == 0x08EB0000000215FF) to = ip + 8; // call [rip + 2]; jmp over the data
+            if (all && to < region) { ip = to; ended = false; continue; }
+            if (to == ~0ull) break;
+            ip = to;
+            ended = false;
+        }
+        if (region && ip >= region) break;
         if ((ip & ~0xFFFull) != noticed) notice(ip & ~0xFFFull);
         if (lines && ip >> 6 != noted) { note_code_line(*lines, ip); noted = ip >> 6; }
         u64 h_off = (u64)e.p - host;
         u64 g_off = ip - guest;
         if (h_off < 0x10000 && g_off < 0x10000) insns[insn_count++] = {(u16)h_off, (u16)g_off};
+
+        if (n == 0 && kept_hook(ip)) {
+            emit_stub(e, slab.thunk_pad, ip, K_HOOK, nullptr);
+            ip++;
+            ended = true;
+            break;
+        }
 
         int plain = plain_length((const u8*)ip);
         if (check && plain) {
@@ -1393,10 +1448,14 @@ static u64 translate_locked(u64 guest) {
         case ZYDIS_MNEMONIC_JMP: {
             if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
-                e.keep_whole(1, 4);
-                pend.push_back({e.jmp(0), t});
+                if (here(t)) inside.push_back({e.jmp(0), t});
+                else { e.keep_whole(1, 4); pend.push_back({e.jmp(0), t}); }
             } else if (int kind = insn_count > 1 ? narrow_jump(guest + insns[insn_count - 2].guest_off, ip) : 0) {
-                emit_narrow_lookup(e, slab, kind);
+                u8* untranslated;
+                PicSite* pic = emit_narrow_lookup(e, slab, kind, &untranslated);
+                if (untranslated) pend.push_back({untranslated, g_not_translated});
+                // movabs rcx, cell; mov ecx, [rcx]; jmp rcx: in a kept piece the cell is known to be one of Berberis' table
+                if (region && kind == 2 && insn_count > 2) if (u64 m = guest + insns[insn_count - 3].guest_off; m + 12 == ip && *(u16*)m == 0xB948) jumps.push_back({pic, *(u64*)(m + 2)});
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
@@ -1453,14 +1512,19 @@ static u64 translate_locked(u64 guest) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
                 emit_push_ret();
                 emit_shadow_push();
-                e.keep_whole(1, 4);
-                pend.push_back({e.jmp(0), t});
+                if (here(t)) inside.push_back({e.jmp(0), t});
+                else { e.keep_whole(1, 4); pend.push_back({e.jmp(0), t}); }
             } else {
                 e.gs_store(TEB_TLS_S1, 0);
                 emit_mov_rax_operand(e, in, ops[0], ip);
                 emit_push_ret();
                 emit_shadow_push();
                 emit_lookup(e, slab, one_target(ops[0]) ? 1 : 4, !keeps_flags(ip));
+            }
+            if (here(next)) { // the code goes on right there, as a block of its own
+                e.p = (u8*)(((u64)e.p + sizeof(BlockHead) + 15) & ~15ull);
+                head_of((u64)e.p)->guest = next;
+                entries.push_back((u64)e.p);
             }
             u8* ret_stub = e.p;
             if (ret_stub_imm) {
@@ -1470,6 +1534,7 @@ static u64 translate_locked(u64 guest) {
                 i32 rdisp = (i32)((u64)ret_stub - (u64)(ret_stub_disp + 4));
                 memcpy(ret_stub_disp, &rdisp, 4);
             }
+            if (here(next)) break;
             e.keep_whole(1, 4);
             pend.push_back({e.jmp(0), next});
             ended = true;
@@ -1511,8 +1576,9 @@ static u64 translate_locked(u64 guest) {
         default:
             if (in.meta.category == ZYDIS_CATEGORY_COND_BR) {
                 u64 t; ZydisCalcAbsoluteAddress(&in, &ops[0], ip, &t);
-                e.keep_whole(2, 4);
-                pend.push_back({e.jcc((u8)(in.opcode & 0x0F), 0), t});
+                if (here(t)) inside.push_back({e.jcc((u8)(in.opcode & 0x0F), 0), t});
+                else { e.keep_whole(2, 4); pend.push_back({e.jcc((u8)(in.opcode & 0x0F), 0), t}); }
+                if (here(next)) break;
                 e.keep_whole(1, 4);
                 pend.push_back({e.jmp(0), next});
                 ended = true;
@@ -1544,6 +1610,12 @@ static u64 translate_locked(u64 guest) {
         ip = next;
     }
     if (!ended) { e.keep_whole(1, 4); pend.push_back({e.jmp(0), ip}); }
+    for (auto& i : inside) {
+        auto to = std::lower_bound(insns, insns + insn_count, i.target - guest, [](const InsnMap& m, u64 at) { return m.guest_off < at; });
+        if (to == insns + insn_count || to->guest_off != i.target - guest) { pend.push_back({i.field, i.target}); continue; } // into an instruction
+        i32 r = (i32)((i64)(host + to->host_off) - (i64)(i.field + 4));
+        memcpy(i.field, &r, 4);
+    }
     for (const LateStore& l : g_late_stores) {
         i32 r = (i32)(e.p - (l.jump + 4));
         memcpy(l.jump, &r, 4);
@@ -1569,10 +1641,25 @@ static u64 translate_locked(u64 guest) {
     memcpy(slab.cur, insns, insn_count * sizeof(InsnMap));
     slab.cur += insn_count * sizeof(InsnMap);
     slab.blocks.push_back((u32)(host - (u64)slab.base));
+    for (u64 at : entries) { // each to the end of the whole
+        BlockHead* h = head_of(at);
+        u64 g = h->guest;
+        const InsnMap* m = std::lower_bound(insns, insns + insn_count, g - guest, [](const InsnMap& m, u64 to) { return m.guest_off < to; });
+        h->host_len = (u32)((u64)slab.cur - at);
+        h->guest_len = (u16)(ip > g ? ip - g : 0);
+        h->insns = (u16)(insns + insn_count - m);
+        for (InsnMap* to = (InsnMap*)slab.cur; m < insns + insn_count; m++) *to++ = {(u16)(m->host_off - (at - host)), (u16)(m->guest_off - (g - guest))};
+        slab.cur += h->insns * sizeof(InsnMap);
+        slab.blocks.push_back((u32)(at - (u64)slab.base));
+        g_blocks.erase(g);
+        g_blocks.insert(at);
+        for (u64 pg = g & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks.add(pg, {(i16)(i64)(g - pg), h->guest_len});
+    }
     g_blocks.erase(guest);
     g_blocks.insert(host);
     for (u64 pg = guest & ~0xFFFull; pg < ip; pg += 4096) g_page_blocks.add(pg, {(i16)(i64)(guest - pg), (u16)(ip - guest)});
 
+    for (auto& j : jumps) kept_jump(j.pic, j.cell);
     st_blocks++;
     st_guest_bytes += ip - guest;
     st_host_bytes += (u64)(slab.cur - (u8*)host);
@@ -1621,7 +1708,7 @@ template <class F> static u64 lookup_and_link(u64 guest, F link) {
         ReleaseSRWLockShared(&g_xlate_lock);
         if (h) return h;
     }
-    AcquireSRWLockExclusive(&g_xlate_lock);
+    lock_translations();
     u64 h = g_blocks.find(guest);
     if (!h) h = take_back(guest);
     if (!h) h = translate_locked(guest);
@@ -2519,6 +2606,7 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
 
     frame->info.si_signo = sig;
     frame->info.si_code = sender > 0 ? 0 : sender < 0 ? -6 : 1; // SI_USER, SI_TKILL, SEGV_MAPERR
+    if (!sender && c->fault_code) frame->info.si_code = std::exchange(c->fault_code, 0);
     if (sender < 0 && c->trap_sig == sig) { frame->info.si_code = 1; c->trap_sig = 0; }
     if (int from = sig; sender < 0 && c->timer_sig.compare_exchange_strong(from, 0)) { frame->info.si_code = -2; memcpy((u8*)&frame->info + 24, &c->timer_value, 8); } // SI_TIMER
     frame->info.si_addr = sender ? (u64)abs(sender) : fault_addr; // si_pid and si_uid share its place
@@ -2839,7 +2927,11 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
         {
             std::lock_guard<std::mutex> lk(g_vm_mu);
             out.reserve(g_simple_vmas.size() * 100 + 200);
-            for (const auto& v : g_simple_vmas) line(v.start, v.end, v.prot, v.kind == VMA_SHARED ? 's' : 'p', v.off, v.ino, v.label.data(), std::min<size_t>(v.label.size(), 180));
+            for (size_t i = 0; i < g_simple_vmas.size(); i++) {
+                SimpleVma v = g_simple_vmas[i]; // private memory next to its like is one, as in Linux
+                for (; i + 1 < g_simple_vmas.size(); i++) if (const SimpleVma& n = g_simple_vmas[i + 1]; v.kind == VMA_ANON && n.kind == VMA_ANON && n.start == v.end && n.prot == v.prot && n.label == v.label) v.end = n.end; else break;
+                if (v.start < v.end) line(v.start, v.end, v.prot, v.kind == VMA_SHARED ? 's' : 'p', v.off, v.ino, v.label.data(), std::min<size_t>(v.label.size(), 180));
+            }
         }
         line(STACK_TOP - g_stack_size, STACK_TOP, 3, 'p', 0, 0, "[stack]", 7);
         return true;
@@ -2960,8 +3052,11 @@ static void register_thread(Ctx* c, DWORD winid);
 static void start_program(Ctx* c, const std::string& guest_path, const std::string& execfn,
                           const std::vector<std::string>& args, const std::vector<std::string>& env);
 static bool drm_map(DrmFile& f, u64 off, FdObj* o);
+static u32 memfd_may(u64 id); // see linux_proc.inc
+static void seal_memfd(u64 id, u32 seals);
 static const char* vulkan_name(u64 fn);
 #include "linux_proc.inc"
+#include "dbt_keep.inc"
 
 // For debugging, with X86DBT_SEGV set: registers, and what may be return addresses, each with code bytes to look it up by.
 static void show_crash(Ctx* c) {
@@ -3110,6 +3205,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool noreserve = (flags & 0x4000) != 0;
         bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= (((flags & 0xF) == 2) ? lazy_min() : LAZY_MIN));
         bool shared = (flags & 0xF) == 1 || (flags & 0xF) == 3; // MAP_SHARED, MAP_SHARED_VALIDATE
+        if (len >= (1ull << 30) && getenv("X86DBT_SLOW")) fprintf(stderr, "[slow] %s %d: mmap %llx %llx prot %llx flags %llx lazy %d\n", g_comm, (int)g_pid, (unsigned long long)addr, (unsigned long long)len, (unsigned long long)prot, (unsigned long long)flags, lazy);
         bool write_back = false, sparse = false; // sparse: only what is not zero gets memory, see load_sparse
         HANDLE shm = nullptr, image = nullptr;
         std::shared_ptr<BinderFile> binder;
@@ -3120,6 +3216,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             auto it = g_fds.find(fd);
             if (it == g_fds.end()) return L_EBADF;
             const FdObj& o = it->second;
+            if (o.is_memfd && shared && (prot & 2) && !(memfd_may(o.id) & 2)) return -1; // EPERM
             binder = o.binder;
             name = o.guest_path;
             if (o.is_memfd) name_ino = o.id >> 40;
@@ -3147,6 +3244,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                         vm_commit(at + full, len - full, prot);
                     }
                     record_vma(at, at + len, prot, name, shared ? VMA_SHARED : VMA_FILE, off, name_ino);
+                    kept_note_map(name, at, len, off, prot);
                     return (long long)at;
                 }
                 if (!fixed) VirtualFree((void*)at, 0, MEM_RELEASE);
@@ -3185,6 +3283,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                     u64 rsz = ((addr + len + 0xFFFF) & ~0xFFFFull) - rbase;
                     if (!VirtualAlloc((void*)rbase, rsz, MEM_RESERVE, PAGE_NOACCESS)) return L_ENOMEM;
                 }
+                if (len >= (1ull << 30)) carve(addr, addr + len, false); // else nothing could be mapped behind it later, once it is in use: see big tables below
                 add_lazy_region(addr, addr + len, prot);
                 base = addr;
             } else {
@@ -3225,13 +3324,23 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 // If `base` sits inside an existing larger MapViewOfFile view (e.g. ART JitCodeCache
                 // maps 64 MiB RO at 0xb0000000 then MAP_FIXED 32 MiB RX at 0xb2000000), preserve the prefix!
                 MemfdView prefix_to_restore{};
-                bool has_prefix = false;
+                bool has_prefix = false, later = false;
                 void* view = nullptr;
                 if (!fixed && (off & 0xFFFF)) { // Android's message queues: Windows takes such an offset only with a placeholder
                     view = map_section_at(obj.section, base, len, off, prot, shared);
                     if (!view) { VirtualFree((void*)base, 0, MEM_RELEASE); return L_ENOMEM; }
                 } else if (!fixed) VirtualFree((void*)base, 0, MEM_RELEASE);
-                else if ((base | off) & 0xFFFF) view = map_section_at(obj.section, base, len, off, prot, shared); // Berberis: the code of arm64 programs, in the middle of a library
+                else {
+                    // Berberis: the code of arm64 programs, in the middle of a library; and its tables of 64 MB, in the middle of
+                    // a reservation (big tables): as copies they took 50 ms and 64 MB each, and it makes 16 of them for one app.
+                    MEMORY_BASIC_INFORMATION mi{};
+                    bool whole = !((base | off) & 0xFFFF) && VirtualQuery((void*)base, &mi, sizeof mi) && (mi.Type == MEM_MAPPED || mi.State == MEM_FREE);
+                    // Windows counts all of a private view at once, 64 MB for each of up to 22 tables; most of a table is never written to.
+                    later = !whole && g_paged && !shared && (prot & 2) && len >= (16 << 20);
+                    if (!whole) view = map_section_at(obj.section, base, len, off, prot, shared, later);
+                    if (!view) later = false;
+                    if (len >= (64 << 20) && getenv("X86DBT_SLOW")) fprintf(stderr, "[slow] big memfd at %llx: whole %d, type %lx, state %lx, base %llx, view %p (%lu), off %llx, prot %llx %s\n", (unsigned long long)base, whole, mi.Type, mi.State, (unsigned long long)mi.AllocationBase, view, GetLastError(), (unsigned long long)off, (unsigned long long)prot, obj.guest_path.c_str());
+                }
                 if (fixed && !view) {
                     MEMORY_BASIC_INFORMATION mi{};
                     if (VirtualQuery((void*)base, &mi, sizeof mi) && mi.State != MEM_FREE) {
@@ -3286,7 +3395,10 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 if (!view) return L_ENOMEM;
                 if (MEMORY_BASIC_INFORMATION mi; VirtualQuery(view, &mi, sizeof mi) && mi.State == MEM_RESERVE) // a graphics buffer, which mostly only the card uses
                     if (!VirtualAlloc(view, len, MEM_COMMIT, (access & FILE_MAP_WRITE) ? PAGE_READWRITE : PAGE_READONLY)) { UnmapViewOfFile(view); return L_ENOMEM; }
-                if (!shared) {
+                if (later) {
+                    record_vma((u64)view, (u64)view + len, prot, obj.guest_path);
+                    add_lazy_region((u64)view, (u64)view + len, prot);
+                } else if (!shared) {
                     vm_commit((u64)view, len, prot);
                     record_vma((u64)view, (u64)view + len, prot, obj.guest_path);
                 } else {
@@ -3312,6 +3424,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             }
         }
         record_vma(base, base + len, prot, name, anon ? VMA_ANON : shared ? VMA_SHARED : VMA_FILE, anon ? 0 : a5, name_ino);
+        if (!anon) kept_note_map(name, base, len, a5, prot);
         return (long long)base;
     }
     case 10: { // mprotect
@@ -3755,6 +3868,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         obj.is_memfd = true;
         obj.id = new_shared_key();
         obj.cloexec = (a1 & 1) != 0;
+        if (!(a1 & 2)) seal_memfd(obj.id, 1); // no MFD_ALLOW_SEALING
         std::lock_guard<std::mutex> lk(g_fd_mu);
         return alloc_fd_locked(std::move(obj));
     }
@@ -3832,7 +3946,7 @@ static u64 dispatch_inner(Ctx* c) {
                 if (existing == g) { dup = true; break; }
                 emptied |= !existing;
             }
-            if (ps->narrow && !g_code_lines.count(g & ~0xFFFull)) { // what translates it, not a translation: that is mostly for once
+            if (ps->narrow && !kept_end(g) && !g_code_lines.count(g & ~0xFFFull)) { // what translates it, not a translation: that is mostly for once
                 dup = true;
                 ps->no_slot();
             }
@@ -3861,7 +3975,22 @@ static u64 dispatch_inner(Ctx* c) {
         u64 nr = r[0];
         static const bool show = getenv("X86DBT_SEGV") != nullptr;
         if (show && ((nr == 234 || nr == 297) ? r[2] : (nr == 200 || nr == 62 || nr == 129) ? r[6] : 0) == 6) { c->fault_rip = c->next_rip; c->fault_addr = 0; show_crash(c); } // abort()
+        static const char* const slow = getenv("X86DBT_SLOW"); // tells of system calls that take the processor so many ms, and every 2 s of all
+        LARGE_INTEGER t0;
+        if (slow) QueryPerformanceCounter(&t0);
+        std::string opened = slow && nr == 257 && r[6] ? (const char*)r[6] : "";
         long long ret = sys(c, nr, r[7], r[6], r[2], r[10], r[8], r[9]);
+        if (slow && nr != 202 && nr != 232 && nr != 281 && nr != 16 && nr != 230 && nr != 7 && nr != 271 && nr != 61) {
+            static std::atomic<i64> all[512], times[512], said{0};
+            LARGE_INTEGER t1;
+            QueryPerformanceCounter(&t1);
+            double ms = qpc_ms(t1.QuadPart - t0.QuadPart);
+            if (nr < 512) { all[nr] += t1.QuadPart - t0.QuadPart; times[nr]++; }
+            if (ms >= atof(slow)) fprintf(stderr, "[slow] %s %llu: %.1f ms, call %llu (%llx %llx %llx %llx) = %llx %s\n", g_comm, (unsigned long long)c->tid, ms, (unsigned long long)nr, (unsigned long long)r[7], (unsigned long long)r[6], (unsigned long long)r[2], (unsigned long long)r[10], ret, opened.c_str());
+            if (opened.size() > 5 && !opened.compare(opened.size() - 5, 5, "/maps")) fprintf(stderr, "[slow] %s %llu: %.1f ms for %s from %llx\n", g_comm, (unsigned long long)c->tid, ms, opened.c_str(), (unsigned long long)c->next_rip);
+            i64 was = said, now = (i64)GetTickCount64();
+            if (now - was > 2000 && said.compare_exchange_strong(was, now)) { std::string s; char b[60]; for (int i = 0; i < 512; i++) if (double x = qpc_ms(all[i]); x > 20) { snprintf(b, sizeof b, " %d: %.0f ms/%lld", i, x, (long long)times[i]); s += b; } fprintf(stderr, "[slow] %s all:%s\n", g_comm, s.c_str()); }
+        }
         if (ret == EXEC_DONE) return lookup_or_translate(c->next_rip);
         r[0] = (u64)ret;
         r[1] = c->next_rip;
@@ -3885,6 +4014,7 @@ static u64 dispatch_inner(Ctx* c) {
     case K_SIGDELIVER:
         if (static const bool show_it = getenv("X86DBT_SEGV") != nullptr; show_it && (c->pending_sig == 4 || c->pending_sig == 8 || (c->pending_sig == 11 && c->fault_addr >= 0x10000))) show_crash(c);
         return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, 0);
+    case K_HOOK: return kept_enter(c);
     case K_STORE: { // see g_code_filter; goes on with the instruction itself, which may be an exception all the same
         u64 at = (u64)TlsGetValue(g_tls_s3_slot), page = at & ~0xFFFull;
         t_wanted = c->next_rip;
@@ -3904,8 +4034,14 @@ static u64 dispatch_inner(Ctx* c) {
         u64 h = take_signal(c);
         return h ? h : lookup_or_translate(c->next_rip);
     }
+    case K_FAULT: { // int3, ud2, hlt: how a program gives up, or hands over to its own crash reporter
+        u64 at = c->next_rip;
+        bool trap = *(u8*)at == 0xCC, ud2 = *(u8*)at == 0x0F;
+        c->fault_code = trap ? 0x80 : ud2 ? 2 : 0x80; // SI_KERNEL, ILL_ILLOPN, SI_KERNEL
+        return deliver_signal_frame(c, trap ? 5 : ud2 ? 4 : 11, ud2 ? at : 0, at + trap, 0, 0);
+    }
     default:
-        die("guest trap (int3/ud2/hlt) at %llx", (unsigned long long)c->next_rip);
+        die("unknown way out of translated code (%llu) at %llx", (unsigned long long)c->kind, (unsigned long long)c->next_rip);
     }
 }
 

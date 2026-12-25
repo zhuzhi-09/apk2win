@@ -1,15 +1,22 @@
 #define _GNU_SOURCE
 // How fast waits end: descriptors that become ready, and times. Android's 60 pictures a second need it.
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 static int bad;
@@ -159,7 +166,75 @@ static void timers(void) { // of timer_create: with a thread, and with a signal
     if (fired != 1 || !value) { bad++; puts("[FAIL] the timer's signal"); }
     timer_delete(t);
 }
-int main(void) {
+// execve() resets handlers, and what else a program has set for a signal: flags, restorer, mask.
+struct raw_action { uint64_t handler, flags, restorer, mask; };
+static int signals_are_new(void) {
+    int good = 1;
+    for (int s = 1; s < 65; s++) {
+        struct raw_action a = {0};
+        if (s != SIGKILL && s != SIGSTOP && syscall(SYS_rt_sigaction, s, 0, &a, 8)) return 0;
+        if (s == SIGINT) good &= a.handler == 0 && !a.restorer && !a.mask && !a.flags;
+        if (s == SIGALRM) good &= a.handler == 1 && !a.restorer && !a.mask && !a.flags;
+    }
+    return good;
+}
+static void exec_signals(void) {
+    pid_t k = fork();
+    if (!k) {
+        struct raw_action a = {0, 0x04000000, 0x277910, 0x10};
+        syscall(SYS_rt_sigaction, SIGINT, &a, 0, 8);
+        a.handler = 1;
+        syscall(SYS_rt_sigaction, SIGALRM, &a, 0, 8);
+        execl("/proc/self/exe", "test-wait", "signals", (char *)0);
+        _exit(9);
+    }
+    int st = 0;
+    waitpid(k, &st, 0);
+    int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    bad += !ok;
+    printf("[%s] execve() resets what was set for signals (%#x)\n", ok ? "PASS" : "FAIL", st);
+}
+// An instruction that traps is a signal like any other.
+static sigjmp_buf back;
+static volatile int trap_sig, trap_code;
+static volatile uintptr_t trap_ip;
+static void on_trap(int s, siginfo_t *i, void *u) { trap_sig = s; trap_code = i->si_code; trap_ip = ((ucontext_t *)u)->uc_mcontext.gregs[REG_RIP]; siglongjmp(back, 1); }
+extern char at_int3[], at_ud2[];
+static void traps(void) {
+    struct sigaction a = {.sa_sigaction = on_trap, .sa_flags = SA_SIGINFO};
+    sigaction(SIGTRAP, &a, 0);
+    sigaction(SIGILL, &a, 0);
+    if (!sigsetjmp(back, 1)) __asm__ volatile(".globl at_int3\nat_int3: int3");
+    int ok = trap_sig == SIGTRAP && trap_code == 0x80 && trap_ip == (uintptr_t)at_int3 + 1;
+    if (!sigsetjmp(back, 1)) __asm__ volatile(".globl at_ud2\nat_ud2: ud2");
+    ok &= trap_sig == SIGILL && trap_code == 2 && trap_ip == (uintptr_t)at_ud2;
+    bad += !ok;
+    printf("[%s] int3 and ud2 are signals\n", ok ? "PASS" : "FAIL");
+}
+// Memory that others may only read, see memfd_may in linux_proc.inc.
+static void seals(void) {
+    int f = syscall(SYS_memfd_create, "x", 2 /* MFD_ALLOW_SEALING */), g = syscall(SYS_memfd_create, "y", 0);
+    ftruncate(f, 4096);
+    char *w = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+    int ok = fcntl(f, 1034) == 0 && fcntl(g, 1034) == 1 && fcntl(g, 1033, 2) < 0 && !fcntl(f, 1033, 0x10);
+    w[5] = 7; // what was there before goes on
+    pid_t k = fork(); // and another process sees it
+    if (!k) {
+        char *r = mmap(0, 4096, PROT_READ, MAP_SHARED, f, 0);
+        _exit(!(fcntl(f, 1034) == 0x10 && r != MAP_FAILED && r[5] == 7 && mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0) == MAP_FAILED && mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, f, 0) != MAP_FAILED));
+    }
+    int st = 1;
+    waitpid(k, &st, 0);
+    ok &= !st;
+    bad += !ok;
+    printf("[%s] seals of a memfd\n", ok ? "PASS" : "FAIL");
+    close(f), close(g);
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "signals")) return !signals_are_new();
+    exec_signals();
+    traps();
+    seals();
     pi_mutex();
     timers();
     edges();

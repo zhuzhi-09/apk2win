@@ -11,7 +11,7 @@
 static bool g_pager_trace = false, g_pager_stat = false;
 static HANDLE g_debug_object = nullptr; // inherited, for attaching to the children of all
 
-static const u64 COPY_CHUNK = 16 << 10;
+static const u64 COPY_CHUNK = 16 << 10, BIG_COPY = 16 << 20;
 struct PagedProcess { HANDLE h; std::vector<LazyRegion> regions; u32 seq = 1; bool started = false; };
 
 static bool pager_commit(HANDLE h, void* at, u64 len, u64 prot) {
@@ -41,7 +41,8 @@ static int pager_touch(PagedProcess& p, u64 addr, int access) { // 0 read, 1 wri
     if (mi.State == MEM_COMMIT) { // another thread was first, or it is protected for another reason
         DWORD k = mi.Protect;
         if (access == 1 && mi.Type == MEM_MAPPED && (k == PAGE_READONLY || k == PAGE_EXECUTE_READ)) { // shared with other processes until now, see share_memory
-            u64 a = std::max(page & ~(COPY_CHUNK - 1), std::max(r->start, (u64)mi.BaseAddress)), b = std::min({(page & ~(COPY_CHUNK - 1)) + COPY_CHUNK, r->end, (u64)mi.BaseAddress + mi.RegionSize});
+            const u64 chunk = r->end - r->start >= BIG_COPY ? 1 << 20 : COPY_CHUNK; // Berberis' tables: few faults matter more
+            u64 a = std::max(page & ~(chunk - 1), std::max(r->start, (u64)mi.BaseAddress)), b = std::min({(page & ~(chunk - 1)) + chunk, r->end, (u64)mi.BaseAddress + mi.RegionSize});
             if ((u64)mi.BaseAddress == page && a < page) { // the query only looks forward
                 MEMORY_BASIC_INFORMATION lower;
                 if (!VirtualQueryEx(p.h, (void*)a, &lower, sizeof lower) || lower.Protect != k || lower.Type != MEM_MAPPED || (u64)lower.BaseAddress + lower.RegionSize < b) a = page;

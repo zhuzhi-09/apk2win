@@ -6,8 +6,11 @@ build/
 rootfs/
 linux-rootfs/
 ubuntu-rootfs/
+ubuntu-play/
+ubuntu-play-amd64/
 android-rootfs/
 android-rootfs-x86_64/
+android-rootfs*.kept/
 ubuntu-rootfs-amd64/
 samples/*/build/
 *.apk
