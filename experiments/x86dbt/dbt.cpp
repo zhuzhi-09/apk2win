@@ -2615,6 +2615,7 @@ static u64 deliver_signal_frame(Ctx* c, int sig, u64 fault_addr, u64 fault_rip, 
             for (int i = 0; i < 16; i++) fprintf(stderr, " %02x", b[i]);
             fprintf(stderr, "\n");
         }
+        if (const char* e = getenv("X86DBT_HOLD")) { fprintf(stderr, "[dbt] process %lu of Windows waits %s s for somebody to look\n", GetCurrentProcessId(), e); Sleep(atoi(e) * 1000); }
         exit_proc(sig);
     }
 

@@ -118,6 +118,7 @@ static bool prop_stays(const std::string& name) { return name == "persist.sys.us
 static bool set_property(const std::string& name, const std::string& value) {
     if (g_trace) fprintf(stderr, "[dbt] setprop %s=%s\n", name.c_str(), value.c_str());
     if (name == "sys.powerctl") { ctl_push("powerctl " + value); return true; } // Android has shut down
+    if (name == "init.svc.bootanim") g_sh->boot_picture = value == "running";
     if (name == "sys.boot_completed") g_sh->booted = value == "1";
     if (name.compare(0, 4, "ctl.") == 0) { ctl_push(name.substr(4) + " " + value); return true; }
     const std::string& label = prop_contexts().of(name);
@@ -135,6 +136,8 @@ static bool set_property(const std::string& name, const std::string& value) {
 }
 
 // The network of Windows, for desktop/src/x86dbt/Desktop.java to tell Android of: the adapter that leads outside.
+static void box_start(bool android, const std::vector<u32>& own); // see linux_box.inc
+static bool box_is_nat();
 static u32 g_net_ip = 0, g_net_prefix = 0; // of Windows, for netlink; children have them from the first process
 static void windows_network(std::map<std::string, std::string>& props) {
     HMODULE lib = LoadLibraryExA("iphlpapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -157,11 +160,17 @@ static void windows_network(std::map<std::string, std::string>& props) {
         if (!first || a->Ipv4Metric < first->Ipv4Metric) first = a;
         if (!best || card(a) > card(best) || (card(a) == card(best) && a->Ipv4Metric < best->Ipv4Metric)) best = a;
     }
-    if (!best) return;
+    if (!best) { box_start(!props.empty(), {}); return; }
     g_net_ip = ((sockaddr_in*)best->FirstUnicastAddress->Address.lpSockaddr)->sin_addr.s_addr;
     g_net_prefix = best->FirstUnicastAddress->OnLinkPrefixLength;
-    props["x86dbt.net.address"] = text(best->FirstUnicastAddress->Address) + "/" + std::to_string(best->FirstUnicastAddress->OnLinkPrefixLength);
-    props["x86dbt.net.gateway"] = text(best->FirstGatewayAddress->Address);
+    std::vector<u32> own;
+    for (auto* a = list; a; a = a->Next) for (auto* u = a->FirstUnicastAddress; u; u = u->Next) own.push_back(((sockaddr_in*)u->Address.lpSockaddr)->sin_addr.s_addr);
+    bool android = !props.empty();
+    box_start(android, own);
+    char mine[64] = "";
+    inet_ntop(AF_INET, &g_net_ip, mine, sizeof mine);
+    props["x86dbt.net.address"] = std::string(mine) + "/" + std::to_string(g_net_prefix);
+    props["x86dbt.net.gateway"] = box_is_nat() ? "10.0.2.2" : text(best->FirstGatewayAddress->Address);
     std::string dns;
     for (auto* d = first->FirstDnsServerAddress; d; d = d->Next) dns += (dns.empty() ? "" : ",") + text(d->Address);
     props["x86dbt.net.dns"] = dns;
@@ -178,7 +187,7 @@ static void write_properties() {
         props[line.substr(0, eq)] = line.substr(eq + 1); // a later partition overrides an earlier one
       }
     }
-    if (props.empty()) { windows_network(props); return; } // not Android
+    if (props.empty()) return; // not Android
     // The files come from Google's emulator, and say so. This is neither made by Google nor an emulator of
     // that kind (there is no QEMU): it has its own name. How the files were built stays as it is.
     for (const char* part : {"system", "system_ext", "product", "vendor", "odm", "bootimage"}) {

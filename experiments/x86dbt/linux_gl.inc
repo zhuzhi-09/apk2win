@@ -901,6 +901,13 @@ static void bar_color(HWND w, const std::vector<u32>& row);
 static RECT screen_part(const RECT& r); // see linux_drm.inc
 static bool gl_show(HWND w, RECT r) { // the main screen
     static EglHandle surf = nullptr;
+    // The boot animation is as large as the monitor. As soon as Android gives the main screen the size that its window had
+    // last time, only a corner of the animation would be left. So its last good picture stays until it is over.
+    static RECT last;
+    static ULONGLONG since = 0;
+    if (g_sh->boot_picture != 2) since = 0;
+    else if (EqualRect(&last, &r)) { if (!since) since = GetTickCount64(); if (GetTickCount64() - since < 30000) return true; }
+    last = r;
     int i = g_sh->screen.fb - 1;
     BufferRef b = i >= 0 ? screen_buffer(i) : nullptr;
     std::vector<u32> top;

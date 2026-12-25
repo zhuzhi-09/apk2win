@@ -54,6 +54,10 @@ struct HostSock {
     std::shared_ptr<struct Fifo> fifo;        // see linux_fifo.inc
     u64 fifo_seen[2] = {};
     bool fifo_armed = false;
+    int box_at = 0;                           // see linux_box.inc: bound to 1 the loopback address, 2 that of the card, 3 any
+    u16 box_port = 0;                         // as Android knows it, in network order
+    bool box_later = false, box_reuse = false;
+    SOCKET box_via = INVALID_SOCKET;
 };
 static std::mutex g_net_mu;                             // guards the maps, not the calls
 static std::map<int, std::shared_ptr<HostSock>> g_socks;
@@ -140,6 +144,7 @@ static void drop_ref_locked(int id) {
     if (h->fifo) fifo_closed_locked(*h);
     for (auto& c : {it->second->in, it->second->out}) if (c) c->gone = true;
     closesocket(it->second->s);
+    if (it->second->box_via != INVALID_SOCKET) closesocket(it->second->box_via);
     g_socks.erase(it);
 }
 
@@ -185,6 +190,7 @@ static Bytes guest_addr(const u8* h, int len) {
 
 #include "linux_pty.inc"
 #include "linux_fifo.inc"
+#include "linux_box.inc"
 static int host_poll(const HostSock& h, int events) {
     if (h.pty) return pty_poll(h, events);
     if (h.fifo) return fifo_poll(h, events);
@@ -347,7 +353,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         bool local = fam == 1 && type == 2;
         SOCKET s = new_socket(local ? AF_INET : af, type, (int)q.c);
         if (s == INVALID_SOCKET) return fail(wsa_errno());
-        if (type == 2 && !local && g_net_ip) setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (char*)&g_net_ip, 4); // else it might be a tunnel
+        if (u32 ip = type == 2 && !local ? multicast_ip() : 0) setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (char*)&ip, 4); // else it might be a tunnel
         sockaddr_in port{};
         if (local) {
             port.sin_family = AF_INET;
@@ -370,6 +376,8 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         return fail(it != g_unix_names.end() && it->second.lock() != nullptr);
     }
     if (q.op == N_LOG) {
+        static const char resized[] = "Display with ID 0 updated";
+        if (g_sh->boot_picture == 1 && std::search(data.begin(), data.end(), resized, resized + sizeof resized - 1) != data.end()) g_sh->boot_picture = 2;
         {
             std::lock_guard<std::mutex> lk(g_net_mu);
             h = g_log_sock.lock();
@@ -439,7 +447,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         return true;
     };
     Bytes ha;
-    bool local = h->family == 1 && h->dgram;
+    bool local = h->family == 1 && h->dgram, box = g_box.mode && (h->family == 2 || h->family == 10);
     auto port_of = [&](sockaddr_in* a) { // of the socket with the name `ha`
         std::lock_guard<std::mutex> lk(g_net_mu);
         auto it = g_unix_names.find(ha);
@@ -477,7 +485,8 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
                 server->waiting.push_back({h->self, h->out, h->in});
             }
         }
-        int e = q.op == N_BIND ? bind(s, (sockaddr*)ha.data(), (int)ha.size()) : connect(s, (sockaddr*)ha.data(), (int)ha.size());
+        if (box && q.op == N_CONNECT && !box_to(*h, ha)) return fail(-111);
+        int e = box && q.op == N_BIND ? (box_bind(*h, ha) ? 0 : -1) : q.op == N_BIND ? bind(s, (sockaddr*)ha.data(), (int)ha.size()) : connect(s, (sockaddr*)ha.data(), (int)ha.size());
         if (e && server && WSAGetLastError() != WSAEWOULDBLOCK) { int w = WSAGetLastError(); server->waiting.pop_back(); WSASetLastError(w); }
         else if (server) h->peer = server->self;
         else if (!e && h->family == 1 && q.op == N_BIND) g_unix_names[ha] = h;
@@ -485,6 +494,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         return r;
     }
     case N_LISTEN:
+        if (box) box_listen(*h);
         if (listen(s, (int)q.a)) return fail(wsa_errno());
         h->listening = true;
         return r;
@@ -494,7 +504,9 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         int n = sizeof ss;
         SOCKET c = accept_socket(s, (sockaddr*)&ss, &n);
         if (c == INVALID_SOCKET) return fail(wsa_errno());
-        *raddr = guest_addr((u8*)&ss, n);
+        Bytes from((u8*)&ss, (u8*)&ss + std::max(n, 0));
+        if (box) box_from(*h, true, from);
+        *raddr = guest_addr(from.data(), (int)from.size());
         int id = add_sock(c, h->family, false, pid);
         std::lock_guard<std::mutex> lk(g_net_mu);
         if (!h->waiting.empty()) {
@@ -514,7 +526,9 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
             *(u16*)raddr->data() = (u16)h->family;
             return r;
         }
-        *raddr = h->family == 1 ? Bytes{1, 0} : guest_addr((u8*)&ss, n);
+        Bytes name((u8*)&ss, (u8*)&ss + n);
+        if (box) box_from(*h, q.op == N_PEER, name);
+        *raddr = h->family == 1 ? Bytes{1, 0} : guest_addr(name.data(), n);
         return r;
     }
     case N_SHUTDOWN:
@@ -550,13 +564,15 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
             // struct ip_mreqn: group, own address, number of the interface; or without the last one; or IP_MULTICAST_IF with the address alone
             u32 mine = n >= 8 ? v[1] : v[0];
             bool lo = n >= 12 && v[2] == 1;
-            if (!mine) mine = lo ? htonl(INADDR_LOOPBACK) : g_net_ip;
+            if (g_box.mode == BOX_NAT) return r; // stays inside
+            if (!mine || mine == g_net_ip) mine = lo ? htonl(INADDR_LOOPBACK) : multicast_ip();
             if (op == 32) return fail(setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (char*)&mine, 4) ? wsa_errno() : 0);
             ip_mreq m;
             m.imr_multiaddr.s_addr = v[0];
             m.imr_interface.s_addr = mine;
             return fail(setsockopt(s, IPPROTO_IP, op == 35 ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, (char*)&m, sizeof m) ? wsa_errno() : 0);
         }
+        if (q.a == 1 && q.b == 2) h->box_reuse = data.size() >= 4 && *(const u32*)data.data();
         if (!map_opt(q.a, q.b, &l, &o)) return r;
         if (o == SO_LINGER && l == SOL_SOCKET && data.size() >= 8) {
             linger li{(u_short)((const u32*)data.data())[0], (u_short)((const u32*)data.data())[1]};
@@ -589,6 +605,13 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
             sockaddr_in to{};
             if (!port_of(&to)) return fail(-111);
             ha.assign((u8*)&to, (u8*)&to + sizeof to);
+        }
+        if (box && h->dgram && !ha.empty()) {
+            if (!box_to(*h, ha)) return fail((i64)data.size()); // nobody is there
+            if (SOCKET via = box_other(*h, ha); via != INVALID_SOCKET) {
+                int n = sendto(via, (const char*)data.data(), (int)data.size(), 0, (sockaddr*)ha.data(), (int)ha.size());
+                return fail(n < 0 ? wsa_errno() : n);
+            }
         }
         if (Channel* ch = h->out.get()) {
             std::lock_guard<std::mutex> one(ch->send_mu);
@@ -696,7 +719,11 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
                 auto it = g_local_ports.find(((sockaddr_in*)&ss)->sin_port);
                 if (it == g_local_ports.end() || it->second.expired()) { rdata->assign((size_t)std::min<i64>(q.b, NET_MAX_IO), 0); continue; }
                 *raddr = Bytes{1, 0};
-            } else if (h->dgram) *raddr = guest_addr((u8*)&ss, al);
+            } else if (h->dgram) {
+                Bytes from((u8*)&ss, (u8*)&ss + std::max(al, 0));
+                if (box) box_from(*h, true, from);
+                *raddr = guest_addr(from.data(), (int)from.size());
+            }
             return fail(n);
         }
     }

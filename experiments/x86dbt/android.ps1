@@ -3,6 +3,7 @@
 # The arrow in a window's title bar puts it away; the icon next to the clock lists what was put away. The red button shuts
 # Android down or restarts it. Apps are tabs: pull one out for a window of its own, or change that in the menu (...).
 # Only one Android can run at a time.
+# network.ps1 says whether it shares the network address of Windows (that is so at first) or has one of its own.
 param([string]$Rootfs = (Join-Path $PSScriptRoot '..\..\android-rootfs-x86_64'), [string]$Log = (Join-Path $env:TEMP 'x86dbt-android.log'))
 $dbt = Join-Path $PSScriptRoot 'out\dbt.exe'
 $rootfs = (Resolve-Path $Rootfs).Path

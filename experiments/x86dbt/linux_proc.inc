@@ -79,6 +79,7 @@ struct Shared {
     Screen screen;
     DWORD helper_pid;          // Windows' number of the process with the window
     volatile LONG maps_lock, maps_pid; u32 maps_len; HANDLE maps_section; // /proc/<pid>/maps: a process answers for itself, see answer_maps
+    volatile LONG boot_picture; // of the boot animation: 1 it runs, 2 and is out of place by now, see gl_show; 0 none
     volatile LONG gl_state;    // see linux_gl.inc: 0 not known yet, 1 the graphics card draws, below 0 it does not
     GlOpen gl_open[MAX_GL_OPEN];
     volatile LONG next_id;     // last pid/tid handed out
@@ -1013,6 +1014,7 @@ static void set_up_shm(bool first) {
         if (first) { write_properties(); join_storage(); }
         return;
     }
+    if (std::map<std::string, std::string> none; first) windows_network(none);
     std::string dir = guest_to_host("/dev/shm");
     CreateDirectoryA(guest_to_host("/dev").c_str(), nullptr);
     if (CreateDirectoryA(dir.c_str(), nullptr)) set_up_new_dir(dir, 01777);

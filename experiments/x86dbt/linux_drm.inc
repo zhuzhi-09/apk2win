@@ -225,7 +225,9 @@ static long long drm_ioctl(DrmFile& f, u32 cmd, u64 arg) {
     }
     case 0xB2: { // CREATE_DUMB: height, width, bpp, flags, handle, pitch, size
         if (g_trace) fprintf(stderr, "[dbt] dumb buffer %u x %u, %u bits, asked for %u\n", a[1], a[0], a[2], cur_ctx()->buffer_width);
-        u32 want = cur_ctx()->buffer_width, pitch = (want && a[1] == ((want + 63) & ~63u) ? want : a[1]) * ((a[2] + 7) / 8); // exactly: SwiftShader has its rows like this, too
+        // Exactly: SwiftShader has its rows like this, too. But pictures of videos (8 bits) need the room: apps write YV12
+        // with rows of a multiple of 16 for the colours, as Android says, and that would be more than there is.
+        u32 want = cur_ctx()->buffer_width, pitch = (want && a[2] != 8 && a[1] == ((want + 63) & ~63u) ? want : a[1]) * ((a[2] + 7) / 8);
         u64 size = ((u64)pitch * a[0] + 0xFFF) & ~0xFFFull;
         SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
         HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_EXECUTE_READWRITE | SEC_RESERVE, (DWORD)(size >> 32), (DWORD)size, nullptr);
