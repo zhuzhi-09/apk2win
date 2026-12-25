@@ -2701,4 +2701,4 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
   - `E:\DevTools\dl\sysimg36\system.img` 是早期只含 system 分区的旧文件，解包会报找不到 `app`；要用完整的（`fetch-android16-x86_64.py --extract-system-img` 得到的就是）。
 - 没有重新验证的：重新下载镜像、在另一台电脑上编译。
 - `README.md` 重写，讲现在的主线；旧的（Robolectric 路线）移到 `docs/robolectric.md`。
-- x86_64 内核单独开源为 **wKernel64**（`https://github.com/zhuzhi-09/wKernel64`），面向 Linux 发行版。引擎源码两边各有一份，改动目前在 `experiments/x86dbt` 做，再同步过去。
+- x86_64 内核单独开源为 **wKernel64**（`https://github.com/zhuzhi-09/wKernel64`），面向 Linux 发行版。引擎源码两边各有一份，**以 apk2win 的 `experiments/x86dbt` 为准**（用户定的）：只在这里改，跑完回归后用 `tools\sync-wkernel64.ps1` 复制过去，在那边编译、测试、提交。
