@@ -105,7 +105,7 @@ final class Windows extends TaskStackListener {
         }
     }
 
-    private final Context context; // the shell's
+    private final Context context; // the system's
     private final Handler main, pictures;
     private final FileDescriptor to;
     private final int link;
@@ -150,7 +150,7 @@ final class Windows extends TaskStackListener {
             Object bar = Class.forName("com.android.internal.statusbar.IStatusBarService$Stub").getMethod("asInterface", android.os.IBinder.class).invoke(null, binder);
             Method disable = bar.getClass().getMethod("disable", int.class, android.os.IBinder.class, String.class);
             disable.setAccessible(true);
-            disable.invoke(bar, may ? 0 : 0x10000, me, "com.android.shell"); // DISABLE_EXPAND
+            disable.invoke(bar, may ? 0 : 0x10000, me, "android"); // DISABLE_EXPAND
         } catch (Exception e) { Log.w(TAG, "notifications", e.getCause() != null ? e.getCause() : e); }
     }
     /** Shuts them again when nobody looks at them any more. */
@@ -316,8 +316,8 @@ final class Windows extends TaskStackListener {
         w.height = height;
         if (wide(info) && !fixed) { w.width = height; w.height = width; }
         w.reader = w.reader(w.width, w.height);
-        // Public, presentation, its own content only, touch, content goes with it, trusted, own group, always unlocked.
-        w.screen = displays.createVirtualDisplay("x86dbt:" + name.getPackageName(), w.width, w.height, dpi, w.reader.getSurface(), 1 | 2 | 8 | 1 << 6 | 1 << 8 | 1 << 10 | 1 << 11 | 1 << 12);
+        // Public, presentation, secure (what must not be recorded is still to be seen), its own content only, touch, content goes with it, trusted, own group, always unlocked.
+        w.screen = displays.createVirtualDisplay("x86dbt:" + name.getPackageName(), w.width, w.height, dpi, w.reader.getSurface(), 1 | 2 | 4 | 8 | 1 << 6 | 1 << 8 | 1 << 10 | 1 << 11 | 1 << 12);
         w.display = w.screen.getDisplay().getDisplayId();
         byDisplay.put(w.display, w);
         byTask.put(w.task, w);
@@ -330,6 +330,14 @@ final class Windows extends TaskStackListener {
         } catch (Exception e) { Log.w(TAG, "input method", e); }
         call("moveRootTaskToDisplay", w.task, w.display);
         call("focusTopTask", w.display);
+    }
+    /** An app that was started before this was ready is on the main screen, and may take a moment to show there. */
+    private void adopt(int round) {
+        Object all = call("getTasks", 10, false, false, 0);
+        if (all instanceof java.util.List) for (Object o : (java.util.List<?>) all) try {
+            if (o.getClass().getField("isVisible").getBoolean(o)) front((ActivityManager.RunningTaskInfo) o);
+        } catch (ReflectiveOperationException e) { Log.w(TAG, "the first app", e); }
+        if (round < 5) main.postDelayed(() -> adopt(round + 1), 1000);
     }
     private static boolean wide(ActivityManager.RunningTaskInfo info) {
         try {
@@ -379,7 +387,11 @@ final class Windows extends TaskStackListener {
         case RESIZE: if (v[0] == 0) mainSize(v[1], v[2], v[3]); else if (w != null) w.resize(v[1], v[2], v[3]); break;
         case SLEEP: if (w != null) w.sleep(v[1] != 0); break;
         case SHADE: shade(true); main.removeCallbacks(closed); main.postDelayed(closed, 1500); break;
-        case CONFIG: width = v[0]; height = v[1]; dpi = v[2]; fixed = v.length > 3 && v[3] != 0; break;
+        case CONFIG:
+            boolean first = width == 0;
+            width = v[0]; height = v[1]; dpi = v[2]; fixed = v.length > 3 && v[3] != 0;
+            if (first) adopt(0);
+            break;
         case SET_MODE:
             on = v[0] != 0;
             try { Class.forName("android.os.SystemProperties").getMethod("set", String.class, String.class).invoke(null, "persist.x86dbt.windows", on ? "1" : "0"); } catch (Exception e) { Log.w(TAG, "mode", e); }

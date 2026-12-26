@@ -2703,3 +2703,39 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - `README.md` 重写，讲现在的主线；旧的（Robolectric 路线）移到 `docs/robolectric.md`。
 - x86_64 内核单独开源为 **wKernel64**（`https://github.com/zhuzhi-09/wKernel64`），面向 Linux 发行版。引擎源码两边各有一份，**以 apk2win 的 `experiments/x86dbt` 为准**（用户定的）：只在这里改，跑完回归后用 `tools\sync-wkernel64.ps1` 复制过去，在那边编译、测试、提交。
 - arm64 内核单独开源为 **wKernel-AArch64**（`https://github.com/zhuzhi-09/wKernel-AArch64`），**以那个新仓库为准**（用户定的，和 x86_64 相反）：以后只在那边改。这里的 `native/` 留作历史，不再动，也不把修复搬回来；它还带着新仓库里已修好的错误（向别的进程发 `kill`、`O_NOFOLLOW` 的值、`F_GETFL`、覆盖链接的改名、带冒号的文件名、`rmdir`/`mkdir`）。
+
+### M6.18 扩大应用测试（12-27，第三批）
+
+用户的筛选标准：有 Windows 客户端的先不测，浏览器除外。定了 20 个，**10 个拿到了官网、GitHub 或 F-Droid 的安装包**。用户允许替他点这 20 个应用的隐私协议；登录和系统权限不替他点（通知一律点“不允许”）。
+
+| 应用 | 结果 |
+|---|---|
+| 知乎 11.21、美团 12.71、StreetComplete 65.1 | 能用到首页或地图；知乎第一次启动 18 秒，第二次 8 秒 |
+| 菜鸟 8.11、Keep 9.1 | 到登录页 |
+| Mihon 0.21.3、OsmAnd 5.5.4 | Mihon 停在引导页（要选文件夹）；OsmAnd 到地图，没有下载离线地图 |
+| Brave Beta 1.103（x86_64） | 修好四处后能打开网页（维基百科首页） |
+| 快手 14.8 | 第一次能刷视频，但很卡（刚装好在翻译，CPU 100%，同时可用内存只剩几百 MB）。**之后每次启动约 10 秒退出**：它后来下载的安全组件（`files/.0/lib/…/libweapon*.so`）让 x86 一侧跳进 arm64 的代码。没有去分析它 |
+| 携程 | 官网给的是 2023 年的 32 位包，没有装 |
+
+没拿到能用的官网包：小红书、微博、拼多多、12306、番茄小说、大众点评（官网接口给的地址 404）、滴滴、得物、米家、个人所得税。
+
+修好的：
+
+- **登录页、支付页在标签页里全黑**：这些窗口设了 `FLAG_SECURE`，而标签页的虚拟屏幕没有标成安全的，安卓就把它涂黑。现在屏幕带 `VIRTUAL_DISPLAY_FLAG_SECURE`；shell 没有资格建这种屏幕，所以 `Desktop.java` 从 root 退到 **system**（以前是 shell）。Windows 自己的截屏仍然能截到它们。
+- **服务还没起来就打开的应用留在主屏幕**：`Windows.java` 的 `adopt()` 在得到窗口尺寸后的 5 秒里，把正在显示的应用接进标签页。
+- **开机时主窗口最小化着，应用就没有标签页**：拿不到窗口尺寸就什么都没告诉服务。现在用窗口恢复后的尺寸（`app_config`）。
+- **创建描述符的调用不检查标志**（`memfd_create`、`eventfd2`、`pipe2`、`dup3`、`accept4`、`epoll_create1`、`timerfd_create`、`inotify_init1`）：Chromium 用错误的标志试探有没有这个调用，拿到成功就自己退出。
+- **`eventfd` 传给别的进程后不能用**：`linux_event.inc`，传出去的那一刻搬到第一个进程里，像命名管道那样。只是 fork 继承的仍然各有一份。
+- **`mmap(MAP_FIXED)` 盖在正在使用的内存上不是一步完成**：别的线程这时读到，会收到不该有的 `SIGSEGV`。现在登记正在换的范围，撞上的线程等它换完再试（`SwapScope`、`wait_for_renewal`）；memfd 不再先露出一段零。普通文件的私有映射仍然会先是零。
+- **`EFAULT`**：`getrlimit` 等几个调用的结果地址不可写时，现在返回错误（`bad_answer`，只管表里那几个；其他调用遇到坏地址仍然会让进程以 98 退出）。Chromium 的网页进程故意这样试。
+- **跳到不能解码的地方**不再让进程以 99 退出，而是像真机那样给 `SIGILL`，那里不是代码就给 `SIGSEGV`。
+- `SO_COOKIE` 是 8 字节（netd 一直在日志里抱怨）。
+- 测试：`test-unix.c` 的 `refused()`、`flags()`、`events()`、`replaced()`。标签页的三处没有自动测试，是人工看的。换身份后剪贴板没有重新试。
+- 调试：`X86DBT_SEGV` 现在还打印出错的那一页的状态和这个线程最后 40 次系统调用；`=2` 时连空指针、`int3` 也打印。
+
+注意：
+
+- 有标签页时，`input tap` 不带 `-d <屏幕号>` 会点到主屏幕上；屏幕号从 `dumpsys activity activities` 里查。
+- `uiautomator dump` 挂住过一次（菜鸟的权限框），要用 `timeout` 包着。
+- 启动器的 RenderThread 在一次开机时崩溃过（`libhwui`，空指针），之后没有重现，原因不明。
+- 有一次 Windows 的提交内存只剩 290 MB，`memory_guard` 结束了安卓。页面文件没来得及变大。

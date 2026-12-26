@@ -9,7 +9,7 @@
 
 enum NetOp : u32 {
     N_HELLO, N_SOCKET, N_PAIR, N_CLOSE, N_SHARE, N_BIND, N_CONNECT, N_LISTEN, N_ACCEPT, N_NAME, N_PEER,
-    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS, N_BOUND, N_PUT_RIGHTS, N_GET_RIGHTS, N_PTY, N_LOG, N_FIFO,
+    N_SHUTDOWN, N_SETOPT, N_GETOPT, N_SEND, N_RECV, N_POLL, N_AVAIL, N_PASS, N_BOUND, N_PUT_RIGHTS, N_GET_RIGHTS, N_PTY, N_LOG, N_FIFO, N_EVENT,
 };
 struct NetReq { u32 op; i32 id; i64 a, b, c; u32 addr_len, data_len; };
 struct NetRep { i64 ret, extra; u32 addr_len, data_len; };
@@ -53,6 +53,7 @@ struct HostSock {
     std::shared_ptr<struct Pty> pty;          // see linux_pty.inc
     std::shared_ptr<struct Fifo> fifo;        // see linux_fifo.inc
     u64 fifo_seen[2] = {};
+    std::shared_ptr<struct HostEvent> event;  // see linux_event.inc
     bool fifo_armed = false;
     int box_at = 0;                           // see linux_box.inc: bound to 1 the loopback address, 2 that of the card, 3 any
     u16 box_port = 0;                         // as Android knows it, in network order
@@ -190,10 +191,12 @@ static Bytes guest_addr(const u8* h, int len) {
 
 #include "linux_pty.inc"
 #include "linux_fifo.inc"
+#include "linux_event.inc"
 #include "linux_box.inc"
 static int host_poll(const HostSock& h, int events) {
     if (h.pty) return pty_poll(h, events);
     if (h.fifo) return fifo_poll(h, events);
+    if (h.event) return event_poll(h, events);
     int r = h.rd_shut ? (POLLIN_ | POLLRDHUP_) : 0;
     WSAPOLLFD p{h.s, POLLRDNORM | POLLWRNORM, 0};
     if (WSAPoll(&p, 1, 0) > 0) {
@@ -245,7 +248,7 @@ static void wait_sockets(const std::vector<std::shared_ptr<HostSock>>& hs, const
             hs[i]->base = b;
         }
         // receive, disconnect, accept; send; abort, closed here, connection failed
-        bool pty = hs[i]->pty || hs[i]->fifo;
+        bool pty = hs[i]->pty || hs[i]->fifo || hs[i]->event;
         if (pty && (p[i].events & POLLOUT_)) us = us < 0 || us > 2000 ? 2000 : us; // full: nothing tells when it is not any more
         ULONG ev = ((p[i].events & (POLLIN_ | POLLRDHUP_)) ? 0x01 | 0x08 | 0x80 : 0) | (!pty && (p[i].events & POLLOUT_) ? 0x04 : 0) | 0x10 | 0x20 | 0x100;
         q->items[q->n++] = {(HANDLE)b, ev, 0};
@@ -393,6 +396,7 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
     }
     if (q.op == N_PTY && !q.id) { r.ret = q.a < 0 ? pty_new(pid, &r.extra) : pty_open_slave(pid, (int)q.a); return r; }
     if (q.op == N_FIFO && !q.id) { r.ret = fifo_open(pid, addr, (int)q.a); return r; }
+    if (q.op == N_EVENT) { r.ret = event_new(pid, (u64)q.a, q.b != 0); return r; }
     if (q.op == N_PAIR) { r.ret = host_pair(pid, q.a != 0, &r.extra); return r; }
     if (q.op == N_POLL) {
         *rdata = data;
@@ -423,6 +427,11 @@ static NetRep net_exec(int pid, const NetReq& q, const Bytes& addr, const Bytes&
         case N_SEND: return fail(pty_write(*h, data));
         case N_RECV: { i64 got = pty_read(*h, (size_t)std::min<i64>(q.b, NET_MAX_IO), rdata, &r.extra); return fail(got); }
         case N_PTY: return fail(pty_ioctl(*h, (u32)q.a, q.b, data, rdata));
+        default: return fail(-88);
+    }
+    if (h->event) switch (q.op) {
+        case N_SEND: return fail(event_write(*h, data));
+        case N_RECV: { i64 got = event_read(*h, (size_t)std::min<i64>(q.b, NET_MAX_IO), rdata); return fail(got); }
         default: return fail(-88);
     }
     if (h->fifo) switch (q.op) {
@@ -1059,7 +1068,7 @@ static void edge_touch(u64 nr, u64 a0, u64 a2, long long ret) { // after each sy
     auto it = g_fds.find((int)a0);
     if (it == g_fds.end() || !it->second.edge) return;
     FdObj& o = it->second;
-    if (nr == 1 && !o.ev) in = false;
+    if (nr == 1 && !o.ev && !(o.net && o.net->family == EVENT_FAMILY)) in = false;
     if ((nr == 45 || nr == 47) && !ret && o.net && !o.net->dgram) in = false; // the end stays the end
     if (!in && !out) return;
     if (in) o.edge->in++;
@@ -1128,7 +1137,7 @@ static int poll_round(std::vector<PollItem>& items, i64 us, const u32* edge_seq 
     if (wait) {
         for (u64 id : pipes) if (int k = pipe_wait(id, c->poll_number); k >= 0) places.push_back(k); else blind = true;
         if (edge_seq) { std::lock_guard<std::mutex> lk(g_fd_mu); g_edge_waiters.add(mine); if (g_edge_seq != *edge_seq) us = 0; }
-        for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.add(mine); }
+        for (auto& e : evs) { std::lock_guard<std::mutex> lk(e->mu); e->waiters.add(mine); if (e->moved) us = 0; }
         for (auto& t : timers) { std::lock_guard<std::mutex> lk(t->mu); t->waiters.add(mine); if (t->at) us = std::min(us, std::max<i64>(t->at - now_us(), 0)); }
         for (auto& w : notes) { std::lock_guard<std::mutex> lk(g_notify_mu); w->waiters.add(mine); }
         if (signals) { std::lock_guard<std::mutex> lk(g_signal_fds.mu); g_signal_fds.waiters.add(mine); }
@@ -1440,6 +1449,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         RET(v.size() >= 4 ? -(long long)*(i32*)v.data() : 0);
     }
     case 43: case 288: // accept, accept4
+        if (nr == 288 && (a3 & 0xffffffff & ~02004000ull)) RET(-22);
         for (;;) {
             Bytes from;
             long long id = net_call({N_ACCEPT, s->id}, {}, {}, &from).ret;
@@ -1575,6 +1585,10 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         if (a1 == 1 && (a2 == 20 || a2 == 21)) {
             i64 ms = std::max<i64>(0, a2 == 20 ? s->rcv_ms : s->snd_ms), tv[2] = {ms / 1000, ms % 1000 * 1000};
             v.assign((u8*)tv, (u8*)tv + 16);
+        } else if (a1 == 1 && a2 == 57) { // SO_COOKIE: 8 bytes, the same for all who hold the socket
+            if (*(u32*)a4 < 8) RET(-22);
+            u64 k = (u64)s->id + 1;
+            v.assign((u8*)&k, (u8*)&k + 8);
         } else r = net_call({N_GETOPT, s->id, (i64)a1, (i64)a2}, {}, {}, nullptr, &v).ret;
         if (r) RET(r);
         u32 n = std::min<u32>(*(u32*)a4, (u32)v.size());
@@ -1610,6 +1624,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         RET(n);
     }
     case 213: case 291: { // epoll_create, epoll_create1
+        if (nr == 291 ? (a0 & 0xffffffff & ~02000000ull) != 0 : (i32)a0 <= 0) RET(-22);
         FdObj o;
         o.ep = std::make_shared<EpollSet>();
         o.guest_path = "anon_inode:[eventpoll]";
@@ -1721,6 +1736,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         RET(alloc_fd_locked(std::move(o)));
     }
     case 283: { // timerfd_create
+        if ((a1 & 0xffffffff & ~02004000ull) || (a0 != 0 && a0 != 1 && a0 != 7 && a0 != 8 && a0 != 9)) RET(-22);
         FdObj o;
         o.timer = std::make_shared<TimerFd>();
         o.timer->realtime = a0 == 0;
@@ -1755,6 +1771,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
         RET(0);
     }
     case 253: case 294: { // inotify_init, inotify_init1: Android gets one that never has news
+        if (nr == 294 && (a0 & 0xffffffff & ~02004000ull)) RET(-22);
         if (!is_android()) return notify_sys(nr, a0, a1, a2, ret);
         int fd = add_net_fd(0, 16, true, nr == 294 ? a0 : 0);
         std::lock_guard<std::mutex> lk(g_fd_mu);
@@ -1771,6 +1788,7 @@ static bool net_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
     }
     case 255: if (!is_android()) return notify_sys(nr, a0, a1, a2, ret); RET(0); // inotify_rm_watch
     case 284: case 290: { // eventfd, eventfd2
+        if (nr == 290 && (a1 & 0xffffffff & ~02004001ull)) RET(-22); // Chromium asks with wrong ones, to see whether there is this call
         FdObj o;
         o.ev = std::make_shared<EventFd>();
         o.ev->count = (u32)a0;
@@ -1821,6 +1839,7 @@ static void write_resolv_conf() {
 }
 
 // Opens /dev/ptmx (n < 0) or /dev/pts/<n>. `noctty`: O_NOCTTY.
+static bool is_event(const NetSock& s) { return s.family == EVENT_FAMILY; }
 static bool is_fifo(const NetSock& s) { return s.family > FIFO_FAMILY && s.family < PTY_FAMILY; }
 // The named pipe whose file h is. To open one end takes until somebody opens the other.
 static long long fifo_open_guest(HANDLE h, u32 acc, bool nonblock, FdObj* o) {

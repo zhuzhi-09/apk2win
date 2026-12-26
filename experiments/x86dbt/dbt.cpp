@@ -1445,8 +1445,11 @@ static u64 translate_locked(u64 guest) {
         if (!plain && lines) note_code_line(*lines, std::min(ip + 14, ip | 0xFFF)); // it may be so long
         ZydisDecodedInstruction in;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-        if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (const void*)ip, 15, &in, ops)))
-            die("undecodable instruction at %llx", (unsigned long long)ip);
+        if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (const void*)ip, 15, &in, ops))) { // the program learns of it when it gets there
+            emit_stub(e, slab.thunk_pad, ip, K_FAULT, nullptr);
+            ended = true;
+            break;
+        }
         u64 next = ip + in.length;
         if ((next - 1) >> 12 != ip >> 12) {
             notice((next - 1) & ~0xFFFull);
@@ -2112,7 +2115,7 @@ struct Waiters {
     void remove(HANDLE h) { auto it = std::find(list.begin(), list.end(), h); if (it != list.end()) list.erase(it); }
     void wake() { for (HANDLE h : list) SetEvent(h); }
 };
-struct EventFd { std::mutex mu; u64 count = 0; bool semaphore = false; Waiters waiters; };
+struct EventFd { std::mutex mu; u64 count = 0; bool semaphore = false, moved = false; Waiters waiters; }; // moved: see linux_event.inc
 struct BinderFile;
 struct DrmFile;
 struct EdgeGen { std::atomic<u32> in{0}, out{0}; }; // see EpollSet
@@ -3122,6 +3125,9 @@ static const char* vulkan_name(u64 fn);
 #include "linux_proc.inc"
 #include "dbt_keep.inc"
 
+struct Trail { u64 n; long long call[40][8]; }; // the last system calls of a thread, with X86DBT_SEGV
+static Trail* g_trails[1 << 16];
+static Trail*& trail() { return g_trails[GetCurrentThreadId() >> 2 & 0xFFFF]; }
 // For debugging, with X86DBT_SEGV set: registers, and what may be return addresses, each with code bytes to look it up by.
 static void show_crash(Ctx* c) {
     std::string o;
@@ -3137,6 +3143,12 @@ static void show_crash(Ctx* c) {
     };
     snprintf(b, sizeof b, "[P] pid %llu tid %llu fault %llx rip %llx\n", (unsigned long long)g_pid, (unsigned long long)c->tid, (unsigned long long)c->fault_addr, (unsigned long long)c->fault_rip);
     o += b;
+    MEMORY_BASIC_INFORMATION at{};
+    SimpleVma m{};
+    bool known = find_vma(c->fault_addr, &m);
+    VirtualQuery((void*)c->fault_addr, &at, sizeof at);
+    snprintf(b, sizeof b, "[M] ours %d prot %x %llx-%llx, Windows' state %lx protect %lx type %lx %p+%llx\n", known, known ? (unsigned)m.prot : 0, known ? (unsigned long long)m.start : 0, known ? (unsigned long long)m.end : 0, at.State, at.Protect, at.Type, at.BaseAddress, (unsigned long long)at.RegionSize);
+    o += b;
     for (int i = 0; i < 16; i++) { snprintf(b, sizeof b, "%s%llx", i ? " " : "[R] ", (unsigned long long)c->gpr[i]); o += b; }
     o += "\n";
     code(c->fault_rip, -1);
@@ -3144,6 +3156,11 @@ static void show_crash(Ctx* c) {
     VirtualQuery((void*)c->gpr[4], &mi, sizeof mi);
     u64 end = (u64)mi.BaseAddress + mi.RegionSize;
     for (int i = 0, n = 0; i < 600 && n < 30 && c->gpr[4] + i * 8 + 8 <= end; i++) n += code(((u64*)c->gpr[4])[i], i);
+    if (const Trail* t = trail()) for (u64 i = t->n > 40 ? t->n - 40 : 0; i < t->n; i++) {
+        const long long* k = t->call[i % 40];
+        snprintf(b, sizeof b, "[S] %lld(%llx, %llx, %llx, %llx, %llx, %llx) = %llx\n", k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
+        o += b;
+    }
     fputs(o.c_str(), stderr);
 }
 
@@ -3158,7 +3175,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         fprintf(stderr, "[tid %llu]   path %s\n", (unsigned long long)c->tid, (const char*)(nr > 200 ? a1 : a0));
     if (long long done; posix_sys(c, nr, a0, a1, a2, a3, a4, a5, &done)) {
         edge_touch(nr, a0, a2, done);
-        if (static const bool tell = getenv("X86DBT_MISSING") != nullptr; tell && (done == -38 || done == -22 || done == -25 || done == -95 || done == -92)) {
+        if (static const bool tell = getenv("X86DBT_MISSING") != nullptr; tell && (done == -38 || done == -22 || done == -25 || done == -95 || done == -92 || done == -12 || done == -1)) {
             // What somebody asked for and did not get: each kind once per process.
             static std::mutex mu;
             static std::set<std::array<u64, 3>> told;
@@ -3270,7 +3287,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         bool lazy = anon && prot != 0 && ((noreserve && len >= (64ull << 20)) || len >= (((flags & 0xF) == 2) ? lazy_min() : LAZY_MIN));
         bool shared = (flags & 0xF) == 1 || (flags & 0xF) == 3; // MAP_SHARED, MAP_SHARED_VALIDATE
         if (len >= (1ull << 30) && getenv("X86DBT_SLOW")) fprintf(stderr, "[slow] %s %d: mmap %llx %llx prot %llx flags %llx lazy %d\n", g_comm, (int)g_pid, (unsigned long long)addr, (unsigned long long)len, (unsigned long long)prot, (unsigned long long)flags, lazy);
-        bool write_back = false, sparse = false; // sparse: only what is not zero gets memory, see load_sparse
+        bool memfd = false, write_back = false, sparse = false; // sparse: only what is not zero gets memory, see load_sparse
         HANDLE shm = nullptr, image = nullptr;
         std::shared_ptr<BinderFile> binder;
         std::string name; // for /proc/<pid>/maps
@@ -3282,6 +3299,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             const FdObj& o = it->second;
             if (o.is_memfd && shared && (prot & 2) && !(memfd_may(o.id) & 2)) return -1; // EPERM
             binder = o.binder;
+            memfd = o.is_memfd;
             name = o.guest_path;
             if (o.is_memfd) name_ino = o.id >> 40;
             else if (o.h != INVALID_HANDLE_VALUE) { BY_HANDLE_FILE_INFORMATION bi; if (GetFileInformationByHandle(o.h, &bi)) name_ino = ((u64)bi.nFileIndexHigh << 32) | bi.nFileIndexLow; }
@@ -3294,6 +3312,12 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 DuplicateHandle(GetCurrentProcess(), o.h, GetCurrentProcess(), &shm, 0, FALSE, DUPLICATE_SAME_ACCESS);
         }
         u64 base = 0;
+        SwapScope swap;
+        bool ours = false; // all of it ordinary memory
+        if (MEMORY_BASIC_INFORMATION old; fixed && VirtualQuery((void*)addr, &old, sizeof old) && old.State == MEM_COMMIT) {
+            swap.begin(addr, addr + len);
+            ours = old.Type == MEM_PRIVATE && (u64)old.BaseAddress + old.RegionSize >= addr + len;
+        }
         if (fixed) { drop_shared(addr, addr + len, true); low_taken(addr, addr + len); }
         if (LARGE_INTEGER size; image && !(off & 0xFFF) && GetFileSizeEx(image, &size) && (u64)size.QuadPart > off) {
             // The page that the file ends in, and what is behind, is private memory as before.
@@ -3354,7 +3378,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
                 // Small ones in a huge reservation, which is a heap, are not worth it.
                 MEMORY_BASIC_INFORMATION room{};
                 if (!anon || len >= 0x10000 || (VirtualQuery((void*)addr, &room, sizeof room) && room.State == MEM_RESERVE && room.RegionSize < LAZY_MIN)) carve(addr, addr + len);
-                if (sparse) { vm_decommit(addr, len); reserve_free(addr, addr + len); }
+                if (sparse || (memfd && !ours)) { vm_decommit(addr, len); reserve_free(addr, addr + len); } // of a memfd: nobody is to see zeros first
                 else if (!vm_commit(addr, len, anon ? prot : (prot | 2))) return L_ENOMEM;
                 base = addr;
                 // Views of a memfd cannot be decommitted.
@@ -3926,6 +3950,7 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         return (long long)a1;
     }
     case 319: { // memfd_create
+        if (a1 & 0xffffffff & ~(a1 & 4 ? 0xfc00001full : 0x1bull)) return L_EINVAL;
         std::string name((const char*)a0 ? (const char*)a0 : "memfd");
         FdObj obj;
         obj.guest_path = "/memfd:" + name;
@@ -4056,7 +4081,15 @@ static u64 dispatch_inner(Ctx* c) {
         LARGE_INTEGER t0;
         if (slow) QueryPerformanceCounter(&t0);
         std::string opened = slow && nr == 257 && r[6] ? (const char*)r[6] : "";
+        long long* noted = nullptr;
+        if (show) {
+            if (!trail()) trail() = new Trail{};
+            noted = trail()->call[trail()->n++ % 40];
+            const u64 now[] = {nr, r[7], r[6], r[2], r[10], r[8], r[9]};
+            for (int i = 0; i < 7; i++) noted[i] = (long long)now[i];
+        }
         long long ret = sys(c, nr, r[7], r[6], r[2], r[10], r[8], r[9]);
+        if (noted) noted[7] = ret;
         if (slow && nr != 202 && nr != 232 && nr != 281 && nr != 16 && nr != 230 && nr != 7 && nr != 271 && nr != 61) {
             static std::atomic<i64> all[512], times[512], said{0};
             LARGE_INTEGER t1;
@@ -4089,7 +4122,7 @@ static u64 dispatch_inner(Ctx* c) {
         return lookup_or_translate(c->next_rip);
     }
     case K_SIGDELIVER:
-        if (static const bool show_it = getenv("X86DBT_SEGV") != nullptr; show_it && (c->pending_sig == 4 || c->pending_sig == 8 || (c->pending_sig == 11 && c->fault_addr >= 0x10000))) show_crash(c);
+        if (static const bool show_it = getenv("X86DBT_SEGV") != nullptr; show_it && (c->pending_sig == 4 || c->pending_sig == 8 || (c->pending_sig == 11 && (c->fault_addr >= 0x10000 || atoi(getenv("X86DBT_SEGV")) > 1)))) show_crash(c);
         return deliver_signal_frame(c, (int)c->pending_sig, c->fault_addr, c->fault_rip, c->fault_err, 0);
     case K_HOOK: return kept_enter(c);
     case K_STORE: { // see g_code_filter; goes on with the instruction itself, which may be an exception all the same
@@ -4113,7 +4146,14 @@ static u64 dispatch_inner(Ctx* c) {
     }
     case K_FAULT: { // int3, ud2, hlt: how a program gives up, or hands over to its own crash reporter
         u64 at = c->next_rip;
-        bool trap = *(u8*)at == 0xCC, ud2 = *(u8*)at == 0x0F;
+        bool trap = *(u8*)at == 0xCC, hlt = *(u8*)at == 0xF4, ud2 = !trap && !hlt; // or no instruction at all
+        if (SimpleVma v; ud2 && *(u8*)at != 0x0F && find_vma(at, &v) && !(v.prot & 4)) { // data, which a real processor would not run
+            c->fault_code = 2; // SEGV_ACCERR
+            fprintf(stderr, "[dbt] %s jumped to %llx, which is not code (%s)\n", g_comm, (unsigned long long)at, v.label.c_str());
+            if (getenv("X86DBT_SEGV")) { c->fault_rip = c->fault_addr = at; show_crash(c); }
+            return deliver_signal_frame(c, 11, at, at, 0x15, 0);
+        }
+        if (const char* e = getenv("X86DBT_SEGV"); e && atoi(e) > 1) { u64 was = c->fault_rip; c->fault_rip = at; show_crash(c); c->fault_rip = was; }
         c->fault_code = trap ? 0x80 : ud2 ? 2 : 0x80; // SI_KERNEL, ILL_ILLOPN, SI_KERNEL
         return deliver_signal_frame(c, trap ? 5 : ud2 ? 4 : 11, ud2 ? at : 0, at + trap, 0, 0);
     }
@@ -4174,7 +4214,7 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS* ep) {
     }
 
     // Another thread just made it writable, or has it cleared by madvise at this moment.
-    if (code == EXCEPTION_ACCESS_VIOLATION && wait_for_renewal(ep->ExceptionRecord->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] < 2 && wait_for_renewal(ep->ExceptionRecord->ExceptionInformation[1], ep->ExceptionRecord->ExceptionInformation[0] == 1)) return EXCEPTION_CONTINUE_EXECUTION;
 
     // 1b. Demand-page commit for lazy MAP_NORESERVE / large anonymous reservations
     if (code == EXCEPTION_ACCESS_VIOLATION) {

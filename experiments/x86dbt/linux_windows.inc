@@ -118,7 +118,15 @@ static void app_config(bool always = true) {
         RECT c;
         GetClientRect(home, &c);
         int w = c.right & ~1, h = (c.bottom - bar_height(home)) & ~1;
-        if (IsIconic(home) || w < 100 || h < 100) return;
+        if (IsIconic(home)) { // what it will have when it is back; without a size no app would get a tab
+            WINDOWPLACEMENT p{sizeof p};
+            GetWindowPlacement(home, &p);
+            SIZE around = frame_size(home, 0, 0);
+            RECT n = p.rcNormalPosition;
+            if (MONITORINFO mi{sizeof mi}; (p.flags & WPF_RESTORETOMAXIMIZED) && GetMonitorInfoA(MonitorFromRect(&n, MONITOR_DEFAULTTONEAREST), &mi)) n = mi.rcWork;
+            w = (n.right - n.left - around.cx) & ~1, h = (n.bottom - n.top - around.cy) & ~1;
+        }
+        if (w < 100 || h < 100) return;
         return say({w, h, MulDiv(160, GetDpiForWindow(home), 96), 1});
     }
     RECT area;

@@ -2198,6 +2198,7 @@ static int pts_number(const std::string& gp) { // of /dev/pts/<n>, or -2
 }
 static long long pty_open(int n, bool noctty, FdObj* o);
 static bool is_fifo(const NetSock& s);
+static bool is_event(const NetSock& s);
 static long long fifo_open_guest(HANDLE h, u32 acc, bool nonblock, FdObj* o);
 static long long pty_ioctl_guest(const std::shared_ptr<NetSock>& s, u32 op, u64 arg);
 static bool pty_stat(const std::string& gp, LinuxStat64* st) { // the same for the name as for a descriptor: ttyname() compares
@@ -2392,6 +2393,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         if (o.is_devnull) { st->st_mode = 0020666; st->st_rdev = 0x103; st->st_ino = 4; return 0; }
         if (o.net && pty_stat(o.guest_path, st)) return 0;
         if (o.net && is_fifo(*o.net)) return file_stat(-100, o.guest_path.c_str(), 0, st);
+        if (o.net && is_event(*o.net)) { st->st_mode = 0600; st->st_ino = 6; return 0; }
         if (o.net) { st->st_mode = 0140777; st->st_ino = 5; return 0; }
         if (o.is_pipe) { st->st_mode = 0010600; st->st_ino = (u64)o.h; return 0; }
         if (o.is_vfile) { st->st_mode = 0100444; return 0; }
@@ -2699,6 +2701,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         if (stack) c->gpr[4] = stack;
         if (flags & 0x00080000) { c->fs_base = tls; TlsSetValue(g_tls_fs_slot, (LPVOID)tls); }
         if (flags & 0x01000000) *(u32*)ctid = (u32)pid;
+        for (Swap& x : g_swaps) { x.from = x.to = 0; x.owner = 0; }
         st_blocks = 0; st_guest_bytes = 0; st_host_bytes = 0; st_syscalls = 0; st_xlate_ticks = 0;
         for (auto& e : st_exits) e = 0;
         start_process_threads();
@@ -3004,7 +3007,42 @@ static bool mem_sys(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, long long* ret) {
     return done((long long)n);
 }
 
+// May the program itself write to all of it?
+static bool may_write(u64 addr, u64 len) {
+    for (u64 at = addr, end = addr + len; at < end;) {
+        SimpleVma v;
+        if (find_vma(at, &v)) {
+            if (!(v.prot & 2)) return false;
+            at = v.end;
+            continue;
+        }
+        MEMORY_BASIC_INFORMATION mi; // not on the list: at least there is something
+        if (!VirtualQuery((void*)at, &mi, sizeof mi) || mi.State == MEM_FREE) return false;
+        at = (at & ~0xFFFull) + 0x1000;
+    }
+    return true;
+}
+// Does a system call have an address for its answer where it cannot be put? Those with one of a fixed size, apart from
+// those that are asked for all the time. Chromium's processes end if getrlimit() writes to read-only memory.
+static bool bad_answer(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
+    u64 at = 0, len = 0;
+    switch (nr) {
+    case 97: at = a1; len = 16; break;             // getrlimit
+    case 302: if (a3) { at = a3; len = 16; } break; // prlimit64
+    case 63: at = a0; len = 390; break;            // uname
+    case 98: at = a1; len = 144; break;            // getrusage
+    case 99: at = a0; len = 112; break;            // sysinfo
+    case 100: if (a0) { at = a0; len = 32; } break; // times
+    case 22: case 293: at = a0; len = 8; break;    // pipe, pipe2
+    case 318: at = a0; len = a1; break;            // getrandom
+    case 4: case 5: case 6: at = a1; len = 144; break; // stat, fstat, lstat
+    case 262: at = a2; len = 144; break;           // newfstatat
+    }
+    return len && !may_write(at, len);
+}
+
 static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long long* ret) {
+    if (bad_answer(nr, a0, a1, a2, a3)) { *ret = -14; return true; }
     (void)a5;
     struct Iov { u64 base, len; };
     if ((nr <= 1 || nr == 8 || nr == 17 || nr == 18) && mem_sys(nr, a0, a1, a2, a3, ret)) return true;
@@ -3123,7 +3161,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             u64* val = (u64*)iov[0].base;
             for (;;) {
                 {
-                    std::lock_guard<std::mutex> lk(v.ev->mu);
+                    std::unique_lock<std::mutex> lk(v.ev->mu);
+                    if (v.ev->moved) { lk.unlock(); return posix_sys(c, nr, a0, a1, a2, a3, a4, a5, ret); } // another process has it, too
                     if (!rd) { v.ev->count += *val; v.ev->waiters.wake(); RET(8); }
                     if (v.ev->count) { *val = v.ev->semaphore ? 1 : v.ev->count; v.ev->count -= *val; RET(8); }
                 }
@@ -3320,6 +3359,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(-25);
     }
     case 22: case 293: { // pipe, pipe2
+        if (nr == 293 && (a1 & 0xffffffff & ~02044000ull)) RET(-22);
         // Not CreatePipe: it opens pipes relative to a handle that a cloned process lacks.
         static std::atomic<u32> serial{0};
         SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
@@ -3343,6 +3383,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         RET(0);
     }
     case 32: case 33: case 292: { // dup, dup2, dup3
+        if (nr == 292 && (a2 & 0xffffffff & ~02000000ull)) RET(-22);
         std::lock_guard<std::mutex> lk(g_fd_mu);
         auto it = g_fds.find((int)a0);
         if (it == g_fds.end()) RET(-9);

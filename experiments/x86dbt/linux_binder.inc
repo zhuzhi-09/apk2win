@@ -916,6 +916,21 @@ static HANDLE root_process() { // for giving it our handles
     return h;
 }
 
+// An eventfd that another process is to have moves to the first process (linux_event.inc), for all who have it here.
+static bool move_event_locked(std::shared_ptr<EventFd> e) { // under g_fd_mu
+    std::lock_guard<std::mutex> lk(e->mu);
+    auto s = std::make_shared<NetSock>();
+    i64 id = net_call({N_EVENT, 0, (i64)e->count, e->semaphore}).ret;
+    if (id < 0) return false;
+    s->id = (int)id;
+    s->family = EVENT_FAMILY;
+    for (auto& kv : g_fds) if (kv.second.ev == e) { kv.second.ev = nullptr; kv.second.net = s; }
+    e->moved = true;
+    e->count = 0;
+    e->waiters.wake(); // they look again
+    return true;
+}
+
 // Makes a descriptor ready for another process.
 static bool pack_fd(int fd, u64 at, std::pair<FdWire, Bytes>* out) {
     std::lock_guard<std::mutex> lk(g_fd_mu);
@@ -926,6 +941,7 @@ static bool pack_fd(int fd, u64 at, std::pair<FdWire, Bytes>* out) {
         u64 n = (std::max<u64>(o.memfd_size, 1) + 0xFFFF) & ~0xFFFFull;
         o.section = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, (DWORD)(n >> 32), (DWORD)n, nullptr);
     }
+    if (o.ev && !move_event_locked(o.ev)) return false;
     FdWire w{};
     w.at = at;
     HANDLE me = GetCurrentProcess(), root = root_process();

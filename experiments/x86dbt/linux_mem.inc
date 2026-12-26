@@ -784,10 +784,35 @@ static long long guest_mremap(u64 old_addr, u64 old_size, u64 new_size, u64 flag
 // MADV_DONTNEED: private anonymous memory reads as zeros afterwards. Shared memory and file
 // mappings keep their content, which is what Linux would show again.
 static std::mutex g_renew_mu; // held while memory is not there for a moment: other threads that touch it wait
-static bool wait_for_renewal(u64 addr) {
-    std::lock_guard<std::mutex> lk(g_renew_mu);
-    MEMORY_BASIC_INFORMATION mi;
-    return VirtualQuery((void*)addr, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE);
+// mmap(MAP_FIXED) over memory in use is one step for the other threads of Linux; here the old goes before the new is there.
+// Chromium has its libraries' read-only data, which all of it uses, become shared memory like that.
+struct Swap { std::atomic<u64> from, to; std::atomic<DWORD> owner; };
+static Swap g_swaps[8];
+static std::atomic<u32> g_swap_count{0}; // of beginnings and ends
+struct SwapScope {
+    Swap* s = nullptr;
+    void begin(u64 from, u64 to) {
+        for (Swap& x : g_swaps) if (DWORD none = 0; x.owner.compare_exchange_strong(none, GetCurrentThreadId())) { x.from = from; x.to = to; s = &x; g_swap_count++; return; }
+    }
+    ~SwapScope() { if (s) { s->from = s->to = 0; s->owner = 0; g_swap_count++; } }
+};
+static bool wait_for_renewal(u64 addr, bool write) {
+    u64 end = GetTickCount64() + 5000;
+    for (;;) { // without a lock: the one who swaps may need what this thread holds
+        u32 seen = g_swap_count;
+        bool busy = false;
+        for (Swap& x : g_swaps) if (addr >= x.from && addr < x.to && x.owner && x.owner != GetCurrentThreadId()) busy = true;
+        if (!busy) {
+            std::lock_guard<std::mutex> lk(g_renew_mu);
+            MEMORY_BASIC_INFORMATION mi;
+            if (VirtualQuery((void*)addr, &mi, sizeof mi) && mi.State == MEM_COMMIT) {
+                if (mi.Protect == PAGE_READWRITE || mi.Protect == PAGE_EXECUTE_READWRITE) return true;
+                if (!write && (mi.Protect == PAGE_READONLY || mi.Protect == PAGE_WRITECOPY || mi.Protect == PAGE_EXECUTE_READ || mi.Protect == PAGE_EXECUTE_WRITECOPY)) return true;
+            }
+        }
+        if ((!busy && seen == g_swap_count) || GetTickCount64() > end) return false; // else it went on meanwhile
+        Sleep(0);
+    }
 }
 
 static void zero_anonymous(u64 addr, u64 end) { // whole pages

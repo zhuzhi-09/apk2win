@@ -36,7 +36,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * The part of the desktop that has to run inside Android: a program of its own, started by android-init.c
- * with app_process. It begins as root, for the network, and goes on as the shell. For now it tells Android of the network
+ * with app_process. It begins as root, for the network, and goes on as a part of the system. For now it tells Android of the network
  * of Windows, as an Ethernet (dbt.exe has put its addresses into properties, see linux_android.inc),
  * and shares the clipboard with it.
  */
@@ -148,18 +148,19 @@ public final class Desktop {
     static void shareClipboard(Context context) {
         try {
             link = Os.open("/dev/x86dbt", OsConstants.O_RDWR | OsConstants.O_CLOEXEC, 0);
-            // From here on this is the shell, which may see the clipboard without having a window, and little else.
-            Os.class.getMethod("setgid", int.class).invoke(null, Process.SHELL_UID);
-            Os.class.getMethod("setuid", int.class).invoke(null, Process.SHELL_UID);
-            Context shell = new ContextWrapper(context) {
-                @Override public String getPackageName() { return "com.android.shell"; }
-                @Override public String getOpPackageName() { return "com.android.shell"; }
-                @Override public AttributionSource getAttributionSource() { return new AttributionSource.Builder(Process.SHELL_UID).setPackageName("com.android.shell").build(); }
+            // From here on this is a part of the system, not root: it may see the clipboard without having a window, and make
+            // displays that also show what must not be recorded (a page to log in or to pay would be black in its window).
+            Os.class.getMethod("setgid", int.class).invoke(null, Process.SYSTEM_UID);
+            Os.class.getMethod("setuid", int.class).invoke(null, Process.SYSTEM_UID);
+            Context system = new ContextWrapper(context) {
+                @Override public String getPackageName() { return "android"; }
+                @Override public String getOpPackageName() { return "android"; }
+                @Override public AttributionSource getAttributionSource() { return new AttributionSource.Builder(Process.SYSTEM_UID).setPackageName("android").build(); }
             };
-            clipboard = ClipboardManager.class.getConstructor(Context.class, Handler.class).newInstance(shell, new Handler(Looper.getMainLooper()));
+            clipboard = ClipboardManager.class.getConstructor(Context.class, Handler.class).newInstance(system, new Handler(Looper.getMainLooper()));
             clipboard.addPrimaryClipChangedListener(Desktop::copiedInAndroid);
             Handler main = new Handler(Looper.getMainLooper());
-            try { windows = new Windows(shell, main, link); } catch (Exception | LinkageError e) { Log.w(TAG, "no windows for apps", e); }
+            try { windows = new Windows(system, main, link); } catch (Exception | LinkageError e) { Log.w(TAG, "no windows for apps", e); }
             new Thread(() -> listen(main), "link").start();
         } catch (Exception e) { Log.w(TAG, "no clipboard", e); }
     }
