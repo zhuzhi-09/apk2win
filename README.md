@@ -25,8 +25,8 @@
 | 结果 | 应用 |
 |---|---|
 | 能用，或能刷视频、进游戏 | 酷安、PiliPlus、Termux、LibChecker、Breezy Weather、PixelWorld、抖音、Minecraft 1.19、Brave、StreetComplete |
-| 能打开，只看到首页、登录页或协议页 | 微信、支付宝、淘宝、B 站、百度地图、WPS、QQ 音乐、网易云音乐、Telegram、Signal、Element、K-9、AntennaPod、NewPipe、Organic Maps、VLC、mpv、LocalSend、RetroArch、Firefox、KOReader、知乎、美团、菜鸟、Keep、Mihon、OsmAnd |
-| 用不了 | 只有 32 位库的应用（例如京东官网包）、优酷（自己检查设备后退出）、快手（第一次能用，之后每次启动约 10 秒就退出） |
+| 能打开，只看到首页、登录页或协议页 | 微信、支付宝、淘宝、B 站、百度地图、WPS、QQ 音乐、网易云音乐、Telegram、Signal、Element、K-9、AntennaPod、NewPipe、Organic Maps、VLC、mpv、LocalSend、RetroArch、Firefox、KOReader、知乎、美团、菜鸟、Keep、Mihon、OsmAnd、铁路 12306、得物、番茄小说、米家 |
+| 用不了 | 只有 32 位库的应用（例如京东官网包，应用宝网页上的小红书、拼多多、大众点评、滴滴）、优酷（自己检查设备后退出）、快手（第一次能用，之后每次启动约 10 秒就退出）、个人所得税（启动就退出） |
 
 “能打开”只说明启动了，没有逐个功能测过。登录、支付、扫码、摄像头这类功能大多没有试。
 

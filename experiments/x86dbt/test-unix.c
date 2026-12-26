@@ -6,6 +6,8 @@
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sched.h>
+#include <signal.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -178,6 +180,11 @@ static void refused(void) {
     check("no memory at all", syscall(SYS_getrlimit, 6, 0x1000) < 0 ? errno : 0, EFAULT);
     check("pipe2, in order", syscall(SYS_pipe2, pipes, 0), 0);
     close(((int *)pipes)[0]); close(((int *)pipes)[1]);
+    int st = -1;
+    long k = syscall(SYS_clone, SIGCHLD | CLONE_CHILD_SETTID | CLONE_PARENT_SETTID, NULL, NULL, NULL, 0); /* the numbers go nowhere, and that is no error */
+    if (!k) _exit(5);
+    waitpid(k, &st, 0);
+    check("a child whose number goes nowhere", WEXITSTATUS(st), 5);
     munmap(p, 0x20000);
 }
 

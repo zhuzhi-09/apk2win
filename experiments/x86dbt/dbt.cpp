@@ -635,9 +635,9 @@ static void ensure_slab_committed(CodeSlab& s, size_t need) {
     if (s.committed_end - s.cur >= (ptrdiff_t)need) return;
     u64 want = ((u64)(s.cur + need) - (u64)s.committed_end + SLAB_COMMIT_CHUNK - 1) & ~(SLAB_COMMIT_CHUNK - 1);
     if (s.committed_end + want > s.end) want = (u64)(s.end - s.committed_end);
-    if (want == 0 || !VirtualAlloc(s.committed_end, want, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
-        die("VirtualAlloc commit code slab failed (%lu)", GetLastError());
+    if (want && !VirtualAlloc(s.committed_end, want, MEM_COMMIT, PAGE_EXECUTE_READWRITE)) die("VirtualAlloc commit code slab failed (%lu)", GetLastError());
     s.committed_end += want;
+    if (s.committed_end - s.cur < (ptrdiff_t)need) die("a code slab is full");
 }
 
 // Allocate or reuse a 32 MiB code cache slab within ±1.25 GiB of `guest` so RIP-relative
@@ -670,11 +670,13 @@ static bool slab_in_reach(u64 base, u64 guest) {
     return dist > -(i64)0x50000000 && dist < (guest < LOW_END && base >= LOW_END ? (i64)0x60000000 : (i64)0x50000000);
 }
 
-static CodeSlab& get_slab_for(u64 guest) {
+// `need`: how much is going to be written at most. A whole region of Berberis takes up to half a megabyte.
+static CodeSlab& get_slab_for(u64 guest, size_t need) {
+    const i64 room = SLAB_FULL + (i64)need;
     for (auto& s : g_slabs) {
-        if (s.frozen || s.end - s.cur < SLAB_FULL) continue;
+        if (s.frozen || s.end - s.cur < room) continue;
         if (slab_in_reach((u64)s.base, guest)) {
-            ensure_slab_committed(s, 65536);
+            ensure_slab_committed(s, need);
             return s;
         }
     }
@@ -697,7 +699,7 @@ static CodeSlab& get_slab_for(u64 guest) {
         }
     }
     // No room near: any slab will do, only that instructions with RIP-relative operands get longer.
-    for (auto& s : g_slabs) if (!mem && !s.frozen && s.end - s.cur >= SLAB_FULL) { ensure_slab_committed(s, 65536); return s; }
+    for (auto& s : g_slabs) if (!mem && !s.frozen && s.end - s.cur >= room) { ensure_slab_committed(s, need); return s; }
     if (!mem) mem = (u8*)VirtualAlloc(nullptr, SLAB_SIZE, MEM_RESERVE, PAGE_NOACCESS);
     if (!mem) die("VirtualAlloc reserve code slab near %llx failed (%lu)", (unsigned long long)guest, GetLastError());
     if (!VirtualAlloc(mem, SLAB_COMMIT_CHUNK, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
@@ -707,6 +709,7 @@ static CodeSlab& get_slab_for(u64 guest) {
     e.b(0xFF); e.b(0x25); e.d32(0); e.d64(THUNK); // a 14-byte `jmp qword ptr [rip + 0]; dq THUNK`
     emit_pads(e, slab);
     slab.cur = e.p;
+    ensure_slab_committed(slab, need);
     g_slabs.push_back(std::move(slab));
     return g_slabs.back();
 }
@@ -1366,10 +1369,9 @@ static u64 translate_locked(u64 guest) {
     u64 noticed = ~0ull; // the page where a change would be noticed
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
-    CodeSlab& slab = get_slab_for(guest);
     // A piece of Berberis' code from the file is translated as a whole: what it jumps to in itself needs no stubs.
     const u64 region = kept_end(guest); // where it ends, or 0
-    if (region) ensure_slab_committed(slab, 65536 + (size_t)(region - guest) * 8);
+    CodeSlab& slab = get_slab_for(guest, 65536 + (region ? (size_t)(region - guest) * 8 : 0));
     struct Inside { u8* field; u64 target; };
     static std::vector<Inside> inside;
     inside.clear();
@@ -3671,8 +3673,8 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
         child->sigmask = c->sigmask;
         child->tid = (u64)InterlockedIncrement(&g_sh->next_id);
         memcpy((void*)child->xsave_ptr, (void*)c->xsave_ptr, 0x1000);
-        if (flags & 0x00100000) *(u32*)ptid = (u32)child->tid; // CLONE_PARENT_SETTID
-        if (flags & 0x01000000) *(u32*)ctid = (u32)child->tid; // CLONE_CHILD_SETTID
+        if ((flags & 0x00100000) && ptid) *(u32*)ptid = (u32)child->tid; // CLONE_PARENT_SETTID; no address is no error
+        if ((flags & 0x01000000) && ctid) *(u32*)ctid = (u32)child->tid; // CLONE_CHILD_SETTID
         if (flags & 0x00200000) child->clear_child_tid = ctid; // CLONE_CHILD_CLEARTID
         auto* ts = new ThreadStart{child, c->next_rip};
         DWORD winid = 0;

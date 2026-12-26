@@ -2199,6 +2199,7 @@ static int pts_number(const std::string& gp) { // of /dev/pts/<n>, or -2
 static long long pty_open(int n, bool noctty, FdObj* o);
 static bool is_fifo(const NetSock& s);
 static bool is_event(const NetSock& s);
+static bool may_write(u64 addr, u64 len);
 static long long fifo_open_guest(HANDLE h, u32 acc, bool nonblock, FdObj* o);
 static long long pty_ioctl_guest(const std::shared_ptr<NetSock>& s, u32 op, u64 arg);
 static bool pty_stat(const std::string& gp, LinuxStat64* st) { // the same for the name as for a descriptor: ttyname() compares
@@ -2700,7 +2701,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
         c->clear_child_tid = (flags & 0x00200000) ? ctid : 0;
         if (stack) c->gpr[4] = stack;
         if (flags & 0x00080000) { c->fs_base = tls; TlsSetValue(g_tls_fs_slot, (LPVOID)tls); }
-        if (flags & 0x01000000) *(u32*)ctid = (u32)pid;
+        if ((flags & 0x01000000) && may_write(ctid, 4)) *(u32*)ctid = (u32)pid; // Linux does not mind if it cannot
         for (Swap& x : g_swaps) { x.from = x.to = 0; x.owner = 0; }
         st_blocks = 0; st_guest_bytes = 0; st_host_bytes = 0; st_syscalls = 0; st_xlate_ticks = 0;
         for (auto& e : st_exits) e = 0;
@@ -2716,7 +2717,7 @@ static long long do_fork(Ctx* c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 t
     }
     CloseHandle(pi.thread);
     { std::lock_guard<std::mutex> lk(g_child_mu); g_children[pid] = pi.process; }
-    if (flags & 0x00100000) *(u32*)ptid = (u32)pid;
+    if ((flags & 0x00100000) && may_write(ptid, 4)) *(u32*)ptid = (u32)pid;
     return pid;
 }
 
