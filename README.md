@@ -14,19 +14,19 @@
 
 - 约 16 秒启动到桌面（在下面这台测试机上）。
 - 每个应用一个窗口或标签页，可以改大小、放进任务栏；关机、收起、最近任务都在标题栏。
-- 键盘、中文输入法、鼠标、滚轮、剪贴板、声音都接到了 Windows；把 APK 拖到窗口上就会安装。
+- 键盘、中文输入法、鼠标、滚轮、剪贴板、声音都接到了 Windows；把 APK 拖到主屏幕上就会安装。
 - 显卡加速的 OpenGL ES 3.0；系统解码的视频可以直接显示。
 - 翻译好的代码会保存下来，应用第二次启动快得多。
 - 网络可以和 Windows 共用地址，也可以给安卓单独的地址（NAT 或直通）。
 - `adb` 和真机一样，在开发者选项里打开。
 
-### 试过的应用（2026 年 12 月 25–26 日）
+### 试过的应用（2026 年 12 月 25–27 日）
 
 | 结果 | 应用 |
 |---|---|
-| 能用，或能刷视频、进游戏 | 酷安、PiliPlus、Termux、LibChecker、Breezy Weather、PixelWorld、抖音、Minecraft 1.19 |
-| 能打开，只看到首页、登录页或协议页 | 微信、支付宝、淘宝、B 站、百度地图、WPS、QQ 音乐、网易云音乐、Telegram、Signal、Element、K-9、AntennaPod、NewPipe、Organic Maps、VLC、mpv、LocalSend、RetroArch、Firefox、KOReader |
-| 用不了 | 只有 32 位库的应用（例如京东官网包）、优酷（自己检查设备后退出） |
+| 能用，或能刷视频、进游戏 | 酷安、PiliPlus、Termux、LibChecker、Breezy Weather、PixelWorld、抖音、Minecraft 1.19、Brave、StreetComplete |
+| 能打开，只看到首页、登录页或协议页 | 微信、支付宝、淘宝、B 站、百度地图、WPS、QQ 音乐、网易云音乐、Telegram、Signal、Element、K-9、AntennaPod、NewPipe、Organic Maps、VLC、mpv、LocalSend、RetroArch、Firefox、KOReader、知乎、美团、菜鸟、Keep、Mihon、OsmAnd |
+| 用不了 | 只有 32 位库的应用（例如京东官网包）、优酷（自己检查设备后退出）、快手（第一次能用，之后每次启动约 10 秒就退出） |
 
 “能打开”只说明启动了，没有逐个功能测过。登录、支付、扫码、摄像头这类功能大多没有试。
 
@@ -64,7 +64,9 @@ python tools\extract-android16-rootfs.py
 .\experiments\x86dbt\android.ps1
 ```
 
-从全新解出来的系统启动，第一次约 45 秒到桌面，之后越来越快，稳定后约 16 秒。系统一开始是英文，在设置里可以换成中文。
+从全新解出来的系统启动，第一次约 45 秒到桌面，之后越来越快，稳定后约 16 秒。语言一开始跟随 Windows 的区域格式，在设置里可以换。
+
+**怎么用、出了问题怎么办，见[使用手册](docs/manual.md)。**
 
 ### 操作
 
@@ -75,7 +77,7 @@ python tools\extract-android16-rootfs.py
 | 滚轮 | 滚动 |
 | Esc、鼠标侧键、标题栏的箭头 | 返回 |
 | 把标签拖出标题栏 | 变成单独的窗口 |
-| 把 `.apk` 拖到窗口上 | 安装 |
+| 把 `.apk` 拖到主屏幕上 | 安装 |
 
 ### 网络
 
@@ -108,7 +110,7 @@ Windows 进程 dbt.exe（每个安卓进程对应一个）
 - 没有 Google Play 服务。依赖它的登录和推送用不了。
 - 应用能如实看到这是 x86 设备、测试版系统、SELinux 不强制。会检查这些的应用可能拒绝运行，我们不伪装，也不绕过应用的保护。
 - 只有 OpenGL ES 3.0，没有显卡加速的 Vulkan。
-- 摄像头、蓝牙、定位、指纹没有。
+- 没有麦克风、摄像头、蓝牙、定位、指纹和传感器。
 - 应用装好后的头几分钟会比较卡，因为代码要边跑边翻译。
 
 ## 仓库里还有什么

@@ -2675,7 +2675,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
   - 没有自己的协议栈，也没有虚拟网卡：连接仍由 Windows 建立，走哪条线路也由它决定（代理照常有效），只在主进程里换地址。所以直通模式下 MAC 和 Windows 相同，访问外网时对方看到的也和 Windows 一样；只有局域网内的 TCP 连接和指定了端口的 UDP 用自己的地址。
   - 安卓的 127.0.0.1 在后两种模式里是 127.77.0.1，和 Windows 的分开。UDP 在 NAT 里像路由器一样换端口（`box_port` 是安卓以为的端口）。直通时回环地址和另一个地址之间的 UDP，Windows 不让发，走第二个 socket（`box_other`）。
   - 直通要给网卡加第二个地址：`network.ps1 bridge` 找一个没人用的（.240 往下），弹窗要管理员确认；`SkipAsSource`，Windows 自己不用它；网卡用 DHCP 时先打开 `dhcpstaticipcoexistence`。`network.ps1 remove` 撤销。**加地址这一步没有真的执行过**，只试了找地址；直通的逻辑是借用现有地址测的。
-  - 只有 IPv4。NAT 里 adb 用 `adb connect 127.77.0.2:5555`（没有试过）。NAT 不把组播传出去。
+  - 只有 IPv4。NAT 和直通里 adb 应当用 `adb connect 127.77.0.1:5555`，因为 adbd 只监听回环地址（没有试过；以前这里写的 127.77.0.2 是错的）。NAT 不把组播传出去。
   - 测试：`test-box.ps1`/`test-box.py`（在 Ubuntu 里跑，Windows 是另一方），NAT 已加进回归。`X86DBT_NET=nat` 或 `"bridge 地址"` 临时指定。
 - **抖音第二次启动就崩溃**：YV12 缓冲少了内存。安卓规定颜色平面的行宽是 16 的倍数，minigbm 按 64 对齐算好了，我们为了 SwiftShader 又改回真实宽度（720 宽的视频是 360，应该是 368 或更多），应用写到末尾就越界。现在 8 位的缓冲不改（`linux_drm.inc`，`CREATE_DUMB`）。以前颜色平面的行也是错开的。
 - **开机动画跑到右边**：动画按整个显示器画；安卓在开机中途自己套用上次的窗口大小，之后只剩左上角那块。那时我们的服务还没有启动，改不了投影，所以窗口保留最后一张好的画面，直到动画结束（`Shared::boot_picture`、`gl_show`）。靠安卓日志里 “Display with ID 0 updated” 这行判断时机。
@@ -2735,6 +2735,7 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 
 注意：
 
+- 使用手册在 `docs/manual.md`（12-27，对照代码核对过）。核对时发现、还没改的：应用的窗口不接受拖进来的 APK，只有主屏幕接受；从 `bridge` 直接换成别的方式，加的地址会留在网卡上。
 - 有标签页时，`input tap` 不带 `-d <屏幕号>` 会点到主屏幕上；屏幕号从 `dumpsys activity activities` 里查。
 - `uiautomator dump` 挂住过一次（菜鸟的权限框），要用 `timeout` 包着。
 - 启动器的 RenderThread 在一次开机时崩溃过（`libhwui`，空指针），之后没有重现，原因不明。
