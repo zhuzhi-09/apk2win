@@ -2993,16 +2993,23 @@ static bool make_virtual_file(const std::string& gp, std::string& out) {
             out.push_back('\n');
         };
         out.clear();
+        u64 at = STACK_TOP - g_stack_size; // the stack comes in its place, too, without what the program made of parts of it
+        auto stack_to = [&](u64 end) {
+            end = std::min(end, STACK_TOP);
+            if (at < end) line(at, end, 3, 'p', 0, 0, "[stack]", end == STACK_TOP ? 7 : 0);
+            at = std::max(at, end);
+        };
         {
             std::lock_guard<std::mutex> lk(g_vm_mu);
             out.reserve(g_simple_vmas.size() * 100 + 200);
             for (size_t i = 0; i < g_simple_vmas.size(); i++) {
                 SimpleVma v = g_simple_vmas[i]; // private memory next to its like is one, as in Linux
                 for (; i + 1 < g_simple_vmas.size(); i++) if (const SimpleVma& n = g_simple_vmas[i + 1]; v.kind == VMA_ANON && n.kind == VMA_ANON && n.start == v.end && n.prot == v.prot && n.label == v.label) v.end = n.end; else break;
+                if (v.end > at) { stack_to(v.start); at = std::max(at, v.end); }
                 if (v.start < v.end) line(v.start, v.end, v.prot, v.kind == VMA_SHARED ? 's' : 'p', v.off, v.ino, v.label.data(), std::min<size_t>(v.label.size(), 180));
             }
         }
-        line(STACK_TOP - g_stack_size, STACK_TOP, 3, 'p', 0, 0, "[stack]", 7);
+        stack_to(STACK_TOP);
         return true;
     }
     if (gp == "/proc/cpuinfo") {
@@ -3789,21 +3796,6 @@ static long long sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64
             c->altstack_flags = (u32)ss->ss_flags;
             c->altstack_size = ss->ss_size;
         }
-        return 0;
-    }
-    case 137: case 138: { // statfs / fstatfs
-        u64* sf = (u64*)a1;
-        memset(sf, 0, 120);
-        sf[0] = nr == 137 && !strncmp((const char*)a0, "/sys/fs/selinux", 15) ? 0xF97CFF8C : nr == 137 && !strncmp((const char*)a0, "/sys/fs/bpf", 11) ? 0xCAFE4A11 : 0xEF53; // SELINUX_MAGIC, BPF_FS_MAGIC, EXT4_SUPER_MAGIC
-        sf[1] = 4096;     // f_bsize
-        ULARGE_INTEGER avail{}, total{}; // apt looks at this before it installs
-        GetDiskFreeSpaceExA(g_rootfs.empty() ? nullptr : g_rootfs.c_str(), &avail, &total, nullptr);
-        sf[2] = total.QuadPart / 4096;         // f_blocks
-        sf[3] = sf[4] = avail.QuadPart / 4096; // f_bfree, f_bavail
-        sf[5] = 100000;   // f_files
-        sf[6] = 50000;    // f_ffree
-        sf[8] = 255;      // f_namelen
-        sf[9] = 4096;     // f_frsize
         return 0;
     }
     case 140: return 20; // getpriority

@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <sys/socket.h>
@@ -114,7 +115,7 @@ static void events(void) {
         v = 5;
         if (write(got[1], &v, 8) != 8) _exit(5);
         struct pollfd p = {got[0], POLLIN, 0};
-        if (poll(&p, 1, 5000) != 1 || read(got[0], &v, 8) != 8 || v != 7) _exit(6);
+        for (int sum = 0; sum < 7; sum += (int)v) if (poll(&p, 1, 5000) != 1 || read(got[0], &v, 8) != 8 || v > 7) _exit(6); /* 3 and 4, or both at once */
         v = 9; write(got[0], &v, 8);
         _exit(0);
     }
@@ -188,7 +189,59 @@ static void refused(void) {
     munmap(p, 0x20000);
 }
 
+/* What /proc says of itself: the kind of file system, the same by name and by descriptor, maps in order, map_files. */
+static void procfs(void) {
+    struct { long type, rest[14]; } f;
+    struct stat a, b;
+    int fd = open("/proc/self/status", O_RDONLY), files = 0, links = 0, wrong = 0, stack = 0;
+    check("statfs /proc/self/status", syscall(SYS_statfs, "/proc/self/status", &f) ? -errno : f.type, 0x9FA0);
+    check("fstatfs of it", syscall(SYS_fstatfs, fd, &f) ? -errno : f.type, 0x9FA0);
+    check("it has no blocks", f.rest[1], 0);
+    check("statfs /sys", syscall(SYS_statfs, "/sys", &f) ? -errno : f.type, 0x62656572);
+    check("statfs /dev/null", syscall(SYS_statfs, "/dev/null", &f) ? -errno : f.type, 0x01021994);
+    check("statfs /data", syscall(SYS_statfs, "/data", &f) ? -errno : f.type, 0xEF53);
+    check("statfs of nothing", syscall(SYS_statfs, "/data/none", &f) ? errno : 0, ENOENT);
+    check("fstatfs of no descriptor", syscall(SYS_fstatfs, 999, &f) ? errno : 0, EBADF);
+    check("stat, fstat", stat("/proc/self/status", &a) | fstat(fd, &b), 0);
+    check("the same file", a.st_ino && a.st_ino == b.st_ino && a.st_mode == b.st_mode && a.st_uid == b.st_uid && a.st_nlink == b.st_nlink, 1);
+    close(fd);
+    char l[600], name[64], to[512];
+    unsigned long last = 0, s, e, ino;
+    char prot[8];
+    FILE *m = fopen("/proc/self/maps", "r");
+    while (fgets(l, sizeof l, m)) {
+        if (sscanf(l, "%lx-%lx %7s %*x %*s %lu", &s, &e, prot, &ino) != 4 || s < last || e <= s) wrong++;
+        last = e;
+        stack += strstr(l, "[stack]") != 0 && (unsigned long)l >= s && (unsigned long)l < e;
+        if (!ino) continue;
+        files++;
+        snprintf(name, sizeof name, "/proc/self/map_files/%lx-%lx", s, e);
+        long n = readlink(name, to, sizeof to - 1);
+        to[n > 0 ? n : 0] = 0;
+        links += n > 0 && strstr(l, to) && !lstat(name, &a) && S_ISLNK(a.st_mode);
+    }
+    fclose(m);
+    check("maps in order, nothing twice", wrong, 0);
+    check("the stack is there once", stack, 1);
+    check("maps has files", files > 0, 1);
+    check("each is a link in map_files", links, files);
+    int st = -1, k = fork();
+    if (!k) {
+        if (prctl(PR_GET_DUMPABLE) != 1) _exit(1);
+        if (setresuid(10123, 10123, 10123)) _exit(2);
+        if (prctl(PR_GET_DUMPABLE) != 0) _exit(3);
+        if (open("/proc/self/map_files", O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(4);
+        prctl(PR_SET_DUMPABLE, 1);
+        if (open("/proc/self/map_files", O_RDONLY | O_DIRECTORY) < 0) _exit(5);
+        if (open(name, O_RDONLY) >= 0 || errno != EPERM) _exit(6);
+        _exit(0);
+    }
+    waitpid(k, &st, 0);
+    check("map_files of a program with another identity", st >> 8, 0);
+}
+
 int main(void) {
+    procfs();
     refused();
     flags();
     events();

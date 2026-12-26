@@ -167,7 +167,15 @@ static const char* proc_label(const std::string& gp) {
     ProcSlot* p = proc_of(gp, &rest);
     return p ? g_sh->names[p - g_sh->procs].label : "";
 }
+static std::string map_name(const SimpleVma& v) { char b[40]; snprintf(b, sizeof b, "%llx-%llx", (unsigned long long)v.start, (unsigned long long)v.end); return b; }
+// /proc/self/map_files has a link for every line of maps with a file. Those of others only the others know.
+static bool map_file(const std::string& name, std::string* target, u64* prot) {
+    std::lock_guard<std::mutex> lk(g_vm_mu);
+    for (const SimpleVma& v : g_simple_vmas) if (v.ino && map_name(v) == name) { if (target) *target = v.label; if (prot) *prot = v.prot; return true; }
+    return false;
+}
 static bool proc_link(ProcSlot* p, const std::string& rest, std::string* target) { // links that are not followed by name
+    if (starts(rest, "/map_files/")) return p == g_me && map_file(rest.substr(11), target, nullptr);
     if (starts(rest, "/ns/")) {
         static const std::map<std::string, u32> ns = {{"cgroup", 4026531835}, {"mnt", 4026531841}, {"net", 4026531840}, {"time", 4026531834}, {"uts", 4026531838}};
         auto it = ns.find(rest.substr(4));
