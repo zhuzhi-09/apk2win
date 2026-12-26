@@ -129,7 +129,8 @@
 .VPNavBar .content-body { background-color: transparent !important; }
 .VPNavBarTitle .title { border-bottom: 0 !important; font-weight: 500; }
 .VPNavBarMenuLink { position: relative; }
-.VPNavBarMenuLink span { border-radius: 100px; padding: 8px 16px; transition: background-color 0.2s; }
+.VPNavBarMenuLink { display: flex !important; align-items: center; height: var(--vp-nav-height); }
+.VPNavBarMenuLink span { border-radius: 100px; padding: 8px 16px; line-height: 24px; transition: background-color 0.2s; }
 .VPNavBarMenuLink:hover { color: var(--md-on-surface) !important; }
 .VPNavBarMenuLink:hover span { background-color: var(--md-hover); }
 .VPNavBarMenuLink.active { color: var(--md-on-secondary-container) !important; }
@@ -162,10 +163,9 @@
 .VPFeature { border: 0 !important; border-radius: 20px !important; background-color: var(--md-surface-container) !important; }
 .VPFeature .title { font-weight: 500 !important; font-size: 18px !important; }
 .VPHomeContent .custom-block, .VPHome .custom-block { margin-top: 16px; }
-.VPHero .image-src {
-  max-height: 100%;
-  border-radius: 20px;
-  box-shadow: 0 1px 3px 1px rgba(0, 0, 0, 0.15), 0 8px 24px rgba(0, 0, 0, 0.14);
+@media (min-width: 960px) {
+  .VPHero .image-container { width: 460px !important; height: 420px !important; transform: none !important; }
+  .VPHero .image-src { width: 460px; max-width: 100% !important; max-height: 100% !important; }
 }
 
 /* ---- Text ---- */
@@ -223,7 +223,7 @@
 @media (max-width: 959px) {
   .VPHero .image { margin: 0 auto 28px !important; }
   .VPHero .image-container { width: auto !important; height: auto !important; transform: none !important; }
-  .VPHero .image-src { position: static !important; transform: none !important; width: 190px; max-width: 60vw !important; margin: 0 auto; }
+  .VPHero .image-src { position: static !important; transform: none !important; width: 340px; max-width: 84vw !important; margin: 0 auto; }
 }
 @media (max-width: 767px) {
   .VPNavBarSearch .DocSearch-Button { background-color: transparent !important; }

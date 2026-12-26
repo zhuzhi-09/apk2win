@@ -12,7 +12,7 @@ Copy-Item $env:TEMP\x86dbt-android.log $HOME\Desktop\android-log.txt
 
 | 现象 | 怎么办 |
 |---|---|
-| 提示“禁止运行脚本” | 在这个窗口里先运行 `Set-ExecutionPolicy -Scope Process Bypass`，再运行原来的命令。只对当前窗口有效 |
+| 提示“禁止运行脚本” | 在这个窗口里先运行 `Set-ExecutionPolicy -Scope Process Bypass -Force`，再运行原来的命令。只对当前窗口有效 |
 | `Android is running already` | 安卓还在后台。点时钟旁边的安卓图标 →“安卓主屏幕” |
 | 安卓突然整个消失 | 多半是内存不够。日志里有 `nearly out of memory` 就是。关掉一些程序再启动 |
 | “只能安装 APK 文件” | 拖进来的不是 `.apk`。打包文件不行，去找单个的 `.apk` |

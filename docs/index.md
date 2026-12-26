@@ -7,8 +7,8 @@ hero:
   text: 在 Windows 上运行 Android 应用
   tagline: 不用虚拟机，不用 WSL，不需要管理员权限。每个应用一个标签页或窗口。
   image:
-    src: /tabs.webp
-    alt: 安卓里开着地图、设置和浏览器，每个应用是一个标签
+    src: /hero.svg
+    alt: 示意图：每个应用是一个标签，也可以拖成单独的窗口
   actions:
     - theme: brand
       text: 快速上手

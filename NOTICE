@@ -15,6 +15,11 @@ Android 16 on x86dbt (experiments/x86dbt/)
   Khronos headers of the NDK ..... read by gen_gl.py and gen_vulkan_icd.py at build time
   ext4 (Python) .................. used by tools/extract-android16-rootfs.py, installed with pip
 
+Icon (experiments/x86dbt/icon/, docs/public/logo.svg)
+  The Android robot is reproduced or modified from work created and shared by Google and
+  used according to terms described in the Creative Commons 3.0 Attribution License.
+  https://creativecommons.org/licenses/by/3.0/
+
 Java side
   Robolectric 4.18.1 ............ Apache License 2.0 (includes the Android framework jar,
                                    Apache License 2.0, from the Android Open Source Project)

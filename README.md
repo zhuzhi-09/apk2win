@@ -1,3 +1,5 @@
+<img src="docs/public/logo.svg" alt="" width="96" align="right">
+
 # apk2win
 
 在 Windows 上直接运行 Android 应用：不用虚拟机，不用 WSL，不需要管理员权限。
@@ -147,4 +149,6 @@ Windows 进程 dbt.exe（每个安卓进程对应一个）
 
 ## 许可证
 
-[Apache License 2.0](LICENSE)，第三方组件见 [NOTICE](NOTICE)。Android 是 Google LLC 的商标，本项目和 Google 没有关系。上面提到的应用归各自的作者所有。
+[Apache License 2.0](LICENSE)，第三方组件见 [NOTICE](NOTICE)。Android 是 Google LLC 的商标，Windows 是微软集团的商标，本项目和 Google、微软都没有关系。
+
+图标里的安卓机器人基于 Google 创作并分享的作品修改，按 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) 许可使用。上面提到的应用归各自的作者所有。

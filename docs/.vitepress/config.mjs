@@ -74,7 +74,7 @@ export default defineConfig({
     socialLinks: [{ icon: 'github', link: repo }],
     editLink: { pattern: `${repo}/edit/main/docs/:path`, text: '在 GitHub 上修改这一页' },
     footer: {
-      message: '以 Apache-2.0 许可证发布。Android 是 Google LLC 的商标，本项目和 Google 没有关系。',
+      message: '以 Apache-2.0 许可证发布。Android 是 Google LLC 的商标，Windows 是微软集团的商标，本项目和它们都没有关系。<br>图标里的安卓机器人基于 Google 创作并分享的作品修改，按 <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a> 许可使用。',
       copyright: '实验项目，不是成品',
     },
     search: {
