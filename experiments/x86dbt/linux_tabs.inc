@@ -47,7 +47,7 @@ static void tabs_paint(HWND w, HDC dc, COLORREF back, COLORREF text, int strengt
         int n = dp(w, 16), x = spot.left + dp(w, 8);
         bool narrow = r.right - r.left < dp(w, 60);
         if (narrow) x = (spot.left + spot.right - n) / 2;
-        if (HICON icon = g_bars[t].icon) DrawIconEx(dc, x, (r.bottom - n) / 2, icon, n, n, 0, nullptr, DI_NORMAL);
+        if (HICON icon = t == g_frame ? android_icon(n) : g_bars[t].icon) DrawIconEx(dc, x, (r.bottom - n) / 2, icon, n, n, 0, nullptr, DI_NORMAL);
         if (!narrow) put_text(dc, tab_label(t), {x + n + dp(w, 7), 0, spot.right - dp(w, 6), r.bottom}, ui_font(w, 12), mix(back, text, t == g->active ? strength : strength * 7 / 10), DT_LEFT | DT_END_ELLIPSIS);
     }
 }

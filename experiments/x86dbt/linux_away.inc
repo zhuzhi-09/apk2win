@@ -2,30 +2,18 @@
 // columns, each with its last picture. Included by linux_windows.inc.
 
 #include <shellapi.h> // the types; the functions are loaded here only
-static HICON android_icon(int n) { // ours: a phone on green
-    BITMAPINFO bi{{sizeof(BITMAPINFOHEADER), n, -n, 1, 32, BI_RGB}};
-    u32* px = nullptr;
-    HDC dc = CreateCompatibleDC(nullptr);
-    HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, (void**)&px, nullptr, 0), mask = CreateBitmap(n, n, 1, 1, nullptr);
-    HGDIOBJ old = SelectObject(dc, color);
-    round_rect(dc, {0, 0, n, n}, n * 9 / 32, RGB(24, 160, 96));
-    round_rect(dc, {n * 10 / 32, n * 6 / 32, n * 22 / 32, n * 26 / 32}, std::max(1, n * 3 / 32), RGB(255, 255, 255));
-    round_rect(dc, {n * 12 / 32, n * 9 / 32, n * 20 / 32, n * 21 / 32}, 1, RGB(24, 160, 96));
-    GdiFlush();
-    SelectObject(dc, old);
-    DeleteDC(dc);
-    ICONINFO ii{TRUE, 0, 0, mask, color};
-    HICON i = CreateIconIndirect(&ii);
-    DeleteObject(color);
-    DeleteObject(mask);
-    return i;
+static HICON android_icon(int n) { // ours, in this size: icon/apk2win.ico, which is in dbt.exe
+    static std::map<int, HICON> had;
+    HICON& i = had[n];
+    if (!i) i = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, n, n, 0);
+    return i ? i : LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
 }
 
 static const UINT TRAY_MESSAGE = WM_APP + 1;
 static bool g_tray = false;
 static bool tray(DWORD what, const std::wstring& hint = L"") {
     static auto notify = (BOOL(WINAPI*)(DWORD, NOTIFYICONDATAW*))GetProcAddress(LoadLibraryA("shell32.dll"), "Shell_NotifyIconW");
-    static HICON icon = android_icon(GetSystemMetrics(SM_CXSMICON) * 2);
+    static HICON icon = android_icon(GetSystemMetrics(SM_CXSMICON));
     NOTIFYICONDATAW d{sizeof d};
     d.hWnd = g_frame;
     d.uID = 1;
