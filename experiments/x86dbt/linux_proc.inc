@@ -1883,6 +1883,8 @@ static DWORD cpu_count() {
 static bool sys_dir(const std::string& gp, std::vector<std::string>* names);
 static bool sysctl_dir(const std::string& gp, std::vector<std::string>* names);
 static bool starts(const std::string& s, const char* with);
+static std::string map_name(const SimpleVma& v); // these: see linux_access.inc
+static bool map_file(const std::string& name, std::string* target, u64* prot);
 static bool virtual_dir(const std::string& gp, std::vector<std::string>* names) {
     std::vector<std::string> v = {"\4.", "\4.."};
     std::string rest;
@@ -1899,7 +1901,11 @@ static bool virtual_dir(const std::string& gp, std::vector<std::string>* names) 
         } else if (rest == "/ns") for (const char* n : {"\12cgroup", "\12mnt", "\12net", "\12time", "\12uts"}) v.push_back(n);
         else if (rest == "/attr") for (const char* n : {"\10current", "\10exec", "\10fscreate", "\10keycreate", "\10prev", "\10sockcreate"}) v.push_back(n);
         else if (rest == "/net") for (const char* n : {"\10arp", "\10dev", "\10if_inet6", "\10ipv6_route", "\10route", "\10tcp", "\10tcp6", "\10udp", "\10udp6", "\10unix"}) v.push_back(n);
-        else if (rest != "/map_files") return false;
+        else if (rest == "/map_files") {
+            if (!names || p != g_me) return true;
+            std::lock_guard<std::mutex> lk(g_vm_mu);
+            for (const SimpleVma& m : g_simple_vmas) if (m.ino) v.push_back("\12" + map_name(m));
+        } else return false;
     } else if (gp == "/proc/sys" || starts(gp, "/proc/sys/")) {
         if (!sysctl_dir(gp, &v)) return false;
     } else if (is_android() && (gp == "/proc/bus" || gp == "/proc/asound")) v.push_back(gp == "/proc/bus" ? "\4input" : "\10cards");
@@ -2255,12 +2261,14 @@ static long long do_open(int dirfd, const char* path, u64 flags, u64 mode) {
     std::string self = "/proc/" + std::to_string(g_pid) + "/";
     if (gp.compare(0, self.size(), self) == 0) gp = "/proc/self/" + gp.substr(self.size());
     std::string rest;
+    if (gp == "/proc/self/map_files" && !g_dumpable && g_cred.uid[1]) return -13; // it is root's then
     if (virtual_dir(gp, nullptr)) return (flags & 3) ? -21 : open_dir(gp, cloexec);
     if (ProcSlot* p = proc_of(gp, &rest)) {
         if (rest == "/exe") gp = g_sh->names[p - g_sh->procs].exe;
         else if (rest == "/root") return do_open(-100, "/", flags, mode);
         else if (rest == "/cwd" && p == g_me) return do_open(-100, g_cwd.c_str(), flags, mode);
         else if (starts(rest, "/ns/") && proc_link(p, rest, nullptr)) return is_app() ? -13 : -2;
+        else if (std::string to; starts(rest, "/map_files/") && proc_link(p, rest, &to)) return g_cred.uid[1] ? -1 : do_open(-100, to.c_str(), flags, mode);
     }
     int from = -1;
     if (gp.rfind("/dev/fd/", 0) == 0) from = atoi(gp.c_str() + 8);
@@ -2397,7 +2405,11 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         if (o.net && is_event(*o.net)) { st->st_mode = 0600; st->st_ino = 6; return 0; }
         if (o.net) { st->st_mode = 0140777; st->st_ino = 5; return 0; }
         if (o.is_pipe) { st->st_mode = 0010600; st->st_ino = (u64)o.h; return 0; }
-        if (o.is_vfile) { st->st_mode = 0100444; return 0; }
+        if (o.is_vfile) {
+            if (LinuxStat64 named; !file_stat(-100, o.guest_path.c_str(), 0, &named)) { *st = named; return 0; }
+            st->st_mode = 0100444; st->st_ino = fnv1a(o.guest_path); // its process is gone by now
+            return 0;
+        }
         if (o.is_memfd) { st->st_mode = 0100600; st->st_size = (i64)o.memfd_size; st->st_ino = o.id; return 0; }
         if (!o.is_dir && o.h != INVALID_HANDLE_VALUE && stat_handle(o.h, st)) return 0; // the name may be another file's by now
         if (!o.guest_path.empty() && o.guest_path.rfind("/dev/std", 0) != 0 && fill_stat(o.guest_path, true, st)) {
@@ -2451,6 +2463,7 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
             memset(st, 0, sizeof *st);
             st->st_mode = vdir ? (rest == "/fd" || rest == "/map_files" ? 0040500 : gp[1] == 's' ? 0040755 : 0040555) : 0120777; st->st_nlink = 1; st->st_ino = fnv1a(gp); st->st_blksize = 4096;
             if (p) { st->st_uid = p->uid[1]; st->st_gid = p->gid[1]; }
+            if (u64 prot; starts(rest, "/map_files/") && map_file(rest.substr(11), nullptr, &prot)) { st->st_mode = 0120400 | (prot & 2 ? 0200 : 0); st->st_size = 64; }
             return 0;
         }
         gp = g_sh->names[p - g_sh->procs].exe;
@@ -2472,6 +2485,44 @@ static long long file_stat_any(int dirfd, const char* path, u64 at_flags, LinuxS
         return 0;
     }
     return -2;
+}
+
+// statfs, fstatfs: what kind of file system a name or a descriptor is on. The numbers are those of a real phone.
+static long long fs_stat(bool by_name, u64 what, u64* sf) {
+    std::string gp;
+    u64 type = 0;
+    if (by_name) {
+        LinuxStat64 st;
+        if (long long e = file_stat(-100, (const char*)what, 0, &st)) return e;
+        if (long long e = at_path(-100, (const char*)what, true, &gp)) return e;
+    } else {
+        std::lock_guard<std::mutex> lk(g_fd_mu);
+        auto it = g_fds.find((int)what);
+        if (it == g_fds.end()) return -9;
+        const FdObj& o = it->second;
+        gp = o.guest_path;
+        type = o.is_memfd ? 0x01021994 : o.is_pipe ? 0x50495045 : o.net && !is_fifo(*o.net) && !is_event(*o.net) && !starts(gp, "/dev/") ? 0x534F434B : 0; // TMPFS_MAGIC, PIPEFS_MAGIC, SOCKFS_MAGIC
+    }
+    static const struct { const char* at; u64 magic; } kinds[] = {{"/sys/fs/selinux", 0xF97CFF8C}, {"/sys/fs/bpf", 0xCAFE4A11}, {"/sys/fs/cgroup", 0x63677270}, {"/sys", 0x62656572}, {"/proc", 0x9FA0}, {"/dev/pts", 0x1CD1}, {"/dev", 0x01021994}};
+    for (auto& k : kinds) if (size_t n = strlen(k.at); !type && !gp.compare(0, n, k.at) && (gp.size() == n || gp[n] == '/')) type = k.magic;
+    memset(sf, 0, 120);
+    sf[0] = type ? type : 0xEF53; // EXT4_SUPER_MAGIC
+    sf[1] = sf[9] = 4096; // f_bsize, f_frsize
+    sf[8] = 255;          // f_namelen
+    if (!type) {
+        ULARGE_INTEGER avail{}, total{}; // apt looks at this before it installs
+        GetDiskFreeSpaceExA(g_rootfs.empty() ? nullptr : g_rootfs.c_str(), &avail, &total, nullptr);
+        sf[2] = total.QuadPart / 4096;         // f_blocks
+        sf[3] = sf[4] = avail.QuadPart / 4096; // f_bfree, f_bavail
+        sf[5] = 100000;   // f_files
+        sf[6] = 50000;    // f_ffree
+    } else if (type == 0x01021994) { // as big as half of the memory, as Linux makes it
+        MEMORYSTATUSEX m{sizeof m};
+        GlobalMemoryStatusEx(&m);
+        sf[2] = sf[5] = m.ullTotalPhys / 8192;
+        sf[3] = sf[4] = sf[6] = std::min<u64>(sf[2], m.ullAvailPhys / 4096);
+    }
+    return 0;
 }
 
 static u64 unix_to_ft(i64 sec, i64 nsec) { return (u64)(sec * 10000000 + nsec / 100) + 116444736000000000ull; }
@@ -2818,6 +2869,7 @@ static long long do_execve(Ctx* c, const char* path, char** argv, char** envp) {
     g_caps[0] = g_caps[1] = g_cred.uid[1] ? g_ambient : ALL_CAPS;
     g_caps[2] = g_ambient;
     g_keep_caps = false;
+    g_dumpable = 1;
     g_slabs.clear(); g_pads.clear(); g_slab_holes.clear(); g_parked.clear(); g_rw_to_rx_pages.clear();
     g_retired = {};
     forget_all_code();
@@ -3547,6 +3599,7 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
         le.set(gp, target);
         RET(0);
     }
+    case 137: case 138: RET(fs_stat(nr == 137, a0, (u64*)a1)); // statfs, fstatfs
     case 89: case 267: { // readlink, readlinkat
         u64 path = nr == 89 ? a0 : a1, buf = nr == 89 ? a1 : a2, len = nr == 89 ? a2 : a3;
         std::string gp, target;
@@ -4038,6 +4091,8 @@ static bool posix_sys(Ctx* c, u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u6
             for (size_t i = split_vma(a2), j = split_vma(end); i < j; i++) if (g_simple_vmas[i].kind == VMA_ANON) g_simple_vmas[i].label = name;
             RET(0);
         }
+        if (a0 == 3) RET(g_dumpable);
+        if (a0 == 4) { if (a1 > 1) RET(-22); g_dumpable = a1; RET(0); }
         if (a0 == 8) { g_keep_caps = a1 != 0; RET(0); }
         if (a0 == 7) RET(g_keep_caps);
         if (a0 == 47) { // PR_CAP_AMBIENT: is it set, raise, lower, clear all

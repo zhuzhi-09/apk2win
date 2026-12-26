@@ -879,6 +879,7 @@ static const u64 ALL_CAPS = (1ull << 41) - 1;
 static u64 g_caps[3] = {ALL_CAPS, ALL_CAPS, 0}; // effective, permitted, inheritable
 static u64 g_ambient = 0;                       // of these, what a program keeps that is started without being root
 static bool g_keep_caps = false;                // PR_SET_KEEPCAPS
+static u64 g_dumpable = 1;                      // PR_SET_DUMPABLE; a change of identity takes it away
 enum { CAP_CHOWN_ = 0, CAP_SETGID_ = 6, CAP_SETUID_ = 7, CAP_SYS_ADMIN_ = 21 };
 static bool has_cap(int n) { return g_caps[0] >> n & 1; }
 
@@ -903,6 +904,7 @@ static long long set_ids(u64 nr, u32 a, u32 b, u32 s) {
         u32 want[3] = {a, b, s};
         for (int i = 0; i < 3; i++) if (want[i] != KEEP) { if (!may(want[i])) return -1; n[i] = want[i]; }
     }
+    if (n[1] != id[1]) g_dumpable = 0;
     memcpy(id, n, sizeof n);
     if (was_root && g_cred.uid[1]) {
         g_caps[0] = 0;
