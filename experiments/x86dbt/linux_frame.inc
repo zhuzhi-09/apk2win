@@ -4,6 +4,8 @@
 //
 // There is no "x": the arrow down puts a window away. Its app stops, as with the key "home", and is back at once.
 
+static HICON android_icon(int n); // see linux_away.inc
+
 // ---- Smooth shapes: GDI+, loaded only here, because a cloned process could not have it ----
 struct GdiPlus {
     template <class F> static F get(const char* n) { static HMODULE m = LoadLibraryA("gdiplus.dll"); return (F)GetProcAddress(m, n); }
@@ -245,7 +247,7 @@ static void bar_paint(HWND w, HDC to) {
     if (look.icon) {
         int n = dp(w, 18);
         from += dp(w, 4);
-        if (from + n <= until) DrawIconEx(o.dc, from, (c.bottom - n) / 2, look.icon, n, n, 0, nullptr, DI_NORMAL);
+        if (from + n <= until) DrawIconEx(o.dc, from, (c.bottom - n) / 2, w == g_frame ? android_icon(n) : look.icon, n, n, 0, nullptr, DI_NORMAL);
         from += n;
     }
     wchar_t title[300];

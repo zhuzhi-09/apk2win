@@ -92,11 +92,12 @@ $ext = "$($A2W.Dynarmic)\externals"
 $zsrc = @(Get-ChildItem "$ext\zydis\src\*.c", "$ext\zycore\src\*.c", "$ext\zycore\src\API\*.c" |
     Where-Object { $_.Name -notmatch '^(Formatter|Disassembler)' -and !($_.Name -eq 'String.c' -and $_.DirectoryName -like '*zydis*') } |
     ForEach-Object { $_.FullName })
+Run rc.exe /nologo "/fo$out\dbt.res" (Join-Path $here 'dbt.rc')
 Push-Location $out
 try {
     # High-entropy ASLR keeps Windows' own allocations out of the low 4 GiB, which the guest uses.
     Run cl.exe /nologo /O2 /MT /EHsc /std:c++20 /W3 /DZYDIS_STATIC_BUILD /DZYCORE_STATIC_BUILD `
         "/I$ext\zydis\include" "/I$ext\zycore\include" "/I$ext\zydis\src" `
-        (Join-Path $here 'dbt.cpp') @zsrc /Fe:dbt.exe user32.lib gdi32.lib /link /HIGHENTROPYVA /MANIFEST:EMBED "/MANIFESTINPUT:$here\dbt.manifest"
+        (Join-Path $here 'dbt.cpp') @zsrc /Fe:dbt.exe user32.lib gdi32.lib dbt.res /link /HIGHENTROPYVA /MANIFEST:EMBED "/MANIFESTINPUT:$here\dbt.manifest"
 } finally { Pop-Location }
 Write-Host "built: $out"

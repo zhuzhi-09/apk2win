@@ -2744,3 +2744,10 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - `uiautomator dump` 挂住过一次（菜鸟的权限框），要用 `timeout` 包着。
 - 启动器的 RenderThread 在一次开机时崩溃过（`libhwui`，空指针），之后没有重现，原因不明。
 - 有一次 Windows 的提交内存只剩 290 MB，`memory_guard` 结束了安卓。页面文件没来得及变大。
+
+### M6.19 图标（12-27）
+
+- 图标是安卓机器人站在一个窗口前面（用户选的方案 D）。`experiments/x86dbt/icon/make.py` 画出 `icon.svg`、`icon-small.svg`（16 到 24 像素用，部件更少更大）和 `apk2win.ico`；`dbt.rc` 把它编进 `dbt.exe`。
+- `android_icon(n)`（`linux_away.inc`）按要的大小从 exe 里取，标题栏、标签、任务栏和时钟旁边都用它；exe 里没有图标时（例如 wKernel64 那份）退回系统的默认图标。
+- 机器人按 CC BY 3.0 使用，必须署名：`NOTICE`、`README.md`、网页页脚都写了。Windows 徽标不能用（微软的商标规定）。
+- 手册里的图改成了矢量图。`dbt.exe` 换图标后跑过全部回归（27 项通过）；窗口上的图标是人工看的。

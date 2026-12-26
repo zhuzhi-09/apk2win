@@ -211,10 +211,9 @@ static void make_windows() {
     g_main.h = std::min<int>(g_main.h, std::min<int>((area.bottom - area.top) * 95 / 100 - edge.cy, g_sh->screen.height)) & ~1;
     LONG h = g_main.h, wd = g_main.w;
     SIZE all = frame_size(g_frame, wd, h);
-    HICON icon = android_icon(64);
-    g_bars[g_frame].icon = icon;
-    SendMessageW(g_frame, WM_SETICON, ICON_BIG, (LPARAM)icon);
-    SendMessageW(g_frame, WM_SETICON, ICON_SMALL, (LPARAM)icon);
+    g_bars[g_frame].icon = android_icon(64);
+    SendMessageW(g_frame, WM_SETICON, ICON_BIG, (LPARAM)android_icon(dp(g_frame, 32)));
+    SendMessageW(g_frame, WM_SETICON, ICON_SMALL, (LPARAM)android_icon(dp(g_frame, 16)));
     g_window = CreateWindowW(L"x86dbt-view", nullptr, WS_CHILD | WS_VISIBLE, 0, bar, wd, h, g_frame, nullptr, self, nullptr);
     SetWindowPos(g_frame, nullptr, 0, 0, all.cx, all.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
     tray_show();
