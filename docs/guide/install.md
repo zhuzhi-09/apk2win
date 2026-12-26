@@ -4,6 +4,8 @@
 
 ## 需要什么
 
+<img class="badge" src="../images/works-on-my-machine.svg" alt="徽章：在我的机器上能跑" title="在我的机器上能跑">
+
 <!--@include: ../../README.md#needs-->
 
 ## 从头装起来

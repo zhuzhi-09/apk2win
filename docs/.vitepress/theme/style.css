@@ -179,6 +179,10 @@
 .custom-block .custom-block-title { font-weight: 600; }
 .custom-block a { color: inherit !important; text-decoration: underline; font-weight: 600; }
 
+/* "Works on my machine", next to the sentence that says so */
+.vp-doc img.badge { float: right; width: 128px; margin: 0 0 8px 20px; border-radius: 0; box-shadow: none; transform: rotate(8deg); }
+@media (max-width: 480px) { .vp-doc img.badge { width: 96px; margin-left: 12px; } }
+
 /* Tables: an outlined card, lines between the rows only */
 .vp-doc table {
   display: block;

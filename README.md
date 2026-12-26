@@ -36,6 +36,8 @@
 
 ## 需要什么
 
+<img src="docs/images/works-on-my-machine.svg" alt="徽章：在我的机器上能跑" title="在我的机器上能跑" width="130" align="right">
+
 <!-- #region needs -->
 
 - 64 位 Windows 11。开发和测试只在一台机器上做过：6 核、8 GB 内存。
