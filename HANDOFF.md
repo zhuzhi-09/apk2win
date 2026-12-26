@@ -2702,3 +2702,4 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - 没有重新验证的：重新下载镜像、在另一台电脑上编译。
 - `README.md` 重写，讲现在的主线；旧的（Robolectric 路线）移到 `docs/robolectric.md`。
 - x86_64 内核单独开源为 **wKernel64**（`https://github.com/zhuzhi-09/wKernel64`），面向 Linux 发行版。引擎源码两边各有一份，**以 apk2win 的 `experiments/x86dbt` 为准**（用户定的）：只在这里改，跑完回归后用 `tools\sync-wkernel64.ps1` 复制过去，在那边编译、测试、提交。
+- arm64 内核单独开源为 **wKernel-AArch64**（`https://github.com/zhuzhi-09/wKernel-AArch64`），**以那个新仓库为准**（用户定的，和 x86_64 相反）：以后只在那边改。这里的 `native/` 留作历史，不再动，也不把修复搬回来；它还带着新仓库里已修好的错误（向别的进程发 `kill`、`O_NOFOLLOW` 的值、`F_GETFL`、覆盖链接的改名、带冒号的文件名、`rmdir`/`mkdir`）。
