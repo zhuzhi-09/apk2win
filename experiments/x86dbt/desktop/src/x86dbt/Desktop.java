@@ -133,7 +133,12 @@ public final class Desktop {
         extras.putBoolean("com.android.systemui.SUPPRESS_CLIPBOARD_OVERLAY", true); // it was not copied here just now; SystemUI heeds this from the shell
         clip.getDescription().setExtras(extras);
         shared = text;
-        clipboard.setPrimaryClip(clip);
+        try { // as if the shell had done it, so that no overlay comes up
+            ClipboardManager.class.getMethod("setPrimaryClipAsPackage", ClipData.class, String.class).invoke(clipboard, clip, "com.android.shell");
+        } catch (ReflectiveOperationException e) {
+            Log.w(TAG, "clipboard", e.getCause() != null ? e.getCause() : e);
+            clipboard.setPrimaryClip(clip);
+        }
     }
 
     static void copiedInAndroid() {

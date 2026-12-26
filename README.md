@@ -22,6 +22,8 @@
 
 ### 试过的应用（2026 年 12 月 25–27 日）
 
+<!-- #region tested -->
+
 | 结果 | 应用 |
 |---|---|
 | 能用，或能刷视频、进游戏 | 酷安、PiliPlus、Termux、LibChecker、Breezy Weather、PixelWorld、抖音、Minecraft 1.19、Brave、StreetComplete |
@@ -30,7 +32,11 @@
 
 “能打开”只说明启动了，没有逐个功能测过。登录、支付、扫码、摄像头这类功能大多没有试。
 
+<!-- #endregion tested -->
+
 ## 需要什么
+
+<!-- #region needs -->
 
 - 64 位 Windows 11。开发和测试只在一台机器上做过：6 核、8 GB 内存。
 - 内存 8 GB 能用但偏紧，安卓本身约占 2–3 GB，大应用还要另加 1–3 GB。
@@ -43,7 +49,11 @@
 
 工具的位置写在 [`tools/paths.json`](tools/paths.json)，也可以用环境变量覆盖（`ANDROID_HOME`、`A2W_NDK`、`A2W_MSVC`、`A2W_WINSDK`、`A2W_DYNARMIC_SRC` 等，见 [`tools/env.ps1`](tools/env.ps1)）。
 
+<!-- #endregion needs -->
+
 ## 从头装起来
+
+<!-- #region install -->
 
 系统镜像要你自己从 Google 下载（下面第一条命令会做），仓库里没有，也请不要再分发。
 
@@ -66,9 +76,11 @@ python tools\extract-android16-rootfs.py
 
 从全新解出来的系统启动，第一次约 45 秒到桌面，之后越来越快，稳定后约 16 秒。语言一开始跟随 Windows 的区域格式，在设置里可以换。
 
-**怎么用、出了问题怎么办，见[使用手册](docs/manual.md)。**
+<!-- #endregion install -->
 
 ### 操作
+
+**怎么用、出了问题怎么办，见[使用手册](https://zhuzhi-09.github.io/apk2win/)**（[仓库里的版本](docs/manual.md)）。
 
 | Windows | 安卓 |
 |---|---|

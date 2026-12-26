@@ -2734,12 +2734,12 @@ Breezy：侧栏打开位置列表，点"当前位置"返回首页，整屏黑。
 - **译文区写满时进程以 99 退出**（`VirtualAlloc commit code slab failed (0)`，得物）：Berberis 的代码整块翻译，最大的一块有 59 KB，要预留 542 KB，而选区时只保证剩 256 KB。现在 `get_slab_for` 按实际需要挑。178 万块里大于 24 KB 的约 200 块，所以少见，大应用用得久才碰上。
 - **`fork` 时编号的地址是空的**：带 `CLONE_CHILD_SETTID` 而没有给地址，Linux 不当错误，我们写了空地址，子进程以 98 退出（番茄小说）。
 - `SO_COOKIE` 是 8 字节（netd 一直在日志里抱怨）。
-- 测试：`test-unix.c` 的 `refused()`、`flags()`、`events()`、`replaced()`。标签页的三处没有自动测试，是人工看的。换身份后剪贴板没有重新试。
+- 测试：`test-unix.c` 的 `refused()`、`flags()`、`events()`、`replaced()`。标签页的三处没有自动测试，是人工看的。换身份后，Windows → 安卓的剪贴板看到过能用；安卓自己的剪贴板浮层因此又弹出来，改用 `setPrimaryClipAsPackage` 以 shell 的名义写，就不弹了。安卓 → Windows 没有重新试。
 - 调试：`X86DBT_SEGV` 现在还打印出错的那一页的状态和这个线程最后 40 次系统调用；`=2` 时连空指针、`int3` 也打印。
 
 注意：
 
-- 使用手册在 `docs/manual.md`（12-27，对照代码核对过）。核对时发现、还没改的：应用的窗口不接受拖进来的 APK，只有主屏幕接受；从 `bridge` 直接换成别的方式，加的地址会留在网卡上。
+- 使用手册在 `docs/guide`、`docs/help`、`docs/more`（12-27，对照代码核对过），用 VitePress 做成网页 <https://zhuzhi-09.github.io/apk2win/>：推送 `main` 时 `.github/workflows/docs.yml` 自动更新。安装步骤和试过的应用在 README 的 `#region` 里，网页引用它们，不要另写一份。本地预览：`docs` 里 `npm install`、`npm run dev`。核对时发现、还没改的：应用的窗口不接受拖进来的 APK，只有主屏幕接受；从 `bridge` 直接换成别的方式，加的地址会留在网卡上。
 - 有标签页时，`input tap` 不带 `-d <屏幕号>` 会点到主屏幕上；屏幕号从 `dumpsys activity activities` 里查。
 - `uiautomator dump` 挂住过一次（菜鸟的权限框），要用 `timeout` 包着。
 - 启动器的 RenderThread 在一次开机时崩溃过（`libhwui`，空指针），之后没有重现，原因不明。

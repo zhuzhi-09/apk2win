@@ -17,3 +17,8 @@ samples/*/build/
 !samples/*/hello.apk
 hs_err_pid*.log
 replay_pid*.log
+
+# The web pages of docs/
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
